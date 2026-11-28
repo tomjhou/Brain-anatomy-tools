@@ -121,6 +121,52 @@ class Atlas:
                 "levels": {lv: list(names[lv]) for lv in LEVELS} if names and label else {}}
 
 
+# ---- the atlas-aligned 2D view: one plane frame for every section -------------------------------------------------
+# The 2D view's "aligned to the atlas" mode holds the atlas still and moves each picture into it. All sections are drawn in
+# one 2D frame: a plane through the atlas whose normal is the mean of the sections' normals, with u along left-right
+# (the atlas x projected onto that plane) and v along dorsal-ventral (pointing down, as the atlas y does), both in um.
+#
+# A section's place in that frame: its plane's points, written in (u, v, w), are an affine function of its texture
+# (s, t); the (u, v) part is a 2D affine map, the picture's transform. NeuroInfo's sections share one tilt, so their planes
+# are parallel to the frame and that map is exact. If tilts ever differ between sections, each plane makes a small angle
+# with the frame: the picture is then shown as seen straight along the frame's normal (shortened by the cosine of that
+# angle, 0.4 % at 5 degrees), and its atlas cut is still sampled on the section's OWN plane (window_matrix below goes from
+# (u, v) to the point of the section's plane with those coordinates, along the normal), so the borders always belong to
+# where the section really is.
+
+def plane_frame(normals):
+    """4x4 P: atlas um -> (u, v, w) um, for planes with these normals ((N, 3), any signs)."""
+    n = np.asarray(normals, float).reshape(-1, 3)
+    n = n * np.sign(n[:, 2:3] + (n[:, 2:3] == 0))           # (all pointing posterior, +z, before averaging)
+    n = n.sum(axis=0)
+    n = n / np.linalg.norm(n)
+    u = np.array([1.0, 0, 0]) - n[0] * n                       # (left-right, in the plane)
+    u /= np.linalg.norm(u)
+    v = np.cross(n, u)                                         # (n ~ +z, u ~ +x: v ~ +y, ventral)
+    P = np.eye(4)
+    P[0, :3], P[1, :3], P[2, :3] = u, v, n
+    return P
+
+
+def plane_affine(M, P):
+    """3x3 (2D homogeneous): texture (s, t) -> frame (u, v), for the section placed by M (texture -> atlas)."""
+    A = np.asarray(P, float).reshape(4, 4) @ np.asarray(M, float).reshape(4, 4)
+    return np.array([[A[0, 0], A[0, 1], A[0, 3]], [A[1, 0], A[1, 1], A[1, 3]], [0, 0, 1.0]])
+
+
+def window_matrix(M, P, box):
+    """4x4: the unit square of the frame window box = (u0, v0, u1, v1) -> atlas um, ON the section's plane (texture
+    coordinates from the inverse of plane_affine, then the section's own matrix): sampling it gives the section's cut in
+    the fixed window of the atlas-aligned view."""
+    M = np.asarray(M, float).reshape(4, 4)
+    u0, v0, u1, v1 = box
+    to_uv = np.array([[u1 - u0, 0, u0], [0, v1 - v0, v0], [0, 0, 1.0]])
+    st = np.linalg.inv(plane_affine(M, P)) @ to_uv              # window unit -> texture (s, t)
+    G = np.zeros((4, 4))
+    G[:2, :2], G[:2, 3], G[3, 3] = st[:2, :2], st[:2, 2], 1.0
+    return M @ G
+
+
 def _palette(n):
     """n RGBA colours, well spread (golden-ratio hues), for filled regions; 0 is transparent."""
     out = np.zeros((max(n, 1), 4), np.uint8)

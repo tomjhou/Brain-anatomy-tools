@@ -146,3 +146,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
   through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
   The page refetches the cut at most every 60 ms while matrices arrive (a throttle: a debounce never fires during a drag).
+  2D modes (checkbox "Aligned to the atlas", the default): the atlas held still in one plane frame for all sections
+  (atlas_slice.plane_frame: mean normal of the sections' planes, u = left-right, v = ventral; `frame` in scene.json with its
+  window `box` = the brain shell's extent), each picture drawn by its 2D affine (atlas_slice.plane_affine), the cut sampled
+  over the fixed window ON each section's own plane (window_matrix; exact for per-section tilts too, the picture then seen
+  along the frame's normal). Unchecked: the picture as in the JPX, the cut over its square. /cut sends the matrix it used in
+  X-Cut-Matrix; the 3D borders are placed with it. Each mode keeps its zoom while stepping (Fit: the brain / all outlines).

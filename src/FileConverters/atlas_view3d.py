@@ -277,7 +277,8 @@ class AtlasView3D:
         self.title = title
         self.on_select = on_select
         self._lock = threading.Lock()
-        self._scene = {"shell": None, "sections": []}
+        self._scene = {"shell": None, "sections": [], "frame": None}
+        self._shell_vertices = None
         self._textures = {}
         self._shell = b""
         self._clients = []
@@ -290,7 +291,30 @@ class AtlasView3D:
             v = np.ascontiguousarray(verts, "<f4")
             self._shell = v.tobytes() + np.ascontiguousarray(tris, "<u4").tobytes()
             self._scene["shell"] = {"vertices": int(len(v)), "triangles": int(len(tris))}
+            self._shell_vertices = v
+            self._update_frame_box()
         self._broadcast({"kind": "reload"})
+
+    def set_frame(self, P):
+        """The atlas-aligned 2D view's plane frame (atlas_slice.plane_frame); its window is the brain's extent in it."""
+        with self._lock:
+            self._scene["frame"] = {"m": np.asarray(P, float).ravel().tolist(), "box": None}
+            self._update_frame_box()
+
+    def _update_frame_box(self):
+        """(under the lock) The frame's window: the brain shell seen in the frame, with a margin (or the CCF's box without a shell)."""
+        frame = self._scene.get("frame")
+        if frame is None:
+            return
+        P = np.asarray(frame["m"]).reshape(4, 4)
+        if self._shell_vertices is not None and len(self._shell_vertices):
+            pts = np.asarray(self._shell_vertices, float)
+        else:
+            pts = np.array([[x, y, z] for x in (0, 11400) for y in (0, 8000) for z in (0, 13200)], float)
+        uv = pts @ P[:2, :3].T + P[:2, 3]
+        margin = 300.0
+        lo, hi = uv.min(axis=0) - margin, uv.max(axis=0) + margin
+        frame["box"] = [round(float(lo[0])), round(float(lo[1])), round(float(hi[0])), round(float(hi[1]))]
 
     @staticmethod
     def _entry(s):
@@ -343,9 +367,11 @@ class AtlasView3D:
                 def log_message(self, *args):
                     pass
 
-                def _send(self, body, kind, code=200):
+                def _send(self, body, kind, code=200, headers=None):
                     self.send_response(code)
                     self.send_header("Content-Type", kind)
+                    for k, v in (headers or {}).items():
+                        self.send_header(k, v)
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
                     self.end_headers()
@@ -403,11 +429,19 @@ class AtlasView3D:
                     q = self._query()
                     try:
                         import atlas_slice
-                        png = atlas_slice.atlas().overlay_png(found[0], found[1], q.get("level", "structure"),
-                                                              q.get("fill", "0") == "1")
+                        M, aspect = found
+                        with view._lock:
+                            frame = view._scene.get("frame")
+                        if q.get("frame") == "atlas" and frame and frame.get("box"):    # (the atlas-aligned view's fixed window)
+                            box = frame["box"]
+                            M = atlas_slice.window_matrix(M, frame["m"], box)
+                            aspect = (box[3] - box[1]) / (box[2] - box[0])
+                        png = atlas_slice.atlas().overlay_png(M, aspect, q.get("level", "structure"), q.get("fill", "0") == "1")
                     except Exception as e:      # (no atlas volume: the page says so)
                         return self._send(str(e).encode(), "text/plain", 503)
-                    self._send(png, "image/png")
+                    # (the matrix the cut was made with: the page lays it on the section in 3D with it, so it matches even
+                    # while the section is being moved)
+                    self._send(png, "image/png", headers={"X-Cut-Matrix": ",".join(f"{x:.6g}" for x in np.ravel(M))})
 
                 def _region(self):
                     q = self._query()
@@ -507,6 +541,14 @@ def find_transform_folders(jpx_path, progress=None):
     return [(d, n) for _, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
+def frame_of_registration(reg):
+    """The atlas-aligned 2D view's frame for these sections (atlas_slice.plane_frame of their planes' normals: each
+    section's experiment x and y axes, through its transform)."""
+    import atlas_slice
+    normals = [np.cross(M[:3, 0], M[:3, 1]) for M in (reg.matrix(n) for n in sorted(reg.sections))]
+    return atlas_slice.plane_frame(normals)
+
+
 class StackInAtlas:
     """Puts an aligner's stack into an AtlasView3D, keeps it up to date (call refresh() after edits; cheap) and follows
     the current section. `colorize(preview image) -> RGB float` and the previews {frame: (img, kx, ky)} come from the
@@ -520,6 +562,7 @@ class StackInAtlas:
         self.on_select = on_select
         self._sent = {}       # section id -> matrix last sent
         self._offsets = {}
+        self.view.set_frame(frame_of_registration(registration))
 
     def section_number(self, sec):
         """Which of NeuroInfo's sections this is: its place in the stack (1 = first), as the JPX's frames were when

@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""
+atlas_view3d.py
+
+Step 5: the sections placed in the atlas, in 3D, around a see-through brain. The page (atlas_view3d_page.py, Three.js) is
+served from this process on 127.0.0.1 and opened in the browser; everything it shows comes from here:
+
+  GET  /                  the page
+  GET  /scene.json        the brain shell's size and every section (its texture's url and its 4x4 matrix)
+  GET  /shell.bin         the brain shell: float32 vertices (x, y, z), then uint32 triangles
+  GET  /tex/<id>.png      a section's picture (RGBA: outside its outline is transparent)
+  GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
+  POST /select            the page's click on a section ({"id": ...}), passed to on_select
+
+Live editing: a section's picture is drawn once, in its own (source) pixels; where it is in the atlas is only its matrix:
+
+    texture (s, t) in 0..1  ->  source pixel  ->  source um  --(the aligner's R, t incl. edits)-->  stack um (x, y)
+                            ->  (x, y, z of its section)  --(NeuroInfo's atlas transform, atlas_alignment)-->  atlas um
+
+so an edit (in the aligner now, here later) sends a few numbers, not a picture. Atlas um: x left-right, y dorsal-ventral
+(down), z anterior-posterior, the CCF's (checked on G3: NeuroInfo's atlas positions fall in the CCF annotation as they are).
+
+The brain shell: the outer surface of the 25 um CCF annotation (every labelled voxel), at 100 um, smoothed; built once
+from annotation_25.nii.gz (the ABC atlas browser's download, or any CCF annotation .nii.gz/.nrrd) and cached.
+"""
+import gzip
+import hashlib
+import io
+import json
+import math
+import os
+import queue
+import re
+import struct
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import numpy as np
+
+CACHE_DIR = Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "JhouLab" / "jpx_aligner_cache"
+SHELL_STEP = 4                 # brain shell at 4 x 25 = 100 um (~130k triangles; it is only an outline)
+SHELL_SMOOTH_ITERATIONS = 12   # Taubin (shrink-free) smoothing passes of the voxel-face surface
+TEXTURE_MAX_PX = 512           # longest side of a section's picture in 3D
+CCF_VOXEL_UM = 25.0
+
+
+# ---- the brain shell -----------------------------------------------------------------------------------------------
+def find_ccf_annotation():
+    """annotation_25.nii.gz of the ABC atlas browser's download (in this repository's cache settings), or None."""
+    here = Path(__file__).resolve().parent.parent
+    try:
+        root = Path(json.loads((here / "cache_local" / "abc_atlas_cache_location.json").read_text())["path"])
+    except (OSError, ValueError, KeyError):
+        return None
+    found = sorted((root / "image_volumes" / "Allen-CCF-2020").glob("*/annotation_25.nii.gz"))
+    return found[-1] if found else None
+
+
+def read_ccf_labels(path):
+    """A 25 um CCF annotation as [AP, DV, ML] (the order the ABC's annotation_25.nii.gz stores it) from .nii(.gz); an
+    MBF/Allen .nrrd (stored [AP, DV, ML] too, x = ML fastest) also works."""
+    path = Path(path)
+    if path.suffix.lower() == ".nrrd":
+        sys_path = Path(__file__).resolve().parent.parent
+        import sys
+        if str(sys_path) not in sys.path:
+            sys.path.insert(0, str(sys_path))
+        import atlas_meshes
+        labels, voxel = atlas_meshes.read_nrrd_labels(path)      # [z, y, x] = [AP, DV, ML]
+        if abs(voxel - CCF_VOXEL_UM) > 0.01:
+            raise ValueError(f"{path.name}: {voxel} um voxels; a 25 um annotation is needed")
+        return np.asarray(labels)
+    raw = gzip.open(path, "rb").read() if path.name.lower().endswith(".gz") else path.read_bytes()
+    dims = struct.unpack("<8h", raw[40:56])
+    shape = tuple(dims[1:1 + dims[0]])
+    code, = struct.unpack("<h", raw[70:72])
+    kinds = {2: "<u1", 4: "<i2", 8: "<i4", 512: "<u2", 768: "<u4"}
+    if code not in kinds:
+        raise ValueError(f"{path.name}: unsupported NIfTI data type {code}")
+    offset = int(struct.unpack("<f", raw[108:112])[0])
+    return np.frombuffer(raw, dtype=kinds[code], offset=offset, count=int(np.prod(shape))).reshape(shape[::-1]).T
+
+
+def voxel_surface(mask, voxel_um):
+    """(vertices (N, 3) atlas um as (ML, DV, AP), triangles (M, 3)) of the faces between set and unset voxels of
+    mask [AP, DV, ML], wound so that normals point out."""
+    m = np.pad(mask.astype(bool), 1)
+    quads = []
+    # corner offsets of a face normal to axis a, at the low side of voxel +1, ordered counterclockwise seen from +a
+    for a in range(3):
+        b, c = (a + 1) % 3, (a + 2) % 3
+        lo = [slice(None)] * 3
+        hi = [slice(None)] * 3
+        lo[a], hi[a] = slice(0, -1), slice(1, None)
+        d = m[tuple(lo)].astype(np.int8) - m[tuple(hi)].astype(np.int8)   # +1: solid below, empty above (normal +a)
+        for sign in (1, -1):
+            idx = np.argwhere(d == sign)              # corner index of the face: position along a is idx[a] + 1
+            if not len(idx):
+                continue
+            base = idx.copy()
+            base[:, a] += 1
+            eb, ec = np.zeros(3, int), np.zeros(3, int)
+            eb[b], ec[c] = 1, 1
+            corners = [base, base + eb, base + eb + ec, base + ec]
+            if sign < 0:
+                corners = corners[::-1]
+            quads.append(np.stack(corners, 1))
+    Q = np.concatenate(quads)                          # (F, 4, 3) corner grid indices in padded [AP, DV, ML]
+    flat = Q.reshape(-1, 3)
+    dims = np.array(m.shape) + 1
+    key = (flat[:, 0] * dims[1] + flat[:, 1]) * dims[2] + flat[:, 2]
+    uniq, inv = np.unique(key, return_inverse=True)
+    grid = np.stack(np.unravel_index(uniq, dims), 1).astype(np.float64) - 1      # (padding)
+    verts = grid[:, [2, 1, 0]] * voxel_um                                         # -> (ML, DV, AP) um
+    q = inv.reshape(-1, 4)
+    tris = np.concatenate([q[:, [0, 1, 2]], q[:, [0, 2, 3]]])
+    # (AP, DV, ML) -> (ML, DV, AP) swaps two axes: reverse the winding so normals still point out
+    return verts, tris[:, ::-1].copy()
+
+
+def taubin_smooth(verts, tris, iterations, lam=0.5, mu=-0.53):
+    edges = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    edges = np.unique(np.sort(edges, 1), axis=0)
+    n = len(verts)
+    deg = np.bincount(edges.ravel(), minlength=n).astype(np.float64)[:, None]
+    V = verts.copy()
+    for _ in range(iterations):
+        for f in (lam, mu):
+            acc = np.zeros_like(V)
+            np.add.at(acc, edges[:, 0], V[edges[:, 1]])
+            np.add.at(acc, edges[:, 1], V[edges[:, 0]])
+            V = V + f * (acc / np.maximum(deg, 1) - V)
+    return V
+
+
+def brain_shell(annotation_path=None, step=SHELL_STEP, progress=None):
+    """(vertices float32 (N, 3) atlas um, triangles uint32 (M, 3)) of the outside of the brain; cached."""
+    annotation_path = Path(annotation_path or find_ccf_annotation() or "")
+    if not annotation_path.is_file():
+        raise FileNotFoundError("no CCF annotation volume (annotation_25.nii.gz) found")
+    st = annotation_path.stat()
+    key = f"shell|{str(annotation_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{step}|{SHELL_SMOOTH_ITERATIONS}|v1"
+    cache = CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest() + "_shell.npz")
+    if cache.is_file():
+        try:
+            with np.load(cache) as d:
+                return d["v"], d["f"]
+        except Exception:
+            pass
+    if progress:
+        progress("Reading the atlas")
+    labels = read_ccf_labels(annotation_path)
+    s = int(step)
+    sh = (np.array(labels.shape) // s) * s
+    mask = labels[:sh[0], :sh[1], :sh[2]].reshape(sh[0] // s, s, sh[1] // s, s, sh[2] // s, s) > 0
+    mask = mask.mean(axis=(1, 3, 5)) >= 0.5
+    if progress:
+        progress("Making the brain surface")
+    v, f = voxel_surface(mask, CCF_VOXEL_UM * s)
+    v = taubin_smooth(v, f, SHELL_SMOOTH_ITERATIONS)
+    v, f = v.astype(np.float32), f.astype(np.uint32)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(".partial.npz")
+    np.savez_compressed(tmp, v=v, f=f)
+    os.replace(tmp, cache)
+    return v, f
+
+
+# ---- sections ------------------------------------------------------------------------------------------------------
+def edit_affine(sec, edit):
+    """3x3: stack um under the base transform -> stack um with `edit` (as Section.effective applies it)."""
+    E = edit.matrix()
+    c = sec.center
+    A = np.eye(3)
+    A[:2, :2], A[:2, 2] = E, c - E @ c + np.array([edit.dx_um, edit.dy_um])
+    return A
+
+
+def unit_to_stack_matrix(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
+    """3x3 (2D affine, homogeneous): texture (s, t) in 0..1 (t down) -> stack um (x, y), for a section whose preview
+    (H, W) has kx, ky source (or canvas, for a frame preview) pixels per preview pixel."""
+    ph, pw = preview_shape[:2]
+    px = stack.pixel_um
+    to_px = np.array([[pw * kx, 0, 0], [0, ph * ky, 0], [0, 0, 1.0]])          # unit -> preview's pixels (edges)
+    to_um = np.array([[px, 0, 0], [0, -px, 0], [0, 0, 1.0]])
+    if is_frame:     # the frame shows the section as saved: move it by what was edited since
+        return edit_affine(sec, sec.edit) @ np.linalg.inv(edit_affine(sec, sec.saved_edit)) @ to_um @ to_px
+    dx, dy = source_offset                                                       # preview px q = source px + offset
+    shift = np.array([[1, 0, -dx], [0, 1, -dy], [0, 0, 1.0]])
+    R, t = sec.effective()
+    src = np.eye(3)
+    src[:2, :2], src[:2, 2] = R, t
+    return src @ to_um @ shift @ to_px
+
+
+def section_matrix(reg, n, unit_to_stack, z_um):
+    """4x4: (s, t, 0, 1) -> atlas um, for registration section n."""
+    S = np.eye(4)
+    S[:2, :2], S[:2, 3] = unit_to_stack[:2, :2], unit_to_stack[:2, 2]
+    S[2, 3] = z_um
+    return reg.matrix(n) @ S
+
+
+def shrink(img, kx, ky, max_px):
+    """(img at most max_px on its longer side, kx, ky for it): source pixels per pixel grow by what it shrank."""
+    import cv2
+    h, w = img.shape[:2]
+    if max(h, w) <= max_px:
+        return img, kx, ky
+    k = max(h, w) / max_px
+    size = (max(1, round(w / k)), max(1, round(h / k)))
+    small = np.stack([cv2.resize(img[..., c], size, interpolation=cv2.INTER_AREA) for c in range(img.shape[2])], -1)
+    return small, kx * w / size[0], ky * h / size[1]
+
+
+def section_texture(rgb, mask, max_px=TEXTURE_MAX_PX):
+    """PNG bytes of an RGB float image (0..1) with alpha = mask (both at the preview's size), at most max_px."""
+    import cv2
+    h, w = rgb.shape[:2]
+    k = max(1.0, max(h, w) / max_px)
+    size = (max(1, round(w / k)), max(1, round(h / k)))
+    img = np.dstack([np.clip(rgb * 255, 0, 255).astype(np.uint8), mask.astype(np.uint8) * 255])
+    img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+    ok, data = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGBA2BGRA))
+    if not ok:
+        raise RuntimeError("could not encode a section picture")
+    return data.tobytes()
+
+
+def outline_unit(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
+    """The section's outline in texture (s, t) coordinates, (N, 2); empty if it has none."""
+    ph, pw = preview_shape[:2]
+    P = sec.case_points
+    if is_frame and len(P):     # (where the frame has it: the saved placement)
+        A = edit_affine(sec, sec.saved_edit)
+        P = (P @ sec.R.T + sec.t) @ A[:2, :2].T + A[:2, 2]
+    if not len(P):
+        return np.zeros((0, 2))
+    px = stack.pixel_um
+    col, row = P[:, 0] / px, -P[:, 1] / px
+    if not is_frame:
+        col, row = col + source_offset[0], row + source_offset[1]
+    return np.c_[col / (pw * kx), row / (ph * ky)]
+
+
+def outline_mask(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
+    """The section's outline filled, on its preview's pixels (all True if it has no outline)."""
+    import cv2
+    ph, pw = preview_shape[:2]
+    P = sec.case_points
+    if is_frame and len(P):     # (where the frame has it: the saved placement)
+        A = edit_affine(sec, sec.saved_edit)
+        P = (P @ sec.R.T + sec.t) @ A[:2, :2].T + A[:2, 2]
+    if not len(P):
+        return np.ones((ph, pw), bool)
+    px = stack.pixel_um
+    col, row = P[:, 0] / px, -P[:, 1] / px
+    if not is_frame:
+        col, row = col + source_offset[0], row + source_offset[1]
+    pts = np.c_[col / kx, row / ky]
+    m = np.zeros((ph, pw), np.uint8)
+    cv2.fillPoly(m, [np.round(pts * 4).astype(np.int32)], 1, shift=2)
+    return m > 0
+
+
+# ---- the server ----------------------------------------------------------------------------------------------------
+class AtlasView3D:
+    """The 3D page's server. Thread-safe: set_scene / set_matrices / select may be called from any thread."""
+
+    def __init__(self, title="Sections in the atlas", on_select=None):
+        self.title = title
+        self.on_select = on_select
+        self._lock = threading.Lock()
+        self._scene = {"shell": None, "sections": []}
+        self._textures = {}
+        self._shell = b""
+        self._clients = []
+        self._server = None
+        self.url = ""
+
+    # -- data
+    def set_shell(self, verts, tris):
+        with self._lock:
+            v = np.ascontiguousarray(verts, "<f4")
+            self._shell = v.tobytes() + np.ascontiguousarray(tris, "<u4").tobytes()
+            self._scene["shell"] = {"vertices": int(len(v)), "triangles": int(len(tris))}
+        self._broadcast({"kind": "reload"})
+
+    def set_sections(self, sections):
+        """sections: [{"id", "label", "matrix" (4x4), "png" (bytes), "outline" ((N, 2) in texture units)}]; replaces all."""
+        with self._lock:
+            self._textures = {str(s["id"]): s["png"] for s in sections}
+            self._scene["sections"] = [{"id": str(s["id"]), "label": s.get("label", ""),
+                                        "m": np.asarray(s["matrix"], float).ravel().tolist(),
+                                        "outline": np.round(np.asarray(s.get("outline", np.zeros((0, 2))), float), 5).ravel().tolist()}
+                                       for s in sections]
+        self._broadcast({"kind": "reload"})
+
+    def set_matrices(self, matrices):
+        """{id: 4x4}: move sections."""
+        out = {str(k): np.asarray(v, float).ravel().tolist() for k, v in matrices.items()}
+        with self._lock:
+            for s in self._scene["sections"]:
+                if s["id"] in out:
+                    s["m"] = out[s["id"]]
+        self._broadcast({"kind": "matrices", "m": out})
+
+    def select(self, section_id):
+        self._broadcast({"kind": "select", "id": None if section_id is None else str(section_id)})
+
+    # -- serving
+    def start(self, open_browser=True):
+        if self._server is None:
+            view = self
+
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def _send(self, body, kind, code=200):
+                    self.send_response(code)
+                    self.send_header("Content-Type", kind)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0]
+                    if path in ("/", "/index.html"):
+                        from atlas_view3d_page import PAGE
+                        self._send(PAGE.replace("__TITLE__", view.title).encode("utf-8"), "text/html; charset=utf-8")
+                    elif path == "/scene.json":
+                        with view._lock:
+                            body = json.dumps(view._scene).encode()
+                        self._send(body, "application/json")
+                    elif path == "/shell.bin":
+                        self._send(view._shell, "application/octet-stream")
+                    elif path.startswith("/tex/") and path.endswith(".png"):
+                        data = view._textures.get(path[5:-4])
+                        self._send(data, "image/png") if data else self._send(b"", "text/plain", 404)
+                    elif path == "/events":
+                        self._events()
+                    else:
+                        self._send(b"", "text/plain", 404)
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    try:
+                        data = json.loads(self.rfile.read(length) or b"{}")
+                    except ValueError:
+                        data = {}
+                    if self.path == "/select" and view.on_select:
+                        try:
+                            view.on_select(data.get("id"))
+                        except Exception:
+                            pass
+                    self._send(b"{}", "application/json")
+
+                def _events(self):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    q = queue.Queue()
+                    with view._lock:
+                        view._clients.append(q)
+                    try:
+                        while True:
+                            try:
+                                msg = q.get(timeout=15)
+                            except queue.Empty:
+                                msg = None
+                            if msg is False:
+                                break
+                            self.wfile.write((f"data: {json.dumps(msg)}\n\n" if msg else ": keep-alive\n\n").encode())
+                            self.wfile.flush()
+                    except (OSError, ValueError):
+                        pass
+                    finally:
+                        with view._lock:
+                            if q in view._clients:
+                                view._clients.remove(q)
+
+            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self._server.daemon_threads = True
+            threading.Thread(target=self._server.serve_forever, daemon=True, name="atlas-view3d").start()
+            self.url = f"http://127.0.0.1:{self._server.server_address[1]}/"
+        if open_browser:
+            webbrowser.open(self.url)
+        return self.url
+
+    def _broadcast(self, msg):
+        with self._lock:
+            clients = list(self._clients)
+        for q in clients:
+            q.put(msg)
+
+    def stop(self):
+        if self._server is not None:
+            self._broadcast(False)
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+# ---- the aligner's stack in the atlas ------------------------------------------------------------------------------
+def find_transform_folders(jpx_path):
+    """NeuroInfo's '<name>_transforms' folders beside a JPX (and one level down) holding transforms of this stack,
+    newest first, as (folder, number of section files)."""
+    import atlas_alignment as aa
+    folder = Path(jpx_path).parent
+    stem = Path(jpx_path).name
+    stem = stem[:-4] if stem.lower().endswith(".jpx") else stem
+    found = []
+    candidates = list(folder.glob("*_[Tt]ransforms")) + list(folder.glob("*/*_[Tt]ransforms"))
+    for d in candidates:
+        try:
+            files = [p for p in d.iterdir() if (m := aa.FILE_RE.match(p.name)) and m["stack"].lower() == stem.lower()]
+        except OSError:
+            continue
+        if files:
+            found.append((max(p.stat().st_mtime for p in files), d, len(files)))
+    return [(d, n) for _, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
+
+
+class StackInAtlas:
+    """Puts an aligner's stack into an AtlasView3D, keeps it up to date (call refresh() after edits; cheap) and follows
+    the current section. `colorize(preview image) -> RGB float` and the previews {frame: (img, kx, ky)} come from the
+    aligner; frame_previews is the set of frames whose preview is the JPX's own frame."""
+
+    def __init__(self, stack, registration, previews, frame_previews, colorize, view=None, on_select=None):
+        self.stack, self.reg = stack, registration
+        self.previews, self.frame_previews, self.colorize = previews, frame_previews, colorize
+        self.view = view or AtlasView3D(title=f"{Path(stack.jpx_path).name} in the atlas" if stack.jpx_path else
+                                        "Sections in the atlas", on_select=self._picked)
+        self.on_select = on_select
+        self._sent = {}       # section id -> matrix last sent
+        self._offsets = {}
+
+    def section_number(self, sec):
+        """Which of NeuroInfo's sections this is: its place in the stack (1 = first), as the JPX's frames were when
+        NeuroInfo registered it."""
+        return sec.index + 1
+
+    def _parts(self, sec):
+        pv = self.previews.get(sec.frame)
+        n = self.section_number(sec)
+        if pv is None or n not in self.reg.sections:
+            return None
+        img, kx, ky = pv
+        is_frame = sec.frame in self.frame_previews
+        if not is_frame and sec.frame not in self._offsets:
+            import neuroinfo_stack as ns
+            try:
+                self._offsets[sec.frame] = ns.section_source_offset(sec, self.stack)
+            except Exception:
+                self._offsets[sec.frame] = (0.0, 0.0)
+        off = (0.0, 0.0) if is_frame else self._offsets[sec.frame]
+        return img, kx, ky, is_frame, off, n
+
+    def _matrix(self, sec, parts):
+        img, kx, ky, is_frame, off, n = parts
+        U = unit_to_stack_matrix(sec, self.stack, is_frame, img.shape, kx, ky, off)
+        return section_matrix(self.reg, n, U, self.reg.section_z(n))
+
+    def build(self, progress=None):
+        """Every section's picture and place (slow: pictures are made here). Call from a worker thread."""
+        out = []
+        secs = [s for s in self.stack.sections if not s.placeholder]
+        for i, sec in enumerate(secs):
+            parts = self._parts(sec)
+            if parts is None:
+                continue
+            img, kx, ky, is_frame, off, n = parts
+            small, skx, sky = shrink(img, kx, ky, TEXTURE_MAX_PX)     # (colour and mask only what is shown)
+            rgb = self.colorize(small)
+            mask = outline_mask(sec, self.stack, is_frame, small.shape, skx, sky, off)
+            M = self._matrix(sec, parts)
+            out.append({"id": sec.frame, "label": f"{n}: {sec.name}", "matrix": M, "png": section_texture(rgb, mask),
+                        "outline": outline_unit(sec, self.stack, is_frame, img.shape, kx, ky, off)})
+            self._sent[str(sec.frame)] = M
+            if progress:
+                progress(i + 1, len(secs))
+        self.view.set_sections(out)
+
+    def refresh(self):
+        """Send the matrices of sections that moved since last sent (call from the aligner after any edit)."""
+        changed = {}
+        for sec in self.stack.sections:
+            key = str(sec.frame)
+            if key not in self._sent:
+                continue
+            parts = self._parts(sec)
+            if parts is None:
+                continue
+            M = self._matrix(sec, parts)
+            if not np.allclose(M, self._sent[key], atol=1e-6):
+                changed[key] = M
+                self._sent[key] = M
+        if changed:
+            self.view.set_matrices(changed)
+
+    def select(self, sec):
+        self.view.select(None if sec is None else sec.frame)
+
+    def _picked(self, section_id):
+        if self.on_select is not None and section_id is not None:
+            self.on_select(int(section_id))
+
+    def mismatch(self):
+        """Why NeuroInfo's transforms may not fit this stack (empty if nothing is seen)."""
+        problems = []
+        n_reg, n_sec = len(self.reg.sections), len(self.stack.sections)
+        if n_reg != n_sec:
+            problems.append(f"the transforms are for {n_reg} sections, the stack has {n_sec}")
+        if self.stack.reordered:
+            problems.append("sections were moved or deleted since the JPX was opened")
+        return problems

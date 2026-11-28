@@ -46,6 +46,7 @@ from dataclasses import asdict
 
 import neuroinfo_stack as ns
 import section_project as sp
+import atlas_step5
 import neuroinfo_dialogs
 from section_order import OrderGrid, THUMB_W, THUMB_H
 from tooltip import Tooltip
@@ -755,6 +756,7 @@ class Aligner:
         menu.add_cascade(label="Tools", menu=tm)
         menu.add_command(label="\u25c4 Back to step 3: order sections", command=self.go_back_to_ordering)
         self.back_menu_index = menu.index("end")
+        menu.add_command(label="Step 5: sections in the atlas (3D) ►", command=lambda: atlas_step5.open_atlas_view(self))
         self.menubar = menu
         root.config(menu=menu)
 
@@ -2567,6 +2569,7 @@ class Aligner:
         c.delete("all")
         if not self.stack:
             return
+        atlas_step5.after_redraw(self)    # (step 5's 3D view, if open, follows edits and the current section)
         vw, vh = c.winfo_width(), c.winfo_height()
         if vw < 20 or vh < 20:
             return
@@ -4347,6 +4350,7 @@ class Aligner:
             self.save_project_state(force=True)
         except Exception:
             pass
+        atlas_step5.close_atlas_view(self)
         self.stop_event_verify.set()
         for after_id in self.timer_ids.values():
             try:
@@ -4365,6 +4369,7 @@ class Aligner:
             self.stop_event.set()
         elif not self.confirm_discard():
             return
+        atlas_step5.close_atlas_view(self)
         for after_id in self.timer_ids.values():
             try:
                 self.root.after_cancel(after_id)

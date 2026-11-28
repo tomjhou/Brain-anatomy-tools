@@ -1,7 +1,7 @@
-"""Step 5 of the section assembler: the aligner's stack placed in the atlas (atlas_view3d), with NeuroInfo's atlas
+"""Step 6 of the section assembler (after step 5, exporting the JPX): the aligner's stack placed in the atlas (atlas_view3d), with NeuroInfo's atlas
 registration (atlas_alignment). The aligner calls:
 
-    open_atlas_view(app)     menu "Step 5: sections in the atlas (3D)"
+    open_atlas_view(app)     menu "Step 6: sections in the atlas (3D)" and the button "Step 6: View in the atlas (3D)"
     after_redraw(app)        at the end of every redraw: sends moved sections and the current one (cheap)
     close_atlas_view(app)    when the aligner closes
 
@@ -70,7 +70,7 @@ def _colorizer(app):
 
 def open_atlas_view(app):
     if app.stack is None:
-        messagebox.showinfo("Step 5", "Open a stack first.", parent=app.root)
+        messagebox.showinfo("Step 6", "Open a stack first.", parent=app.root)
         return
     state = getattr(app, "atlas", None)
     if state is not None and state.get("sia") is not None:
@@ -81,7 +81,7 @@ def open_atlas_view(app):
     elif state is not None:
         return                                              # (being made)
     app.atlas = {"sia": None, "building": True, "built_previews": 0}
-    app.var_status.set("Step 5: looking for NeuroInfo's atlas transforms...")
+    app.var_status.set("Step 6: looking for NeuroInfo's atlas transforms...")
     stack = app.stack
     remembered = _remembered_folder(app)
 
@@ -111,11 +111,11 @@ def _with_folder(app, stack, folder, n_found):
         reg = aa.read_transforms(folder)
     except (OSError, ValueError) as e:
         app.atlas = None
-        messagebox.showerror("Step 5", f"Couldn't read the transforms in\n{folder}\n\n{e}", parent=app.root)
+        messagebox.showerror("Step 6", f"Couldn't read the transforms in\n{folder}\n\n{e}", parent=app.root)
         return
     px, z0, dz, source = stack_geometry(stack)
     if not dz:
-        dz = simpledialog.askfloat("Step 5", "Distance between sections (um)?", parent=app.root, minvalue=1, maxvalue=1000)
+        dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=app.root, minvalue=1, maxvalue=1000)
         if not dz:
             app.atlas = None
             return
@@ -128,11 +128,11 @@ def _with_folder(app, stack, folder, n_found):
     problems = sia.mismatch()
     if abs(px - stack.pixel_um) > 1e-6:
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
-    app.var_status.set(f"Step 5: atlas transforms from {folder.name}"
+    app.var_status.set(f"Step 6: atlas transforms from {folder.name}"
                        + (f" (the newest of {n_found} folders)" if n_found > 1 else "") + "; making the 3D view...")
     _build(app, sia, open_browser=True)
     if problems:
-        messagebox.showwarning("Step 5: the transforms may not fit this stack",
+        messagebox.showwarning("Step 6: the transforms may not fit this stack",
                                "NeuroInfo's atlas transforms may not fit this stack:\n\n- " + "\n- ".join(problems),
                                parent=app.root)
     app.timer("atlas3d", REBUILD_CHECK_MS, lambda: _check_rebuild(app))
@@ -150,14 +150,14 @@ def _build(app, sia, open_browser=False):
                 v, f = v3.brain_shell()
                 sia.view.set_shell(v, f)
         except (OSError, ValueError) as e:
-            app.msgs.put(("status", f"Step 5: no brain outline ({e})"))
+            app.msgs.put(("status", f"Step 6: no brain outline ({e})"))
         try:
             sia.build()
             url = sia.view.start(open_browser=open_browser)
-            app.msgs.put(("status", f"Step 5: {len(sia.view._scene['sections'])} sections in the atlas, shown in your "
+            app.msgs.put(("status", f"Step 6: {len(sia.view._scene['sections'])} sections in the atlas, shown in your "
                                     f"browser ({url})"))
         except Exception as e:      # (shown, not raised: this runs off the Tk thread)
-            app.msgs.put(("status", f"Step 5: couldn't make the 3D view: {e}"))
+            app.msgs.put(("status", f"Step 6: couldn't make the 3D view: {e}"))
         app.msgs.put(("call", lambda: _built(app, count)))
     threading.Thread(target=work, daemon=True, name="atlas-build").start()
 

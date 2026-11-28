@@ -756,7 +756,7 @@ class Aligner:
         menu.add_cascade(label="Tools", menu=tm)
         menu.add_command(label="\u25c4 Back to step 3: order sections", command=self.go_back_to_ordering)
         self.back_menu_index = menu.index("end")
-        menu.add_command(label="Step 5: sections in the atlas (3D) ►", command=lambda: atlas_step5.open_atlas_view(self))
+        menu.add_command(label="Step 6: sections in the atlas (3D) ►", command=lambda: atlas_step5.open_atlas_view(self))
         self.menubar = menu
         root.config(menu=menu)
 
@@ -879,6 +879,14 @@ class Aligner:
         # "Back" at the bottom right, above the status bar, where step 3's Back button is; the brightness buttons and sliders at the top
         # right, as in step 3. (Packed first at the bottom, so that the panels above fill from the top.)
         # "Step 5: Export JPX" at the very right of that row, as step 3's Next button is: the bottom right button goes on.
+        atlas_row = ttk.Frame(right)     # (below the Back / Export row: step 6 comes after step 5)
+        atlas_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
+        self.atlas_button = ttk.Button(atlas_row, text="Step 6: View in the atlas (3D)",
+                                       command=lambda: atlas_step5.open_atlas_view(self))
+        self.atlas_button.pack(side=tk.RIGHT)
+        Tooltip(self.atlas_button, "Show the sections, as they are placed now, in a see-through brain in your browser, placed by "
+                                   "NeuroInfo's atlas registration (its *_transforms folder). Nothing is exported or changed; "
+                                   "edits made here move the sections there as you make them.")
         back_row = ttk.Frame(right)
         back_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
         self.export_button = ttk.Button(back_row, text="Step 5: Export JPX", command=self.export_dialog)
@@ -2569,7 +2577,7 @@ class Aligner:
         c.delete("all")
         if not self.stack:
             return
-        atlas_step5.after_redraw(self)    # (step 5's 3D view, if open, follows edits and the current section)
+        atlas_step5.after_redraw(self)    # (step 6's 3D view, if open, follows edits and the current section)
         vw, vh = c.winfo_width(), c.winfo_height()
         if vw < 20 or vh < 20:
             return

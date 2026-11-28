@@ -127,7 +127,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
 - Windows; several Pythons installed, and `python` may be 3.15. The script
   auto-installs numpy/tifffile/imagecodecs (wheels only) into whichever Python runs it.
 
-# Step 5: sections in the atlas (atlas_alignment, atlas_view3d, atlas_step5)
+# Step 6: sections in the atlas (atlas_alignment, atlas_view3d, atlas_step5)
 
 - `atlas_alignment.py`: NeuroInfo's stage-2 atlas registration, one ITK file per section (`<stack>sNNNNNNNN.txt` in each
   `*_transforms` folder NeuroInfo writes beside a detection run; all of G3's were identical). The transform (NOT ITK's usual
@@ -137,5 +137,5 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   A section = its preview as a texture (alpha = its outline) + one 4x4 matrix (texture unit square -> atlas um, through the
   aligner's edit and NeuroInfo's transform), so edits send matrices only. Brain shell: 100 um voxel surface of annotation_25,
   Taubin-smoothed, cached in jpx_aligner_cache.
-- `atlas_step5.py`: the aligner's menu "Step 5" (`open_atlas_view`), `after_redraw` (called by `Aligner.redraw`), `close_atlas_view`.
+- `atlas_step5.py`: the aligner's "Step 6" button and menu (`open_atlas_view`), `after_redraw` (called by `Aligner.redraw`), `close_atlas_view`.
   NeuroInfo section n = the stack's n-th section; a reordered stack or a different section count is warned about.

@@ -2,7 +2,7 @@
 """
 atlas_view3d.py
 
-Step 5: the sections placed in the atlas, in 3D, around a see-through brain. The page (atlas_view3d_page.py, Three.js) is
+Step 6: the sections placed in the atlas, in 3D, around a see-through brain. The page (atlas_view3d_page.py, Three.js) is
 served from this process on 127.0.0.1 and opened in the browser; everything it shows comes from here:
 
   GET  /                  the page

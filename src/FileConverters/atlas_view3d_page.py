@@ -53,7 +53,27 @@ PAGE = r"""<!doctype html>
   #where { padding: 6px 10px; border-top: 1px solid var(--line); min-height: 2.8em; color: var(--text); background: #171a22; }
   #where .acr { color: var(--accent); font-weight: 600; }
   #where .dim { color: var(--muted); }
+  .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
+  .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
+            color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
+  #noWebGL { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px;
+             background: #3a1517; border: 1px solid #e5484d; z-index: 10; }
 </style>
+<script>
+  // (before anything else: without WebGL the 3D view cannot start, and the page says so rather than staying blank)
+  window.addEventListener('DOMContentLoaded', () => {
+    const c = document.createElement('canvas');
+    if (c.getContext('webgl2') || c.getContext('webgl')) return;
+    const div = document.createElement('div');
+    div.id = 'noWebGL'; div.className = 'warn';
+    div.innerHTML = '<b>!</b>No WebGL: the 3D view cannot be shown';
+    div.title = 'This browser has WebGL turned off, or no graphics driver it can use, so neither the 3D view nor the ' +
+      'atlas drawing can run.\n\nTry: Chrome or Edge, with "Use graphics acceleration when available" on (Settings > ' +
+      'System), an up-to-date graphics driver, or another computer. Remote Desktop sessions sometimes have no WebGL.';
+    document.body.appendChild(div);
+    document.getElementById('busy').textContent = '';
+  });
+</script>
 <script type="importmap">
 { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
@@ -88,6 +108,7 @@ PAGE = r"""<!doctype html>
       <input id="aligned" type="checkbox" checked><label for="aligned">Aligned to the atlas</label></div>
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
     <div class="group"><label for="cutOp">Atlas</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
+    <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button>
       <button id="close2d" title="Close the 2D panel">✕</button></div>
   </div>
@@ -343,14 +364,19 @@ let r2 = null, scene2 = null, cam2 = null, quad2 = null, mat2 = null, mat3 = nul
 
 async function loadGpu() {
   try {
-    const header = await (await fetch('labels.json')).json();
+    if (new URLSearchParams(location.search).has('nogpu'))
+      throw Object.assign(new Error('turned off by ?nogpu in the address'), { webgl: true });
+    const reply = await fetch('labels.json');
+    if (!reply.ok) throw new Error(await reply.text());          // (no atlas volume: the server's cuts say so too)
+    const header = await reply.json();
     if (!header.dims) throw new Error('no atlas volume');
     const buf = await (await fetch('labels.bin')).arrayBuffer();
     const [nx, ny, nz] = header.dims;
     const labels = new Uint16Array(buf);
     if (labels.length !== nx * ny * nz) throw new Error('the atlas volume is not the size its header says');
-    r2 = new THREE.WebGLRenderer({ canvas: cutGL, alpha: true, antialias: false, premultipliedAlpha: true });
-    if (!r2.capabilities.isWebGL2) throw new Error('WebGL2 is not available');
+    try { r2 = new THREE.WebGLRenderer({ canvas: cutGL, alpha: true, antialias: false, premultipliedAlpha: true }); }
+    catch (err) { throw Object.assign(err, { webgl: true }); }
+    if (!r2.capabilities.isWebGL2) throw Object.assign(new Error('this browser has WebGL 1 only, not WebGL2'), { webgl: true });
     r2.setClearColor(0x000000, 0);
     const n = header.labels, codes = new Uint16Array(n * 3);
     header.codes.forEach((row, lv) => row.forEach((c, i) => { codes[lv * n + i] = c; }));
@@ -383,6 +409,14 @@ async function loadGpu() {
     applyVisibility(); drawCut();
   } catch (e) {
     console.warn('The atlas is drawn by the server instead:', e);
+    if (e.webgl) {                               // (the cuts still come, from the server: slower, and only when stepping stops)
+      const w = $('gpuWarn');
+      w.hidden = false;
+      w.title = `The atlas cut is drawn by the Section Assembler instead of this browser (${e.message}).\n\n` +
+        'It still shows, but about 0.2 s after each change: it will not keep up while you scan through the sections ' +
+        'with the arrow keys or drag an edit.\n\nDrawing it here needs WebGL2: Chrome, Edge or Firefox, with graphics ' +
+        'acceleration on and an up-to-date graphics driver.';
+    }
     if (r2) { r2.dispose(); r2 = null; }
   }
 }

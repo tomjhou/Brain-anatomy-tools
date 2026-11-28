@@ -64,7 +64,7 @@ PAGE = r"""<!doctype html>
 <div id="panel">
   <h1>__TITLE__</h1>
   <label for="brainOp">Brain</label><input id="brainOp" type="range" min="0" max="100" value="35">
-  <label for="secOp">Sections</label><input id="secOp" type="range" min="5" max="100" value="100">
+  <label for="secOp">Sections</label><input id="secOp" type="range" min="0" max="100" value="15">
   <label for="every">Show every <span id="everyN">1</span> section</label>
   <input id="every" type="range" min="1" max="20" value="1">
   <div class="check"><input id="only" type="checkbox"><label for="only">Only the selected section</label></div>
@@ -219,7 +219,8 @@ function applyVisibility() {
   $('everyN').textContent = every === 1 ? '' : every === 2 ? 'other' : every + 'th';
   for (const [id, s] of sections) {
     const isSel = id === selected;
-    s.mesh.visible = only ? isSel : (isSel || s.order % every === 0);
+    // (at 0 only the selected section is drawn: the brain on its own)
+    s.mesh.visible = only || op === 0 ? isSel : (isSel || s.order % every === 0);
     s.mesh.material.opacity = isSel ? 1 : op;
     s.mesh.material.alphaTest = op < 1 && !isSel ? 0.01 : 0.5;
     s.mesh.material.depthWrite = isSel || op >= 1;

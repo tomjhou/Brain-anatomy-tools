@@ -142,3 +142,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `StandaloneAtlasView` (`run_standalone`) is the start window's "Step 6" card: a JPX as it is (no aligner, no source images,
   no slide locating); its own frames decoded at ~600 px, 4 at a time, coarse to fine (every 16th first), cached as *_small.npz.
   Sections without an outline (read-only JPX) show where the picture is brighter than NO_OUTLINE_THRESHOLD.
+- `atlas_slice.py`: the 2D view's atlas cut. Samples annotation_25 (labels = ABC parcellation indices, names at division /
+  structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
+  through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
+  The page refetches the cut at most every 60 ms while matrices arrive (a throttle: a debounce never fires during a drag).

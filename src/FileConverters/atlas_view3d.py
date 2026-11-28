@@ -9,6 +9,9 @@ served from this process on 127.0.0.1 and opened in the browser; everything it s
   GET  /scene.json        the brain shell's size and every section (its texture's url and its 4x4 matrix)
   GET  /shell.bin         the brain shell: float32 vertices (x, y, z), then uint32 triangles
   GET  /tex/<id>.png      a section's picture (RGBA: outside its outline is transparent)
+  GET  /cut/<id>.png      the atlas cut along the section's plane, as it is now: region borders (atlas_slice), over the
+                          same square as its picture; ?level=division|structure|substructure&fill=0|1
+  GET  /region?id=&s=&t=  the atlas position and region names at texture point (s, t) of a section
   GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
 
@@ -292,6 +295,7 @@ class AtlasView3D:
     @staticmethod
     def _entry(s):
         return {"id": str(s["id"]), "label": s.get("label", ""), "order": int(s.get("order", 0)),
+                "aspect": float(s.get("aspect", 1.0)),
                 "m": np.asarray(s["matrix"], float).ravel().tolist(),
                 "outline": np.round(np.asarray(s.get("outline", np.zeros((0, 2))), float), 5).ravel().tolist()}
 
@@ -356,6 +360,10 @@ class AtlasView3D:
                         with view._lock:
                             body = json.dumps(view._scene).encode()
                         self._send(body, "application/json")
+                    elif path.startswith("/cut/") and path.endswith(".png"):
+                        self._cut(path[5:-4])
+                    elif path == "/region":
+                        self._region()
                     elif path == "/shell.bin":
                         self._send(view._shell, "application/octet-stream")
                     elif path.startswith("/tex/") and path.endswith(".png"):
@@ -378,6 +386,40 @@ class AtlasView3D:
                         except Exception:
                             pass
                     self._send(b"{}", "application/json")
+
+                def _query(self):
+                    from urllib.parse import parse_qs, urlsplit
+                    return {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query).items()}
+
+                def _section(self, sid):
+                    with view._lock:
+                        entry = next((s for s in view._scene["sections"] if s["id"] == sid), None)
+                    return None if entry is None else (entry["m"], entry.get("aspect", 1.0))
+
+                def _cut(self, sid):
+                    found = self._section(sid)
+                    if found is None:
+                        return self._send(b"", "text/plain", 404)
+                    q = self._query()
+                    try:
+                        import atlas_slice
+                        png = atlas_slice.atlas().overlay_png(found[0], found[1], q.get("level", "structure"),
+                                                              q.get("fill", "0") == "1")
+                    except Exception as e:      # (no atlas volume: the page says so)
+                        return self._send(str(e).encode(), "text/plain", 503)
+                    self._send(png, "image/png")
+
+                def _region(self):
+                    q = self._query()
+                    found = self._section(q.get("id", ""))
+                    if found is None:
+                        return self._send(b"{}", "application/json", 404)
+                    try:
+                        import atlas_slice
+                        info = atlas_slice.atlas().region_at(found[0], float(q.get("s", 0)), float(q.get("t", 0)))
+                    except Exception as e:
+                        return self._send(json.dumps({"error": str(e)}).encode(), "application/json", 503)
+                    self._send(json.dumps(info).encode(), "application/json")
 
                 def _events(self):
                     self.send_response(200)
@@ -520,6 +562,7 @@ class StackInAtlas:
         M = self._matrix(sec, parts)
         self._sent[str(sec.frame)] = M
         return {"id": sec.frame, "label": f"{n}: {sec.name}", "order": n - 1, "matrix": M,
+                "aspect": (small.shape[0] * sky) / (small.shape[1] * skx),       # (height / width of its square)
                 "png": section_texture(rgb, mask), "outline": outline_unit(sec, self.stack, is_frame, img.shape, kx, ky, off)}
 
     def build(self, progress=None):

@@ -1,0 +1,139 @@
+"""The atlas cut along a section's plane: for the 2D view of step 6 (atlas_view3d). A section's 4x4 matrix takes its
+texture square (s, t in 0..1) to atlas um; sampling the 25 um CCF annotation there gives the regions the section should
+show, drawn as their borders (and optionally filled) over its picture, and named under the pointer.
+
+Labels: the ABC atlas's annotation_25.nii.gz holds parcellation indices (not Allen structure ids); their names, at three
+levels (division, structure, substructure), are the ABC's parcellation_to_parcellation_term_membership_{acronym,name}.csv
+beside it in the download (metadata/Allen-CCF-2020/<version>/views)."""
+import colorsys
+import csv
+import threading
+from pathlib import Path
+
+import numpy as np
+
+import atlas_view3d as v3
+
+LEVELS = ("division", "structure", "substructure")
+CUT_MAX_PX = 900                   # longest side of a cut (the 2D view's overlay)
+BORDER_RGBA = (255, 255, 255, 230)
+OUTSIDE_RGBA = (255, 214, 102, 255)   # the brain's own outline
+FILL_ALPHA = 80
+
+_lock = threading.Lock()
+_atlas = None
+
+
+class Atlas:
+    """The annotation volume [AP, DV, ML] at 25 um, and the names of its labels."""
+
+    def __init__(self, annotation_path=None):
+        path = Path(annotation_path or v3.find_ccf_annotation() or "")
+        if not path.is_file():
+            raise FileNotFoundError("no CCF annotation volume (annotation_25.nii.gz) found")
+        self.labels = np.ascontiguousarray(v3.read_ccf_labels(path))
+        self.shape = np.array(self.labels.shape)
+        n = int(self.labels.max()) + 1
+        self.names = {}                      # index -> {level: (acronym, name)}
+        views = self._views_folder(path)
+        if views is not None:
+            acr = self._read(views / "parcellation_to_parcellation_term_membership_acronym.csv")
+            full = self._read(views / "parcellation_to_parcellation_term_membership_name.csv")
+            for idx, row in acr.items():
+                f = full.get(idx, row)
+                self.names[idx] = {lv: (row.get(lv, ""), f.get(lv, "")) for lv in LEVELS}
+        # per level: label -> small integer code of its region at that level (borders are where the code changes)
+        self.codes = {}
+        for lv in LEVELS:
+            lut = np.zeros(max(n, max(self.names, default=0) + 1), np.int32)
+            keys = {}
+            for idx, nm in self.names.items():
+                if idx == 0 or nm[lv][0] in ("", "unassigned"):
+                    continue
+                lut[idx] = keys.setdefault(nm[lv][0], len(keys) + 1)
+            if not self.names:          # (no names: every label is its own region)
+                lut = np.arange(lut.size, dtype=np.int32)
+            self.codes[lv] = lut
+        self.colors = {lv: _palette(int(self.codes[lv].max()) + 1) for lv in LEVELS}
+
+    @staticmethod
+    def _views_folder(annotation_path):
+        # .../image_volumes/Allen-CCF-2020/<version>/annotation_25.nii.gz -> .../metadata/Allen-CCF-2020/*/views
+        try:
+            root = annotation_path.parents[3]
+            found = sorted((root / "metadata" / "Allen-CCF-2020").glob("*/views"))
+            return found[-1] if found else None
+        except IndexError:
+            return None
+
+    @staticmethod
+    def _read(path):
+        try:
+            with open(path, encoding="utf-8", newline="") as f:
+                return {int(r["parcellation_index"]): r for r in csv.DictReader(f)}
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def sample(self, matrix, width, height):
+        """Labels (height x width) at the centres of a width x height grid over the texture square under `matrix`."""
+        M = np.asarray(matrix, float).reshape(4, 4)
+        s = (np.arange(width) + 0.5) / width
+        t = (np.arange(height) + 0.5) / height
+        P = M[:3, 3] + s[None, :, None] * M[:3, 0] + t[:, None, None] * M[:3, 1]      # (h, w, 3) atlas um (ML, DV, AP)
+        idx = np.floor(P[..., ::-1] / v3.CCF_VOXEL_UM).astype(np.int64)               # -> [AP, DV, ML]
+        inside = np.all((idx >= 0) & (idx < self.shape), axis=-1)
+        out = np.zeros((height, width), self.labels.dtype)
+        i = idx[inside]
+        out[inside] = self.labels[i[:, 0], i[:, 1], i[:, 2]]
+        return out
+
+    def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX):
+        """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width."""
+        import cv2
+        w, h = (max_px, max(1, round(max_px * aspect))) if aspect <= 1 else (max(1, round(max_px / aspect)), max_px)
+        lab = self.sample(matrix, w, h)
+        code = self.codes.get(level, self.codes["structure"])[lab]
+        rgba = np.zeros((h, w, 4), np.uint8)
+        if fill:
+            rgba[...] = self.colors.get(level, self.colors["structure"])[code]
+            rgba[code == 0] = 0
+        edge = np.zeros((h, w), bool)
+        edge[:, 1:] |= code[:, 1:] != code[:, :-1]
+        edge[1:, :] |= code[1:, :] != code[:-1, :]
+        brain = lab > 0
+        rim = np.zeros((h, w), bool)
+        rim[:, 1:] |= brain[:, 1:] != brain[:, :-1]
+        rim[1:, :] |= brain[1:, :] != brain[:-1, :]
+        rgba[edge] = BORDER_RGBA
+        rim = cv2.dilate(rim.astype(np.uint8), np.ones((2, 2), np.uint8)) > 0
+        rgba[rim] = OUTSIDE_RGBA
+        ok, data = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))
+        return data.tobytes()
+
+    def region_at(self, matrix, s, t):
+        """{'atlas': [x, y, z] um, 'levels': {level: [acronym, name]}} of the texture point (s, t)."""
+        M = np.asarray(matrix, float).reshape(4, 4)
+        p = M[:3, 3] + s * M[:3, 0] + t * M[:3, 1]
+        idx = np.floor(p[::-1] / v3.CCF_VOXEL_UM).astype(int)
+        label = int(self.labels[tuple(idx)]) if np.all((idx >= 0) & (idx < self.shape)) else 0
+        names = self.names.get(label)
+        return {"atlas": [round(float(v)) for v in p], "label": label,
+                "levels": {lv: list(names[lv]) for lv in LEVELS} if names and label else {}}
+
+
+def _palette(n):
+    """n RGBA colours, well spread (golden-ratio hues), for filled regions; 0 is transparent."""
+    out = np.zeros((max(n, 1), 4), np.uint8)
+    for i in range(1, n):
+        r, g, b = colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.55, 0.95)
+        out[i] = (int(r * 255), int(g * 255), int(b * 255), FILL_ALPHA)
+    return out
+
+
+def atlas():
+    """The shared Atlas, read on first use (a few seconds); raises FileNotFoundError without the volume."""
+    global _atlas
+    with _lock:
+        if _atlas is None:
+            _atlas = Atlas()
+        return _atlas

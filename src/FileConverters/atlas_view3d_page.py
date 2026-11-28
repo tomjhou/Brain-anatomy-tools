@@ -56,6 +56,19 @@ PAGE = r"""<!doctype html>
   .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
   .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
             color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
+  #alignBox { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+  #alignBox summary { cursor: pointer; font-weight: 600; }
+  #panel { max-height: calc(100vh - 60px); overflow-y: auto; }
+  .arow label { margin: 6px 0 1px; }
+  .pair { display: flex; gap: 6px; align-items: center; }
+  .pair input[type=range] { flex: 1; min-width: 0; }
+  .pair input[type=number], #secEdit input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
+    border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
+  .astatus { margin-top: 6px; color: var(--muted); }
+  .astatus.changed { color: var(--accent); }
+  .astatus.bad { color: #ff8a8a; }
+  #restoreBar { margin-top: 6px; padding: 6px; border: 1px solid var(--accent); border-radius: 4px; }
+  button:disabled { opacity: 0.45; cursor: default; }
   #noWebGL { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px;
              background: #3a1517; border: 1px solid #e5484d; z-index: 10; }
 </style>
@@ -96,6 +109,15 @@ PAGE = r"""<!doctype html>
     <button data-view="front">Front</button><button data-view="oblique">Oblique</button>
   </div>
   <div id="picked"></div>
+  <details id="alignBox" open>
+    <summary>Atlas alignment (all sections)</summary>
+    <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
+      <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
+    <div id="alignRows"></div>
+    <div class="row"><button id="undoBtn" title="Undo the last change (Ctrl+Z)" disabled>Undo</button>
+      <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+    <div id="alignStatus" class="astatus"></div>
+  </details>
 </div>
 <div id="twod">
   <div id="twodBar">
@@ -109,6 +131,10 @@ PAGE = r"""<!doctype html>
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
     <div class="group"><label for="cutOp">Atlas</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
     <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
+    <div class="group" id="secEdit" hidden title="This section's place in the atlas (NeuroInfo's registration): its rotation in its own plane and its shift (µm, before the shrinkage scale). Drag the picture to move it, Shift-drag to turn it, Ctrl-drag to pan the view.">
+      <label for="secRot">Rotation</label><input id="secRot" type="number" step="0.1">°
+      <label for="secX">Shift</label><input id="secX" type="number" step="5"><input id="secY" type="number" step="5">µm
+      <button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button>
       <button id="close2d" title="Close the 2D panel">✕</button></div>
   </div>
@@ -263,6 +289,7 @@ function select(id, tell) {
   layout();
   applyVisibility();
   if (selected !== null) refreshCut(); else drawCut();
+  if (editOK) askState();
   if (tell && selected !== null)
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: selected }) });
 }
@@ -589,11 +616,18 @@ cut.addEventListener('wheel', e => {
   drawCut();
 }, { passive: false });
 let drag = null;
-cut.addEventListener('pointerdown', e => { const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy]; cut.setPointerCapture(e.pointerId); });
-cut.addEventListener('pointerup', () => { drag = null; });
+cut.addEventListener('contextmenu', e => e.preventDefault());
+cut.addEventListener('pointerdown', e => {
+  cut.setPointerCapture(e.pointerId);
+  if (startEditDrag(e)) return;
+  const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy];
+});
+cut.addEventListener('pointerup', () => { drag = null; editDrag = null; });
 let whereBusy = false, whereNext = null;
 cut.addEventListener('pointermove', e => {
   const v = viewNow();
+  updateCutCursor(e);
+  if (editDrag) { moveEditDrag(e); return; }
   if (drag) { v.ox = drag[2] + e.clientX - drag[0]; v.oy = drag[3] + e.clientY - drag[1]; drawCut(); return; }
   const s = sections.get(selected); if (!s) return;
   const r = cut.getBoundingClientRect();
@@ -632,9 +666,126 @@ $('cutOp').addEventListener('input', () => {
   drawCut(); draw();
 });
 $('show2d').addEventListener('change', () => { layout(); if (selected !== null) refreshCut(); });
+
+// ---- editing the atlas registration (atlas_edit, through POST /edit): the Section Assembler owns the numbers; every
+// edit goes there, comes back as the new state, and the sections it moved arrive as 'matrices' like any other change.
+// Moves and turns are sent at most one at a time: what the pointer does meanwhile is added up and sent next.
+const GLOBALS = [
+  ['altitude', 'Cutting angle, up-down (°)', -15, 15, 0.05], ['azimuth', 'Cutting angle, left-right (°)', -15, 15, 0.05],
+  ['scale_x', 'Scale left-right (%)', 80, 160, 0.1], ['scale_y', 'Scale dorsal-ventral (%)', 80, 160, 0.1],
+  ['ap_shift', 'Move all along AP (µm)', -2000, 2000, 5], ['spacing', 'Section spacing (µm)', 10, 150, 0.5]];
+let editState = null, editOK = true, gestureId = 0;
+const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
+(function buildAlignBox() {
+  const box = $('alignRows');
+  for (const [key, label, lo, hi, step] of GLOBALS) {
+    const row = document.createElement('div'); row.className = 'arow';
+    row.innerHTML = `<label for="g_${key}">${label}</label><div class="pair"><input id="g_${key}" type="range" min="${lo}" max="${hi}" step="${step}">` +
+                    `<input id="n_${key}" type="number" step="${step}"></div>`;
+    box.appendChild(row);
+    const range = row.querySelector('input[type=range]'), num = row.querySelector('input[type=number]');
+    let slideGesture = null;
+    range.addEventListener('pointerdown', () => { slideGesture = 'g' + (++gestureId); });   // (a whole slide is one undo step)
+    range.addEventListener('input', () => { num.value = fmt(range.value, step); sendGlobal(key, +range.value, slideGesture); });
+    range.addEventListener('change', () => { slideGesture = null; });
+    num.addEventListener('change', () => { if (num.value !== '') sendGlobal(key, +num.value, null); });
+  }
+})();
+
+// one request at a time; later values of the same kind replace waiting ones, moves and turns add up
+let editBusy = false, editQueue = [];
+function sendEdit(op, merge) {
+  if (merge) {
+    const last = editQueue[editQueue.length - 1];
+    if (last && merge(last, op)) { kickEdits(); return; }
+  }
+  editQueue.push(op); kickEdits();
+}
+function kickEdits() {
+  if (editBusy || !editQueue.length) return;
+  const op = editQueue.shift(); editBusy = true;
+  fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
+    .then(r => r.json().then(j => [r.status, j]))
+    .then(([status, st]) => {
+      if (status === 503) { editOK = false; $('alignBox').hidden = true; $('secEdit').hidden = true; return; }
+      if (st.error) { $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad'; return; }
+      showEditState(st, op.id);
+    })
+    .catch(e => { $('alignStatus').textContent = 'Not connected: ' + e.message; })
+    .finally(() => { editBusy = false; kickEdits(); });
+}
+const sendGlobal = (key, value, gesture) =>
+  sendEdit({ op: 'global', key, value, gesture, id: selected }, (last, op) =>
+    last.op === 'global' && last.key === op.key && last.gesture === op.gesture ? (last.value = op.value, true) : false);
+const askState = () => sendEdit({ op: 'state', id: selected },       // (stepping fast: only the newest is asked)
+  (last, op) => last.op === 'state' ? (last.id = op.id, true) : false);
+
+function showEditState(st, forId) {
+  if (forId !== selected) st = Object.assign({}, st, { section: editState && editState.section });  // (an answer about a section left since)
+  editState = st;
+  for (const [key, , , , step] of GLOBALS) {
+    const v = st.globals[key], range = $('g_' + key), num = $('n_' + key);
+    if (document.activeElement !== range) range.value = v;
+    if (document.activeElement !== num) num.value = fmt(v, step);
+  }
+  $('undoBtn').disabled = !st.can_undo;
+  const status = $('alignStatus');
+  if (st.dirty) { status.textContent = 'Changed: not saved yet'; status.className = 'astatus changed'; status.title = ''; }
+  else if (st.saved_to) { status.textContent = 'Saved to ' + st.saved_to.split(/[\\/]/).pop(); status.className = 'astatus'; status.title = st.saved_to; }
+  else { status.textContent = "NeuroInfo's registration, unchanged"; status.className = 'astatus'; status.title = ''; }
+  $('restoreBar').hidden = !st.pending_restore;
+  $('restoreWhen').textContent = st.pending_restore || '';
+  const s = st.section;
+  $('secEdit').hidden = !s;
+  if (s) {
+    if (document.activeElement !== $('secRot')) $('secRot').value = s.rotation.toFixed(2);
+    if (document.activeElement !== $('secX')) $('secX').value = s.shift_x.toFixed(1);
+    if (document.activeElement !== $('secY')) $('secY').value = s.shift_y.toFixed(1);
+    $('secReset').disabled = !s.changed;
+  }
+}
+$('undoBtn').addEventListener('click', () => sendEdit({ op: 'undo', id: selected }));
+$('saveBtn').addEventListener('click', () => {
+  $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
+  sendEdit({ op: 'save', id: selected });
+});
+$('restoreBtn').addEventListener('click', () => sendEdit({ op: 'restore', id: selected }));
+$('discardBtn').addEventListener('click', () => sendEdit({ op: 'discard', id: selected }));
+$('secReset').addEventListener('click', () => sendEdit({ op: 'reset_section', id: selected }));
+$('secRot').addEventListener('change', () => sendEdit({ op: 'set_section', id: selected, rotation: +$('secRot').value }));
+$('secX').addEventListener('change', () => sendEdit({ op: 'set_section', id: selected, shift_x: +$('secX').value }));
+$('secY').addEventListener('change', () => sendEdit({ op: 'set_section', id: selected, shift_y: +$('secY').value }));
+
+// the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag turns it about its centre, Ctrl- or
+// right-drag pans (as in the aligner); in the JPX view a drag pans
+let editDrag = null;
+function viewPoint(e) { const v = viewNow(), r = cut.getBoundingClientRect(); return [(e.clientX - r.left - v.ox) / v.k, (e.clientY - r.top - v.oy) / v.k]; }
+function startEditDrag(e) {
+  if (!aligned() || !editOK || selected === null || e.ctrlKey || e.button !== 0) return false;
+  const pivot = editState && editState.section && editState.section.pivot;
+  editDrag = { rotate: e.shiftKey && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId) };
+  return true;
+}
+function moveEditDrag(e) {
+  const p = viewPoint(e), d = editDrag;
+  if (d.rotate) {
+    const a0 = Math.atan2(d.last[1] - d.pivot[1], d.last[0] - d.pivot[0]), a1 = Math.atan2(p[1] - d.pivot[1], p[0] - d.pivot[0]);
+    let deg = (a1 - a0) * 180 / Math.PI; if (deg > 180) deg -= 360; if (deg < -180) deg += 360;
+    sendEdit({ op: 'rotate', id: selected, deg, gesture: d.gesture },
+             (last, op) => last.op === 'rotate' && last.gesture === op.gesture ? (last.deg += op.deg, true) : false);
+  } else {
+    sendEdit({ op: 'move', id: selected, du: p[0] - d.last[0], dv: p[1] - d.last[1], gesture: d.gesture },
+             (last, op) => last.op === 'move' && last.gesture === op.gesture ? (last.du += op.du, last.dv += op.dv, true) : false);
+  }
+  d.last = p;
+}
+function updateCutCursor(e) { cut.style.cursor = !aligned() || !editOK ? 'grab' : e.ctrlKey ? 'grab' : e.shiftKey ? 'alias' : 'move'; }
+
 window.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.tagName === 'SELECT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && editOK) { sendEdit({ op: 'undo', id: selected }); e.preventDefault(); return; }
+  if (e.target.closest && e.target.closest('#alignBox')) return;
   if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }
   else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }
 });
@@ -706,6 +857,7 @@ events.onopen = () => { $('status').textContent =
   'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.'; };
 loadScene();
 loadGpu();
+askState();
 </script>
 </body>
 </html>

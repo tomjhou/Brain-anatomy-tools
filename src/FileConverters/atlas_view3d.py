@@ -15,6 +15,7 @@ served from this process on 127.0.0.1 and opened in the browser; everything it s
   GET  /labels.json, /labels.bin   the annotation volume for the page to draw cuts itself (atlas_slice.gpu_payload)
   GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
+  POST /edit              an edit of the atlas registration ({"op": ..., "id": ...}; atlas_edit), answered with the new state
 
 Live editing: a section's picture is drawn once, in its own (source) pixels; where it is in the atlas is only its matrix:
 
@@ -277,6 +278,7 @@ class AtlasView3D:
     def __init__(self, title="Sections in the atlas", on_select=None):
         self.title = title
         self.on_select = on_select
+        self.on_edit = None          # on_edit(dict) -> dict: the page's edits of the atlas registration (StackInAtlas.edit)
         self._lock = threading.Lock()
         self._scene = {"shell": None, "sections": [], "frame": None}
         self._shell_vertices = None
@@ -414,6 +416,15 @@ class AtlasView3D:
                             view.on_select(data.get("id"))
                         except Exception:
                             pass
+                    elif self.path == "/edit":
+                        if view.on_edit is None:
+                            return self._send(json.dumps({"error": "editing is not available here"}).encode(),
+                                              "application/json", 503)
+                        try:
+                            reply = view.on_edit(data)
+                        except Exception as e:      # (said on the page, not raised in the server's thread)
+                            reply = {"error": f"{type(e).__name__}: {e}"}
+                        return self._send(json.dumps(reply).encode(), "application/json")
                     self._send(b"{}", "application/json")
 
                 def _query(self):
@@ -575,6 +586,8 @@ class StackInAtlas:
         self.on_select = on_select
         self._sent = {}       # section id -> matrix last sent
         self._offsets = {}
+        self._lock = threading.RLock()
+        self.editor = None
         self.view.set_frame(frame_of_registration(registration))
 
     def section_number(self, sec):
@@ -640,8 +653,42 @@ class StackInAtlas:
             self.view.add_sections(items)
         return len(items)
 
+    def start_editing(self, base_folder, on_saved=None):
+        """Let the page edit the atlas registration (atlas_edit.RegistrationEditor); its edits come in through view.on_edit."""
+        import atlas_edit
+        pivots = {}
+        for sec in self.stack.sections:
+            n = self.section_number(sec)
+            if n not in self.reg.sections:
+                continue
+            if len(sec.case_points):
+                cx, cy = sec.center                       # (its outline's centre, in stack um)
+            else:
+                cx, cy = self.stack.canvas_w * self.stack.pixel_um / 2, -self.stack.canvas_h * self.stack.pixel_um / 2
+            pivots[n] = np.array([cx, cy, self.reg.section_z(n)])
+        frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
+        self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, self.stack.jpx_path or "", base_folder,
+                                                    CACHE_DIR, on_saved=on_saved)
+        self.view.on_edit = self.edit
+
+    def edit(self, data):
+        """(server thread) One edit from the page; the sections it moved are sent on; returns the editor's state."""
+        n = None
+        sid = data.get("id")
+        if sid not in (None, ""):
+            sec = next((s for s in self.stack.sections if str(s.frame) == str(sid)), None)
+            n = self.section_number(sec) if sec is not None else None
+        with self._lock:
+            state = self.editor.apply(data, n) if data.get("op") != "state" else self.editor.state(n)
+            self.refresh()
+        return state
+
     def refresh(self):
         """Send the matrices of sections that moved since last sent (call from the aligner after any edit)."""
+        with self._lock:
+            self._refresh()
+
+    def _refresh(self):
         changed = {}
         for sec in self.stack.sections:
             key = str(sec.frame)

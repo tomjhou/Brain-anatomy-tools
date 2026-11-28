@@ -159,6 +159,7 @@ def _with_folder(app, stack, folder, n_found, read=None):
     sia = v3.StackInAtlas(stack, reg, dict(app.previews), set(app.frame_previews), _colorizer(app),
                           on_select=lambda frame: app.msgs.put(("call", lambda: _picked(app, frame))))
     app.atlas.update(sia=sia, folder=folder)
+    sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
     problems = sia.mismatch()
     if abs(px - stack.pixel_um) > 1e-6:
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
@@ -533,6 +534,7 @@ class StandaloneAtlasView:
         reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
         _remember_folder(stack, folder)
         self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
+        self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
         problems = self.sia.mismatch()
         if abs(px - stack.pixel_um) > 1e-6:
             problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")

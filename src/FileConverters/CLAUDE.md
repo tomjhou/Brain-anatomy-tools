@@ -158,3 +158,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   canvas (#cutGL) over the picture's canvas, full 25 um volume; 3D borders: a 50 um copy (stepv 2) in the main renderer.
   Hover names are read from the volume in the page. Without WebGL2 or the volume, the server's PNG cuts (/cut) are used.
   Three r160 GLSL3: declare `out`/`in` and the fragment output yourself (no gl_FragColor / varying).
+- `atlas_edit.py`: editing NeuroInfo's registration from the page (POST /edit -> StackInAtlas.edit -> RegistrationEditor).
+  Only the ITK transforms change, never the JPX; saved to a NEW folder `<stack>_edited_transforms` beside the JPX (NeuroInfo's
+  folders are never written), remembered as the stack's transforms. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
+  AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
+  rotation about its outline centre, shift solved from a move in the 2D frame. Undo per gesture; autosave in the picture
+  cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
+  (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.

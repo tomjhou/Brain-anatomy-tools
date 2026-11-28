@@ -17,6 +17,7 @@ PAGE = r"""<!doctype html>
 <style>
   :root { --bg: #12141a; --panel: rgba(28, 31, 40, 0.92); --text: #dde3ee; --muted: #8b94a7; --accent: #ffd166;
           --line: #3c4458; --twod: 46%; }
+  [hidden] { display: none !important; }   /* (the 'hidden' attribute wins over display: flex / block set by a class) */
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
                font: 13px/1.4 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
   #view { position: fixed; top: 0; left: 0; bottom: 0; right: 0; }

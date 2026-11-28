@@ -23,7 +23,12 @@ PAGE = r"""<!doctype html>
   body.split #view { right: var(--twod); }
   #panel { position: fixed; top: 12px; left: 12px; width: 250px; padding: 12px 14px; background: var(--panel);
            border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
-  #panel h1 { font-size: 14px; margin: 0 0 8px; font-weight: 600; }
+  #panel h1 { font-size: 14px; margin: 0; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px;
+              user-select: none; }
+  #panel h1 .chev { color: var(--muted); font-size: 11px; width: 10px; transition: transform .15s; }
+  #panel.collapsed h1 .chev { transform: rotate(-90deg); }
+  #panelBody { margin-top: 8px; }
+  #panel.collapsed #panelBody { display: none; }
   label { display: block; margin: 8px 0 2px; color: var(--muted); }
   input[type=range] { width: 100%; }
   .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
@@ -96,9 +101,10 @@ PAGE = r"""<!doctype html>
 <div id="view"></div>
 <div id="busy">Loading…</div>
 <div id="panel">
-  <h1>__TITLE__</h1>
-  <label for="brainOp">Brain</label><input id="brainOp" type="range" min="0" max="100" value="35">
-  <label for="secOp">Sections</label><input id="secOp" type="range" min="0" max="100" value="15">
+  <h1 id="panelHead" title="Show or hide these settings"><span class="chev">▼</span>__TITLE__</h1>
+  <div id="panelBody">
+  <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
+  <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="15">
   <label for="every">Show every <span id="everyN">1</span> section</label>
   <input id="every" type="range" min="1" max="20" value="1">
   <div class="check"><input id="only" type="checkbox"><label for="only">Only the selected section</label></div>
@@ -118,6 +124,7 @@ PAGE = r"""<!doctype html>
       <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
     <div id="alignStatus" class="astatus"></div>
   </details>
+  </div>
 </div>
 <div id="twod">
   <div id="twodBar">
@@ -811,6 +818,13 @@ function alphaAt(texture, uv) {                  // (a click on the transparent 
   return probe.getImageData(0, 0, 1, 1).data[3] / 255;
 }
 
+// the settings panel folds up to its title (remembered in this browser)
+function setPanelCollapsed(on) {
+  $('panel').classList.toggle('collapsed', on);
+  try { localStorage.setItem('atlas3d.panelCollapsed', on ? '1' : '0'); } catch (e) {}
+}
+$('panelHead').addEventListener('click', () => setPanelCollapsed(!$('panel').classList.contains('collapsed')));
+try { setPanelCollapsed(localStorage.getItem('atlas3d.panelCollapsed') === '1'); } catch (e) {}
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
 document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 

@@ -26,17 +26,17 @@ def _settings_key(stack):
     return os.path.normcase(os.path.abspath(stack.jpx_path)) if stack.jpx_path else ""
 
 
-def _remembered_folder(app):
+def _remembered_folder(stack):
     import jpx_aligner as ja
-    folder = ja.load_settings().get("atlas_transforms", {}).get(_settings_key(app.stack))
+    folder = ja.load_settings().get("atlas_transforms", {}).get(_settings_key(stack))
     return Path(folder) if folder and Path(folder).is_dir() else None
 
 
-def _remember_folder(app, folder):
+def _remember_folder(stack, folder):
     import jpx_aligner as ja
     known = ja.load_settings().get("atlas_transforms", {})
     known = known if isinstance(known, dict) else {}
-    known[_settings_key(app.stack)] = str(folder)
+    known[_settings_key(stack)] = str(folder)
     ja.save_settings(atlas_transforms=known)
 
 
@@ -57,7 +57,12 @@ def stack_geometry(stack):
 def _colorizer(app):
     """A colorize(img) that works off the Tk thread: the channel settings as they are now."""
     levels = [(bool(vis.get()), float(lo.get()), float(hi.get())) for vis, lo, hi in app.chan_vars]
-    colors = [np.array(c.color, np.float32) / 255 for c in app.stack.channel_info]
+    return colorizer(levels, app.stack.channel_info)
+
+
+def colorizer(levels, channel_info):
+    """colorize(img) -> RGB 0..1 for levels [(visible, low, high)] per channel, in the channels' colors."""
+    colors = [np.array(c.color, np.float32) / 255 for c in channel_info]
 
     def colorize(img):
         rgb = np.zeros(img.shape[:2] + (3,), np.float32)
@@ -83,7 +88,7 @@ def open_atlas_view(app):
     app.atlas = {"sia": None, "building": True, "built_previews": 0}
     app.var_status.set("Step 6: looking for NeuroInfo's atlas transforms...")
     stack = app.stack
-    remembered = _remembered_folder(app)
+    remembered = _remembered_folder(stack)
 
     def find():
         try:
@@ -121,7 +126,7 @@ def _with_folder(app, stack, folder, n_found):
             return
         dz = -abs(dz)
     reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
-    _remember_folder(app, folder)
+    _remember_folder(stack, folder)
     sia = v3.StackInAtlas(stack, reg, dict(app.previews), set(app.frame_previews), _colorizer(app),
                           on_select=lambda frame: app.msgs.put(("call", lambda: _picked(app, frame))))
     app.atlas.update(sia=sia, folder=folder)
@@ -204,3 +209,251 @@ def close_atlas_view(app):
     if state and state.get("sia") is not None:
         state["sia"].view.stop()
     app.atlas = None
+
+
+# ---- step 6 on its own, from the start window: a JPX as it is ------------------------------------------------------
+STANDALONE_WORKERS = 4          # frames decoded at once (reading a network drive is mostly waiting)
+STANDALONE_FRAME_PX = 600       # frames are decoded at about this size (the 3D pictures are at most TEXTURE_MAX_PX)
+
+
+def coarse_to_fine(n):
+    """0..n-1 in an order that spreads out first: every 16th, then the ones between, and so on."""
+    seen, order = set(), []
+    for step in (16, 8, 4, 2, 1):
+        for i in range(0, n, step):
+            if i not in seen:
+                seen.add(i)
+                order.append(i)
+    return order
+
+
+def load_small_frame(jpx_path, frame_box, index):
+    """A JPX frame at about STANDALONE_FRAME_PX, as (img HxWxC, kx, ky) like the aligner's previews; cached on disk."""
+    import hashlib
+    import jpx_aligner as ja
+    st = os.stat(jpx_path)
+    key = f"atlas3d|{os.path.abspath(jpx_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{index}|{STANDALONE_FRAME_PX}"
+    path = Path(ja.CACHE_DIR) / (hashlib.sha1(key.encode()).hexdigest() + "_small.npz")
+    if path.is_file():
+        try:
+            with np.load(path) as d:
+                return d["img"], float(d["kx"]), float(d["ky"])
+        except Exception:
+            pass
+    img, w, h = ja.decode_frame_reduced(jpx_path, frame_box, STANDALONE_FRAME_PX)
+    if img.ndim == 2:
+        img = img[..., None]
+    kx, ky = w / img.shape[1], h / img.shape[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.stem + ".partial.npz")
+    np.savez(tmp, img=img, kx=kx, ky=ky)
+    os.replace(tmp, path)
+    return img, kx, ky
+
+
+def auto_levels(img, max_level):
+    """[(True, low, high)] per channel, as the aligner's first automatic brightness (1st and 1.5 x 99.7th percentile)."""
+    out = []
+    for c in range(img.shape[2]):
+        v = img[..., c][img[..., c] > 0]
+        lo, hi = (float(np.percentile(v, 1)), min(float(np.percentile(v, 99.7)) * 1.5, max_level)) if v.size else (0, max_level)
+        out.append((True, lo, max(hi, lo + 1)))
+    return out
+
+
+class StandaloneAtlasView:
+    """The start window's step 6: a small window that opens a JPX (only its own frames: no source images, nothing is
+    aligned, located or exported), finds NeuroInfo's atlas transforms, and shows the sections in the browser as they load."""
+
+    def __init__(self, path=None):
+        import queue
+        import tkinter as tk
+        from tkinter import ttk
+        self.root = tk.Tk()
+        self.root.title("Step 6: sections in the atlas")
+        self.root.resizable(False, False)
+        self.msgs = queue.Queue()
+        self.sia = None
+        self.closed = False
+        self.path = path
+        f = ttk.Frame(self.root, padding=18)
+        f.pack(fill=tk.BOTH)
+        ttk.Label(f, text="Sections in the atlas (3D)", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+        self.var_file = tk.StringVar(value="")
+        ttk.Label(f, textvariable=self.var_file, foreground="gray30", wraplength=460, justify="left").pack(anchor="w", pady=(4, 0))
+        self.var_status = tk.StringVar(value="Choose a JPX...")
+        ttk.Label(f, textvariable=self.var_status, wraplength=460, justify="left").pack(anchor="w", pady=(10, 4))
+        self.progress = ttk.Progressbar(f, length=460, mode="determinate")
+        self.progress.pack(fill=tk.X)
+        row = ttk.Frame(f)
+        row.pack(fill=tk.X, pady=(14, 0))
+        ttk.Button(row, text="Close", command=self.close).pack(side=tk.RIGHT)
+        self.show_button = ttk.Button(row, text="Show in the browser again", command=self.show, state="disabled")
+        self.show_button.pack(side=tk.RIGHT, padx=(0, 6))
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        try:
+            import screen_area
+            screen_area.center_on_home(self.root)
+        except Exception:
+            pass
+        self.root.after(100, self.poll)
+        self.root.after(150, self.start)
+
+    def run(self):
+        self.root.mainloop()
+
+    def poll(self):
+        if self.closed:
+            return
+        try:
+            while True:
+                kind, payload = self.msgs.get_nowait()
+                if kind == "call":
+                    payload()
+                elif kind == "status":
+                    self.var_status.set(payload)
+                elif kind == "progress":
+                    done, total = payload
+                    self.progress.config(maximum=max(total, 1), value=done)
+        except Exception:      # (queue.Empty, or the window went meanwhile)
+            pass
+        if not self.closed:
+            self.root.after(100, self.poll)
+
+    def put(self, kind, payload):
+        self.msgs.put((kind, payload))
+
+    def start(self):
+        import jpx_aligner as ja
+        if not self.path:
+            recent = ja.load_recent()
+            start_dir = os.path.dirname(recent[0]) if recent else None
+            self.path = filedialog.askopenfilename(parent=self.root, title="A JPX to show in the atlas",
+                                                   initialdir=start_dir, filetypes=[("JPX stacks", "*.jpx"), ("All files", "*.*")])
+            if not self.path:
+                self.close()
+                return
+        self.var_file.set(self.path)
+        self.var_status.set("Opening the JPX...")
+        path = self.path
+
+        def work():
+            import neuroinfo_stack as ns
+            try:
+                try:
+                    stack = ns.open_stack(path, locate=lambda *a, **k: None)
+                except Exception:      # (no alignment data that can be read here: its frames are all that is needed)
+                    stack = ns.open_stack(path, read_only=True)
+            except Exception as e:
+                self.put("call", lambda: self.fail(f"Couldn't open the JPX:\n{e}"))
+                return
+            self.put("status", "Looking for NeuroInfo's atlas transforms beside it (slow on a network drive)...")
+            remembered = _remembered_folder(stack)
+            try:
+                folders = [(remembered, None)] if remembered else v3.find_transform_folders(path)
+            except OSError:
+                folders = []
+            self.put("call", lambda: self.with_folder(stack, folders[0][0] if folders else None, len(folders)))
+        threading.Thread(target=work, daemon=True, name="atlas-open").start()
+
+    def fail(self, text):
+        if not self.closed:
+            messagebox.showerror("Step 6", text, parent=self.root)
+        self.close()
+
+    def with_folder(self, stack, folder, n_found):
+        if self.closed:
+            return
+        if folder is None:
+            folder = filedialog.askdirectory(
+                parent=self.root, initialdir=stack.folder, mustexist=True,
+                title="NeuroInfo's atlas transforms of this stack (a folder of <stack>s00000001.txt ... files)")
+            if not folder:
+                self.close()
+                return
+            folder = Path(folder)
+        try:
+            reg = aa.read_transforms(folder)
+        except (OSError, ValueError) as e:
+            self.fail(f"Couldn't read the transforms in\n{folder}\n\n{e}")
+            return
+        px, z0, dz, source = stack_geometry(stack)
+        if not dz:
+            dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=self.root, minvalue=1, maxvalue=1000)
+            if not dz:
+                self.close()
+                return
+            dz = -abs(dz)
+        reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
+        _remember_folder(stack, folder)
+        self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
+        problems = self.sia.mismatch()
+        if abs(px - stack.pixel_um) > 1e-6:
+            problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")
+        self.var_status.set(f"Atlas transforms from {folder.name}" + (f" (the newest of {n_found} folders)" if n_found > 1 else "")
+                            + ". Reading the pictures...")
+        if problems:
+            messagebox.showwarning("Step 6: the transforms may not fit this stack",
+                                   "NeuroInfo's atlas transforms may not fit this JPX:\n\n- " + "\n- ".join(problems),
+                                   parent=self.root)
+        threading.Thread(target=self.load, args=(stack, folder.name), daemon=True, name="atlas-load").start()
+
+    def load(self, stack, folder_name):
+        """(worker) The brain, then the frames coarse to fine, each added to the page as it is read."""
+        from concurrent.futures import ThreadPoolExecutor
+        import neuroinfo_stack as ns
+        sia = self.sia
+        try:
+            v, f = v3.brain_shell()
+            sia.view.set_shell(v, f)
+        except (OSError, ValueError) as e:
+            self.put("status", f"No brain outline ({e}); the sections are shown without it.")
+        secs = [s for s in stack.sections if not s.placeholder and sia.section_number(s) in sia.reg.sections]
+        sia.view.set_expected(len(secs))
+        url = sia.view.start(open_browser=True)
+        self.put("call", lambda: self.show_button.state(["!disabled"]))
+        try:
+            boxes = [b for b in ns.read_boxes(stack.jpx_path) if b.kind == b"jp2c"]
+        except OSError as e:
+            self.put("call", lambda: self.fail(f"Couldn't read the JPX:\n{e}"))
+            return
+        order = [secs[i] for i in coarse_to_fine(len(secs))]
+        done = 0
+        with ThreadPoolExecutor(STANDALONE_WORKERS) as pool:
+            frames = pool.map(lambda s: (s, load_small_frame(stack.jpx_path, boxes[s.frame], s.frame)), order)
+            try:
+                for sec, pv in frames:
+                    if self.closed:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return
+                    if sia.colorize is None:
+                        sia.colorize = colorizer(auto_levels(pv[0], 2 ** stack.bit_depth - 1), stack.channel_info)
+                    sia.previews[sec.frame] = pv
+                    sia.frame_previews.add(sec.frame)
+                    sia.add([sec])
+                    done += 1
+                    self.put("progress", (done, len(secs)))
+                    self.put("status", f"{done} of {len(secs)} sections in the atlas (transforms from {folder_name}), "
+                                       f"shown in your browser: {url}")
+            except Exception as e:
+                self.put("status", f"Stopped reading the pictures: {e}")
+                return
+        self.put("status", f"All {done} sections are in the atlas (transforms from {folder_name}), shown in your browser: {url}")
+
+    def show(self):
+        if self.sia is not None:
+            self.sia.view.start(open_browser=True)
+
+    def close(self):
+        self.closed = True
+        if self.sia is not None:
+            self.sia.view.stop()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+
+def run_standalone(path=None):
+    """The start window's step 6, until its window is closed."""
+    StandaloneAtlasView(path).run()

@@ -43,6 +43,7 @@ CACHE_DIR = Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "Jho
 SHELL_STEP = 4                 # brain shell at 4 x 25 = 100 um (~130k triangles; it is only an outline)
 SHELL_SMOOTH_ITERATIONS = 12   # Taubin (shrink-free) smoothing passes of the voxel-face surface
 TEXTURE_MAX_PX = 512           # longest side of a section's picture in 3D
+NO_OUTLINE_THRESHOLD = 0.04    # a section without an outline shows where its picture is brighter than this (0..1)
 CCF_VOXEL_UM = 25.0
 
 
@@ -288,15 +289,34 @@ class AtlasView3D:
             self._scene["shell"] = {"vertices": int(len(v)), "triangles": int(len(tris))}
         self._broadcast({"kind": "reload"})
 
+    @staticmethod
+    def _entry(s):
+        return {"id": str(s["id"]), "label": s.get("label", ""), "order": int(s.get("order", 0)),
+                "m": np.asarray(s["matrix"], float).ravel().tolist(),
+                "outline": np.round(np.asarray(s.get("outline", np.zeros((0, 2))), float), 5).ravel().tolist()}
+
     def set_sections(self, sections):
-        """sections: [{"id", "label", "matrix" (4x4), "png" (bytes), "outline" ((N, 2) in texture units)}]; replaces all."""
+        """sections: [{"id", "label", "order" (place in the stack), "matrix" (4x4), "png" (bytes), "outline" ((N, 2) in
+        texture units)}]; replaces all."""
         with self._lock:
             self._textures = {str(s["id"]): s["png"] for s in sections}
-            self._scene["sections"] = [{"id": str(s["id"]), "label": s.get("label", ""),
-                                        "m": np.asarray(s["matrix"], float).ravel().tolist(),
-                                        "outline": np.round(np.asarray(s.get("outline", np.zeros((0, 2))), float), 5).ravel().tolist()}
-                                       for s in sections]
+            self._scene["sections"] = [self._entry(s) for s in sections]
         self._broadcast({"kind": "reload"})
+
+    def add_sections(self, sections):
+        """The same kind of list as set_sections; these are added (or replace those with the same id)."""
+        entries = [self._entry(s) for s in sections]
+        with self._lock:
+            for s in sections:
+                self._textures[str(s["id"])] = s["png"]
+            ids = {e["id"] for e in entries}
+            self._scene["sections"] = [s for s in self._scene["sections"] if s["id"] not in ids] + entries
+        self._broadcast({"kind": "add", "sections": entries})
+
+    def set_expected(self, n):
+        """How many sections there will be (the page picks how many to show from it while they are still loading)."""
+        with self._lock:
+            self._scene["expected"] = int(n)
 
     def set_matrices(self, matrices):
         """{id: 4x4}: move sections."""
@@ -466,25 +486,41 @@ class StackInAtlas:
         U = unit_to_stack_matrix(sec, self.stack, is_frame, img.shape, kx, ky, off)
         return section_matrix(self.reg, n, U, self.reg.section_z(n))
 
+    def section_item(self, sec):
+        """The page's entry for one section (its picture made here: slow), or None if it has no picture or transform."""
+        parts = self._parts(sec)
+        if parts is None or sec.placeholder:
+            return None
+        img, kx, ky, is_frame, off, n = parts
+        small, skx, sky = shrink(img, kx, ky, TEXTURE_MAX_PX)     # (colour and mask only what is shown)
+        rgb = self.colorize(small)
+        if len(sec.case_points):
+            mask = outline_mask(sec, self.stack, is_frame, small.shape, skx, sky, off)
+        else:                       # (no outline, e.g. a JPX opened read-only: what is not black)
+            mask = rgb.max(axis=2) > NO_OUTLINE_THRESHOLD
+        M = self._matrix(sec, parts)
+        self._sent[str(sec.frame)] = M
+        return {"id": sec.frame, "label": f"{n}: {sec.name}", "order": n - 1, "matrix": M,
+                "png": section_texture(rgb, mask), "outline": outline_unit(sec, self.stack, is_frame, img.shape, kx, ky, off)}
+
     def build(self, progress=None):
         """Every section's picture and place (slow: pictures are made here). Call from a worker thread."""
         out = []
         secs = [s for s in self.stack.sections if not s.placeholder]
         for i, sec in enumerate(secs):
-            parts = self._parts(sec)
-            if parts is None:
-                continue
-            img, kx, ky, is_frame, off, n = parts
-            small, skx, sky = shrink(img, kx, ky, TEXTURE_MAX_PX)     # (colour and mask only what is shown)
-            rgb = self.colorize(small)
-            mask = outline_mask(sec, self.stack, is_frame, small.shape, skx, sky, off)
-            M = self._matrix(sec, parts)
-            out.append({"id": sec.frame, "label": f"{n}: {sec.name}", "matrix": M, "png": section_texture(rgb, mask),
-                        "outline": outline_unit(sec, self.stack, is_frame, img.shape, kx, ky, off)})
-            self._sent[str(sec.frame)] = M
+            item = self.section_item(sec)
+            if item is not None:
+                out.append(item)
             if progress:
                 progress(i + 1, len(secs))
         self.view.set_sections(out)
+
+    def add(self, sections):
+        """Add (or replace) these sections' pictures on the page, e.g. as they load."""
+        items = [it for it in (self.section_item(s) for s in sections) if it is not None]
+        if items:
+            self.view.add_sections(items)
+        return len(items)
 
     def refresh(self):
         """Send the matrices of sections that moved since last sent (call from the aligner after any edit)."""

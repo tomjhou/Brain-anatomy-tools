@@ -129,6 +129,7 @@ function addSection(info, order) {
   const mesh = new THREE.Mesh(quad, material);
   mesh.matrixAutoUpdate = false;
   setMatrix(mesh, info.m);
+  order = info.order ?? order;
   mesh.userData = { id: info.id, label: info.label, order };
   const pts = [];
   for (let i = 0; i + 1 < (info.outline || []).length; i += 2) pts.push(new THREE.Vector3(info.outline[i], info.outline[i + 1], 0));
@@ -147,10 +148,14 @@ async function loadScene() {
   data.sections.forEach((s, i) => addSection(s, i));
   document.getElementById('busy').style.display = data.sections.length || data.shell ? 'none' : 'flex';
   applyVisibility();
-  if (!loadScene.viewed && data.sections.length) {   // first time: about 40 sections, evenly spread (all of them look solid)
-    document.getElementById('every').value = Math.max(1, Math.min(20, Math.round(data.sections.length / 40)));
-    applyVisibility(); setView('oblique'); loadScene.viewed = true;
-  }
+  expected = data.expected || data.sections.length;
+  if (!loadScene.viewed && (data.sections.length || data.shell)) firstView();
+}
+
+let expected = 0;
+function firstView() {        // about 40 sections, evenly spread (all of them look solid)
+  document.getElementById('every').value = Math.max(1, Math.min(20, Math.round(expected / 40)));
+  applyVisibility(); setView('oblique'); loadScene.viewed = true;
   draw();
 }
 
@@ -226,6 +231,16 @@ const events = new EventSource('events');
 events.onmessage = e => {
   const msg = JSON.parse(e.data);
   if (msg.kind === 'reload') loadScene();
+  else if (msg.kind === 'add') {
+    for (const info of msg.sections) {
+      const old = sections.get(info.id);
+      if (old) { scene.remove(old.mesh); old.mesh.material.map?.dispose(); old.mesh.material.dispose(); sections.delete(info.id); }
+      addSection(info, info.order);
+    }
+    document.getElementById('busy').style.display = 'none';
+    if (!loadScene.viewed) firstView();
+    applyVisibility();
+  }
   else if (msg.kind === 'matrices') {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
     window.movesReceived = (window.movesReceived || 0) + 1;

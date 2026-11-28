@@ -1,7 +1,9 @@
-"""The start window: two steps, one after the other.
+"""The start window: three cards.
 
-  1. Load / detect images - choose Zeiss .czi slide scans, find the sections on them, put them in order (section_loader).
-  2. Align images         - the alignment tool (jpx_aligner); after step 1 it opens with those sections, in memory.
+  Steps 1-3  Load / detect / order - choose Zeiss .czi slide scans, find the sections on them, put them in order (section_loader).
+  Steps 4-5  Align, export         - the alignment tool (jpx_aligner); after steps 1-3 it opens with those sections, in memory.
+  Step 6     View in the atlas     - a JPX as it is, in 3D, placed by NeuroInfo's atlas registration (atlas_step5.run_standalone);
+                                     the alignment tool has the same view of what it has open (its "Step 6" button).
 
 Run with a file name (a .jpx, or a project saved by step 1) to go straight to the alignment tool."""
 import os
@@ -172,7 +174,7 @@ def _update_buttons(root, header, app_update):
 
 
 def choose():
-    """The start window. Returns "detect", "align" or None (closed)."""
+    """The start window. Returns "detect", "align", "atlas" or None (closed)."""
     root = tk.Tk()
     root.title("Section alignment")
     root.resizable(False, False)
@@ -185,7 +187,8 @@ def choose():
     app_update = _updater()
     if app_update is not None:
         _update_buttons(root, header, app_update)
-    ttk.Label(outer, text="Steps 1-3 load and order the sections. Step 4 picks up where they leave off.", foreground="gray30").pack(anchor="w", pady=(2, 18))
+    ttk.Label(outer, text="Steps 1-3 load and order the sections. Steps 4-5 align and export them. Step 6 shows a JPX in the atlas.",
+              foreground="gray30").pack(anchor="w", pady=(2, 18))
 
     def card(number, title, text, key, primary):
         f = tk.Frame(outer, bd=1, relief="solid", padx=16, pady=12, bg="white")
@@ -203,8 +206,12 @@ def choose():
 
     card("Steps 1-3", "Load / detect / order images",
          "Choose slide scans (.czi), find the sections on them, and put the sections in order. Or open a .jpx stack to reorder its sections.", "detect", True)
-    card("Step 4", "Align images",
-         "Line up the sections and export the stack. Opens the sections from steps 1-3, or a JPX you already have.", "align", False)
+    card("Steps 4-5", "Align images, export JPX",
+         "Line up the sections (step 4) and export the stack (step 5). Opens the sections from steps 1-3, or a JPX you already have.",
+         "align", False)
+    card("Step 6", "View in the atlas (3D)",
+         "Show a JPX's sections in a see-through brain, placed by NeuroInfo's atlas registration. Opens the JPX as it is: "
+         "nothing is aligned, located or exported.", "atlas", False)
     ttk.Separator(outer).pack(fill=tk.X, pady=(14, 8))
     ttk.Style(root).configure("Exit.TButton", font=("Segoe UI", 13))
     ttk.Button(outer, text="Exit", width=24, style="Exit.TButton", command=root.destroy).pack(side=tk.BOTTOM, ipady=6, pady=(0, 4))   # (centered)
@@ -294,6 +301,9 @@ def main(argv=None):
             run_aligner(open_dialog=True, back_to_start=True)
         elif what == "detect":
             detect_and_align()
+        elif what == "atlas":
+            import atlas_step5
+            atlas_step5.run_standalone()
         else:
             break
     sys.stdout.flush()                        # (leave at once: background threads may be mid-task)

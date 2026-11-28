@@ -139,3 +139,6 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Taubin-smoothed, cached in jpx_aligner_cache.
 - `atlas_step5.py`: the aligner's "Step 6" button and menu (`open_atlas_view`), `after_redraw` (called by `Aligner.redraw`), `close_atlas_view`.
   NeuroInfo section n = the stack's n-th section; a reordered stack or a different section count is warned about.
+  `StandaloneAtlasView` (`run_standalone`) is the start window's "Step 6" card: a JPX as it is (no aligner, no source images,
+  no slide locating); its own frames decoded at ~600 px, 4 at a time, coarse to fine (every 16th first), cached as *_small.npz.
+  Sections without an outline (read-only JPX) show where the picture is brighter than NO_OUTLINE_THRESHOLD.

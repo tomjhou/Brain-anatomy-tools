@@ -394,13 +394,11 @@ class StandaloneAtlasView:
     def start(self):
         import jpx_aligner as ja
         if not self.path:
-            recent = ja.load_recent()
-            start_dir = os.path.dirname(recent[0]) if recent else None
-            self.path = filedialog.askopenfilename(parent=self.root, title="A JPX to show in the atlas",
-                                                   initialdir=start_dir, filetypes=[("JPX stacks", "*.jpx"), ("All files", "*.*")])
+            self.path = self.ask_jpx()
             if not self.path:
                 self.close()
                 return
+        ja.add_recent(self.path)        # (the aligner's list of recent stacks: shared by both)
         self.var_file.set(self.path)
         path = self.path
 
@@ -437,6 +435,52 @@ class StandaloneAtlasView:
             self.put("call", lambda: self.joined(found=(folders,)))
         threading.Thread(target=open_jpx, daemon=True, name="atlas-open").start()
         threading.Thread(target=search, daemon=True, name="atlas-search").start()
+
+    def ask_jpx(self):
+        """The two-panel open dialog of the other steps (open_file_dialog): the recently used stacks (the aligner's list), or one browsed
+        for, typed or dragged in. Returns the path, or None."""
+        import jpx_aligner as ja
+        from open_file_dialog import ask_open_file
+        drop = False
+        try:                            # (dragging a file in from Explorer needs tkinterdnd2, as in the aligner)
+            try:
+                from tkinterdnd2 import TkinterDnD
+            except ImportError:
+                import neuroinfo_stack as ns
+                ns.ensure_packages({"tkinterdnd2": "tkinterdnd2"}, exit_on_failure=False)
+                from tkinterdnd2 import TkinterDnD
+            TkinterDnD._require(self.root)
+            drop = True
+        except Exception:
+            pass
+        known = ja.load_settings().get("atlas_transforms", {})
+        known = known if isinstance(known, dict) else {}
+
+        def details(path):
+            folder = known.get(os.path.normcase(os.path.abspath(path)))
+            return {"transforms": Path(folder).name if folder else "",
+                    "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))}
+
+        def forget(path):
+            key = os.path.normcase(os.path.abspath(path))
+            ja.save_settings(recent=[p for p in ja.load_recent() if os.path.normcase(os.path.abspath(p)) != key])
+
+        while True:
+            result = ask_open_file(
+                self.root, ja.load_recent(), title="Step 6: a JPX to show in the atlas", noun="stack",
+                filetypes=[("JPX stacks", "*.jpx"), ("All files", "*.*")],
+                columns=[("name", "Stack", 240, "w", True), ("folder", "Folder", 380, "w", True),
+                         ("transforms", "Atlas transforms (used last time)", 260, "w", True), ("when", "Modified", 150, "w", False)],
+                details=details, on_remove=forget, drop=drop)
+            if not result:
+                return None
+            path, from_list = result
+            if os.path.isfile(path):
+                return path
+            messagebox.showerror("Can't open", f"This stack {'no longer exists' if from_list else 'was not found'}:\n{path}",
+                                 parent=self.root)
+            if from_list:
+                forget(path)
 
     def joined(self, opened=None, found=None):
         """Called when the JPX is open and when the search is done: goes on once both are."""

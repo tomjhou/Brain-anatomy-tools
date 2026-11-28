@@ -427,22 +427,41 @@ class AtlasView3D:
 
 
 # ---- the aligner's stack in the atlas ------------------------------------------------------------------------------
-def find_transform_folders(jpx_path):
+def _subfolders(folder):
+    try:
+        with os.scandir(folder) as it:
+            return [Path(e.path) for e in it if e.is_dir()]
+    except OSError:
+        return []
+
+
+def find_transform_folders(jpx_path, progress=None):
     """NeuroInfo's '<name>_transforms' folders beside a JPX (and one level down) holding transforms of this stack,
-    newest first, as (folder, number of section files)."""
+    newest first, as (folder, number of section files). `progress(text)` hears how far it got. Folder listings only
+    (os.scandir: on Windows the files' dates come with the listing, not one network request per file)."""
     import atlas_alignment as aa
     folder = Path(jpx_path).parent
     stem = Path(jpx_path).name
     stem = stem[:-4] if stem.lower().endswith(".jpx") else stem
+    is_transforms = lambda p: p.name.lower().endswith("_transforms")
+    top = _subfolders(folder)
+    candidates = [d for d in top if is_transforms(d)]
+    others = [d for d in top if not is_transforms(d)]
+    for i, d in enumerate(others):
+        if progress:
+            progress(f"looking in {i + 1} of {len(others)} subfolders")
+        candidates += [s for s in _subfolders(d) if is_transforms(s)]
     found = []
-    candidates = list(folder.glob("*_[Tt]ransforms")) + list(folder.glob("*/*_[Tt]ransforms"))
-    for d in candidates:
+    for i, d in enumerate(candidates):
+        if progress:
+            progress(f"checking {i + 1} of {len(candidates)} transform folders")
         try:
-            files = [p for p in d.iterdir() if (m := aa.FILE_RE.match(p.name)) and m["stack"].lower() == stem.lower()]
+            with os.scandir(d) as it:
+                times = [e.stat().st_mtime for e in it if (m := aa.FILE_RE.match(e.name)) and m["stack"].lower() == stem.lower()]
         except OSError:
             continue
-        if files:
-            found.append((max(p.stat().st_mtime for p in files), d, len(files)))
+        if times:
+            found.append((max(times), d, len(times)))
     return [(d, n) for _, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
 
 

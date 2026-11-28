@@ -181,16 +181,24 @@ def transform_text(s):
         f"Parameters: {_fmt(np.r_[s.versor, s.shift, s.scale])}", f"FixedParameters: {_fmt(s.center)}", ""])
 
 
-def read_transforms(folder):
-    """All '<stack>sNNNNNNNN.txt' files of a folder -> Registration (other files, e.g. summary.csv, are skipped)."""
+def read_transforms(folder, progress=None, workers=8):
+    """All '<stack>sNNNNNNNN.txt' files of a folder -> Registration (other files, e.g. summary.csv, are skipped).
+    Read `workers` at a time: on a network drive each file costs a request (G3: 257 files, 45 s one by one).
+    `progress(done, total)` is called as they are read. Slow: call it off the Tk thread."""
+    from concurrent.futures import ThreadPoolExecutor
     reg = Registration()
     names = set()
+    found = []
     for path in sorted(Path(folder).iterdir()):
         m = FILE_RE.match(path.name)
-        if not m:
-            continue
-        names.add(m['stack'])
-        reg.sections[int(m['n'])] = read_transform_file(path)
+        if m:
+            names.add(m['stack'])
+            found.append((int(m['n']), path))
+    with ThreadPoolExecutor(max(1, workers)) as pool:
+        for i, ((n, _), s) in enumerate(zip(found, pool.map(lambda item: read_transform_file(item[1]), found))):
+            reg.sections[n] = s
+            if progress:
+                progress(i + 1, len(found))
     if not reg.sections:
         raise FileNotFoundError(f"no NeuroInfo section transforms in {folder}")
     if len(names) > 1:

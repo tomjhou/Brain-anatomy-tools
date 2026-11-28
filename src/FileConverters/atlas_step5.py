@@ -11,6 +11,7 @@ transforms are on top of the stack's placement), but a reordered stack no longer
 """
 import os
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +30,13 @@ def _settings_key(stack):
 def _remembered_folder(stack):
     import jpx_aligner as ja
     folder = ja.load_settings().get("atlas_transforms", {}).get(_settings_key(stack))
+    return Path(folder) if folder and Path(folder).is_dir() else None
+
+
+def _remembered_folder_of(jpx_path):
+    import jpx_aligner as ja
+    key = os.path.normcase(os.path.abspath(jpx_path))
+    folder = ja.load_settings().get("atlas_transforms", {}).get(key)
     return Path(folder) if folder and Path(folder).is_dir() else None
 
 
@@ -52,6 +60,20 @@ def stack_geometry(stack):
             pass
     dz = -abs(stack.z_spacing_um) if stack.z_spacing_um else None
     return stack.pixel_um, 0.0, dz, "the JPX"
+
+
+def read_in_background(folder, stack, report, done):
+    """(worker thread) NeuroInfo's transforms in `folder` and the stack's geometry (both read from what may be a network
+    drive, slowly), then done(reg, geometry, error) through the caller's queue. report(done, total) as files are read."""
+    def work():
+        try:
+            reg = aa.read_transforms(folder, progress=report)
+            geometry = stack_geometry(stack)
+        except (OSError, ValueError) as e:
+            done(None, None, e)
+            return
+        done(reg, geometry, None)
+    threading.Thread(target=work, daemon=True, name="atlas-read").start()
 
 
 def _colorizer(app):
@@ -92,14 +114,15 @@ def open_atlas_view(app):
 
     def find():
         try:
-            folders = [(remembered, None)] if remembered else v3.find_transform_folders(stack.jpx_path) if stack.jpx_path else []
+            folders = [(remembered, None)] if remembered else v3.find_transform_folders(
+                stack.jpx_path, progress=lambda text: app.msgs.put(("status", f"Step 6: atlas transforms: {text}...")))                 if stack.jpx_path else []
         except OSError:
             folders = []
         app.msgs.put(("call", lambda: _with_folder(app, stack, folders[0][0] if folders else None, len(folders))))
     threading.Thread(target=find, daemon=True, name="atlas-find").start()
 
 
-def _with_folder(app, stack, folder, n_found):
+def _with_folder(app, stack, folder, n_found, read=None):
     if stack is not app.stack:
         app.atlas = None
         return
@@ -112,13 +135,18 @@ def _with_folder(app, stack, folder, n_found):
             app.var_status.set("")
             return
         folder = Path(folder)
-    try:
-        reg = aa.read_transforms(folder)
-    except (OSError, ValueError) as e:
-        app.atlas = None
-        messagebox.showerror("Step 6", f"Couldn't read the transforms in\n{folder}\n\n{e}", parent=app.root)
+    if read is None:           # (read off the Tk thread, then back here)
+        read_in_background(
+            folder, stack, lambda i, n: app.msgs.put(("status", f"Step 6: reading the atlas transforms, {i} of {n}...")),
+            lambda reg, geometry, error: app.msgs.put(("call", lambda: _with_folder(app, stack, folder, n_found,
+                                                                                    (reg, geometry, error)))))
         return
-    px, z0, dz, source = stack_geometry(stack)
+    reg, geometry, error = read
+    if error is not None:
+        app.atlas = None
+        messagebox.showerror("Step 6", f"Couldn't read the transforms in\n{folder}\n\n{error}", parent=app.root)
+        return
+    px, z0, dz, source = geometry
     if not dz:
         dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=app.root, minvalue=1, maxvalue=1000)
         if not dz:
@@ -285,6 +313,11 @@ class StandaloneAtlasView:
         ttk.Label(f, textvariable=self.var_status, wraplength=460, justify="left").pack(anchor="w", pady=(10, 4))
         self.progress = ttk.Progressbar(f, length=460, mode="determinate")
         self.progress.pack(fill=tk.X)
+        self.var_search = tk.StringVar(value="")      # (the search for the transforms runs alongside the opening)
+        ttk.Label(f, textvariable=self.var_search, foreground="gray30", wraplength=460, justify="left").pack(anchor="w", pady=(6, 0))
+        self.phase = None           # (text, start time, moving bar?) of what is going on: its seconds are counted on screen
+        self.opened = self.found = None
+        self.boxes = None
         row = ttk.Frame(f)
         row.pack(fill=tk.X, pady=(14, 0))
         ttk.Button(row, text="Close", command=self.close).pack(side=tk.RIGHT)
@@ -311,17 +344,39 @@ class StandaloneAtlasView:
                 if kind == "call":
                     payload()
                 elif kind == "status":
+                    self.phase = None
                     self.var_status.set(payload)
+                elif kind == "phase":
+                    self.set_phase(*payload)
+                elif kind == "search":
+                    self.var_search.set(payload)
                 elif kind == "progress":
                     done, total = payload
+                    if str(self.progress.cget("mode")) != "determinate":
+                        self.progress.stop()
+                        self.progress.config(mode="determinate")
                     self.progress.config(maximum=max(total, 1), value=done)
         except Exception:      # (queue.Empty, or the window went meanwhile)
             pass
+        if self.phase is not None and not self.closed:
+            text, t0, _moving = self.phase
+            self.var_status.set(f"{text} ({time.time() - t0:.0f} s)")
         if not self.closed:
             self.root.after(100, self.poll)
 
     def put(self, kind, payload):
         self.msgs.put((kind, payload))
+
+    def set_phase(self, text, moving):
+        """A step that takes a while: its text with the seconds counting, and a moving bar when how far it got is not known."""
+        self.phase = (text, time.time(), moving)
+        if moving:
+            self.progress.config(mode="indeterminate")
+            self.progress.start(15)
+        else:
+            self.progress.stop()
+            self.progress.config(mode="determinate", value=0)
+        self.var_status.set(text)
 
     def start(self):
         import jpx_aligner as ja
@@ -334,12 +389,16 @@ class StandaloneAtlasView:
                 self.close()
                 return
         self.var_file.set(self.path)
-        self.var_status.set("Opening the JPX...")
         path = self.path
 
-        def work():
+        def open_jpx():
             import neuroinfo_stack as ns
             try:
+                # (the list of the file's boxes first, with a real progress bar: one network request per box, seconds for a big
+                # stack; open_stack then reads them again from Windows' cache, quickly)
+                self.put("phase", ("Reading the list of pictures in the JPX...", False))
+                self.boxes = ns.read_boxes(path, progress=lambda pos, end: self.put("progress", (pos, end)))
+                self.put("phase", ("Reading the sections' outlines and alignment (NeuroInfo's files beside the JPX)...", True))
                 try:
                     stack = ns.open_stack(path, locate=lambda *a, **k: None)
                 except Exception:      # (no alignment data that can be read here: its frames are all that is needed)
@@ -347,21 +406,43 @@ class StandaloneAtlasView:
             except Exception as e:
                 self.put("call", lambda: self.fail(f"Couldn't open the JPX:\n{e}"))
                 return
-            self.put("status", "Looking for NeuroInfo's atlas transforms beside it (slow on a network drive)...")
-            remembered = _remembered_folder(stack)
+            self.put("call", lambda: self.joined(opened=stack))
+
+        def search():
+            remembered = _remembered_folder_of(path)
+            if remembered:
+                self.put("search", f"Atlas transforms: {remembered.name} (used last time)")
+                self.put("call", lambda: self.joined(found=([(remembered, None)],)))
+                return
+            self.put("search", "Atlas transforms: looking beside the JPX...")
             try:
-                folders = [(remembered, None)] if remembered else v3.find_transform_folders(path)
+                folders = v3.find_transform_folders(path, progress=lambda text: self.put("search", f"Atlas transforms: {text}..."))
             except OSError:
                 folders = []
-            self.put("call", lambda: self.with_folder(stack, folders[0][0] if folders else None, len(folders)))
-        threading.Thread(target=work, daemon=True, name="atlas-open").start()
+            self.put("search", f"Atlas transforms: {len(folders)} folder{'' if len(folders) == 1 else 's'} found"
+                               + (f", using {folders[0][0].name}" if folders else ""))
+            self.put("call", lambda: self.joined(found=(folders,)))
+        threading.Thread(target=open_jpx, daemon=True, name="atlas-open").start()
+        threading.Thread(target=search, daemon=True, name="atlas-search").start()
+
+    def joined(self, opened=None, found=None):
+        """Called when the JPX is open and when the search is done: goes on once both are."""
+        self.opened = opened or self.opened
+        self.found = found or self.found
+        if self.opened is None:
+            return
+        if self.found is None:
+            self.set_phase("Waiting for the search for the atlas transforms...", True)
+            return
+        folders = self.found[0]
+        self.with_folder(self.opened, folders[0][0] if folders else None, len(folders))
 
     def fail(self, text):
         if not self.closed:
             messagebox.showerror("Step 6", text, parent=self.root)
         self.close()
 
-    def with_folder(self, stack, folder, n_found):
+    def with_folder(self, stack, folder, n_found, read=None):
         if self.closed:
             return
         if folder is None:
@@ -372,12 +453,17 @@ class StandaloneAtlasView:
                 self.close()
                 return
             folder = Path(folder)
-        try:
-            reg = aa.read_transforms(folder)
-        except (OSError, ValueError) as e:
-            self.fail(f"Couldn't read the transforms in\n{folder}\n\n{e}")
+        if read is None:           # (read off the Tk thread, then back here)
+            self.set_phase(f"Reading the atlas transforms in {folder.name}...", False)
+            read_in_background(folder, stack, lambda i, n: self.put("progress", (i, n)),
+                               lambda reg, geometry, error: self.put("call", lambda: self.with_folder(
+                                   stack, folder, n_found, (reg, geometry, error))))
             return
-        px, z0, dz, source = stack_geometry(stack)
+        reg, geometry, error = read
+        if error is not None:
+            self.fail(f"Couldn't read the transforms in\n{folder}\n\n{error}")
+            return
+        px, z0, dz, source = geometry
         if not dz:
             dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=self.root, minvalue=1, maxvalue=1000)
             if not dz:
@@ -390,8 +476,8 @@ class StandaloneAtlasView:
         problems = self.sia.mismatch()
         if abs(px - stack.pixel_um) > 1e-6:
             problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")
-        self.var_status.set(f"Atlas transforms from {folder.name}" + (f" (the newest of {n_found} folders)" if n_found > 1 else "")
-                            + ". Reading the pictures...")
+        self.set_phase(f"Atlas transforms from {folder.name}" + (f" (the newest of {n_found} folders)" if n_found > 1 else "")
+                       + ". Reading the pictures...", True)
         if problems:
             messagebox.showwarning("Step 6: the transforms may not fit this stack",
                                    "NeuroInfo's atlas transforms may not fit this JPX:\n\n- " + "\n- ".join(problems),
@@ -413,7 +499,7 @@ class StandaloneAtlasView:
         url = sia.view.start(open_browser=True)
         self.put("call", lambda: self.show_button.state(["!disabled"]))
         try:
-            boxes = [b for b in ns.read_boxes(stack.jpx_path) if b.kind == b"jp2c"]
+            boxes = [b for b in (self.boxes or ns.read_boxes(stack.jpx_path)) if b.kind == b"jp2c"]
         except OSError as e:
             self.put("call", lambda: self.fail(f"Couldn't read the JPX:\n{e}"))
             return

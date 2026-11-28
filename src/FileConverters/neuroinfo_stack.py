@@ -177,6 +177,40 @@ def _h5py():
 check_h5py()
 
 
+def is_network_path(path):
+    """Whether a file is on a network drive (a \\\\server\\share path, or a drive letter mapped to one)."""
+    p = os.path.abspath(path)
+    if p.startswith("\\\\") or p.startswith("//"):
+        return True
+    if os.name != "nt" or len(p) < 2 or p[1] != ":":
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(p[:2] + "\\") == 4      # DRIVE_REMOTE
+    except Exception:
+        return False
+
+
+def _h5_local(path):
+    """`path`, or a local copy of it when it is on a network drive: h5py reads in many small pieces and keeps every other
+    thread waiting while it does (the GIL), so a case file read over the network froze the windows for up to a minute. The copy
+    (cached by size and date) is read in big blocks, with the other threads running."""
+    if not is_network_path(path):
+        return path
+    import hashlib
+    import shutil
+    st = os.stat(path)
+    folder = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "JhouLab", "jpx_aligner_cache", "h5")
+    key = f"{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}"
+    local = os.path.join(folder, hashlib.sha1(key.encode()).hexdigest()[:16] + "_" + os.path.basename(path))
+    if not (os.path.isfile(local) and os.path.getsize(local) == st.st_size):
+        os.makedirs(folder, exist_ok=True)
+        tmp = local + ".partial"
+        shutil.copyfile(path, tmp)
+        os.replace(tmp, local)
+    return local
+
+
 import cv2  # noqa: E402
 import imagecodecs  # noqa: E402
 import numpy as np  # noqa: E402
@@ -216,8 +250,9 @@ class Box:
         return self.length - self.header
 
 
-def read_boxes(path):
-    """Top-level boxes of a JP2/JPX file."""
+def read_boxes(path, progress=None):
+    """Top-level boxes of a JP2/JPX file. `progress(position, file size)` is called after each box (one read each: on a network
+    drive a big stack's few hundred boxes take seconds)."""
     boxes = []
     with open(path, "rb") as f:
         f.seek(0, 2)
@@ -234,6 +269,8 @@ def read_boxes(path):
                 length = end - pos
             boxes.append(Box(kind, pos, length, header))
             pos += length
+            if progress is not None:
+                progress(min(pos, end), end)
     return boxes
 
 
@@ -610,7 +647,7 @@ def _xml_guids(xml_path):
 def _h5_matches(h5_path, guids):
     """Whether the case file holds all of these contour GUIDs (None if it cannot be read)."""
     try:
-        with _h5py().File(h5_path, "r") as f:
+        with _h5py().File(_h5_local(h5_path), "r") as f:
             return guids <= {k.upper() for k in f["BrainMaker/Contours"].keys()}
     except Exception:
         return None
@@ -846,7 +883,7 @@ def _load_neuroinfo(jpx_path, locate=None):
     stack = Stack(jpx_path, w, h, nc, pixel_um, origin=os.path.abspath(jpx_path), case_file=os.path.basename(h5_path),
                   case_file_path=os.path.abspath(h5_path))
 
-    with _h5py().File(h5_path, "r") as f:
+    with _h5py().File(_h5_local(h5_path), "r") as f:
         bm = f["BrainMaker"]
         chain = {_s(r["Previous"]): _s(r["Name"]) for r in bm["OrderedSections/Contours"][()]}
         order, cur = [], ""

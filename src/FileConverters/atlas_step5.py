@@ -384,7 +384,10 @@ class StandaloneAtlasView:
         """A step that takes a while: its text with the seconds counting, and a moving bar when how far it got is not known."""
         self.phase = (text, time.time(), moving)
         if moving:
-            self.progress.config(mode="indeterminate")
+            # (a moving bar steps one unit per tick out of `maximum`: what a determinate step left there, e.g. the JPX's size in bytes
+            # after its box list, would keep it still)
+            self.progress.stop()
+            self.progress.config(mode="indeterminate", maximum=100, value=0)
             self.progress.start(15)
         else:
             self.progress.stop()

@@ -466,9 +466,10 @@ def load_atlas(base, download, progress=None):
         if cache is None:
             try:
                 cache = AbcProjectCache.from_local_cache(base)
-                for kind in REGION_TABLES:
-                    cache.get_metadata_path(directory=VOLUME_DIRECTORY,
-                                            file_name=f'parcellation_to_parcellation_term_membership_{kind}')
+                for kind in REGION_TABLES:   # (a local cache gives the path of a table it doesn't have, without complaint)
+                    if not Path(cache.get_metadata_path(directory=VOLUME_DIRECTORY,
+                                                        file_name=f'parcellation_to_parcellation_term_membership_{kind}')).exists():
+                        raise FileNotFoundError(kind)
             except Exception:
                 cache = AbcProjectCache.from_cache_dir(base)  # a missing small table: fetch it
         frames = {}
@@ -1636,11 +1637,20 @@ class CCFBrowser:
         ttk.Scale(views, from_=0, to=100, orient='horizontal', length=107, variable=self.sat_var,
                   command=lambda v: self.change_saturation()).pack(side='left')
         self.sat_label.pack(side='left', padx=(4, 0))
-        ttk.Label(views, text="Search ID").pack(side='left', padx=(16, 4))
+        ttk.Label(views, text="Search ID or name").pack(side='left', padx=(16, 4))
         self.find_var = tk.StringVar()
-        find_entry = ttk.Entry(views, textvariable=self.find_var, width=9)
+        self.find_entry = find_entry = ttk.Entry(views, textvariable=self.find_var, width=16)
         find_entry.pack(side='left')
-        find_entry.bind('<Return>', lambda e: self.find_region())
+        self.find_popup = self.find_list = None   # the matches listed under Search ID (see show_find_matches)
+        self.find_matches = []                     # [(region value, text, name)] as listed (see region_matches)
+        self.find_names = None                     # [(value, acronym, name, lower acronym, lower name, words)] (see region_search_names)
+        find_entry.bind('<Return>', lambda e: self.find_from_entry())
+        find_entry.bind('<KeyRelease>', self.find_key)
+        find_entry.bind('<Down>', lambda e: self.move_find_pick(1))
+        find_entry.bind('<Up>', lambda e: self.move_find_pick(-1))
+        find_entry.bind('<Escape>', lambda e: self.hide_find_matches())
+        find_entry.bind('<FocusOut>', lambda e: self.root.after(150, self.hide_find_if_unfocused))
+        root.bind('<Configure>', lambda e: self.hide_find_matches() if e.widget is root else None, add='+')
         self.grid_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(views, text="Grid (1 mm)", variable=self.grid_var, command=self.draw_grid).pack(side='left', padx=(10, 0))
         self.find_marker = None        # (view, slice, u, v): the red ring around a searched region's centre
@@ -3223,17 +3233,165 @@ class CCFBrowser:
         except Exception as error:
             messagebox.showerror("Export image", f"Could not save the image:{chr(10)}{error}", parent=self.root)
 
-    # ---- search by region ID
-    def find_region(self):
-        """Ring the centre of the region whose ID is typed in Search ID on the current slice for 5 seconds; if the region is
-        not on this slice, first go to the nearest slice that holds it."""
+    # ---- search by region ID or name
+    def region_search_names(self):
+        """[(value, acronym, name, acronym lower-cased, name lower-cased, the name's words lower-cased)] of the regions in the
+        volume that have a name, for matching what is typed in Search ID (cached until another atlas is loaded or painted)."""
+        table = self.region_table
+        if self.find_names is not None and self.find_names[0] is table and self.find_names[1] == len(self.lut):
+            return self.find_names[2]
+        names = []
+        if table is not None and self.volume is not None:
+            counts = self.value_counts()
+            for label, row in table.iterrows():
+                try:
+                    label = int(label)
+                except (TypeError, ValueError):
+                    continue
+                if label >= len(counts) or counts[label] == 0:
+                    continue
+                acronym, name = row.get('acronym_substructure'), row.get('name_substructure')
+                acronym = acronym if isinstance(acronym, str) else ''
+                name = name if isinstance(name, str) else ''
+                if not (acronym or name):
+                    continue
+                value = int(self.label_ids[label]) if self.label_ids is not None and label < len(self.label_ids) else label
+                words = [w for w in ''.join(c if c.isalnum() else ' ' for c in name.lower()).split()]
+                names.append((value, acronym, name, acronym.lower(), name.lower(), words))
+        self.find_names = (table, len(self.lut), names)
+        return names
+
+    def region_matches(self, text, limit=15):
+        """[(value, text to list, name to fill in)] of the regions matching what was typed: a region number, or part of an acronym or a name, anywhere
+        in it (putamen finds Caudoputamen). Best first: the same, then starting with it, a word starting with it, then inside."""
+        query = text.strip().lower()
+        if not query:
+            return []
+        names = self.region_search_names()
+        if query.isdigit():
+            hits = [(0, len(n[2]), n) for n in names if str(n[0]) == query]
+        else:
+            hits = []
+            for n in names:
+                value, acronym, name, low_acronym, low_name, words = n
+                if query in (low_acronym, low_name):
+                    rank = 0
+                elif low_acronym.startswith(query):
+                    rank = 1
+                elif low_name.startswith(query):
+                    rank = 2
+                elif any(w.startswith(query) for w in words):
+                    rank = 3
+                elif query in low_name or query in low_acronym:
+                    rank = 4
+                else:
+                    continue
+                hits.append((rank, len(name), n))
+        hits.sort(key=lambda h: (h[0], h[1], h[2][2]))
+        return [(n[0], f"{n[1]}  {n[2]}  ({n[0]})" if n[1] else f"{n[2]}  ({n[0]})", n[2] or n[1]) for _, _, n in hits[:limit]]
+
+    def find_key(self, event):
+        if event.keysym in ('Return', 'KP_Enter', 'Up', 'Down', 'Escape', 'Tab', 'Shift_L', 'Shift_R', 'Control_L',
+                            'Control_R', 'Alt_L', 'Alt_R', 'Left', 'Right', 'Home', 'End'):
+            return
+        self.show_find_matches()
+
+    def show_find_matches(self):
+        """List the regions matching Search ID's text under it (see region_matches): click one, or pick it with the arrow keys and
+        Return."""
+        matches = self.region_matches(self.find_var.get()) if self.volume is not None else []
+        self.find_matches = matches
+        if not matches:
+            self.hide_find_matches()
+            return
+        if self.find_popup is None or not self.find_popup.winfo_exists():
+            popup = tk.Toplevel(self.root)
+            popup.wm_overrideredirect(True)
+            popup.transient(self.root)
+            self.find_list = tk.Listbox(popup, activestyle='none', exportselection=False, borderwidth=1, relief='solid',
+                                        font=('Segoe UI', 9))
+            self.find_list.pack(fill='both', expand=True)
+            self.find_list.bind('<ButtonRelease-1>', lambda e: self.pick_find_match(self.find_list.nearest(e.y)))
+            self.find_list.bind('<Motion>', lambda e: self.select_find_row(self.find_list.nearest(e.y)))
+            self.find_popup = popup
+        listbox = self.find_list
+        listbox.delete(0, 'end')
+        for _, text, _ in matches:
+            listbox.insert('end', text)
+        listbox.configure(height=len(matches), width=max(30, min(70, max(len(t) for _, t, _ in matches) + 2)))
+        self.select_find_row(0)
+        entry = self.find_entry
+        self.find_popup.geometry(f"+{entry.winfo_rootx()}+{entry.winfo_rooty() + entry.winfo_height()}")
+        self.find_popup.deiconify()
+        self.find_popup.lift()
+
+    def select_find_row(self, index):
+        if self.find_list is None or not self.find_matches:
+            return
+        index = max(0, min(index, len(self.find_matches) - 1))
+        self.find_list.selection_clear(0, 'end')
+        self.find_list.selection_set(index)
+        self.find_list.see(index)
+
+    def move_find_pick(self, step):
+        if not self.find_matches or self.find_popup is None or not self.find_popup.winfo_viewable():
+            self.show_find_matches()
+            return 'break'
+        current = self.find_list.curselection()
+        self.select_find_row((current[0] + step) if current else 0)
+        return 'break'
+
+    def hide_find_matches(self):
+        if self.find_popup is not None and self.find_popup.winfo_exists():
+            self.find_popup.withdraw()
+
+    def hide_find_if_unfocused(self):
+        focus = self.root.focus_get() if self.root.winfo_exists() else None
+        if focus is not self.find_entry and focus is not self.find_list:
+            self.hide_find_matches()
+
+    def pick_find_match(self, index):
+        if not (0 <= index < len(self.find_matches)):
+            return
+        value, _, name = self.find_matches[index]
+        self.hide_find_matches()
+        self.find_var.set(str(value) if self.find_var.get().strip().isdigit() else name)
+        self.find_entry.icursor('end')
+        self.find_entry.focus_set()
+        self.find_region(value)
+
+    def find_from_entry(self):
+        """Return in Search ID: the match picked in the list (the first, unless the arrow keys moved), or the region number typed."""
+        text = self.find_var.get().strip()
+        showing = self.find_popup is not None and self.find_popup.winfo_exists() and self.find_popup.winfo_viewable()
+        if showing and self.find_matches:
+            current = self.find_list.curselection()
+            self.pick_find_match(current[0] if current else 0)
+            return
+        if text.isdigit():
+            self.find_region(int(text))
+            return
+        matches = self.region_matches(text)
+        if matches:
+            self.pick_find_match_value(matches[0])
+        elif text:
+            self.message.configure(text=f"Search: no region named like {text!r} in this atlas")
+
+    def pick_find_match_value(self, match):
+        self.find_matches = [match]
+        self.pick_find_match(0)
+
+    def find_region(self, value=None):
+        """Ring the centre of a region (by default, the one whose number is typed in Search ID) on the current slice for 5 seconds;
+        if the region is not on this slice, first go to the nearest slice that holds it."""
         if self.volume is None:
             return
-        try:
-            value = int(self.find_var.get().strip())
-        except ValueError:
-            self.message.configure(text="Search ID: type a region number")
-            return
+        if value is None:
+            try:
+                value = int(self.find_var.get().strip())
+            except ValueError:
+                self.message.configure(text="Search: type a region number or name")
+                return
         label = self.stored_label(value)
         mask = (self.volume == label) if label is not None else None
         if mask is None or not mask.any():
@@ -3246,9 +3404,9 @@ class CCFBrowser:
         if nearest != self.slice:
             self.slice = nearest
             self.refresh_all()
-            self.message.configure(text=f"Region {value} is not on that slice: moved to slice {nearest + 1}")
+            self.message.configure(text=f"Region {value} {self.region_name(value)} is not on that slice: moved to slice {nearest + 1}")
         else:
-            self.message.configure(text=f"Region {value}")
+            self.message.configure(text=f"Region {value} {self.region_name(value)}")
         rows, cols = np.nonzero(view_slice(mask, self.view_name, self.slice))
         centre = np.array([cols.mean(), rows.mean()])
         pick = int(np.argmin((cols - centre[0]) ** 2 + (rows - centre[1]) ** 2))   # (the region itself, even if it curls round)

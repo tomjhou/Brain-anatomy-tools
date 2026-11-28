@@ -152,3 +152,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   over the fixed window ON each section's own plane (window_matrix; exact for per-section tilts too, the picture then seen
   along the frame's normal). Unchecked: the picture as in the JPX, the cut over its square. /cut sends the matrix it used in
   X-Cut-Matrix; the 3D borders are placed with it. Each mode keeps its zoom while stepping (Fit: the brain / all outlines).
+  GPU cut (default once loaded): /labels.json + /labels.bin (atlas_slice.gpu_payload: the volume cropped to the brain, 5 MB
+  gzip, cached on disk) become an R16UI 3D texture; a GLSL3 shader samples it per pixel (toAtlas: quad -> atlas um) and draws
+  borders where the region code differs from the next screen pixel's (dFdx/dFdy), 1 px at any zoom. 2D: its own WebGL
+  canvas (#cutGL) over the picture's canvas, full 25 um volume; 3D borders: a 50 um copy (stepv 2) in the main renderer.
+  Hover names are read from the volume in the page. Without WebGL2 or the volume, the server's PNG cuts (/cut) are used.
+  Three r160 GLSL3: declare `out`/`in` and the fragment output yourself (no gl_FragColor / varying).

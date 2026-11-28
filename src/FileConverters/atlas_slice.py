@@ -55,6 +55,53 @@ class Atlas:
                 lut = np.arange(lut.size, dtype=np.int32)
             self.codes[lv] = lut
         self.colors = {lv: _palette(int(self.codes[lv].max()) + 1) for lv in LEVELS}
+        self.path = path
+        self._gpu = None
+        self._gpu_lock = threading.Lock()
+
+    def gpu_payload(self):
+        """(header dict, gzip bytes) for the page's own drawing of cuts (WebGL, atlas_view3d_page): the volume cropped to the
+        brain, uint16 little-endian, x = left-right fastest, then dorsal-ventral, then anterior-posterior (its own [AP, DV, ML]
+        order, as a WebGL 3D texture wants it); the header gives its size, where it starts (voxels), each label's region code
+        at every level, and the names. Made once and cached on disk (compressing takes some seconds)."""
+        import gzip
+        import hashlib
+        import json
+        with self._gpu_lock:
+            if self._gpu is not None:
+                return self._gpu
+            st = self.path.stat()
+            key = hashlib.sha1(f"labels|{str(self.path).lower()}|{st.st_size}|{st.st_mtime_ns}|v1".encode()).hexdigest()[:16]
+            cache = v3.CACHE_DIR / f"labels_{key}"
+            bin_path, json_path = cache.with_suffix(".bin.gz"), cache.with_suffix(".json")
+            if bin_path.is_file() and json_path.is_file():
+                try:
+                    self._gpu = (json.loads(json_path.read_text(encoding="utf-8")), bin_path.read_bytes())
+                    return self._gpu
+                except (OSError, ValueError):
+                    pass
+            inside = self.labels > 0
+            ranges = []
+            for axis in range(3):                                      # (the brain's extent along AP, DV, ML)
+                hit = np.flatnonzero(inside.any(axis=tuple(a for a in range(3) if a != axis)))
+                ranges.append((int(hit[0]), int(hit[-1]) + 1))
+            del inside
+            (a0, a1), (d0, d1), (m0, m1) = ranges
+            crop = np.ascontiguousarray(self.labels[a0:a1, d0:d1, m0:m1].astype("<u2"))
+            data = gzip.compress(crop.tobytes(), compresslevel=4)
+            n = max(int(self.labels.max()) + 1, max((lut.size for lut in self.codes.values()), default=0))
+            header = {"dims": [m1 - m0, d1 - d0, a1 - a0], "origin": [m0, d0, a0], "voxel_um": v3.CCF_VOXEL_UM,
+                      "levels": list(LEVELS), "labels": n,
+                      "codes": [np.pad(self.codes[lv], (0, n - self.codes[lv].size)).astype(int).tolist() for lv in LEVELS],
+                      "names": {str(i): [list(nm[lv]) for lv in LEVELS] for i, nm in self.names.items()}}
+            try:
+                v3.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                bin_path.write_bytes(data)
+                json_path.write_text(json.dumps(header), encoding="utf-8")
+            except OSError:
+                pass
+            self._gpu = (header, data)
+            return self._gpu
 
     @staticmethod
     def _views_folder(annotation_path):

@@ -12,6 +12,7 @@ served from this process on 127.0.0.1 and opened in the browser; everything it s
   GET  /cut/<id>.png      the atlas cut along the section's plane, as it is now: region borders (atlas_slice), over the
                           same square as its picture; ?level=division|structure|substructure&fill=0|1
   GET  /region?id=&s=&t=  the atlas position and region names at texture point (s, t) of a section
+  GET  /labels.json, /labels.bin   the annotation volume for the page to draw cuts itself (atlas_slice.gpu_payload)
   GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
 
@@ -390,6 +391,8 @@ class AtlasView3D:
                         self._cut(path[5:-4])
                     elif path == "/region":
                         self._region()
+                    elif path in ("/labels.json", "/labels.bin"):
+                        self._labels(path)
                     elif path == "/shell.bin":
                         self._send(view._shell, "application/octet-stream")
                     elif path.startswith("/tex/") and path.endswith(".png"):
@@ -442,6 +445,16 @@ class AtlasView3D:
                     # (the matrix the cut was made with: the page lays it on the section in 3D with it, so it matches even
                     # while the section is being moved)
                     self._send(png, "image/png", headers={"X-Cut-Matrix": ",".join(f"{x:.6g}" for x in np.ravel(M))})
+
+                def _labels(self, path):
+                    try:
+                        import atlas_slice
+                        header, data = atlas_slice.atlas().gpu_payload()
+                    except Exception as e:       # (no atlas volume: the page keeps the server's cuts, which say why)
+                        return self._send(str(e).encode(), "text/plain", 503)
+                    if path == "/labels.json":
+                        return self._send(json.dumps(header).encode(), "application/json")
+                    self._send(data, "application/octet-stream", headers={"Content-Encoding": "gzip"})   # (unpacked by the browser)
 
                 def _region(self):
                     q = self._query()

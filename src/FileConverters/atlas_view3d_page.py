@@ -48,6 +48,7 @@ PAGE = r"""<!doctype html>
   #twodBar label { margin: 0; }
   #cutHost { position: relative; flex: 1; min-height: 0; }
   #cut { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  #cutGL { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   #cutMsg { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: var(--muted); pointer-events: none; }
   #where { padding: 6px 10px; border-top: 1px solid var(--line); min-height: 2.8em; color: var(--text); background: #171a22; }
   #where .acr { color: var(--accent); font-weight: 600; }
@@ -90,7 +91,7 @@ PAGE = r"""<!doctype html>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button>
       <button id="close2d" title="Close the 2D panel">✕</button></div>
   </div>
-  <div id="cutHost"><canvas id="cut"></canvas><div id="cutMsg"></div></div>
+  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="cutMsg"></div></div>
   <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
 </div>
 <div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
@@ -229,7 +230,7 @@ function applyVisibility() {
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
-  borders.visible = $('borders3d').checked && selected !== null && !!borders.material.map;
+  borders.visible = $('borders3d').checked && selected !== null && (gpu.ready || !!borders.material.map);
   draw();
 }
 
@@ -268,6 +269,164 @@ const borders = new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ transparent: 
 borders.matrixAutoUpdate = false; borders.visible = false; borders.renderOrder = 5;
 scene.add(borders);
 
+
+// ---- the atlas cut drawn here, on the graphics card: the label volume (labels.bin, 25 um, cropped to the brain) as a 3D
+// integer texture, sampled by a shader at every pixel of a quad whose points map to atlas um (toAtlas). Borders are where
+// a pixel's region (at the chosen level) differs from the next pixel's, so they are one screen pixel wide at any zoom; the
+// brain's outline is where inside meets outside. Instant, so the cut follows scanning and live edits as they happen. The
+// 2D panel draws it from the full volume; the 3D view from a copy at 50 um (one graphics-memory copy each). Until the
+// volume is loaded, or without WebGL2, the server's cuts (refreshCut) are used instead.
+const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
+const CUT_VERTEX = `
+  uniform mat4 toAtlas;
+  out vec3 vAtlas;
+  void main() { vAtlas = (toAtlas * vec4(position, 1.0)).xyz; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const CUT_FRAGMENT = `
+  precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
+  uniform usampler3D labels; uniform usampler2D codes;
+  uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
+  uniform int level; uniform int fill; uniform float opacity;
+  in vec3 vAtlas;
+  out highp vec4 fragColor;
+  uint labelAt(vec3 p) {
+    vec3 i = floor(p / voxel) - origin;                       // (25 um voxel of the cropped volume)
+    if (any(lessThan(i, vec3(0.0))) || any(greaterThanEqual(i, dims))) return 0u;
+    return texelFetch(labels, ivec3(floor(i / stepv)), 0).r;  // (stepv 2: the 50 um copy)
+  }
+  uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
+  vec3 hue(uint c) {                                          // (as the server's palette: golden-ratio hues, pastel)
+    float h = fract(float(c) * 0.618034);
+    vec3 k = clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return mix(vec3(1.0), k, 0.55) * 0.95;
+  }
+  void main() {
+    vec3 dx = dFdx(vAtlas), dy = dFdy(vAtlas);
+    uint l = labelAt(vAtlas), lx = labelAt(vAtlas + dx), ly = labelAt(vAtlas + dy);
+    uint lxm = labelAt(vAtlas - dx), lym = labelAt(vAtlas - dy);
+    uint c = codeOf(l);
+    bool inside = l > 0u;
+    bool rim = inside != (lx > 0u) || inside != (ly > 0u) || inside != (lxm > 0u) || inside != (lym > 0u);
+    bool edge = c != codeOf(lx) || c != codeOf(ly);
+    vec4 col = vec4(0.0);
+    if (fill == 1 && c > 0u) col = vec4(hue(c), 80.0 / 255.0);
+    if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
+    if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
+    col.a *= opacity;
+    if (col.a <= 0.003) discard;
+    fragColor = vec4(col.rgb * col.a, col.a);                  // (premultiplied)
+  }`;
+function cutMaterial() {
+  return new THREE.ShaderMaterial({
+    glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
+    uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
+                origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
+                fill: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
+    transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+}
+function integerTexture3D(data, nx, ny, nz) {
+  const t = new THREE.Data3DTexture(data, nx, ny, nz);
+  t.format = THREE.RedIntegerFormat; t.type = THREE.UnsignedShortType; t.internalFormat = 'R16UI';
+  t.minFilter = t.magFilter = THREE.NearestFilter; t.unpackAlignment = 1; t.needsUpdate = true;
+  return t;
+}
+function setCutLook(mat) {
+  const u = mat.uniforms;
+  u.level.value = ['division', 'structure', 'substructure'].indexOf($('level').value);
+  u.fill.value = $('fill').checked ? 1 : 0;
+  u.opacity.value = +$('cutOp').value / 100;
+}
+
+// the 2D panel's layer: its own WebGL canvas over the picture's canvas, drawing one quad in the panel's view coordinates
+const cutGL = $('cutGL');
+let r2 = null, scene2 = null, cam2 = null, quad2 = null, mat2 = null, mat3 = null;
+
+async function loadGpu() {
+  try {
+    const header = await (await fetch('labels.json')).json();
+    if (!header.dims) throw new Error('no atlas volume');
+    const buf = await (await fetch('labels.bin')).arrayBuffer();
+    const [nx, ny, nz] = header.dims;
+    const labels = new Uint16Array(buf);
+    if (labels.length !== nx * ny * nz) throw new Error('the atlas volume is not the size its header says');
+    r2 = new THREE.WebGLRenderer({ canvas: cutGL, alpha: true, antialias: false, premultipliedAlpha: true });
+    if (!r2.capabilities.isWebGL2) throw new Error('WebGL2 is not available');
+    r2.setClearColor(0x000000, 0);
+    const n = header.labels, codes = new Uint16Array(n * 3);
+    header.codes.forEach((row, lv) => row.forEach((c, i) => { codes[lv * n + i] = c; }));
+    const codeTex = () => { const t = new THREE.DataTexture(codes, n, 3, THREE.RedIntegerFormat, THREE.UnsignedShortType);
+      t.internalFormat = 'R16UI'; t.minFilter = t.magFilter = THREE.NearestFilter; t.unpackAlignment = 1; t.needsUpdate = true; return t; };
+    // 2D: the full volume
+    mat2 = cutMaterial();
+    Object.assign(mat2.uniforms, { labels: { value: integerTexture3D(labels, nx, ny, nz) }, codes: { value: codeTex() } });
+    mat2.uniforms.dims.value.set(nx, ny, nz); mat2.uniforms.origin.value.set(...header.origin);
+    mat2.depthTest = false; mat2.polygonOffset = false;
+    scene2 = new THREE.Scene(); cam2 = new THREE.Camera();
+    quad2 = new THREE.Mesh(new THREE.BufferGeometry(), mat2); quad2.frustumCulled = false; scene2.add(quad2);
+    quad2.geometry.setIndex([0, 1, 2, 0, 2, 3]);
+    quad2.geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(12), 3));
+    // 3D: every other voxel each way (an eighth of the memory; the 3D view's sections are small on the screen)
+    const hx = Math.ceil(nx / 2), hy = Math.ceil(ny / 2), hz = Math.ceil(nz / 2), half = new Uint16Array(hx * hy * hz);
+    for (let z = 0, o = 0; z < hz; z++) for (let y = 0; y < hy; y++) {
+      const row = ((2 * z) * ny + 2 * y) * nx;
+      for (let x = 0; x < hx; x++) half[o++] = labels[row + 2 * x];
+    }
+    mat3 = cutMaterial();
+    Object.assign(mat3.uniforms, { labels: { value: integerTexture3D(half, hx, hy, hz) }, codes: { value: codeTex() } });
+    mat3.uniforms.dims.value.set(nx, ny, nz); mat3.uniforms.origin.value.set(...header.origin); mat3.uniforms.stepv.value = 2;
+    borders.material.map?.dispose(); borders.material.dispose();
+    borders.material = mat3;
+    borders.onBeforeRender = () => { mat3.uniforms.toAtlas.value.copy(borders.matrixWorld); };
+    Object.assign(gpu, { ready: true, header, labels, dims: [nx, ny, nz], origin: header.origin });
+    cutImage = null; $('cutMsg').textContent = '';
+    if (selected !== null) placeGpuBorders();
+    applyVisibility(); drawCut();
+  } catch (e) {
+    console.warn('The atlas is drawn by the server instead:', e);
+    if (r2) { r2.dispose(); r2 = null; }
+  }
+}
+
+function placeGpuBorders() {                     // (the 3D borders lie on the selected section's own square)
+  const s = sections.get(selected); if (!s) return;
+  borders.matrix.copy(s.mesh.matrix); borders.matrixWorldNeedsUpdate = true;
+  setCutLook(mat3);
+}
+
+function viewToAtlasMatrix(s) {                  // 4x4: 2D view coordinates (x, y, 0, 1) -> atlas um, on the section's plane
+  const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;
+  const G = new THREE.Matrix4().set(d / det, -c / det, 0, (c * f - d * e) / det,
+                                    -b / det, a / det, 0, (b * e - a * f) / det,
+                                    0, 0, 0, 0,
+                                    0, 0, 0, 1);
+  return new THREE.Matrix4().multiplyMatrices(s.mesh.matrix, G);
+}
+
+function drawGpuCut(s, v, w, h, dpr) {
+  const rect = aligned() ? planeFrame.box : [0, 0, 1, s.aspect];
+  const [x0, y0, x1, y1] = rect, pos = quad2.geometry.attributes.position;
+  pos.array.set([x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0]); pos.needsUpdate = true;
+  mat2.uniforms.toAtlas.value.copy(viewToAtlasMatrix(s));
+  setCutLook(mat2);
+  cam2.projectionMatrix.set(2 * v.k / w, 0, 0, 2 * v.ox / w - 1,     // (view coordinates -> clip space, y down)
+                            0, -2 * v.k / h, 0, 1 - 2 * v.oy / h,
+                            0, 0, 0, 0,
+                            0, 0, 0, 1);
+  r2.setPixelRatio(dpr); r2.setSize(w, h, false);
+  r2.render(scene2, cam2);
+}
+
+function regionHere(s, u, t) {                   // (the volume in this page: names without asking the server)
+  const p = new THREE.Vector3(u, t, 0).applyMatrix4(s.mesh.matrix);
+  const [nx, ny, nz] = gpu.dims, [ox0, oy0, oz0] = gpu.origin;
+  const ix = Math.floor(p.x / 25) - ox0, iy = Math.floor(p.y / 25) - oy0, iz = Math.floor(p.z / 25) - oz0;
+  const inside = ix >= 0 && iy >= 0 && iz >= 0 && ix < nx && iy < ny && iz < nz;
+  const label = inside ? gpu.labels[(iz * ny + iy) * nx + ix] : 0;
+  const names = label ? gpu.header.names[String(label)] : null;
+  return { atlas: [Math.round(p.x), Math.round(p.y), Math.round(p.z)], label,
+           levels: names ? { division: names[0], structure: names[1], substructure: names[2] } : {} };
+}
+
 // Two ways to show the selected section in 2D:
 //   aligned to the atlas (the default): the atlas held still in one plane frame shared by all sections (u left-right,
 //     v dorsal-ventral, um; from the server), the picture placed into it by its own 2D transform (rotated, shifted and
@@ -292,6 +451,7 @@ function pictureTransform(s) {
 
 let cutImage = null, cutMode = null, cutBusy = false, cutAgain = false, cutTimer = null;
 function refreshCut() {      // (at most every 60 ms, even while edits keep coming; one request at a time, a change meanwhile asks again)
+  if (gpu.ready) { if (selected !== null) placeGpuBorders(); applyVisibility(); drawCut(); return; }
   if (cutTimer) return;
   cutTimer = setTimeout(() => {
     cutTimer = null;
@@ -355,6 +515,7 @@ function fit() {
 }
 function drawCut() {
   if (!document.body.classList.contains('split')) return;
+  if (r2 && !gpu.ready) r2.clear();
   const [w, h, dpr] = sizeCut();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#0d0f14'; ctx.fillRect(0, 0, w, h);
@@ -367,6 +528,7 @@ function drawCut() {
   if (s.image) {
     ctx.save(); ctx.transform(...pictureTransform(s)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
   }
+  if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx')) {
     ctx.globalAlpha = +$('cutOp').value / 100;
     if (aligned()) {
@@ -403,32 +565,38 @@ cut.addEventListener('pointermove', e => {
   const r = cut.getBoundingClientRect();
   const [u, t] = viewToTexture(s, (e.clientX - r.left - v.ox) / v.k, (e.clientY - r.top - v.oy) / v.k);
   if (!aligned() && (u < 0 || u > 1 || t < 0 || t > 1)) { $('where').innerHTML = '<span class="dim">Outside the section.</span>'; return; }
+  if (gpu.ready) { showWhere(regionHere(s, u, t)); return; }
   whereNext = [selected, u, t];
   if (!whereBusy) askWhere();
 });
 function askWhere() {                            // (the newest pointer position only, one request at a time)
   if (!whereNext) return;
   const [id, u, v] = whereNext; whereNext = null; whereBusy = true;
-  fetch(`region?id=${id}&s=${u}&t=${v}`).then(r => r.json()).then(info => {
-    if (info.error) { $('where').textContent = info.error; return; }
-    const lv = info.levels || {}, a = info.atlas || [0, 0, 0];
-    const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span>`;
-    const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
-    $('where').innerHTML = lv.substructure
-      ? `<span class="acr">${esc(lv.substructure[0])}</span> ${esc(lv.substructure[1])}<br>` +
-        `<span class="dim">${esc(lv.structure[1])} · ${esc(lv.division[1])}</span> · ${at}`
-      : `<span class="dim">Outside the brain</span> · ${at}`;
-  }).catch(() => {}).finally(() => { whereBusy = false; if (whereNext) askWhere(); });
+  fetch(`region?id=${id}&s=${u}&t=${v}`).then(r => r.json()).then(showWhere)
+    .catch(() => {}).finally(() => { whereBusy = false; if (whereNext) askWhere(); });
+}
+function showWhere(info) {
+  if (info.error) { $('where').textContent = info.error; return; }
+  const lv = info.levels || {}, a = info.atlas || [0, 0, 0];
+  const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span>`;
+  const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  $('where').innerHTML = lv.substructure
+    ? `<span class="acr">${esc(lv.substructure[0])}</span> ${esc(lv.substructure[1])}<br>` +
+      `<span class="dim">${esc(lv.structure[1])} · ${esc(lv.division[1])}</span> · ${at}`
+    : `<span class="dim">Outside the brain</span> · ${at}`;
 }
 cut.addEventListener('pointerleave', () => { whereNext = null; });
 $('prev').addEventListener('click', () => step(-1));
 $('next').addEventListener('click', () => step(1));
 $('fit').addEventListener('click', () => { fit(); drawCut(); });
 $('close2d').addEventListener('click', () => { $('show2d').checked = false; layout(); });
-$('level').addEventListener('change', refreshCut);
-$('fill').addEventListener('change', refreshCut);
+$('level').addEventListener('change', () => { if (gpu.ready) setCutLook(mat3); refreshCut(); draw(); });
+$('fill').addEventListener('change', () => { if (gpu.ready) setCutLook(mat3); refreshCut(); draw(); });
 $('aligned').addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
-$('cutOp').addEventListener('input', () => { borders.material.opacity = +$('cutOp').value / 100; drawCut(); draw(); });
+$('cutOp').addEventListener('input', () => {
+  if (gpu.ready) setCutLook(mat3); else borders.material.opacity = +$('cutOp').value / 100;
+  drawCut(); draw();
+});
 $('show2d').addEventListener('change', () => { layout(); if (selected !== null) refreshCut(); });
 window.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
@@ -490,7 +658,8 @@ events.onmessage = e => {
   else if (msg.kind === 'matrices') {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
     if (selected !== null && msg.m[selected]) {
-      if (!aligned()) setMatrix(borders, msg.m[selected]);   // (the old borders move with it until the new cut arrives)
+      if (gpu.ready) setMatrix(borders, msg.m[selected]);   // (drawn here: always where the section is)
+      else if (!aligned()) setMatrix(borders, msg.m[selected]);   // (the old borders move with it until the new cut arrives)
       drawCut();                                 // (aligned: the picture moves in the still atlas)
       refreshCut();
     }
@@ -502,6 +671,7 @@ events.onerror = () => { $('status').textContent = 'Not connected to the Section
 events.onopen = () => { $('status').textContent =
   'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.'; };
 loadScene();
+loadGpu();
 </script>
 </body>
 </html>

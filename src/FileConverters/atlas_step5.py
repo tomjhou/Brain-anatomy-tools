@@ -9,6 +9,7 @@ Which NeuroInfo section is which: section n of the transforms is the stack's n-t
 JPX was when NeuroInfo registered it. Edits made in the aligner since then move the sections in 3D with them (the
 transforms are on top of the stack's placement), but a reordered stack no longer matches: that is warned about.
 """
+import gc
 import os
 import threading
 import time
@@ -297,6 +298,14 @@ class StandaloneAtlasView:
         import queue
         import tkinter as tk
         from tkinter import ttk
+        # Tk objects must be freed on the thread that made them, or Tcl ends the whole process ("Tcl_AsyncDelete: async handler
+        # deleted by the wrong thread", no Python error: every window just vanishes). The start window's closed root is still in
+        # reference cycles; left to Python's garbage collector, it was freed in one of the picture-loading threads, which allocate
+        # the most. So: collect here, on the Tk thread, now and every two seconds (as the aligner does), and keep closed windows
+        # (_RETIRED) so that a thread still finishing cannot be the one that frees them.
+        import jpx_aligner as ja
+        ja.install_crash_log()
+        gc.collect()
         self.root = tk.Tk()
         self.root.title("Step 6: sections in the atlas")
         self.root.resizable(False, False)
@@ -329,7 +338,8 @@ class StandaloneAtlasView:
             screen_area.center_on_home(self.root)
         except Exception:
             pass
-        self.root.after(100, self.poll)
+        self.poll_id = self.root.after(100, self.poll)
+        self.gc_ticks = 0
         self.root.after(150, self.start)
 
     def run(self):
@@ -338,6 +348,9 @@ class StandaloneAtlasView:
     def poll(self):
         if self.closed:
             return
+        self.gc_ticks += 1
+        if self.gc_ticks % 20 == 0:          # (every two seconds: see __init__)
+            gc.collect()
         try:
             while True:
                 kind, payload = self.msgs.get_nowait()
@@ -362,7 +375,7 @@ class StandaloneAtlasView:
             text, t0, _moving = self.phase
             self.var_status.set(f"{text} ({time.time() - t0:.0f} s)")
         if not self.closed:
-            self.root.after(100, self.poll)
+            self.poll_id = self.root.after(100, self.poll)
 
     def put(self, kind, payload):
         self.msgs.put((kind, payload))
@@ -531,7 +544,14 @@ class StandaloneAtlasView:
             self.sia.view.start(open_browser=True)
 
     def close(self):
+        if self.closed:
+            return
         self.closed = True
+        _RETIRED.append(self)                # (never freed: see __init__)
+        try:
+            self.root.after_cancel(self.poll_id)
+        except Exception:
+            pass
         if self.sia is not None:
             self.sia.view.stop()
         try:
@@ -540,6 +560,10 @@ class StandaloneAtlasView:
             pass
 
 
+_RETIRED = []      # closed StandaloneAtlasView windows, kept so that no worker thread frees their Tk objects
+
+
 def run_standalone(path=None):
     """The start window's step 6, until its window is closed."""
     StandaloneAtlasView(path).run()
+    gc.collect()                             # (what is left of it goes now, on this thread)

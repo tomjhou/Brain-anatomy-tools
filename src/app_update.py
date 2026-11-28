@@ -463,7 +463,39 @@ def watch_for_update(root, show):
     UpdateWatch(root, show, found).poll_later()
 
 
-class UpdateWatch:
+class _OnWindow:
+    """What UpdateWatch, AutoUpdate and UpdateCheck share: their next step scheduled on their window (self.root), and cancelled if that window
+    is closed first. Tk deletes a closed window's after-commands, but not the timers that call them: such a timer still goes off (in the next
+    window's event loop, e.g. the start window closed before GitHub answered, and a run's window open), for a command that no longer
+    exists: 'invalid command name "...poll"' on the console."""
+    _job = None
+    _watching = False
+
+    def later(self, ms, fn):
+        try:
+            if not self.root.winfo_exists():
+                return
+            if not self._watching:
+                self.root.bind("<Destroy>", self._closing, add="+")
+                self._watching = True
+            self._job = self.root.after(ms, lambda: self._run(fn))
+        except Exception:                  # (a TclError: the window is going; tkinter is not imported here)
+            pass
+
+    def _run(self, fn):
+        self._job = None
+        fn()
+
+    def _closing(self, event):
+        if event.widget is self.root and self._job is not None:
+            try:
+                self.root.after_cancel(self._job)
+            except Exception:                  # (a TclError: the window is going; tkinter is not imported here)
+                pass
+            self._job = None
+
+
+class UpdateWatch(_OnWindow):
     """Waits for watch_for_update's answer from the Tk loop. An object with a method, not a function that schedules itself: such a function
     refers to itself, a reference cycle that keeps the window it was given alive after it is closed, until the cyclic collector frees it, on
     whichever thread happens to run it (the analysis's threads do, e.g. pynndescent's gc.collect()), and Tcl ends the whole program then:
@@ -474,7 +506,7 @@ class UpdateWatch:
         self.root, self.show, self.found = root, show, found
 
     def poll_later(self):
-        self.root.after(1000, self.poll)
+        self.later(1000, self.poll)
 
     def poll(self):
         try:
@@ -526,7 +558,7 @@ def failure_text(message):
             "(or commits that are not on GitHub) stop it: commit, stash or undo those changes, and it goes through.")
 
 
-class AutoUpdate:
+class AutoUpdate(_OnWindow):
     """With the setting on, at launch, once watch_for_update has found changes: downloads them without a dialog, then restarts the app. Every
     app gives it its own hooks, so that the same logic serves them all:
       busy()        -> True while the user has started an update of their own (nothing is done then);
@@ -546,7 +578,7 @@ class AutoUpdate:
         self.pulled = False
 
     def start(self):
-        self.root.after(1000, self.step)
+        self.later(1000, self.step)
 
     def step(self):
         try:
@@ -557,7 +589,7 @@ class AutoUpdate:
                 if hooks["busy"]():
                     return                                      # (the user's own check or update is under way)
                 if hooks["blocked"]():
-                    self.root.after(1000, self.step)
+                    self.later(1000, self.step)
                     return
                 reason = no_pull_reason(repo_root())
                 if reason:                                      # (a clone with no git: the menu or button says what is new, and why it isn't installed)
@@ -570,7 +602,7 @@ class AutoUpdate:
                 try:
                     ok, value = self.result.get_nowait()
                 except queue.Empty:
-                    self.root.after(300, self.step)
+                    self.later(300, self.step)
                     return
                 if not ok:
                     print(f"The automatic update could not be applied: {value}")
@@ -579,7 +611,7 @@ class AutoUpdate:
                 self.pulled = True
             if self.pulled:
                 if hooks["blocked"]():
-                    self.root.after(1000, self.step)            # (a dialog came up while it was downloading: restarting waits for it)
+                    self.later(1000, self.step)            # (a dialog came up while it was downloading: restarting waits for it)
                     return
                 reason = hooks["keep_open"]()
                 if reason:
@@ -588,7 +620,7 @@ class AutoUpdate:
                     return
                 hooks["restart"]()
                 return
-            self.root.after(300, self.step)
+            self.later(300, self.step)
         except Exception as e:
             print(f"The automatic update stopped: {type(e).__name__}: {e}")
             try:
@@ -611,7 +643,7 @@ class AutoUpdate:
             self.result.put((False, f"{type(e).__name__}: {e}"))
 
 
-class UpdateCheck:
+class UpdateCheck(_OnWindow):
     """The manual "Check for updates" of an app, the same in all of them: looks on GitHub for newer commits (in a thread: the network), says what is
     new or that this is the newest version (and which), asks whether to download the new ones, does, and asks about restarting the app. What differs
     between the apps is given as hooks, a dict of functions (every one is optional):
@@ -675,7 +707,7 @@ class UpdateCheck:
             except Exception as e:                      # (anything unforeseen: still reported, not a button stuck on "Checking...")
                 self.done.put((False, f"{type(e).__name__}: {e}"))
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(100, lambda: self.poll(then))
+        self.later(100, lambda: self.poll(then))
 
     def poll(self, then):
         try:
@@ -683,7 +715,7 @@ class UpdateCheck:
                 return                                  # (the window was closed meanwhile)
             ok, value = self.done.get_nowait()
         except queue.Empty:
-            self.root.after(100, lambda: self.poll(then))
+            self.later(100, lambda: self.poll(then))
             return
         except Exception:
             return

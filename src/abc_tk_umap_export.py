@@ -831,7 +831,7 @@ class ExportsMixin:
             else:
                 skipped.append("MERFISH (no counts layer on this dataset)")
             if imputed_full is not None:
-                pos = imputed_full.obs_names.get_indexer(adata.obs_names)
+                pos = core.cell_positions(adata.obs_names, imputed_full.obs_names)
                 found = pos >= 0
                 if found.any():
                     sub = h["materialize_subset"](imputed_full, pos[found])
@@ -926,7 +926,7 @@ class ExportsMixin:
             else:
                 skipped.append("MERFISH (no counts layer on this dataset)")
             if imputed_full is not None:
-                pos = imputed_full.obs_names.get_indexer(adata.obs_names)
+                pos = core.cell_positions(adata.obs_names, imputed_full.obs_names)
                 found = pos >= 0
                 if found.any():
                     sub = h["materialize_subset"](imputed_full, pos[found])

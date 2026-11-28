@@ -396,15 +396,17 @@ class RunPicker:
         entry.focus_set()
         # the folders are looked into on a thread (a network drive can take a while), and the list is filled when that is done
         self.found = queue.Queue()
+        self.poll_id = None                   # (the next look at the queue: cancelled when the window closes, see close)
         threading.Thread(target=lambda: self.found.put(scan_runs(folder)), daemon=True).start()
         self.poll()
 
     def poll(self):
+        self.poll_id = None
         try:
             self.runs = self.found.get_nowait()
         except Exception:
             try:
-                self.top.after(100, self.poll)
+                self.poll_id = self.top.after(100, self.poll)
             except tk.TclError:
                 pass
             return
@@ -554,17 +556,28 @@ class RunPicker:
         picked = self.tree.selection()
         if picked and self.shown:
             self.result = self.shown[int(picked[0])][1]
-            self.top.destroy()
+            self.close()
 
     def cancel(self):
         self.result = None
-        self.top.destroy()
+        self.close()
 
     def browse(self):
         chosen = filedialog.askdirectory(parent=self.top, title="Select an existing run folder to load", initialdir=str(self.folder))
         if chosen:
             self.result = Path(chosen)
-            self.top.destroy()
+            self.close()
+
+    def close(self):
+        """Close the window, and the look at the folder scan's queue that is due (closed before the scan is done, its timer would still
+        go off, for a command Tk already deleted with the window: "invalid command name ...poll")."""
+        if self.poll_id is not None:
+            try:
+                self.top.after_cancel(self.poll_id)
+            except tk.TclError:
+                pass
+            self.poll_id = None
+        self.top.destroy()
 
     def show(self):
         """Open it over its parent and wait for it to be closed; returns the chosen folder or None."""

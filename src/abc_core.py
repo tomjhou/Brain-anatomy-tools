@@ -459,6 +459,24 @@ def atlas_positions(small_index, big_index):
     return positions
 
 
+_cell_positions_memo = []     # [(small index, big index, positions)], the latest last (the indexes are kept, so `is` can't be fooled by a reused id)
+_CELL_POSITIONS_KEPT = 6
+
+
+def cell_positions(small_index, big_index):
+    """atlas_positions (the row of each cell of `small_index` in `big_index`, -1 if not there), also kept in memory for these two index
+    objects: matching millions of cell IDs by string takes seconds (more on a slow processor), and the cells of a run are matched to the
+    same file (e.g. the imputed genes') again for every gene shown. Arrays callers get are shared: not to be changed."""
+    for small, big, positions in _cell_positions_memo:
+        if small is small_index and big is big_index:
+            return positions
+    positions = atlas_positions(small_index, big_index)
+    positions.setflags(write=False)
+    _cell_positions_memo.append((small_index, big_index, positions))
+    del _cell_positions_memo[:-_CELL_POSITIONS_KEPT]
+    return positions
+
+
 def _spatial_csv_cache_path(cell_metadata_path):
     """Shared (not run-specific) disk-cache path for the full, un-reindexed
     cell_metadata table read by load_section_spatial_coords(). Keyed on the
@@ -1536,6 +1554,101 @@ def log2p1(values):
     return np.log1p(values) * LOG2_E
 
 
+class _CsrColumnReader:
+    """One gene's column of a CSR matrix in an .h5ad file (the atlas's raw counts: 4 million cells, the values of a cell together), read
+    straight from the file through a memory map instead of through anndata, which reads the whole matrix (7.4 GB) into memory for a column.
+    Every gene number of the file (its `indices`, 2.5 GB) is looked through for this gene's, then only its values are read: one by one
+    where they are sparse, straight through where there is more than one per disk page. Only for the plain case: CSR, stored without
+    compression or filters, in this machine's byte order; `reader_for` gives None otherwise (then anndata reads it, as before)."""
+
+    _readers = {}           # (file, group) -> reader, or None (can't be read this way)
+
+    @classmethod
+    def reader_for(cls, path, group):
+        key = (str(path), group)
+        if key not in cls._readers:
+            try:
+                cls._readers[key] = cls(path, group)
+            except Exception as e:
+                if str(e) != "not a CSR matrix":        # (e.g. the imputed genes: a plain table, which anndata reads quickly)
+                    print(f"Reading genes through anndata (not straight from {Path(path).name}: {e}).", flush=True)
+                cls._readers[key] = None
+        return cls._readers[key]
+
+    def __init__(self, path, group):
+        import h5py
+        import os
+        with h5py.File(path, "r") as f:
+            g = f[group]
+            if not isinstance(g, h5py.Group) or g.attrs.get("encoding-type") != "csr_matrix":
+                raise ValueError("not a CSR matrix")
+            self.n_rows = int(g.attrs["shape"][0])
+            self.indptr = g["indptr"][:].astype(np.int64)
+            self.indices = self._layout(g["indices"])
+            self.data = self._layout(g["data"])
+        self.nnz = int(self.indptr[-1])
+        if len(self.indptr) != self.n_rows + 1:
+            raise ValueError("indptr does not fit the shape")
+        size = os.path.getsize(path)
+        self.maps = {dt.str: np.memmap(path, dtype=dt, mode="r", shape=(size // dt.itemsize,))
+                     for dt in (self.indices[0], self.data[0])}
+
+    @staticmethod
+    def _layout(ds):
+        """(dtype, [(first element, element offset in the file, how many)]): the dataset's pieces that lie back to back in the file."""
+        dt = ds.dtype
+        if ds.id.get_create_plist().get_nfilters() or dt.byteorder not in "=|" + ("<" if np.little_endian else ">") or dt.kind not in "iuf":
+            raise ValueError("compressed, filtered or not a plain number type")
+        n = ds.shape[0]
+        if ds.chunks is None:
+            offset = ds.id.get_offset()
+            if offset is None:
+                raise ValueError("no storage")
+            starts, addrs = np.array([0]), np.array([offset])
+            size = n
+        else:
+            starts, addrs = [], []
+            def visit(c):                   # (returns None: anything else stops chunk_iter)
+                starts.append(c.chunk_offset[0])
+                addrs.append(c.byte_offset)
+            ds.id.chunk_iter(visit)
+            starts, addrs = np.array(starts, np.int64), np.array(addrs, np.int64)
+            order = np.argsort(starts)
+            starts, addrs = starts[order], addrs[order]
+            size = ds.chunks[0]
+            if len(starts) * size < n or (len(starts) and (starts[0] != 0 or np.any(np.diff(starts) != size))):
+                raise ValueError("chunks not all stored")
+        if np.any(addrs % dt.itemsize):
+            raise ValueError("pieces not aligned in the file")
+        breaks = np.flatnonzero(np.diff(addrs) != size * dt.itemsize) + 1
+        runs = []
+        for run in np.split(np.arange(len(starts)), breaks):
+            first = int(starts[run[0]])
+            runs.append((first, int(addrs[run[0]] // dt.itemsize), min(int(starts[run[-1]]) + size, n) - first))
+        return dt, runs
+
+    def column(self, col):
+        dt_i, runs_i = self.indices
+        m = self.maps[dt_i.str]
+        found = [first + np.flatnonzero(m[at:at + count] == col) for first, at, count in runs_i]
+        pos = np.concatenate(found) if found else np.zeros(0, np.int64)
+        dt_d, runs_d = self.data
+        m = self.maps[dt_d.str]
+        vals = np.empty(len(pos), dtype=float)
+        for first, at, count in runs_d:
+            lo, hi = np.searchsorted(pos, [first, first + count])
+            if hi == lo:
+                continue
+            where = pos[lo:hi] - first
+            if (hi - lo) * (4096 // dt_d.itemsize) > count:       # dense: more than one value per 4 KB page: read straight through
+                vals[lo:hi] = np.array(m[at:at + count])[where]
+            else:
+                vals[lo:hi] = m[at + where]
+        out = np.zeros(self.n_rows)
+        out[np.searchsorted(self.indptr, pos, side="right") - 1] = vals
+        return out
+
+
 def _get_full_gene_column(expr_adata, gene_col, layer=None):
     """The full expression column for var-index `gene_col`, across every
     cell in `expr_adata`, read once and cached in memory (keyed by the
@@ -1557,6 +1670,15 @@ def _get_full_gene_column(expr_adata, gene_col, layer=None):
     cached = _expr_column_cache.get(key)
     if cached is not None:
         return cached
+    reader = None
+    if getattr(expr_adata, "isbacked", False) and not expr_adata.is_view and expr_adata.filename is not None:
+        reader = _CsrColumnReader.reader_for(expr_adata.filename, "X" if layer is None else f"layers/{layer}")
+        if reader is not None and reader.n_rows != expr_adata.n_obs:
+            reader = None
+    if reader is not None:                  # (the raw counts: straight from the file, see _CsrColumnReader)
+        col = reader.column(int(gene_col))
+        _expr_column_cache[key] = col
+        return col
     sliced = expr_adata[:, gene_col]
     col = sliced.X if layer is None else sliced.layers[layer]
     if hasattr(col, 'toarray'):

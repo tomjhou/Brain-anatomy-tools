@@ -1119,7 +1119,7 @@ class AnalyzeWindow:
         if imputed:
             source = v.imputed_state["adata"]
             path = source.filename
-            positions = source.obs_names.get_indexer(v.adata.obs_names)
+            positions = core.cell_positions(v.adata.obs_names, source.obs_names)
             if scope is not None:
                 positions = np.where(scope["mask"], positions, -1)        # (the cells out of it are not read at all)
             names = source.var["gene_symbol"].astype(str).to_numpy()

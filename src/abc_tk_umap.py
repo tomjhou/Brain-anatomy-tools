@@ -4746,7 +4746,7 @@ class UmapWindow(ExportsMixin):
             try:
                 if imputed:
                     full = core._get_full_gene_column(source, core.find_gene_index(source, gene))
-                    pos = source.obs_names.get_indexer(bg_ids)
+                    pos = core.cell_positions(bg_ids, source.obs_names)      # (matched once, then kept: see cell_positions)
                     out = np.full(len(bg_ids), np.nan)
                     out[pos >= 0] = full[pos[pos >= 0]]
                     return np.exp2(out) - 1.0 if scale == "linear" else out
@@ -4836,7 +4836,7 @@ class UmapWindow(ExportsMixin):
         col = core.find_gene_index(source, gene)
         if imputed:
             full = core._get_full_gene_column(source, col)
-            pos = source.obs_names.get_indexer(adata.obs_names)
+            pos = core.cell_positions(adata.obs_names, source.obs_names)   # (matched once, then kept: see cell_positions)
             vals = np.full(adata.n_obs, np.nan)
             found = pos >= 0
             vals[found] = full[pos[found]]

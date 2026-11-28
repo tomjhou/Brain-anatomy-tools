@@ -328,9 +328,13 @@ class StandaloneAtlasView:
         self.phase = None           # (text, start time, moving bar?) of what is going on: its seconds are counted on screen
         self.opened = self.found = None
         self.boxes = None
+        ttk.Label(f, wraplength=460, justify="left", foreground="#8a5a00",
+                  text="Keep this window open while you work in the browser: it runs the page. Closing it ends the session "
+                       "(the page stops responding). Atlas edits you haven't saved are kept, and offered back the next time "
+                       "you open this stack.").pack(anchor="w", pady=(12, 0))
         row = ttk.Frame(f)
         row.pack(fill=tk.X, pady=(14, 0))
-        ttk.Button(row, text="Close", command=self.close).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Close (ends the session)", command=self.close).pack(side=tk.RIGHT)
         self.show_button = ttk.Button(row, text="Show in the browser again", command=self.show, state="disabled")
         self.show_button.pack(side=tk.RIGHT, padx=(0, 6))
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -559,7 +563,8 @@ class StandaloneAtlasView:
         secs = [s for s in stack.sections if not s.placeholder and sia.section_number(s) in sia.reg.sections]
         sia.view.set_expected(len(secs))
         url = sia.view.start(open_browser=True)
-        self.put("call", lambda: self.show_button.state(["!disabled"]))
+        # (out of the way once the page is open: the window only has to stay open, which its note says)
+        self.put("call", lambda: (self.show_button.state(["!disabled"]), self.root.iconify()))
         try:
             boxes = [b for b in (self.boxes or ns.read_boxes(stack.jpx_path)) if b.kind == b"jp2c"]
         except OSError as e:

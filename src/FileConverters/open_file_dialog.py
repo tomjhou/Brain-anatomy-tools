@@ -24,12 +24,26 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 from color_button import ColorButton
-from tooltip import HeadingTips
+from tooltip import HeadingTips, monitor_area
 
 SELECTED_BG = "#2f6fd4"      # the toggle button of the panel showing
 IDLE_BG = "#e8e8e8"
 IDLE_HOVER_BG = "#d8d8d8"
 DEFAULT_COLUMNS = (("name", "File", 280, "w", True), ("folder", "Folder", 400, "w", True))
+
+
+def place_on_parent_monitor(dlg, parent, dx=120, dy=100, margin=8):
+    """Put the built dialog at (dx, dy) from the parent's top left, kept on the parent's monitor (its work area, without the
+    taskbar): moved left / up where it would stick out on the right / at the bottom (a wide dialog over a window in the middle
+    of the screen ran off its right edge), never past the monitor's left / top edge. Monitors to the left of the main one have
+    negative x (see CLAUDE.md), so no clamping at 0."""
+    dlg.update_idletasks()
+    w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+    px, py = parent.winfo_rootx(), parent.winfo_rooty()
+    left, top, right, bottom = monitor_area(parent, px + parent.winfo_width() // 2, py + parent.winfo_height() // 2)
+    x = max(left + margin, min(px + dx, right - w - margin))
+    y = max(top + margin, min(py + dy, bottom - h - margin))
+    dlg.geometry(f"+{int(x)}+{int(y)}")
 
 
 def sort_key(text):
@@ -85,6 +99,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     paths = list(recent)
     a_noun = ("an " if noun[:1].lower() in "aeiou" else "a ") + noun          # ("an experiment", "a project")
     dlg = tk.Toplevel(parent)
+    dlg.withdraw()                     # (shown once built and placed: see place_on_parent_monitor)
     r, g, b = dlg.winfo_rgb(dlg.cget("background"))
     light = (0.299 * r + 0.587 * g + 0.114 * b) / 65535 > 0.5         # (the program may use a dark theme: greys that read on it)
     muted, hint = ("#555555", "gray30") if light else ("#a8a8a8", "#b8b8b8")
@@ -319,6 +334,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         toggle_buttons[key] = b
     show_mode(mode.get())
     dlg.bind("<Escape>", lambda e: dlg.destroy())
+    place_on_parent_monitor(dlg, parent)
+    dlg.deiconify()
     dlg.grab_set()
     parent.wait_window(dlg)
     return chosen[0] if chosen else None

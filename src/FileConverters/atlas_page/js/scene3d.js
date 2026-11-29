@@ -137,7 +137,7 @@ export function firstViewOnce() {                // about 40 sections, evenly sp
 export function applyVisibility() {
   const every = +$('every').value;
   const only = $('only').checked && state.selected !== null;
-  const op = +$('secOp').value / 100;
+  const op = (+$('secOp').value / 100) ** 2;          // (the slider is the square root: finer steps where it is faint)
   $('everyN').textContent = every === 1 ? '' : every === 2 ? 'other' : every + 'th';
   for (const [id, s] of sections) {
     const isSel = id === state.selected;

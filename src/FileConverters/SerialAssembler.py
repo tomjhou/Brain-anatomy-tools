@@ -117,6 +117,48 @@ def check_for_update(root, button, app_update):
     app_update.UpdateCheck(root, "assembler", {"busy": busy, "found": found, "restart": restart_assembler}).start(UPDATES["changes"] or None)
 
 
+def visible_path_of(path):
+    """`path` as Explorer sees it (app_identity.visible_path: a Microsoft Store Python keeps what it writes under AppData elsewhere)."""
+    try:
+        from app_identity import visible_path
+        return visible_path(path)
+    except ImportError:
+        return path
+
+
+def this_runs_log():
+    """The file what this run prints goes to (started with no console: see use_windowless_log), as Explorer sees it; else None."""
+    name = getattr(sys.stdout, "name", None)
+    if not isinstance(name, str) or not name.lower().endswith(".log") or not os.path.isfile(name):
+        return None
+    return visible_path_of(name)
+
+
+def open_log_folder():
+    """Explorer (Finder) on the log folder: this run's log selected; with a console there is none, so the folder where it would be
+    (or, if that is not there yet, the one with the export log, jpx_aligner_export.log)."""
+    log = this_runs_log()
+    try:
+        if log:
+            from app_identity import open_log_folder as show
+            show(log)
+            return
+        local = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
+        folder = os.path.join(local, "JhouLab", "logs")
+        if sys.platform == "darwin":
+            folder = os.path.join(os.path.expanduser("~"), "Library", "Logs", "JhouLab")
+        elif not os.path.isdir(visible_path_of(folder)):
+            folder = os.path.join(local, "JhouLab")
+        folder = visible_path_of(folder)
+        os.makedirs(folder, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(folder)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+    except Exception as e:
+        messagebox.showerror("Open log folder", f"Could not open the log folder:\n{e}")
+
+
 def settings_dialog(root, app_update):
     """The start window's Settings: for now, only whether updates are downloaded automatically (saved at once, for all the apps)."""
     dlg = tk.Toplevel(root)
@@ -131,6 +173,11 @@ def settings_dialog(root, app_update):
     ttk.Checkbutton(box, text="Download updates automatically at start-up, then restart", variable=auto,
                     command=lambda: app_update.set_auto_update(auto.get())).pack(anchor=tk.W)
     ttk.Label(box, text=AUTO_UPDATE_NOTE, foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))
+    logs = ttk.LabelFrame(body, text="Logs", padding=(10, 6))
+    logs.pack(fill=tk.X, pady=(10, 0))
+    ttk.Button(logs, text="Open log folder", command=open_log_folder).pack(anchor=tk.W)
+    ttk.Label(logs, text="What the assembler printed this run, shown selected (the export log is in the folder above it).",
+              foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))
     ttk.Button(body, text="Close", command=dlg.destroy).pack(anchor=tk.E, pady=(12, 0))
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     dlg.geometry(f"+{root.winfo_rootx() + 40}+{root.winfo_rooty() + 40}")

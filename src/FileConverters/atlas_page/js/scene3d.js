@@ -76,11 +76,12 @@ async function loadShell(info) {
 }
 
 export function disposeSection(s) {
-  scene.remove(s.mesh); s.mesh.material.map?.dispose(); s.mesh.material.dispose();
+  scene.remove(s.mesh); s.mesh.material.map?.dispose(); s.mesh.material.dispose(); s.over.material.dispose();
   if (s.edge.geometry !== frameGeometry) s.edge.geometry.dispose();
 }
 function clearSections() { for (const s of sections.values()) disposeSection(s); sections.clear(); }
 
+const SELECTED_SHOW = 0.5;           // how much the selected section shows through the sections in front of it (1: on top of them)
 export function addSection(info, order) {
   const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, alphaTest: 0.5,
                                                  opacity: 1, depthWrite: true });
@@ -92,6 +93,7 @@ export function addSection(info, order) {
   }
   loader.load('tex/' + info.id + '.png?' + Date.now(), t => { t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
+    over.material.map = t; over.material.needsUpdate = true;
     entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); });
   const mesh = new THREE.Mesh(quad, material);
   mesh.matrixAutoUpdate = false;
@@ -104,8 +106,13 @@ export function addSection(info, order) {
                                   new THREE.LineBasicMaterial({ color: 0xffd166 }));
   edge.visible = false;
   mesh.add(edge);
+  // the selected section once more, half see-through, after the others: what is in front of it veils it only half as much
+  const over = new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, alphaTest: 0.5,
+                                                                   opacity: SELECTED_SHOW, depthWrite: false }));
+  over.renderOrder = 1; over.visible = false;
+  mesh.add(over);
   scene.add(mesh);
-  Object.assign(entry, { mesh, edge, order });
+  Object.assign(entry, { mesh, edge, over, order });
   sections.set(info.id, entry);
 }
 
@@ -147,8 +154,7 @@ export function applyVisibility() {
     s.mesh.material.alphaTest = op < 1 && !isSel ? 0.01 : 0.5;
     s.mesh.material.depthWrite = isSel || op >= 1;
     s.mesh.material.needsUpdate = true;
-    // (the selected one is drawn after the others: the faint sections in front of it do not veil it)
-    s.mesh.renderOrder = s.edge.renderOrder = isSel ? 1 : 0;
+    s.over.visible = isSel;
     s.edge.visible = isSel;
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;

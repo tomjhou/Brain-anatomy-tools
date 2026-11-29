@@ -16,6 +16,22 @@ body.split #view { right: var(--twod); }
 .fold > summary::before { content: '▼'; color: var(--muted); font-size: 10px; width: 10px; transition: transform .15s; }
 .fold:not([open]) > summary::before { transform: rotate(-90deg); }
 .foldBody { padding-bottom: 4px; }
+/* cell detection */
+.dim { color: var(--muted); }
+#detectBox input[type=number] { width: 58px; background: #1b1f29; color: var(--text); border: 1px solid var(--line);
+  border-radius: 4px; padding: 1px 4px; font: inherit; }
+#detectBox input.wide { width: 100%; box-sizing: border-box; background: #1b1f29; color: var(--text);
+  border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
+#detectBox select { width: 100%; }
+#detectBox button.gauge { padding: 0 6px; }
+#detectBox button.gauge.on { background: var(--accent); color: #000; }
+#detectBox details.sub { margin-top: 6px; }
+#detectBox details.sub summary { cursor: pointer; color: var(--muted); }
+#dSizes label { display: flex; gap: 6px; align-items: baseline; margin: 3px 0; color: var(--text); }
+#dProg { width: 100%; margin-top: 6px; }
+#dLoaded .set { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+#dLoaded .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+#dLoaded .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #editBar { position: fixed; top: 12px; right: 12px; max-width: 260px; padding: 6px 10px 8px; background: var(--panel);
            border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
 body.split #editBar { right: calc(var(--twod) + 12px); }

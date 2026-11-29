@@ -9,6 +9,7 @@ import { $, state } from './state.js';
 import { gpu } from './gpucut.js';
 import { refreshCut, drawCut, layout } from './view2d.js';
 import { askState } from './edit.js';
+import { onSectionSelected } from './detect.js';
 
 const host = $('view');
 export const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -159,6 +160,7 @@ export function select(id, tell) {
   applyVisibility();
   if (state.selected !== null) refreshCut(); else drawCut();
   if (state.editOK) askState();
+  onSectionSelected();
   if (tell && state.selected !== null)
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });
 }

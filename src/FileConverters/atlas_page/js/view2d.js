@@ -16,6 +16,7 @@ import { $, state } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
+import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
 
 export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
 const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
@@ -114,6 +115,7 @@ export function drawCut() {
   if (s.image) {
     ctx.save(); ctx.transform(...pictureTransform(s)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
   }
+  drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx')) {
     ctx.globalAlpha = +$('cutOp').value / 100;
@@ -140,6 +142,7 @@ export function viewPoint(e) {                    // a pointer event's position 
 
 // the mouse
 cut.addEventListener('wheel', e => {
+  if (gaugeWheel(e)) return;
   e.preventDefault();
   const v = viewNow(), r = cut.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
   const f = Math.exp(-e.deltaY * 0.0015);
@@ -150,6 +153,7 @@ let drag = null;
 cut.addEventListener('contextmenu', e => e.preventDefault());
 cut.addEventListener('pointerdown', e => {
   cut.setPointerCapture(e.pointerId);
+  if (gaugeDown(e)) return;
   if (startEditDrag(e)) return;
   const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy];
 });
@@ -157,6 +161,7 @@ cut.addEventListener('pointerup', () => { drag = null; endEditDrag(); });
 let whereBusy = false, whereNext = null;
 cut.addEventListener('pointermove', e => {
   const v = viewNow();
+  if (gaugeMove(e)) return;
   updateCutCursor(e);
   if (editDragging()) { moveEditDrag(e); return; }
   if (drag) { v.ox = drag[2] + e.clientX - drag[0]; v.oy = drag[3] + e.clientY - drag[1]; drawCut(); return; }

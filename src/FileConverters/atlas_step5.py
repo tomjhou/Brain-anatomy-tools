@@ -539,6 +539,9 @@ class StandaloneAtlasView:
         _remember_folder(stack, folder)
         self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
         self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
+        if self.boxes:                  # (cell detection searches the JPX's own frames: only here, where they are what is shown)
+            import detect_session
+            self.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
         problems = self.sia.mismatch()
         if abs(px - stack.pixel_um) > 1e-6:
             problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")

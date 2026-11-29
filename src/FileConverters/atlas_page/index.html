@@ -42,6 +42,42 @@
     <summary title="Show or hide the atlas alignment settings">Atlas alignment (all sections)</summary>
     <div class="foldBody"><div id="alignRows"></div></div>
   </details>
+  <details class="fold" id="detectBox">
+    <summary title="Show or hide cell detection">Cell detection</summary>
+    <div class="foldBody">
+    <div id="detectOff" class="astatus" hidden>Finding cells works on a JPX opened from the start window's Step 6 card.</div>
+    <div id="detectOn" hidden>
+      <label for="dChannel">Channel</label><select id="dChannel"></select>
+      <label>Image size</label><div id="dSizes"></div>
+      <label for="dThr" title="How much brighter than the tissue around it a pixel must be to belong to a cell (in the channel's own units)">Brightness above surroundings</label>
+      <div class="pair"><input id="dThr" type="range" min="0" max="20000" step="50"><input id="dThrN" type="number" step="50" min="0"></div>
+      <label title="A cell's size: the diameter of a circle of the same area. Smaller ones are speckles; larger ones blood vessels or clumps">Cell diameter (µm), smallest and largest</label>
+      <div class="pair"><input id="dMin" type="number" step="0.5" min="0.5"><button id="dMinG" class="gauge" title="Measure the smallest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button>
+        <span class="dim">to</span><input id="dMax" type="number" step="1" min="1"><button id="dMaxG" class="gauge" title="Measure the largest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button></div>
+      <details class="sub"><summary>More settings</summary>
+        <label for="dBg" title="The tissue around a cell: a blur this wide (sigma, µm). Wider: dim cells next to bright tissue are kept">Surroundings (µm)</label><input id="dBg" type="number" step="5" min="5">
+        <label for="dSm" title="Smoothing against pixel noise before the threshold (sigma, µm); 0: none">Smoothing (µm)</label><input id="dSm" type="number" step="0.25" min="0">
+      </details>
+      <div class="row"><button id="dPreview" title="Find the cells in the selected section with these settings (it is read in full: a few seconds)">Preview the selected section</button></div>
+      <div class="check"><input id="dFollow" type="checkbox" checked><label for="dFollow">Preview follows the selected section</label></div>
+      <div class="check"><input id="dDetail" type="checkbox" checked><label for="dDetail">Show the channel in full detail</label></div>
+      <div id="dPvStatus" class="astatus"></div>
+      <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
+      <progress id="dProg" max="1" value="0" hidden></progress>
+      <div id="dRunStatus" class="astatus"></div>
+      <div id="dExport" hidden>
+        <label for="dFile">Export as (saved beside the JPX)</label><input id="dFile" type="text" class="wide">
+        <label for="dMarker">Marker name (the file's first column)</label><input id="dMarker" type="text" class="wide" value="Marker 1">
+        <div class="row"><button id="dSave">Export .csv</button></div>
+        <div id="dSaveStatus" class="astatus"></div>
+      </div>
+    </div>
+    <div class="check"><input id="d3d" type="checkbox" checked><label for="d3d">Cells in the 3D view</label></div>
+    <div class="row"><button id="dLoad" title="Show the cells of a NeuroInfo-style _points.csv (NeuroInfo's own, or one exported here) in the 3D view">Load cells from a .csv…</button>
+      <input id="dLoadFile" type="file" accept=".csv" multiple hidden></div>
+    <div id="dLoaded"></div>
+    </div>
+  </details>
 </div>
 <!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
 <div id="editBar">

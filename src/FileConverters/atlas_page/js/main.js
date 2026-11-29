@@ -7,6 +7,7 @@
 //   gpucut.js   the atlas cut drawn on the graphics card (2D panel and 3D borders)
 //   view2d.js   the 2D panel: picture, cut, zoom / pan, region names, its bar
 //   edit.js     editing the registration (left panel's alignment box, the section's fields, drag / Shift-drag)
+//   detect.js   cell detection (left panel's Cell detection, cells in 2D and 3D, loading _points.csv files)
 //   main.js     this: the left panel, the keyboard, the server's events, starting up
 //
 // The modules import each other in a circle; that is fine as long as module top level only builds its own things and
@@ -17,6 +18,7 @@ import { sections, borders, addSection, disposeSection, firstViewOnce, applyVisi
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
 import { askState, undo } from './edit.js';
+import { startDetect, onDetectEvent, cancelGauge } from './detect.js';
 
 // the panel's sections fold up each on its own (remembered in this browser)
 for (const fold of document.querySelectorAll('#panel details.fold')) {
@@ -29,6 +31,7 @@ document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('
 
 // the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit
 window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') cancelGauge();
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.tagName === 'SELECT') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
@@ -45,7 +48,8 @@ borders.material.opacity = +$('cutOp').value / 100;
 const events = new EventSource('events');
 events.onmessage = e => {
   const msg = JSON.parse(e.data);
-  if (msg.kind === 'reload') loadScene();
+  if (msg.kind.startsWith('detect')) onDetectEvent(msg);
+  else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
     for (const info of msg.sections) {
       const old = sections.get(info.id);
@@ -74,3 +78,4 @@ events.onopen = () => { $('status').textContent =
 loadScene();
 loadGpu();
 askState();
+startDetect();

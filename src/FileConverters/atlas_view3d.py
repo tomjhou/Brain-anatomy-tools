@@ -18,6 +18,7 @@ shows comes from here:
   GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
   POST /edit              an edit of the atlas registration ({"op": ..., "id": ...}; atlas_edit), answered with the new state
+  (routes)                more requests that other modules add to view.routes (cell detection: detect_session)
 
 Live editing: a section's picture is drawn once, in its own (source) pixels; where it is in the atlas is only its matrix:
 
@@ -298,6 +299,9 @@ class AtlasView3D:
         self.title = title
         self.on_select = on_select
         self.on_edit = None          # on_edit(dict) -> dict: the page's edits of the atlas registration (StackInAtlas.edit)
+        # more requests, added by other modules: (method, path) -> fn(query dict, posted JSON dict) returning a dict (sent as
+        # JSON) or (body, content type, code[, headers]); errors are sent as {"error": ...}
+        self.routes = {}
         self._lock = threading.Lock()
         self._scene = {"shell": None, "sections": [], "frame": None}
         self._shell_vertices = None
@@ -399,8 +403,25 @@ class AtlasView3D:
                     self.end_headers()
                     self.wfile.write(body)
 
+                def _route(self, method, path, data=None):
+                    fn = view.routes.get((method, path))
+                    if fn is None:
+                        return False
+                    try:
+                        reply = fn(self._query(), data or {})
+                    except Exception as e:      # (said on the page, not raised in the server's thread)
+                        reply = {"error": f"{type(e).__name__}: {e}"}
+                    if isinstance(reply, dict):
+                        self._send(json.dumps(reply).encode(), "application/json")
+                    else:
+                        body, kind, code, *headers = reply
+                        self._send(body, kind, code, headers[0] if headers else None)
+                    return True
+
                 def do_GET(self):
                     path = self.path.split("?", 1)[0]
+                    if self._route("GET", path):
+                        return
                     if path in ("/", "/index.html"):
                         page = (PAGE_DIR / "index.html").read_text(encoding="utf-8")
                         self._send(page.replace("__TITLE__", html.escape(view.title)).encode("utf-8"), "text/html; charset=utf-8")
@@ -433,6 +454,8 @@ class AtlasView3D:
                         data = json.loads(self.rfile.read(length) or b"{}")
                     except ValueError:
                         data = {}
+                    if self._route("POST", self.path.split("?", 1)[0], data):
+                        return
                     if self.path == "/select" and view.on_select:
                         try:
                             view.on_select(data.get("id"))

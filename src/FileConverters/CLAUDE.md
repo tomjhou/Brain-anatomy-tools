@@ -177,3 +177,22 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   rotation about its outline centre, shift solved from a move in the 2D frame. Undo per gesture; autosave in the picture
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
   (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
+- `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
+  smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
+  rims of dark holes into "cells"); pixels above `threshold` form blobs; a blob with 2+ brightness peaks (find_peaks:
+  maxima at least min_um/2 apart, threshold-independent, so a preview finds them once) is split by watershed (dense CTB
+  regions are touching cells: without it most were lost as too large); size gate min_um..max_um (equivalent diameter).
+  Works in strips (STRIP_ROWS + margins) so a full-size G3 frame (15780 x 11488 x 3, 1.1 GB) fits. Frames are read whole
+  (read_payload): over the network one large read is quicker, and partial reads were starved of Python by the finders.
+  Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): about 60% / 72% found at
+  threshold 5000 in EGFP; NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
+- `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
+  Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/view.png: the previewed
+  channel at full detail over a texture rect, with X-Rect; GET /detect/results.json), events detect / detect_cells /
+  detect_clear. Preview keeps the decoded frame, signal and peaks (only a threshold or size change is then quick); the
+  run is read -> decode -> FINDERS find threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
+  latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
+  "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left
+  when atlas x > 5700). `export_folder` = beside the JPX. Page side: `atlas_page/js/detect.js` (panel, 2D cells and
+  detail, the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots drawn last and over
+  everything; any _points.csv loaded in the browser, grouped by marker).

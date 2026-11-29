@@ -5,12 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__TITLE__</title>
 <!-- Step 6's page (atlas_view3d serves this folder at /page/, and this file at / with __TITLE__ filled in).
-     The script is ES modules in js/ (main.js loads the rest); Three.js r160 through the import map below. -->
+     The script is ES modules in js/ (main.js loads the rest); Three.js r160 from vendor/three (a copy of
+     cdn.jsdelivr.net/npm/three@0.160.0: build/three.module.js and examples/jsm/controls/OrbitControls.js, MIT licence
+     beside them), so the page needs no internet. -->
 <link rel="stylesheet" href="page/page.css">
 <script src="page/nowebgl.js"></script>
 <script type="importmap">
-{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+{ "imports": { "three": "./page/vendor/three/three.module.js",
+               "three/addons/": "./page/vendor/three/addons/" } }
 </script>
 </head>
 <body>

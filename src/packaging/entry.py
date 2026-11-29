@@ -106,7 +106,8 @@ def selftest():
 
     def atlas_page():                        # (Step 6's web page: a folder of files, which the spec must copy in)
         import atlas_view3d
-        for rel in ("index.html", "page.css", "nowebgl.js", "js/main.js"):
+        for rel in ("index.html", "page.css", "nowebgl.js", "js/main.js", "vendor/three/three.module.js",
+                    "vendor/three/addons/controls/OrbitControls.js"):
             if atlas_view3d.page_file(rel) is None:
                 raise FileNotFoundError(atlas_view3d.PAGE_DIR / rel)
 

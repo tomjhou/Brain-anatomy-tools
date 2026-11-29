@@ -139,7 +139,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   frame, editOK; modules cannot assign each other's exports), `scene3d.js`, `gpucut.js`, `view2d.js`, `edit.js`, `main.js`
   (startup, keyboard, events). The modules import each other in a circle: module top level only builds its own things and
   adds listeners; cross-module calls start from main.js. New features get their own module. Packaged: assembler.spec copies
-  the folder (`datas`), and `--selftest` checks it is there. Three.js r160 still comes from jsDelivr (import map in index.html).
+  the folder (`datas`), and `--selftest` checks it is there. Three.js r160 is a local copy in `atlas_page/vendor/three`
+  (three.module.js + addons/controls/OrbitControls.js from cdn.jsdelivr.net/npm/three@0.160.0, MIT LICENSE; `* -text` so git
+  keeps the bytes), so the page works offline. Import-map values must start with `./` (a bare `page/...` is ignored).
   A section = its preview as a texture (alpha = its outline) + one 4x4 matrix (texture unit square -> atlas um, through the
   aligner's edit and NeuroInfo's transform), so edits send matrices only. Brain shell: 100 um voxel surface of annotation_25,
   Taubin-smoothed, cached in jpx_aligner_cache.

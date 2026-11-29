@@ -41,7 +41,42 @@ window.addEventListener('keydown', e => {
   else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }
 });
 
-window.addEventListener('resize', () => { unfitViews(); resize(); });
+window.addEventListener('resize', () => {
+  try { const saved = parseFloat(localStorage.getItem(DIVIDER_KEY)); if (Number.isFinite(saved)) setTwodWidth(saved); } catch (e) {}
+  unfitViews(); resize();
+});
+
+// the divider between the 3D and 2D views: the 2D panel's share of the width, from 20% up to where the 3D view keeps room
+// for its settings panel and Undo / Save side by side (560 px, or half a small window); remembered in this browser
+const DIVIDER_KEY = 'atlas3d.twodWidth';
+function setTwodWidth(pct) {
+  const keep3d = Math.min(560, window.innerWidth / 2);
+  pct = Math.max(20, Math.min(100 - keep3d / window.innerWidth * 100, pct));
+  document.documentElement.style.setProperty('--twod', pct.toFixed(2) + '%');
+  return pct;
+}
+try { const saved = parseFloat(localStorage.getItem(DIVIDER_KEY)); if (Number.isFinite(saved)) setTwodWidth(saved); } catch (e) {}
+{
+  const divider = $('divider');
+  let dragging = false, pct = null;
+  divider.addEventListener('pointerdown', e => {
+    dragging = true;
+    try { divider.setPointerCapture(e.pointerId); } catch (err) {}
+    divider.classList.add('dragging'); document.body.classList.add('resizing'); e.preventDefault();
+  });
+  divider.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    pct = setTwodWidth((window.innerWidth - e.clientX) / window.innerWidth * 100);
+    resize();                                    // (the 3D view's size, and the 2D panel redrawn: its start view too)
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false; divider.classList.remove('dragging'); document.body.classList.remove('resizing');
+    if (pct !== null) try { localStorage.setItem(DIVIDER_KEY, String(pct)); } catch (e) {}
+  };
+  divider.addEventListener('pointerup', end);
+  divider.addEventListener('pointercancel', end);
+}
 resize();
 borders.material.opacity = +$('cutOp').value / 100;
 

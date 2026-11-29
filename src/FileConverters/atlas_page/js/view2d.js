@@ -81,8 +81,8 @@ function sizeCut() {
   }
   return [r.width, r.height, dpr];
 }
-function fit() {
-  const v = viewNow();
+// the starting (fitted) view for the panel's present size: the farthest a zoom out goes
+function fitView() {
   const [w, h] = sizeCut();
   let box;
   if (aligned()) box = state.planeFrame.box;
@@ -96,10 +96,10 @@ function fit() {
     }
     if (!isFinite(box[0])) box = [0, 0, 1, aspect];
   }
-  v.k = Math.min(w / Math.max(box[2] - box[0], 1e-9), h / Math.max(box[3] - box[1], 1e-9)) * 0.94;
-  v.ox = w / 2 - v.k * (box[0] + box[2]) / 2; v.oy = h / 2 - v.k * (box[1] + box[3]) / 2;
-  v.fitted = true;
+  const k = Math.min(w / Math.max(box[2] - box[0], 1e-9), h / Math.max(box[3] - box[1], 1e-9)) * 0.94;
+  return { k, ox: w / 2 - k * (box[0] + box[2]) / 2, oy: h / 2 - k * (box[1] + box[3]) / 2 };
 }
+function fit() { Object.assign(viewNow(), fitView(), { fitted: true }); }
 export function drawCut() {
   if (!document.body.classList.contains('split')) return;
   clearGpuCut();
@@ -109,6 +109,7 @@ export function drawCut() {
   const s = sections.get(state.selected); if (!s) return;
   const v = viewNow();
   if (!v.fitted) fit();
+  else if (v.k < fitView().k * 0.9999) fit();      // (never farther out than the start: e.g. after the panel was widened)
   $('twodTitle').textContent = 'Section ' + s.label;
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
   ctx.imageSmoothingEnabled = true;
@@ -146,7 +147,8 @@ cut.addEventListener('wheel', e => {
   e.preventDefault();
   const v = viewNow(), r = cut.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
   const f = Math.exp(-e.deltaY * 0.0015);
-  v.ox = x - (x - v.ox) * f; v.oy = y - (y - v.oy) * f; v.k *= f;
+  if (v.k * f <= fitView().k * 1.0001) fit();      // (a zoom out stops at the starting view, centred again)
+  else { v.ox = x - (x - v.ox) * f; v.oy = y - (y - v.oy) * f; v.k *= f; }
   drawCut();
 }, { passive: false });
 let drag = null;

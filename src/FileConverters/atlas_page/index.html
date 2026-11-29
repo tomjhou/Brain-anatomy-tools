@@ -19,8 +19,11 @@
 <div id="view"></div>
 <div id="busy">Loading…</div>
 <div id="panel">
-  <h1 id="panelHead" title="Show or hide these settings"><span class="chev">▼</span>__TITLE__</h1>
-  <div id="panelBody">
+  <h1 title="__TITLE__">__TITLE__</h1>
+  <!-- (each section folds up on its own, and is remembered folded or open in this browser: main.js) -->
+  <details class="fold" id="viewFold" open>
+  <summary title="Show or hide the view settings">View</summary>
+  <div class="foldBody">
   <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
   <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="15">
   <label for="every">Show every <span id="everyN">1</span> section</label>
@@ -33,16 +36,20 @@
     <button data-view="front">Front</button><button data-view="oblique">Oblique</button>
   </div>
   <div id="picked"></div>
-  <details id="alignBox" open>
-    <summary>Atlas alignment (all sections)</summary>
-    <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
-      <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
-    <div id="alignRows"></div>
-    <div class="row"><button id="undoBtn" title="Undo the last change (Ctrl+Z)" disabled>Undo</button>
-      <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
-    <div id="alignStatus" class="astatus"></div>
-  </details>
   </div>
+  </details>
+  <details class="fold" id="alignBox" open>
+    <summary title="Show or hide the atlas alignment settings">Atlas alignment (all sections)</summary>
+    <div class="foldBody"><div id="alignRows"></div></div>
+  </details>
+</div>
+<!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
+<div id="editBar">
+  <div class="row"><button id="undoBtn" title="Undo the last change (Ctrl+Z)" disabled>Undo</button>
+    <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+  <div id="alignStatus" class="astatus"></div>
+  <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
+    <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
 </div>
 <div id="twod">
   <div id="twodBar">

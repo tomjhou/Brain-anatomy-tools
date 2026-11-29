@@ -18,13 +18,12 @@ import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
 import { askState, undo } from './edit.js';
 
-// the settings panel folds up to its title (remembered in this browser)
-function setPanelCollapsed(on) {
-  $('panel').classList.toggle('collapsed', on);
-  try { localStorage.setItem('atlas3d.panelCollapsed', on ? '1' : '0'); } catch (e) {}
+// the panel's sections fold up each on its own (remembered in this browser)
+for (const fold of document.querySelectorAll('#panel details.fold')) {
+  const key = 'atlas3d.fold.' + fold.id;
+  try { const was = localStorage.getItem(key); if (was !== null) fold.open = was === '1'; } catch (e) {}
+  fold.addEventListener('toggle', () => { try { localStorage.setItem(key, fold.open ? '1' : '0'); } catch (e) {} });
 }
-$('panelHead').addEventListener('click', () => setPanelCollapsed(!$('panel').classList.contains('collapsed')));
-try { setPanelCollapsed(localStorage.getItem('atlas3d.panelCollapsed') === '1'); } catch (e) {}
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
 document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 

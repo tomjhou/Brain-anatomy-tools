@@ -8,12 +8,19 @@ html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
 body.split #view { right: var(--twod); }
 #panel { position: fixed; top: 12px; left: 12px; width: 250px; padding: 12px 14px; background: var(--panel);
          border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
-#panel h1 { font-size: 14px; margin: 0; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px;
-            user-select: none; }
-#panel h1 .chev { color: var(--muted); font-size: 11px; width: 10px; transition: transform .15s; }
-#panel.collapsed h1 .chev { transform: rotate(-90deg); }
-#panelBody { margin-top: 8px; }
-#panel.collapsed #panelBody { display: none; }
+#panel h1 { font-size: 13px; margin: 0 0 4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the panel's sections: each folds to its heading on its own; folded ones stack as a list of headings */
+.fold { border-top: 1px solid var(--line); padding: 5px 0; }
+.fold > summary { cursor: pointer; font-weight: 600; user-select: none; list-style: none; display: flex; align-items: center; gap: 6px; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before { content: '▼'; color: var(--muted); font-size: 10px; width: 10px; transition: transform .15s; }
+.fold:not([open]) > summary::before { transform: rotate(-90deg); }
+.foldBody { padding-bottom: 4px; }
+#editBar { position: fixed; top: 12px; right: 12px; max-width: 260px; padding: 6px 10px 8px; background: var(--panel);
+           border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
+body.split #editBar { right: calc(var(--twod) + 12px); }
+#editBar .row { margin-top: 2px; justify-content: flex-end; }
+#editBar .astatus { text-align: right; }
 label { display: block; margin: 8px 0 2px; color: var(--muted); }
 input[type=range] { width: 100%; }
 .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
@@ -46,8 +53,6 @@ body.split #twod { display: flex; }
 .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
 .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
           color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
-#alignBox { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
-#alignBox summary { cursor: pointer; font-weight: 600; }
 #panel { max-height: calc(100vh - 60px); overflow-y: auto; }
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }

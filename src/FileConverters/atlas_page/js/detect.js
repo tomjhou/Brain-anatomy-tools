@@ -153,7 +153,8 @@ export async function startDetect() {
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----
-const detail = { img: null, rect: null, key: '', busy: false, timer: null };
+const detail = { img: null, rect: null, key: '', busy: false, again: false, timer: null };
+const showLoading = on => { $('detailMsg').hidden = !on; };   // (centred in the 2D panel while the sharper picture is on its way)
 function sectionUm(s) {               // texture units -> um along s and t (the frame's full size)
   const f = dstate ? dstate.frame : null;
   return f ? [f.w * f.pixel_um, f.h * f.pixel_um] : [1, s.aspect];
@@ -167,7 +168,7 @@ export function drawDetectLayer(ctx, s, v) {
       ctx.drawImage(detail.img, s0, t0, s1 - s0, t1 - t0); ctx.restore();
     }
     askDetail(s, v, T);
-  }
+  } else showLoading(false);
   const cells = pvCells.get(id) || runCells.get(id);
   if (cells && cells.st.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
@@ -196,6 +197,7 @@ function askDetail(s, v, T) {         // (the part of the section on screen, at 
   const w = Math.min(2048, Math.ceil((s1 - s0) * scr * devicePixelRatio)), h = Math.min(2048, Math.ceil((t1 - t0) * scr * devicePixelRatio));
   const key = [state.selected, params.channel, s0, t0, s1, t1, w, h].map(x => typeof x === 'number' ? x.toFixed(4) : x).join(',');
   if (key === detail.key) return;
+  showLoading(true);
   clearTimeout(detail.timer);
   detail.timer = setTimeout(async () => {                            // (after the view settles: 150 ms)
     if (detail.busy) { detail.again = true; return; }                // (asked again when the one under way is in)
@@ -211,7 +213,8 @@ function askDetail(s, v, T) {         // (the part of the section on screen, at 
       }
     } catch (e) {}
     detail.busy = false;
-    if (detail.again) { detail.again = false; drawCut(); }
+    if (detail.again) { detail.again = false; drawCut(); }       // (the view moved meanwhile: its picture next)
+    else showLoading(false);
   }, 150);
 }
 

@@ -11,8 +11,8 @@ is what is searched).
                             {"op": "run", "params"}                 every section, in the background
                             {"op": "cancel"}
                             {"op": "export", "file", "marker"}      the run's cells as NeuroInfo's _points.csv, beside the JPX
-  GET  /detect/view.png     ?id&s0&t0&s1&t1&w&h: the previewed section's channel over that part of its frame (texture
-                            units), at most w x h pixels: the detail the 2D panel shows over the picture when zoomed in
+  GET  /detect/tile         ?id&gen&channel&level&x&y: a TILE-pixel tile of the previewed section's channel at level L
+                            (the decoded frame shrunk 2**L times): the detail the 2D panel shows over the picture
   GET  /detect/results.json every finished section's cells (for a page opened or reloaded during or after a run)
   events                    {"kind": "detect", "state": ...} on every change; {"kind": "detect_cells", "id", "cells",
                             "preview"}: a section's cells, as [s, t, diameter um] (texture units) and atlas [x, y, z]
@@ -35,6 +35,8 @@ import numpy as np
 
 import cell_detect as cd
 
+TILE = 512                   # the 2D panel's detail tiles: pixels per side
+TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
 FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
@@ -63,7 +65,8 @@ class DetectionSession:
         self.times = {0: {}, 1: {}}            # measured seconds per section: read / decode / find
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
-                   "cells": None, "busy": False, "error": "", "levels": None}
+                   "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {}}
+        self.tile_cache = {}                   # (gen, channel, level, x, y) -> PNG bytes, oldest first
         self.pv_request = None
         self.pv_event = threading.Event()
         threading.Thread(target=self._preview_worker, daemon=True, name="detect-preview").start()
@@ -75,7 +78,7 @@ class DetectionSession:
         self.saved_to = ""
         self.export_folder = Path(self.jpx).parent         # (where exports go)
         sia.view.routes[("POST", "/detect")] = self.handle
-        sia.view.routes[("GET", "/detect/view.png")] = self.view_png
+        sia.view.routes[("GET", "/detect/tile")] = self.tile_png
         sia.view.routes[("GET", "/detect/results.json")] = self.results_json
 
     # ---- state ---------------------------------------------------------------------------------------------------
@@ -112,7 +115,8 @@ class DetectionSession:
                 "sizes": [{"skip": k, "label": "Full size" if k == 0 else "Half size", "pixel_um": self.px * 2 ** k,
                            "estimate_s": self.estimate(k), "measured": bool(self.times[k])} for k in (0, 1)],
                 "preview": {"id": pv["id"], "skip": pv["skip"], "busy": pv["busy"], "error": pv["error"],
-                            "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"]},
+                            "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"],
+                            "gen": pv["gen"], "dims": pv["dims"], "tile": TILE},
                 "run": run,
                 "results": {"sections": len(self.results), "cells": int(sum(len(r["u"]) for r in self.results.values()))},
                 "saved_to": self.saved_to,
@@ -179,7 +183,9 @@ class DetectionSession:
         self._tell()
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             with self.lock:
-                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, cells=None, key_sig=None, key_pk=None, levels=None)
+                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, cells=None, key_sig=None, key_pk=None, levels=None,
+                          dims=None, display={})
+                self.tile_cache.clear()
             t0 = time.time()
             stream, frame = cd.read_stream(self.jpx, self.boxes[sec.frame], p.skip)
             t1 = time.time()
@@ -187,8 +193,9 @@ class DetectionSession:
             del stream
             t2 = time.time()
             with self.lock:
-                pv["img"] = img
+                pv.update(img=img, gen=pv["gen"] + 1, dims=[int(img.shape[1]), int(img.shape[0])])
                 self.times[p.skip].update(read=t1 - t0, decode=t2 - t1)
+            self._tell()                       # (the page can show the section's tiles while its cells are found)
             if self._superseded():
                 return
         img, px = pv["img"], self.px * 2 ** p.skip
@@ -229,33 +236,60 @@ class DetectionSession:
         atlas = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         return {"st": np.round(st, 6).tolist(), "atlas": np.round(atlas, 1).tolist()}
 
-    def view_png(self, query, data):
-        """The previewed section's channel over texture rect [s0, s1] x [t0, t1], at most w x h pixels, as an RGBA PNG."""
+    def tile_png(self, query, data):
+        """One tile of the previewed section's channel, as an RGBA PNG (transparent outside the tissue): TILE x TILE pixels
+        at level L (the decoded frame shrunk 2**L times; edge tiles smaller), tile (x, y) counted from the top left. The
+        page asks only for tiles it does not have, and keeps them; tiles made here are kept too (TILE_CACHE). `gen` names
+        the decoded frame: a tile of an older one is refused."""
         import cv2
         with self.lock:
             pv = dict(self.pv)
-        if pv["img"] is None or pv["id"] != query.get("id") or not pv["levels"]:
+        try:
+            gen, channel, L, x, y = (int(query.get(k, -1)) for k in ("gen", "channel", "level", "x", "y"))
+        except ValueError:
+            return b"", "text/plain", 400
+        if pv["img"] is None or pv["id"] != query.get("id") or gen != pv["gen"] or not 0 <= L <= 12 or x < 0 or y < 0:
             return b"", "text/plain", 404
-        channel = int(query.get("channel", 0))
-        img = cd.channel_of(pv["img"], channel)
-        h, w = img.shape
-        s0, t0, s1, t1 = (float(query.get(k, d)) for k, d in (("s0", 0), ("t0", 0), ("s1", 1), ("t1", 1)))
-        x0, x1 = max(0, int(math.floor(s0 * w))), min(w, int(math.ceil(s1 * w)))
-        y0, y1 = max(0, int(math.floor(t0 * h))), min(h, int(math.ceil(t1 * h)))
-        if x1 <= x0 or y1 <= y0:
-            return b"", "text/plain", 404
-        crop = img[y0:y1, x0:x1]
-        ow, oh = max(1, int(query.get("w", 1024))), max(1, int(query.get("h", 1024)))
-        k = max(1.0, max((x1 - x0) / ow, (y1 - y0) / oh))
-        if k > 1:
-            crop = cv2.resize(crop, (max(1, round((x1 - x0) / k)), max(1, round((y1 - y0) / k))), interpolation=cv2.INTER_AREA)
-        lo, hi = (float(query["lo"]), float(query["hi"])) if "lo" in query and "hi" in query else pv["levels"]["display"]
-        g = np.clip((crop.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint8)
-        color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
-        rgba = np.dstack([(g.astype(np.uint16) * c // 255).astype(np.uint8) for c in color] + [np.where(crop > 0, 255, 0).astype(np.uint8)])
-        ok, png = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))
-        # (the part of the frame actually covered, in texture units: the page places the picture there)
-        return png.tobytes(), "image/png", 200, {"X-Rect": f"{x0 / w:.7f},{y0 / h:.7f},{x1 / w:.7f},{y1 / h:.7f}"}
+        key = (gen, channel, L, x, y)
+        with self.lock:
+            png = self.tile_cache.pop(key, None)
+            if png is not None:
+                self.tile_cache[key] = png                     # (most recently used last)
+        if png is None:
+            img = cd.channel_of(pv["img"], channel)
+            h, w = img.shape
+            f = 2 ** L
+            x0, y0 = x * TILE * f, y * TILE * f
+            x1, y1 = min(w, x0 + TILE * f), min(h, y0 + TILE * f)
+            if x1 <= x0 or y1 <= y0:
+                return b"", "text/plain", 404
+            crop = img[y0:y1, x0:x1]
+            if f > 1:
+                crop = cv2.resize(crop, (max(1, -(-(x1 - x0) // f)), max(1, -(-(y1 - y0) // f))), interpolation=cv2.INTER_AREA)
+            lo, hi = self._display_levels(channel, img)
+            g = np.clip((crop.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
+            color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+            rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [np.where(crop > 0, 255, 0).astype(np.uint8)])
+            ok, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            png = enc.tobytes()
+            with self.lock:
+                if pv["gen"] == self.pv["gen"]:
+                    self.tile_cache[key] = png
+                    while len(self.tile_cache) > TILE_CACHE:
+                        self.tile_cache.pop(next(iter(self.tile_cache)))
+        return png, "image/png", 200
+
+    def _display_levels(self, channel, img):
+        """The channel's brightness range on screen (1st .. 99.9th percentile of the tissue), once per decoded frame."""
+        with self.lock:
+            got = self.pv["display"].get(channel)
+        if got is None:
+            tissue = img[::8, ::8]
+            tissue = tissue[tissue > 0]
+            got = (float(np.percentile(tissue, 1)), float(np.percentile(tissue, 99.9))) if tissue.size else (0.0, 65535.0)
+            with self.lock:
+                self.pv["display"][channel] = got
+        return got
 
     def results_json(self, query, data):
         import json

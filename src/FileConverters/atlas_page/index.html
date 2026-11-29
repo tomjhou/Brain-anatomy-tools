@@ -58,8 +58,7 @@
         <label for="dBg" title="The tissue around a cell: a blur this wide (sigma, µm). Wider: dim cells next to bright tissue are kept">Surroundings (µm)</label><input id="dBg" type="number" step="5" min="5">
         <label for="dSm" title="Smoothing against pixel noise before the threshold (sigma, µm); 0: none">Smoothing (µm)</label><input id="dSm" type="number" step="0.25" min="0">
       </details>
-      <div class="row"><button id="dPreview" title="Find the cells in the selected section with these settings (it is read in full: a few seconds)">Preview the selected section</button></div>
-      <div class="check"><input id="dFollow" type="checkbox" checked><label for="dFollow">Preview follows the selected section</label></div>
+      <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button></div>
       <div class="check"><input id="dDetail" type="checkbox" checked><label for="dDetail">Show the channel in full detail</label></div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>

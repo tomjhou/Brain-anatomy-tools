@@ -24,7 +24,7 @@ body.split #view { right: var(--twod); }
   border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
 #detectBox select { width: 100%; }
 #detectBox button.gauge { padding: 0 6px; }
-#detectBox button.gauge.on { background: var(--accent); color: #000; }
+#detectBox button.gauge.on, #detectBox button.toggle.on { background: var(--accent); color: #000; }
 #detectBox details.sub { margin-top: 6px; }
 #detectBox details.sub summary { cursor: pointer; color: var(--muted); }
 #dSizes label { display: flex; gap: 6px; align-items: baseline; margin: 3px 0; color: var(--text); }

@@ -187,12 +187,15 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): about 60% / 72% found at
   threshold 5000 in EGFP; NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
 - `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
-  Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/view.png: the previewed
-  channel at full detail over a texture rect, with X-Rect; GET /detect/results.json), events detect / detect_cells /
-  detect_clear. Preview keeps the decoded frame, signal and peaks (only a threshold or size change is then quick); the
-  run is read -> decode -> FINDERS find threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
+  Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
+  a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
+  the decoded frame; GET /detect/results.json), events detect / detect_cells / detect_clear. Preview keeps the decoded
+  frame, signal and peaks (only a threshold or size change is then quick); the run is read -> decode -> FINDERS find
+  threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
   latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
   "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left
-  when atlas x > 5700). `export_folder` = beside the JPX. Page side: `atlas_page/js/detect.js` (panel, 2D cells and
-  detail, the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots drawn last and over
+  when atlas x > 5700). `export_folder` = beside the JPX. Page side: `atlas_page/js/detect.js` (panel; Preview is a toggle:
+  on, every section or setting change is previewed, the threshold slider at most 4 times a second; the detail as tiles:
+  the level matching the screen, TILE_KEEP kept (LRU), the whole-frame tile first, coarser tiles in hand drawn in place
+  of missing ones with "Loading sharper image…", else "Loading…"; 2D cells; the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots drawn last and over
   everything; any _points.csv loaded in the browser, grouped by marker).

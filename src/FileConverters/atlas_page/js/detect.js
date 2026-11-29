@@ -3,8 +3,9 @@
 // picture) and as dots in 3D, the round cursor that measures cell sizes, and NeuroInfo-style _points.csv files loaded
 // into the 3D view (any: NeuroInfo's own, or one exported here; this part works without a detection session too).
 //
-// One channel per run. The preview shows the selected section's cells with the current settings (the section is read in
-// full once; changing a setting then re-finds its cells, a few seconds at full size). "Find cells in all sections" runs
+// One channel per run. The preview is a toggle: while on, the selected section's cells are shown with the current settings,
+// and every change of section or setting shows at once (a section is read in full once; a setting change then re-finds
+// its cells, a few seconds at full size; the Section Assembler always works on the newest request). "Find cells in all sections" runs
 // in the Section Assembler; its cells arrive section by section ('detect_cells' events) and can then be exported.
 import * as THREE from 'three';
 import { $, state } from './state.js';
@@ -18,7 +19,7 @@ try { Object.assign(params, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}
 let dstate = null;                    // the session's state (null: none here)
 const pvCells = new Map();            // section id -> its preview cells {st, atlas}
 const runCells = new Map();           // section id -> its cells from the run
-let pvActive = false;                 // a preview was asked for: settings changes and (if following) section changes redo it
+let pvActive = false;                 // the Preview toggle: on, every change of section or setting is previewed
 
 // ---- requests ------------------------------------------------------------------------------------------------------
 async function post(body) {
@@ -28,8 +29,7 @@ async function post(body) {
 }
 function saveParams() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(params)); } catch (e) {} }
 function preview() {
-  if (state.selected === null || !dstate) return;
-  pvActive = true;
+  if (!pvActive || state.selected === null || !dstate) return;
   post({ op: 'preview', id: state.selected, params }).then(st => st && (st.error ? showError(st.error) : show(st)));
 }
 function showError(text) { $('dPvStatus').textContent = text; $('dPvStatus').className = 'astatus bad'; }
@@ -49,16 +49,28 @@ function setParam(key, value) {
   params[key] = value; saveParams(); fillControls();
   if (pvActive) preview();
 }
-$('dThr').addEventListener('input', () => { $('dThrN').value = $('dThr').value; });
-$('dThr').addEventListener('change', () => setParam('threshold', +$('dThr').value));     // (on release: each preview takes seconds)
+let thrTimer = null;                  // (dragging the threshold: at most four previews a second; the newest wins)
+$('dThr').addEventListener('input', () => {
+  $('dThrN').value = $('dThr').value;
+  if (!thrTimer) thrTimer = setTimeout(() => { thrTimer = null; setParam('threshold', +$('dThr').value); }, 250);
+});
+$('dThr').addEventListener('change', () => { clearTimeout(thrTimer); thrTimer = null; setParam('threshold', +$('dThr').value); });
 $('dThrN').addEventListener('change', () => setParam('threshold', +$('dThrN').value));
 $('dMin').addEventListener('change', () => setParam('min_um', +$('dMin').value));
 $('dMax').addEventListener('change', () => setParam('max_um', +$('dMax').value));
 $('dBg').addEventListener('change', () => setParam('background_um', +$('dBg').value));
 $('dSm').addEventListener('change', () => setParam('smooth_um', +$('dSm').value));
 $('dChannel').addEventListener('change', () => { setParam('channel', +$('dChannel').value); drawCut(); });
-$('dPreview').addEventListener('click', preview);
-$('dDetail').addEventListener('change', () => { detail.img = null; drawCut(); });
+function setPreview(on) {
+  pvActive = on;
+  $('dPreview').classList.toggle('on', on);
+  $('dPreview').textContent = on ? 'Preview: on' : 'Preview: off';
+  if (on) preview();
+  else { pvCells.clear(); rebuildPoints(); drawCut(); }
+  if (dstate) show(dstate);
+}
+$('dPreview').addEventListener('click', () => setPreview(!pvActive));
+$('dDetail').addEventListener('change', drawCut);
 $('dRun').addEventListener('click', () => {
   if (!dstate) return;
   const size = dstate.sizes.find(z => z.skip === params.skip);
@@ -92,17 +104,18 @@ function show(st) {
   // the preview
   const pv = st.preview, pvs = $('dPvStatus');
   pvs.className = 'astatus';
-  if (pv.busy) pvs.textContent = pv.id === state.selected || pv.id === null ? 'Finding the cells in this section…' : 'Reading the section…';
+  if (!pvActive) pvs.textContent = 'Turn the preview on to see what these settings find in the selected section.';
+  else if (state.selected === null) pvs.textContent = 'Select a section to preview it.';
+  else if (pv.busy) pvs.textContent = pv.id === state.selected && pv.dims ? 'Finding the cells in this section…' : 'Reading the section…';
   else if (pv.error) { pvs.textContent = pv.error; pvs.className = 'astatus bad'; }
   else if (pv.cells !== null) {
     const label = sections.get(pv.id)?.label || pv.id;
     pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells`;
-  } else pvs.textContent = 'Select a section and preview it to see what these settings find.';
+  }
   if (pv.levels && pv.levels.signal_max) {
     const top = Math.max(1000, Math.ceil(pv.levels.signal_max / 500) * 500);
     if (+$('dThr').max !== top) { $('dThr').max = top; $('dThr').value = params.threshold; }
   }
-  $('dPreview').disabled = state.selected === null;
   // the run
   const run = st.run, rs = $('dRunStatus');
   $('dRun').disabled = run.running; $('dCancel').hidden = !run.running;
@@ -120,19 +133,19 @@ function show(st) {
                      $('dSaveStatus').className = 'astatus'; }
 }
 
-// a new section selected (scene3d.select): its preview, when following
+// a new section selected (scene3d.select): its preview, when the preview is on
 export function onSectionSelected() {
-  if (dstate) $('dPreview').disabled = state.selected === null;
-  detail.img = null;
-  if (pvActive && $('dFollow').checked && state.selected !== null) preview();
+  if (pvActive) preview();
+  if (dstate) show(dstate);
 }
 
 // ---- the server's news (main.js passes 'detect*' events here) ------------------------------------------------------
 export function onDetectEvent(msg) {
-  if (msg.kind === 'detect') show(msg.state);
+  if (msg.kind === 'detect') { show(msg.state); drawCut(); }       // (e.g. a newly read section: its tiles)
   else if (msg.kind === 'detect_cells') {
+    if (msg.preview && !pvActive) return;     // (an answer that arrived after the preview was turned off)
     (msg.preview ? pvCells : runCells).set(String(msg.id), msg.cells);
-    if (msg.preview) { for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k); detail.img = null; }
+    if (msg.preview) for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k);
     rebuildPoints();
     if (String(msg.id) === state.selected) drawCut();
   } else if (msg.kind === 'detect_clear') { runCells.clear(); rebuildPoints(); drawCut(); }
@@ -153,22 +166,104 @@ export async function startDetect() {
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----
-const detail = { img: null, rect: null, key: '', busy: false, again: false, timer: null };
-const showLoading = on => { $('detailMsg').hidden = !on; };   // (centred in the 2D panel while the sharper picture is on its way)
 function sectionUm(s) {               // texture units -> um along s and t (the frame's full size)
   const f = dstate ? dstate.frame : null;
   return f ? [f.w * f.pixel_um, f.h * f.pixel_um] : [1, s.aspect];
 }
-export function drawDetectLayer(ctx, s, v) {
-  const id = state.selected, T = pictureTransform(s);
-  if (dstate && $('dDetail').checked && dstate.preview.id === id && !dstate.preview.busy) {
-    if (detail.img && detail.rect) {
-      const [s0, t0, s1, t1] = detail.rect;
-      ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(detail.img, s0, t0, s1 - s0, t1 - t0); ctx.restore();
+// The channel in full detail comes as tiles (detect_session.tile_png): TILE-pixel squares of the decoded frame at levels
+// L = 0 (full detail) .. Lmax (the whole frame in one tile), each shrunk 2**L times. The view asks for the level whose
+// pixels are about the screen's, only for the tiles it does not have; fetched tiles are kept (TILE_KEEP, least recently
+// used dropped first), so zooming back or panning over a seen place shows it at once. Until a tile is in, the coarser
+// tiles in hand are shown in its place ("Loading sharper image…"); with none, "Loading…". The whole frame (level Lmax)
+// is always asked for first, so after the first moment there is always something to show.
+const TILE_KEEP = 300, MAX_IN_FLIGHT = 4;
+const tiles = new Map();              // key -> {state: 'loading' | 'ready' | 'failed', img}; least recently used first
+let inFlight = 0, wanted = [];
+const showLoading = text => { const m = $('detailMsg'); m.hidden = !text; if (text) m.textContent = text; };
+const tileKey = (pv, L, x, y) => `${pv.id}|${pv.gen}|${params.channel}|${L}|${x}|${y}`;
+function tileAt(key) {                // (and marks it recently used)
+  const t = tiles.get(key);
+  if (t) { tiles.delete(key); tiles.set(key, t); }
+  return t;
+}
+function trimTiles() {
+  for (const [k, t] of tiles) { if (tiles.size <= TILE_KEEP) break; if (t.state !== 'loading') tiles.delete(k); }
+}
+function pumpTiles(pv) {
+  while (inFlight < MAX_IN_FLIGHT && wanted.length) {
+    const [key, L, x, y] = wanted.shift();
+    if (tiles.has(key)) continue;
+    const t = { state: 'loading', img: null };
+    tiles.set(key, t); inFlight++;
+    fetch(`detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}`).then(async r => {
+      if (!r.ok) throw new Error(String(r.status));
+      const img = new Image(), url = URL.createObjectURL(await r.blob());
+      img.src = url; await img.decode(); URL.revokeObjectURL(url);
+      t.img = img; t.state = 'ready';
+    }).catch(() => { t.state = 'failed'; })
+      .finally(() => { inFlight--; trimTiles(); drawCut(); });
+  }
+}
+function drawTiles(ctx, s, v, T, pv) {
+  const [W, H] = pv.dims, TS = pv.tile || 512, dpr = window.devicePixelRatio || 1;
+  const Lmax = Math.max(0, Math.ceil(Math.log2(Math.max(W, H) / TS)));
+  // the part of the section on screen, in texture units
+  const r = cut.getBoundingClientRect(), [a, b, c, d, e, f] = T, det = a * d - b * c;
+  const toTex = (x, y) => { const X = (x - v.ox) / v.k - e, Y = (y - v.oy) / v.k - f; return [(d * X - c * Y) / det, (a * Y - b * X) / det]; };
+  const corners = [toTex(0, 0), toTex(r.width, 0), toTex(0, r.height), toTex(r.width, r.height)];
+  const clamp = q => Math.max(0, Math.min(1, q));
+  const s0 = clamp(Math.min(...corners.map(p => p[0]))), s1 = clamp(Math.max(...corners.map(p => p[0])));
+  const t0 = clamp(Math.min(...corners.map(p => p[1]))), t1 = clamp(Math.max(...corners.map(p => p[1])));
+  if (s1 <= s0 || t1 <= t0) { showLoading(''); return; }
+  // the level whose pixels are about the screen's (the sharper one when between two)
+  const perDevS = W / (Math.hypot(a, b) * v.k * dpr), perDevT = H / (Math.hypot(c, d) * v.k * dpr);
+  const L = Math.max(0, Math.min(Lmax, Math.floor(Math.log2(Math.max(1e-9, Math.min(perDevS, perDevT))))));
+  const span = lev => TS * 2 ** lev;                                 // frame pixels per tile side at a level
+  const range = lev => [Math.floor(s0 * W / span(lev)), Math.floor((s1 * W - 1e-6) / span(lev)),
+                        Math.floor(t0 * H / span(lev)), Math.floor((t1 * H - 1e-6) / span(lev))];
+  const pad = 0.6 / (Math.sqrt(Math.abs(det)) * v.k);                // (a hair of overlap: no seams between tiles)
+  ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = true;
+  // coarse to fine: each level's tiles in hand are painted over the coarser ones
+  for (let lev = Lmax; lev >= L; lev--) {
+    const [x0, x1, y0, y1] = range(lev);
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const t = tileAt(tileKey(pv, lev, x, y));
+      if (!t || t.state !== 'ready') continue;
+      const u0 = x * span(lev) / W, v0 = y * span(lev) / H;
+      const u1 = Math.min(1, (x + 1) * span(lev) / W), v1 = Math.min(1, (y + 1) * span(lev) / H);
+      ctx.drawImage(t.img, u0 - pad, v0 - pad, u1 - u0 + 2 * pad, v1 - v0 + 2 * pad);
     }
-    askDetail(s, v, T);
-  } else showLoading(false);
+  }
+  ctx.restore();
+  // what to ask for: the whole frame first, then this level's tiles, nearest the middle of the screen first
+  const need = [], [x0, x1, y0, y1] = range(L), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) need.push([tileKey(pv, L, x, y), L, x, y]);
+  need.sort((p, q) => Math.hypot(p[2] - cx, p[3] - cy) - Math.hypot(q[2] - cx, q[3] - cy));
+  const [tx0, tx1, ty0, ty1] = range(Lmax);
+  const top = [];
+  for (let y = ty0; y <= ty1; y++) for (let x = tx0; x <= tx1; x++) top.push([tileKey(pv, Lmax, x, y), Lmax, x, y]);
+  wanted = [...top, ...need].filter(([k]) => !tiles.has(k));
+  pumpTiles(pv);
+  // the message: what is still missing at this level, and whether something coarser stands in for it
+  let missing = 0, bare = 0;
+  for (const [k, lev, x, y] of need) {
+    const t = tiles.get(k);
+    if (t && t.state !== 'loading') continue;                       // (ready, or failed: nothing to wait for)
+    missing++;
+    let covered = false;
+    for (let up = lev + 1; up <= Lmax && !covered; up++) {
+      const k2 = 2 ** (up - lev), t2 = tiles.get(tileKey(pv, up, Math.floor(x / k2), Math.floor(y / k2)));
+      covered = !!t2 && t2.state === 'ready';
+    }
+    if (!covered) bare++;
+  }
+  showLoading(!missing ? '' : bare ? 'Loading…' : 'Loading sharper image…');
+}
+
+export function drawDetectLayer(ctx, s, v) {
+  const id = state.selected, T = pictureTransform(s), pv = dstate && dstate.preview;
+  if (pvActive && pv && $('dDetail').checked && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
+  else showLoading('');
   const cells = pvCells.get(id) || runCells.get(id);
   if (cells && cells.st.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
@@ -183,39 +278,6 @@ export function drawDetectLayer(ctx, s, v) {
     ctx.stroke(); ctx.restore();
   }
   if (gauge && gauge.at) drawGauge(ctx, s, v, T);
-}
-
-function askDetail(s, v, T) {         // (the part of the section on screen, at the screen's resolution; one request at a time)
-  const r = cut.getBoundingClientRect(), [a, b, c, d, e, f] = T, det = a * d - b * c;
-  const toTex = (x, y) => { const X = (x - v.ox) / v.k - e, Y = (y - v.oy) / v.k - f; return [(d * X - c * Y) / det, (a * Y - b * X) / det]; };
-  const pts = [toTex(0, 0), toTex(r.width, 0), toTex(0, r.height), toTex(r.width, r.height)];
-  const clamp = x => Math.max(0, Math.min(1, x));
-  const s0 = clamp(Math.min(...pts.map(p => p[0]))), s1 = clamp(Math.max(...pts.map(p => p[0])));
-  const t0 = clamp(Math.min(...pts.map(p => p[1]))), t1 = clamp(Math.max(...pts.map(p => p[1])));
-  if (s1 <= s0 || t1 <= t0) return;
-  const scr = v.k * Math.sqrt(Math.abs(det));                        // screen px per texture unit (about)
-  const w = Math.min(2048, Math.ceil((s1 - s0) * scr * devicePixelRatio)), h = Math.min(2048, Math.ceil((t1 - t0) * scr * devicePixelRatio));
-  const key = [state.selected, params.channel, s0, t0, s1, t1, w, h].map(x => typeof x === 'number' ? x.toFixed(4) : x).join(',');
-  if (key === detail.key) return;
-  showLoading(true);
-  clearTimeout(detail.timer);
-  detail.timer = setTimeout(async () => {                            // (after the view settles: 150 ms)
-    if (detail.busy) { detail.again = true; return; }                // (asked again when the one under way is in)
-    detail.busy = true; detail.key = key;
-    try {
-      const q = `id=${state.selected}&channel=${params.channel}&s0=${s0}&t0=${t0}&s1=${s1}&t1=${t1}&w=${w}&h=${h}`;
-      const resp = await fetch('detect/view.png?' + q);
-      if (resp.ok) {
-        const rect = (resp.headers.get('X-Rect') || '').split(',').map(Number);
-        const img = new Image(), url = URL.createObjectURL(await resp.blob());
-        img.src = url; await img.decode(); URL.revokeObjectURL(url);
-        if (key === detail.key) { detail.img = img; detail.rect = rect.length === 4 ? rect : [s0, t0, s1, t1]; drawCut(); }
-      }
-    } catch (e) {}
-    detail.busy = false;
-    if (detail.again) { detail.again = false; drawCut(); }       // (the view moved meanwhile: its picture next)
-    else showLoading(false);
-  }, 150);
 }
 
 // ---- the round cursor that measures a cell: the wheel sizes it, a click sets the smallest / largest size ----------

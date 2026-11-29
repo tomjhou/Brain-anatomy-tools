@@ -215,7 +215,7 @@ export function step(delta) {                    // the previous / next section 
 
 export function setView(kind) {
   const d = radius * 2.6;
-  const dirs = { side: [-1, 0, 0], top: [0, -1, 0.0001], front: [0, 0, -1], oblique: [-0.75, -0.45, -0.55] };
+  const dirs = { side: [-1, 0, 0], top: [0, -1, 0.0001], front: [0, 0, -1], oblique: [0.75, -0.45, -0.55] };
   const v = new THREE.Vector3(...dirs[kind]).normalize().multiplyScalar(d);
   camera.position.copy(center).add(v);
   controls.target.copy(center);

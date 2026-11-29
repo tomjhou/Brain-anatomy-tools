@@ -147,6 +147,8 @@ export function applyVisibility() {
     s.mesh.material.alphaTest = op < 1 && !isSel ? 0.01 : 0.5;
     s.mesh.material.depthWrite = isSel || op >= 1;
     s.mesh.material.needsUpdate = true;
+    // (the selected one is drawn after the others: the faint sections in front of it do not veil it)
+    s.mesh.renderOrder = s.edge.renderOrder = isSel ? 1 : 0;
     s.edge.visible = isSel;
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;

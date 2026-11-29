@@ -49,6 +49,12 @@ button:hover { background: #38405a; }
 .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text); }
 .check label { margin: 0; color: inherit; }
 #status { position: fixed; left: 12px; bottom: 10px; color: var(--muted); }
+#sectionBar { position: fixed; left: 12px; right: 12px; bottom: 34px; display: flex; align-items: center; gap: 10px;
+              padding: 5px 10px; background: var(--panel); border-radius: 6px; }
+body.split #sectionBar { right: calc(var(--twod) + 12px); }
+#loadStatus { color: var(--muted); white-space: nowrap; }
+#secSlider { flex: 1; min-width: 60px; }
+#secSliderLabel { color: var(--accent); white-space: nowrap; min-width: 6em; text-align: right; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
         font-size: 15px; pointer-events: none; }
@@ -72,7 +78,7 @@ body.split #twod { display: flex; }
 .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
 .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
           color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
-#panel { max-height: calc(100vh - 60px); overflow-y: auto; }
+#panel { max-height: calc(100vh - 110px); overflow-y: auto; }     /* (clear of the section bar below) */
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
 .pair input[type=range] { flex: 1; min-width: 0; }

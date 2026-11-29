@@ -120,6 +120,7 @@ export async function loadScene() {
   if (state.selected !== null && !sections.has(state.selected)) state.selected = null;
   applyVisibility();
   if (data.sections.length || data.shell) firstViewOnce();
+  updateSectionBar();
   if (state.selected !== null) refreshCut();
 }
 
@@ -152,6 +153,24 @@ export function applyVisibility() {
   draw();
 }
 
+// the section bar under the 3D view: how many sections (while loading: how many of how many are in), and the slider
+// that follows the selected section (dragging it selects as it goes)
+function inOrder() { return [...sections.entries()].sort((a, b) => a[1].order - b[1].order).map(e => e[0]); }
+export function updateSectionBar() {
+  const n = sections.size, total = Math.max(expected, n);
+  $('loadStatus').textContent = n < total ? `Loading sections: ${n} of ${total}` : `${n} section${n === 1 ? '' : 's'} in this project`;
+  const list = inOrder(), slider = $('secSlider');
+  slider.max = Math.max(0, list.length - 1);
+  slider.disabled = list.length < 2;
+  const i = state.selected === null ? -1 : list.indexOf(state.selected);
+  if (i >= 0 && document.activeElement !== slider) slider.value = i;
+  $('secSliderLabel').textContent = i >= 0 ? `Section ${String(sections.get(state.selected).label).split(':')[0]}` : '';
+}
+$('secSlider').addEventListener('input', () => {
+  const list = inOrder(), id = list[+$('secSlider').value];
+  if (id !== undefined && id !== state.selected) select(id, true);
+});
+
 export function select(id, tell) {
   state.selected = id !== null && sections.has(id) ? id : null;
   $('picked').textContent = state.selected === null ? '' : 'Section ' + sections.get(state.selected).label;
@@ -161,12 +180,13 @@ export function select(id, tell) {
   if (state.selected !== null) refreshCut(); else drawCut();
   if (state.editOK) askState();
   onSectionSelected();
+  updateSectionBar();
   if (tell && state.selected !== null)
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });
 }
 
 export function step(delta) {                    // the previous / next section in the stack (of those loaded)
-  const list = [...sections.entries()].sort((a, b) => a[1].order - b[1].order).map(e => e[0]);
+  const list = inOrder();
   if (!list.length) return;
   const i = state.selected === null ? -1 : list.indexOf(state.selected);
   const j = i < 0 ? 0 : Math.max(0, Math.min(list.length - 1, i + delta));

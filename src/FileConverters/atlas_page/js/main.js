@@ -14,7 +14,7 @@
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
 import { sections, borders, addSection, disposeSection, firstViewOnce, applyVisibility, setMatrix, select, step,
-         setView, draw, resize, loadScene } from './scene3d.js';
+         setView, draw, resize, loadScene, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
 import { askState, undo } from './edit.js';
@@ -33,6 +33,7 @@ document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') cancelGauge();
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
+  if (e.target.id === 'secSlider') return;                           // (its own arrow keys step it, and so the section)
   if (e.target.tagName === 'SELECT') return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
@@ -59,6 +60,7 @@ events.onmessage = e => {
     $('busy').style.display = 'none';
     firstViewOnce();
     applyVisibility();
+    updateSectionBar();
   }
   else if (msg.kind === 'matrices') {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }

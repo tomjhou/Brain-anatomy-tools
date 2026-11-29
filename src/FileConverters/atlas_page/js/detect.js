@@ -198,7 +198,9 @@ function pumpTiles(pv) {
     fetch(`detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}`).then(async r => {
       if (!r.ok) throw new Error(String(r.status));
       const img = new Image(), url = URL.createObjectURL(await r.blob());
-      img.src = url; await img.decode(); URL.revokeObjectURL(url);
+      // (the load event, not img.decode(): a page in a hidden window may put decoding off indefinitely)
+      await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = url; });
+      URL.revokeObjectURL(url);
       t.img = img; t.state = 'ready';
     }).catch(() => { t.state = 'failed'; })
       .finally(() => { inFlight--; trimTiles(); drawCut(); });
@@ -263,7 +265,11 @@ function drawTiles(ctx, s, v, T, pv) {
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = pictureTransform(s), pv = dstate && dstate.preview;
   if (pvActive && pv && $('dDetail').checked && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
-  else showLoading('');
+  else if (pvActive && pv && $('dDetail').checked && id !== null && !pv.error) {
+    // (the preview is on but this section's channel is still being read: its picture will look different, one channel)
+    const ch = dstate.channels[params.channel];
+    showLoading(`Loading ${ch ? ch.name : 'the channel'}…`);
+  } else showLoading('');
   const cells = pvCells.get(id) || runCells.get(id);
   if (cells && cells.st.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);

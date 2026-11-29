@@ -8,6 +8,10 @@
 - `neuroinfo_stack.py` + `jpx_aligner.py` (GUI): re-align NeuroInfo serial section assembler
   stacks (stage 1 only; stage 2 atlas registration is edited in NeuroInfo). See below.
 
+- Launch: `run-assembler.bat` runs `assembler_packages.py --check` (find_spec only, ~0.3 s); if anything is missing it installs every
+  library (required + optional h5py/czifile/rasterio/tkinterdnd2) in the console, then starts `SerialAssembler.py` with pythonw.exe and
+  closes. Windowless, SerialAssembler calls `app_identity.use_windowless_log` (log + error box). The modules' own lazy installs remain
+  as a fallback. On a Microsoft Store Python, AppData writes land in the package's LocalCache: `app_identity.visible_path` names the real file.
 - `SerialAssembler.py` (start window) -> `section_loader.py` + `section_project.py` (step 1: find sections on .czi scans:
   threshold, outlines, order; project file `*_project.json` (older `*.sections.json` still open)) -> `jpx_aligner.py` with an in-memory Stack
   (`jpx_path == ""`, `Stack.unsaved`, sections rendered from the scans with `czi_origin = (0, 0)`; first export uses

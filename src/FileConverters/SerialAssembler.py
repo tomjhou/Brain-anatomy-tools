@@ -14,6 +14,16 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+if __name__ == "__main__" and not getattr(sys, "frozen", False):
+    # Started with no console (pythonw.exe from run-assembler.bat; the macOS app): what it prints goes to a log file, errors to a message
+    # box naming it (app_identity.py is in src, above this folder; added after this folder, whose modules come first)
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        from app_identity import use_windowless_log
+        use_windowless_log("section_assembler", "The section assembler")
+    except ImportError:
+        pass
+
 import neuroinfo_stack as ns
 
 ns.ensure_packages({"PIL": "pillow"})
@@ -53,7 +63,7 @@ def _watch_for_updates(app_update):
 
 
 def restart():
-    """Starts the assembler again (in the same console window: its progress output stays visible) and ends this run."""
+    """Starts the assembler again (the same Python: in the same console window when it has one, else again with none) and ends this run."""
     args = [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:]
     sys.stdout.flush()
     sys.stderr.flush()
@@ -313,7 +323,9 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:      # (its own icon and taskbar button: app_identity.py is in src, above this folder; not in the packaged .exe)
-        sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # (after this folder: its modules come first)
+        src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if src not in sys.path:
+            sys.path.append(src)                # (after this folder: its modules come first)
         from app_identity import use_app_identity
         use_app_identity("section_assembler")
         import previous_install             # (installed from a new folder: offer to bring over the earlier copy's settings and files)

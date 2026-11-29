@@ -196,6 +196,25 @@ def show_error(parent, title, message, path):
     return dlg
 
 
+def visible_path(path):
+    """Where a file this program wrote under AppData really is. Python from the Microsoft Store is a packaged app: Windows quietly
+    keeps the files it writes under AppData in the package's own folder (%LOCALAPPDATA%, Packages, <its name>, LocalCache, Local, ...),
+    where Explorer, and anyone told the usual path, would look in vain. Other Pythons: `path` as it is."""
+    if sys.platform != "win32" or "\\WindowsApps\\" not in sys.base_prefix:
+        return path
+    try:
+        local = os.environ["LOCALAPPDATA"]
+        rel = os.path.relpath(path, local)
+        if rel.startswith(".."):
+            return path
+        base = os.path.basename(sys.base_prefix.rstrip("\\"))   # e.g. PythonSoftwareFoundation.Python.3.13_3.13.3824.0_x64__qbz5n2kfra8p0
+        family = base.split("_")[0] + "_" + base.rsplit("__", 1)[1]
+        real = os.path.join(local, "Packages", family, "LocalCache", "Local", rel)
+        return real if os.path.exists(real) else path
+    except (KeyError, IndexError, ValueError):
+        return path
+
+
 def use_windowless_log(program, title):
     """Started with pythonw.exe there is no console (nor from a macOS app, which says so with JHOULAB_WINDOWLESS=1): send what would have
     been printed to a log file, and show errors (uncaught ones, and the first in a Tk callback) in a message box that names the log.
@@ -209,6 +228,7 @@ def use_windowless_log(program, title):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, program + ".log")
     sys.stdout = sys.stderr = open(path, "w", encoding="utf-8", buffering=1)
+    path = visible_path(path)                       # (what the message box names, and its buttons open)
     shown = []
 
     def tell(kind, value, tb):

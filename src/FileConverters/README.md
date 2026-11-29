@@ -6,12 +6,17 @@ clicking Windows .bat files that start with the word run-, in the repository's t
 `extra-tools` folder, e.g.:
 
     run-assembler.bat
-    extra-toolsun-lifconverter.bat
-    extra-toolsun-tifs-to-jp2.bat
+    extra-tools
+un-lifconverter.bat
+    extra-tools
+un-tifs-to-jp2.bat
 
 When you first run any of these, it will auto-create a local Python environment in a `.venv` folder (in the repository's top folder, shared with the ABC and CCF browsers) and auto-install the libraries it needs; for the assembler this took about 30
 seconds. These three tools need about 400MB of free space; the ABC browser's much larger libraries bring the shared `.venv`
 to about 1.1GB. It only does this once, and all tools use the same `.venv`, for efficiency.
+
+The assembler installs everything it uses before it starts, in the console window, which then closes: the assembler itself runs
+without one. What it prints goes to `section_assembler.log` (an error shows a message box with buttons that open it).
 
 The section assembler is also available as a standalone Windows program, with Python and everything else inside it, so that you
 need neither these .bat files nor Python: download [SectionAssembler-windows.zip](https://github.com/tomjhou/Brain-anatomy-tools/releases/latest/download/SectionAssembler-windows.zip) (always the newest version),
@@ -80,7 +85,8 @@ https://github.com/ome/bioformats/blob/master/components/formats-gpl/src/loci/fo
 
 ## 3. TIFF TO JP2 converter
 
-This program converts Leica TIFF exports to JPEG2000 files for NeuroInfo (double click `extra-toolsun-tifs-to-jp2.bat`).
+This program converts Leica TIFF exports to JPEG2000 files for NeuroInfo (double click `extra-tools
+un-tifs-to-jp2.bat`).
 
 `tifs_to_jp2.py` merges per-channel greyscale TIFFs exported from Leica (`<section>--C00.tif` ... `--C03.tif`)
 into one multi-channel JPEG2000 per section, with the same header layout NeuroInfo/Microfile+ writes

@@ -21,7 +21,7 @@
 <div id="panel">
   <h1 title="__TITLE__">__TITLE__</h1>
   <!-- (each section folds up on its own, and is remembered folded or open in this browser: main.js) -->
-  <details class="fold" id="viewFold" open>
+  <details class="fold" id="viewFold">
   <summary title="Show or hide the view settings">View</summary>
   <div class="foldBody">
   <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
@@ -38,7 +38,7 @@
   <div id="picked"></div>
   </div>
   </details>
-  <details class="fold" id="alignBox" open>
+  <details class="fold" id="alignBox">
     <summary title="Show or hide the atlas alignment settings">Atlas alignment (all sections)</summary>
     <div class="foldBody"><div id="alignRows"></div></div>
   </details>
@@ -50,7 +50,7 @@
       <label for="dChannel">Channel</label><select id="dChannel"></select>
       <label>Image size</label><div id="dSizes"></div>
       <label for="dThr" title="How much brighter than the tissue around it a pixel must be to belong to a cell (in the channel's own units)">Brightness above surroundings</label>
-      <div class="pair"><input id="dThr" type="range" min="0" max="20000" step="50"><input id="dThrN" type="number" step="50" min="0"></div>
+      <div class="pair"><input id="dThr" type="range" min="1000" max="20000" step="50"><input id="dThrN" type="number" step="50" min="1000"></div>
       <label title="A cell's size: the diameter of a circle of the same area. Smaller ones are speckles; larger ones blood vessels or clumps">Cell diameter (µm), smallest and largest</label>
       <div class="pair"><input id="dMin" type="number" step="0.5" min="0.5"><button id="dMinG" class="gauge" title="Measure the smallest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button>
         <span class="dim">to</span><input id="dMax" type="number" step="1" min="1"><button id="dMaxG" class="gauge" title="Measure the largest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button></div>
@@ -80,8 +80,7 @@
 </div>
 <!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
 <div id="editBar">
-  <div class="row"><button id="undoBtn" title="Undo the last change (Ctrl+Z)" disabled>Undo</button>
-    <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+  <div class="row"><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
   <div id="alignStatus" class="astatus"></div>
   <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
@@ -99,6 +98,7 @@
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
     <div class="group"><label for="cutOp">Atlas</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
     <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
+    <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z)" disabled>Undo</button></div>
     <div class="group" id="secEdit" hidden title="This section's place in the atlas (NeuroInfo's registration): its rotation in its own plane and its shift (µm, before the shrinkage scale). Drag the picture to move it, Shift-drag to turn it, Ctrl-drag to pan the view.">
       <label for="secRot">Rotation</label><input id="secRot" type="number" step="0.1">°
       <label for="secX">Shift</label><input id="secX" type="number" step="5"><input id="secY" type="number" step="5">µm

@@ -38,6 +38,10 @@ import cell_detect as cd
 
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
+# the lowest threshold allowed, for 16-bit pictures (scaled to the bit depth: 4 for 8 bits). Below it nearly all tissue
+# counts (G3 section 131 in EGFP: half the tissue is 474 above its surroundings; at 1000, 60 000 speckle "cells" and 19
+# M pixels to prepare; at 300, 83 M pixels, 40 s, 0.8 GB), while real cells take 3000 or more
+MIN_THRESHOLD_16BIT = 1000
 FLOOR_FRACTION = 0.4         # a preview prepares the cells of thresholds down to this fraction of the one asked for
 FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
@@ -125,12 +129,23 @@ class DetectionSession:
                 "saved_to": self.saved_to,
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
+                "min_threshold": self.min_threshold(),
             }
 
     def _tell(self):
         self.view._broadcast({"kind": "detect", "state": self.state()})
 
     # ---- requests --------------------------------------------------------------------------------------------------
+    def min_threshold(self):
+        bits = int(getattr(self.stack, "bit_depth", 16) or 16)
+        return max(1, round(MIN_THRESHOLD_16BIT * 2 ** (bits - 16)))
+
+    def params_of(self, data):
+        """The page's settings, the threshold no lower than min_threshold."""
+        p = cd.Params.from_dict(data.get("params"))
+        p.threshold = max(float(self.min_threshold()), p.threshold)
+        return p
+
     def handle(self, query, data):
         op = data.get("op", "state")
         if op == "preview":
@@ -138,11 +153,11 @@ class DetectionSession:
             if sid not in self.sections:
                 return {"error": "this section has no frame in the JPX to search"}
             with self.lock:
-                self.pv_request = (sid, cd.Params.from_dict(data.get("params")))
+                self.pv_request = (sid, self.params_of(data))
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
             self.pv_event.set()
         elif op == "run":
-            self.start_run(cd.Params.from_dict(data.get("params")))
+            self.start_run(self.params_of(data))
         elif op == "cancel":
             self.cancel_flag.set()
         elif op == "export":
@@ -225,18 +240,25 @@ class DetectionSession:
                 return
         B = pv.get("basins")
         if B is None or p.threshold < B.floor:            # (prepared once, for thresholds down to a floor below this one)
-            B = cd.prepare_basins(pv["sig"], px, p.min_um, p.threshold * FLOOR_FRACTION, pv["peaks"])
+            try:                                          # (stops as soon as a newer request is waiting: see _superseded)
+                B = cd.prepare_basins(pv["sig"], px, p.min_um, max(self.min_threshold(), p.threshold * FLOOR_FRACTION), pv["peaks"],
+                                      should_stop=self._superseded)
+            except cd.Stopped:
+                return
             with self.lock:
                 pv["basins"] = B
             if self._superseded():
                 return
         cells = cd.cells_at(B, px, p, scale=2 ** p.skip)     # (milliseconds: any threshold or size above the floor)
+        if self._superseded():                            # (outdated already: a low threshold's many cells are not sent)
+            return
         with self.lock:
             if not self.times[p.skip].get("find") or key_sig != pv.get("timed_key"):
                 self.times[p.skip]["find"] = time.time() - tf + 4.0     # (+ the run's channel means and atlas positions)
                 pv["timed_key"] = key_sig
             pv.update(cells=cells, busy=False)
-        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n)})
+        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n),
+                              "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um}})
         self._tell()
 
     def _cells_message(self, cells, n):

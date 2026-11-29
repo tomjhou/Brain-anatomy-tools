@@ -46,6 +46,7 @@ function fillControls() {
 }
 function setParam(key, value) {
   if (!Number.isFinite(value)) return;
+  if (key === 'threshold') value = Math.max(minThreshold(), value);    // (lower would count nearly all tissue as cells)
   params[key] = value; saveParams(); fillControls();
   if (pvActive) preview();
 }
@@ -88,6 +89,7 @@ $('dSave').addEventListener('click', async () => {
   show(st);
 });
 
+const minThreshold = () => (dstate && dstate.min_threshold) || 1000;
 let busyTimer = null;
 function show(st) {
   dstate = st;
@@ -119,6 +121,8 @@ function show(st) {
     const label = sections.get(pv.id)?.label || pv.id;
     pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells`;
   }
+  if (+$('dThr').min !== st.min_threshold) { $('dThr').min = st.min_threshold; $('dThrN').min = st.min_threshold; }
+  if (params.threshold < st.min_threshold) { params.threshold = st.min_threshold; fillControls(); }
   if (pv.levels && pv.levels.signal_max) {
     const top = Math.max(1000, Math.ceil(pv.levels.signal_max / 500) * 500);
     if (+$('dThr').max !== top) { $('dThr').max = top; $('dThr').value = params.threshold; }
@@ -151,11 +155,26 @@ export function onDetectEvent(msg) {
   if (msg.kind === 'detect') { show(msg.state); drawCut(); }       // (e.g. a newly read section: its tiles)
   else if (msg.kind === 'detect_cells') {
     if (msg.preview && !pvActive) return;     // (an answer that arrived after the preview was turned off)
+    const q = msg.params;                     // (an answer for settings the slider has already left: not drawn)
+    if (msg.preview && q && (q.threshold !== params.threshold || q.channel !== params.channel ||
+                             q.min_um !== params.min_um || q.max_um !== params.max_um)) return;
     (msg.preview ? pvCells : runCells).set(String(msg.id), msg.cells);
     if (msg.preview) for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k);
+    redrawSoon(String(msg.id) === state.selected);
+  } else if (msg.kind === 'detect_clear') { runCells.clear(); redrawSoon(true); }
+}
+
+// cells arriving in a burst are drawn once, at the next frame (many thousands each at a low threshold)
+let redrawPending = false, redraw2d = false;
+function redrawSoon(twod) {
+  redraw2d = redraw2d || twod;
+  if (redrawPending) return;
+  redrawPending = true;
+  requestAnimationFrame(() => {
+    redrawPending = false;
     rebuildPoints();
-    if (String(msg.id) === state.selected) drawCut();
-  } else if (msg.kind === 'detect_clear') { runCells.clear(); rebuildPoints(); drawCut(); }
+    if (redraw2d) { redraw2d = false; drawCut(); }
+  });
 }
 
 export async function startDetect() {

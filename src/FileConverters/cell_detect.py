@@ -36,6 +36,10 @@ import numpy as np
 STRIP_ROWS = 2048           # rows per strip (plus margins)
 
 
+class Stopped(Exception):
+    """prepare_basins was told to stop (its should_stop said so): its result is no longer wanted."""
+
+
 @dataclass
 class Params:
     channel: int = 1            # which channel (0-based)
@@ -157,8 +161,10 @@ class Basins:
     pix_v: np.ndarray
 
 
-def prepare_basins(signal, px_um, min_um, floor, peaks=None):
-    """Basins of the pixels whose signal is above `floor` (see Basins). peaks: find_peaks' for min_um (found if not given)."""
+def prepare_basins(signal, px_um, min_um, floor, peaks=None, should_stop=None):
+    """Basins of the pixels whose signal is above `floor` (see Basins). peaks: find_peaks' for min_um (found if not given).
+    should_stop(): asked before each strip; True stops it (raises Stopped): a low floor takes long, and is often already
+    outdated (a preview's slider moved on)."""
     import cv2
     if peaks is None:
         peaks = find_peaks(signal, px_um, min_um)
@@ -173,6 +179,8 @@ def prepare_basins(signal, px_um, min_um, floor, peaks=None):
     parts = []
     W2 = w + 2
     for r0, r1, a, b in _strips(h, margin):
+        if should_stop is not None and should_stop():
+            raise Stopped()
         core = signal[r0:r1] > floor
         if not core.any():
             continue

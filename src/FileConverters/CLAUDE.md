@@ -195,8 +195,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
   the decoded frame; GET /detect/results.json), events detect / detect_cells / detect_clear. Preview keeps the decoded
   frame, signal, peaks and their pixels (prepare_basins with floor = FLOOR_FRACTION x the threshold; a lower threshold
-  prepares again): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a second;
-  its status shows "Finding…" only after 0.3 s); the run is read -> decode -> FINDERS find
+  prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bit depth, which the slider, the page and the
+  session all enforce): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a
+  second; its status shows "Finding…" only after 0.3 s). Outdated work stops: prepare_basins(should_stop=) raises
+  Stopped when a newer request waits, an outdated answer is not sent, and the page drops answers whose `params` are not
+  its current ones and redraws once per frame; the run is read -> decode -> FINDERS find
   threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
   latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
   "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left

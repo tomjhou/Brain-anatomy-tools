@@ -2,8 +2,8 @@
 // goes there, comes back as the new state, and the sections it moved arrive as 'matrices' like any other change.
 // Moves and turns are sent at most one at a time: what the pointer does meanwhile is added up and sent next.
 //
-// The left panel's "Atlas alignment (all sections)" (the shared settings), the top right's #editBar (Undo, Save, whether
-// anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
+// The left panel's "Atlas alignment (all sections)" (the shared settings), the 2D bar's Undo, the top right's #editBar
+// (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state } from './state.js';
 import { aligned, viewPoint, cut } from './view2d.js';
@@ -45,7 +45,7 @@ function kickEdits() {
   fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
     .then(r => r.json().then(j => [r.status, j]))
     .then(([status, st]) => {
-      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit']) $(id).hidden = true; return; }
+      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit', 'undoGroup']) $(id).hidden = true; return; }
       if (st.error) { $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad'; return; }
       showEditState(st, op.id);
     })

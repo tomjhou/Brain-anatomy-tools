@@ -103,7 +103,7 @@ def selftest():
 
     def program():
         import neuroinfo_stack, section_loader, section_project, jpx_aligner, SerialAssembler, neuroinfo_dialogs  # noqa: F401,E401
-        import atlas_step5, detect_session, cell_detect  # noqa: F401,E401
+        import atlas_step5, detect_session, cell_detect, frame_tiles  # noqa: F401,E401
 
     def atlas_page():                        # (Step 6's web page: a folder of files, which the spec must copy in)
         import atlas_view3d

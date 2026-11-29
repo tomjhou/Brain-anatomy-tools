@@ -190,6 +190,13 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (read_payload): over the network one large read is quicker, and partial reads were starved of Python by the finders.
   Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): 93/125 CTB and 49/58 GFP
   found at threshold 5000 in EGFP (the earlier blob-and-split method: 75 and 42; it dropped bright regions over 300 um); NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
+- `frame_tiles.py`: the normal 2D view sharpens as it zooms (start window's Step 6 only). GET /frame/info, GET
+  /frame/tile?id&level&x&y: TILE px tiles of the JPX frame, all channels through sia.colorize (exactly the section
+  picture's colours), alpha where the frame is non-zero; 202 while the frame is read (one reader thread, newest request
+  first), then event frame_ready (the page re-asks its waiting tiles). Levels >= 2 from the frame read at quarter size
+  (a partial read), 0-1 from the full frame (whole read); QUARTER_KEEP / FULL_KEEP frames kept, PNGs in TILE_CACHE. The
+  page (atlas_page/js/tiles.js, shared with detection's tiles) asks only below the level of the section's own picture
+  (log2(frame width / picture width)), drawing the picture underneath meanwhile ("Loading sharper image…").
 - `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names

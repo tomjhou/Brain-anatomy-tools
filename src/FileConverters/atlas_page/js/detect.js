@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { $, state } from './state.js';
 import { scene, sections, draw } from './scene3d.js';
 import { pictureTransform, drawCut, cut } from './view2d.js';
+import { drawTileLayer, drawFrameTiles, showLoading } from './tiles.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
 const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 6, max_um: 30, background_um: 40, smooth_um: 1 };
@@ -196,96 +197,13 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
   const f = dstate ? dstate.frame : null;
   return f ? [f.w * f.pixel_um, f.h * f.pixel_um] : [1, s.aspect];
 }
-// The channel in full detail comes as tiles (detect_session.tile_png): TILE-pixel squares of the decoded frame at levels
-// L = 0 (full detail) .. Lmax (the whole frame in one tile), each shrunk 2**L times. The view asks for the level whose
-// pixels are about the screen's, only for the tiles it does not have; fetched tiles are kept (TILE_KEEP, least recently
-// used dropped first), so zooming back or panning over a seen place shows it at once. Until a tile is in, the coarser
-// tiles in hand are shown in its place ("Loading sharper image…"); with none, "Loading…". The whole frame (level Lmax)
-// is always asked for first, so after the first moment there is always something to show.
-const TILE_KEEP = 300, MAX_IN_FLIGHT = 4;
-const tiles = new Map();              // key -> {state: 'loading' | 'ready' | 'failed', img}; least recently used first
-let inFlight = 0, wanted = [];
-const showLoading = text => { const m = $('detailMsg'); m.hidden = !text; if (text) m.textContent = text; };
-const tileKey = (pv, L, x, y) => `${pv.id}|${pv.gen}|${params.channel}|${L}|${x}|${y}`;
-function tileAt(key) {                // (and marks it recently used)
-  const t = tiles.get(key);
-  if (t) { tiles.delete(key); tiles.set(key, t); }
-  return t;
-}
-function trimTiles() {
-  for (const [k, t] of tiles) { if (tiles.size <= TILE_KEEP) break; if (t.state !== 'loading') tiles.delete(k); }
-}
-function pumpTiles(pv) {
-  while (inFlight < MAX_IN_FLIGHT && wanted.length) {
-    const [key, L, x, y] = wanted.shift();
-    if (tiles.has(key)) continue;
-    const t = { state: 'loading', img: null };
-    tiles.set(key, t); inFlight++;
-    fetch(`detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}`).then(async r => {
-      if (!r.ok) throw new Error(String(r.status));
-      const img = new Image(), url = URL.createObjectURL(await r.blob());
-      // (the load event, not img.decode(): a page in a hidden window may put decoding off indefinitely)
-      await new Promise((ok, bad) => { img.onload = ok; img.onerror = bad; img.src = url; });
-      URL.revokeObjectURL(url);
-      t.img = img; t.state = 'ready';
-    }).catch(() => { t.state = 'failed'; })
-      .finally(() => { inFlight--; trimTiles(); drawCut(); });
-  }
-}
+// The channel in full detail comes as tiles (detect_session.tile_png; tiles.js draws them): the whole frame is always
+// asked for first, so after the first moment there is always something to show ("Loading sharper image…" over it).
 function drawTiles(ctx, s, v, T, pv) {
-  const [W, H] = pv.dims, TS = pv.tile || 512, dpr = window.devicePixelRatio || 1;
-  const Lmax = Math.max(0, Math.ceil(Math.log2(Math.max(W, H) / TS)));
-  // the part of the section on screen, in texture units
-  const r = cut.getBoundingClientRect(), [a, b, c, d, e, f] = T, det = a * d - b * c;
-  const toTex = (x, y) => { const X = (x - v.ox) / v.k - e, Y = (y - v.oy) / v.k - f; return [(d * X - c * Y) / det, (a * Y - b * X) / det]; };
-  const corners = [toTex(0, 0), toTex(r.width, 0), toTex(0, r.height), toTex(r.width, r.height)];
-  const clamp = q => Math.max(0, Math.min(1, q));
-  const s0 = clamp(Math.min(...corners.map(p => p[0]))), s1 = clamp(Math.max(...corners.map(p => p[0])));
-  const t0 = clamp(Math.min(...corners.map(p => p[1]))), t1 = clamp(Math.max(...corners.map(p => p[1])));
-  if (s1 <= s0 || t1 <= t0) { showLoading(''); return; }
-  // the level whose pixels are about the screen's (the sharper one when between two)
-  const perDevS = W / (Math.hypot(a, b) * v.k * dpr), perDevT = H / (Math.hypot(c, d) * v.k * dpr);
-  const L = Math.max(0, Math.min(Lmax, Math.floor(Math.log2(Math.max(1e-9, Math.min(perDevS, perDevT))))));
-  const span = lev => TS * 2 ** lev;                                 // frame pixels per tile side at a level
-  const range = lev => [Math.floor(s0 * W / span(lev)), Math.floor((s1 * W - 1e-6) / span(lev)),
-                        Math.floor(t0 * H / span(lev)), Math.floor((t1 * H - 1e-6) / span(lev))];
-  const pad = 0.6 / (Math.sqrt(Math.abs(det)) * v.k);                // (a hair of overlap: no seams between tiles)
-  ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = true;
-  // coarse to fine: each level's tiles in hand are painted over the coarser ones
-  for (let lev = Lmax; lev >= L; lev--) {
-    const [x0, x1, y0, y1] = range(lev);
-    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-      const t = tileAt(tileKey(pv, lev, x, y));
-      if (!t || t.state !== 'ready') continue;
-      const u0 = x * span(lev) / W, v0 = y * span(lev) / H;
-      const u1 = Math.min(1, (x + 1) * span(lev) / W), v1 = Math.min(1, (y + 1) * span(lev) / H);
-      ctx.drawImage(t.img, u0 - pad, v0 - pad, u1 - u0 + 2 * pad, v1 - v0 + 2 * pad);
-    }
-  }
-  ctx.restore();
-  // what to ask for: the whole frame first, then this level's tiles, nearest the middle of the screen first
-  const need = [], [x0, x1, y0, y1] = range(L), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) need.push([tileKey(pv, L, x, y), L, x, y]);
-  need.sort((p, q) => Math.hypot(p[2] - cx, p[3] - cy) - Math.hypot(q[2] - cx, q[3] - cy));
-  const [tx0, tx1, ty0, ty1] = range(Lmax);
-  const top = [];
-  for (let y = ty0; y <= ty1; y++) for (let x = tx0; x <= tx1; x++) top.push([tileKey(pv, Lmax, x, y), Lmax, x, y]);
-  wanted = [...top, ...need].filter(([k]) => !tiles.has(k));
-  pumpTiles(pv);
-  // the message: what is still missing at this level, and whether something coarser stands in for it
-  let missing = 0, bare = 0;
-  for (const [k, lev, x, y] of need) {
-    const t = tiles.get(k);
-    if (t && t.state !== 'loading') continue;                       // (ready, or failed: nothing to wait for)
-    missing++;
-    let covered = false;
-    for (let up = lev + 1; up <= Lmax && !covered; up++) {
-      const k2 = 2 ** (up - lev), t2 = tiles.get(tileKey(pv, up, Math.floor(x / k2), Math.floor(y / k2)));
-      covered = !!t2 && t2.state === 'ready';
-    }
-    if (!covered) bare++;
-  }
-  showLoading(!missing ? '' : bare ? 'Loading…' : 'Loading sharper image…');
+  const [W, H] = pv.dims;
+  const got = drawTileLayer(ctx, s, v, T, { prefix: `det|${pv.id}|${pv.gen}|${params.channel}|`, W, H, tile: pv.tile || 512, top: true,
+    url: (L, x, y) => `detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}` });
+  showLoading(!got.missing ? '' : got.bare ? 'Loading…' : 'Loading sharper image…');
 }
 
 export function drawDetectLayer(ctx, s, v) {
@@ -295,7 +213,8 @@ export function drawDetectLayer(ctx, s, v) {
     // (the preview is on but this section's channel is still being read: its picture will look different, one channel)
     const ch = dstate.channels[params.channel];
     showLoading(`Loading ${ch ? ch.name : 'the channel'}…`);
-  } else showLoading('');
+  } else if (id !== null) drawFrameTiles(ctx, s, v, T, id);          // (the normal view: sharper as it zooms in)
+  else showLoading('');
   const cells = pvCells.get(id) || runCells.get(id);
   if (cells && cells.st.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);

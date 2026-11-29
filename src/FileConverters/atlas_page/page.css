@@ -40,6 +40,19 @@ body.split #view { right: var(--twod); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
 #editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; }
 #editBar .astatus { text-align: right; }
+#saveDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+           width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
+#saveDlg::backdrop { background: rgba(0,0,0,.45); }
+#saveDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
+#saveDlg input[type=text] { flex: 1; min-width: 0; background: #12141a; color: var(--text); border: 1px solid var(--line);
+                            border-radius: 4px; padding: 4px 6px; font: inherit; }
+#saveDlg #saveSuffix { color: var(--muted); }
+#saveDlg #saveWhere { margin-top: 6px; font-size: 12px; word-break: break-all; }
+#saveDlg #saveMsg { margin-top: 8px; min-height: 1.2em; font-size: 12px; }
+#saveDlg #saveMsg.bad { color: #ff8a80; }
+#saveDlg #saveMsg.warn { color: var(--accent); }
+#saveDlg .dlgButtons { justify-content: flex-end; margin-top: 12px; }
 #editBar .astatus.muted { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 label { display: block; margin: 8px 0 2px; color: var(--muted); }
 input[type=range] { width: 100%; }

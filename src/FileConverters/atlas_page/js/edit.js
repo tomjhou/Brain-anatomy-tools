@@ -113,9 +113,46 @@ export function onTransforms(msg) {            // (the sections' new places came
   } else if (msg.message) { $('alignStatus').textContent = msg.message; $('alignStatus').className = 'astatus changed'; }
   askState();
 }
+// ---- Save transforms as…: a folder beside the JPX, its name chosen here (the Section Assembler checks it as it is typed) ----
+let saveCheck = null, saveCheckN = 0, saveTimer = 0;
+async function checkSaveName() {
+  const n = ++saveCheckN, name = $('saveName').value;
+  let st = null;
+  try {
+    st = await (await fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ op: 'save_check', name, id: state.selected }) })).json();
+  } catch (e) {}
+  if (n !== saveCheckN) return null;                // (typed on since)
+  const c = st && st.check, msg = $('saveMsg');
+  saveCheck = c || null;
+  if (!c) { msg.textContent = st && st.error ? st.error : 'Not connected to the Section Assembler.'; msg.className = 'bad'; }
+  else if (c.error) { msg.textContent = c.error; msg.className = 'bad'; }
+  else if (c.exists) { msg.textContent = 'This folder exists (saved here before): saving replaces its transform files.'; msg.className = 'warn'; }
+  else { msg.textContent = ''; msg.className = ''; }
+  $('saveOk').textContent = c && c.exists && !c.error ? 'Replace' : 'Save';
+  $('saveOk').disabled = !c || !!c.error;
+  return c;
+}
 $('saveBtn').addEventListener('click', () => {
+  const st = editState || {};
+  $('saveName').value = st.save_name || '';
+  $('saveSuffix').textContent = st.save_suffix || '_transforms';
+  $('saveWhere').textContent = st.save_dir ? 'In ' + st.save_dir : '';
+  $('saveMsg').textContent = ''; $('saveMsg').className = '';
+  $('saveDlg').showModal();
+  $('saveName').select();
+  checkSaveName();
+});
+$('saveName').addEventListener('input', () => { clearTimeout(saveTimer); saveTimer = setTimeout(checkSaveName, 200); });
+$('saveCancel').addEventListener('click', () => $('saveDlg').close());
+$('saveForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  clearTimeout(saveTimer);
+  const c = await checkSaveName();
+  if (!c || c.error) return;
+  $('saveDlg').close();
   $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
-  sendEdit({ op: 'save', id: state.selected });
+  sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });
 });
 $('restoreBtn').addEventListener('click', () => sendEdit({ op: 'restore', id: state.selected }));
 $('discardBtn').addEventListener('click', () => sendEdit({ op: 'discard', id: state.selected }));

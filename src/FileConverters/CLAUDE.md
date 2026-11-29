@@ -176,7 +176,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Three r160 GLSL3: declare `out`/`in` and the fragment output yourself (no gl_FragColor / varying).
 - `atlas_edit.py`: editing NeuroInfo's registration from the page (POST /edit -> StackInAtlas.edit -> RegistrationEditor).
   Only the ITK transforms change, never the JPX; saved to a NEW folder `<stack>_edited_transforms` beside the JPX (NeuroInfo's
-  folders are never written), remembered as the stack's transforms. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
+  folders are never written), remembered as the stack's transforms. Page: Save transforms as… dialog (name; `_transforms` fixed, so
+  find_transform_folders finds it; op save_check as typed, then save {name, replace}); folders Step 6 saved are listed in settings
+  `atlas_saved_folders` (`atlas_edit.is_ours`: may be replaced, shown as "Step 6 (your edits)" in the chooser); others refused. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
   AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
   rotation about its outline centre, shift solved from a move in the 2D frame. Undo per gesture; autosave in the picture
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan

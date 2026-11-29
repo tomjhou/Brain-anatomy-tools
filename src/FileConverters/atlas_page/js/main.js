@@ -32,6 +32,7 @@ window.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.id === 'secSlider') return;                           // (its own arrow keys step it, and so the section)
   if (e.target.tagName === 'SELECT') return;
+  if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
   if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }

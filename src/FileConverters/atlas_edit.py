@@ -21,6 +21,7 @@ Undo: a snapshot before each gesture (a whole drag is one) or each typed value. 
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again; saving the
 transforms removes it."""
 import hashlib
+import os
 import json
 import math
 import threading
@@ -34,6 +35,35 @@ import numpy as np
 import atlas_alignment as aa
 
 UNDO_MAX = 200
+SUFFIX = "_transforms"          # (a saved folder's name ends so: atlas_view3d.find_transform_folders looks for such folders)
+BAD_NAME_CHARS = set('\\/:*?"<>|')
+
+
+def saved_folders():
+    """The folders Step 6 has saved transforms into (on this computer), as normalized paths: they may be written over again,
+    unlike NeuroInfo's own. Kept in the aligner's settings."""
+    try:
+        import jpx_aligner as ja
+        known = ja.load_settings().get("atlas_saved_folders", [])
+        return {os.path.normcase(os.path.abspath(p)) for p in known if isinstance(p, str)}
+    except Exception:
+        return set()
+
+
+def _add_saved_folder(folder):
+    try:
+        import jpx_aligner as ja
+        known = [p for p in ja.load_settings().get("atlas_saved_folders", []) if isinstance(p, str)]
+        if os.path.normcase(os.path.abspath(folder)) not in {os.path.normcase(os.path.abspath(p)) for p in known}:
+            ja.save_settings(atlas_saved_folders=known + [str(folder)])
+    except Exception:
+        pass
+
+
+def is_ours(folder):
+    """Whether a transforms folder was saved from Step 6 (the default name, or one it saved under another name)."""
+    folder = Path(folder)
+    return folder.name.lower().endswith("_edited" + SUFFIX) or os.path.normcase(os.path.abspath(folder)) in saved_folders()
 AUTOSAVE_DELAY_S = 1.0
 GLOBAL_KEYS = ("altitude", "azimuth", "scale_x", "scale_y", "ap_shift", "spacing")
 
@@ -99,7 +129,8 @@ class RegistrationEditor:
         with self.lock:
             return {"globals": self.globals(), "section": self.section_state(n) if n is not None else None,
                     "dirty": self.dirty, "can_undo": bool(self.undo), "saved_to": self.saved_to,
-                    "pending_restore": self.pending_restore}
+                    "pending_restore": self.pending_restore,
+                    "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
 
     def _same_section(self, n):
         a, b = self.reg.sections[n], self.original[n]
@@ -122,8 +153,12 @@ class RegistrationEditor:
                     self.gesture = None
                     self._changed()
                 return self.state(n)
+            if kind == "save_check":
+                st = self.state(n)
+                st["check"] = self.save_check(op.get("name", ""))
+                return st
             if kind == "save":
-                folder = self.save()
+                folder = self.save(op.get("name"), overwrite=bool(op.get("replace")))
                 st = self.state(n)
                 st["saved_to"] = folder
                 return st
@@ -282,11 +317,50 @@ class RegistrationEditor:
         jpx = Path(self.jpx_path)
         return jpx.parent / f"{self.reg.stack_name or jpx.stem}_edited_transforms"
 
-    def save(self):
+    def default_save_name(self):
+        """The Save transforms as dialog's name (without SUFFIX): where these were saved last, or the folder they came from if
+        Step 6 saved it, else '<stack>_edited'."""
+        for folder in (self.saved_to, self.base_folder):
+            if folder and is_ours(folder) and Path(folder).name.endswith(SUFFIX):
+                return Path(folder).name[:-len(SUFFIX)]
+        return self.output_folder().name[:-len(SUFFIX)]
+
+    def save_target(self, name):
+        """The folder a name (SUFFIX added) means: beside the JPX. ValueError says what is wrong with the name."""
+        name = (name or "").strip()
+        if name.lower().endswith(SUFFIX):
+            name = name[:-len(SUFFIX)]
+        if not name:
+            raise ValueError("Type a name for the folder.")
+        bad = sorted(set(name) & BAD_NAME_CHARS)
+        if bad or name.endswith(".") or name.endswith(" "):
+            raise ValueError("A folder name cannot contain " + " ".join(bad) if bad else "A folder name cannot end with a dot or a space.")
+        return Path(self.jpx_path).parent / (name + SUFFIX)
+
+    def save_check(self, name):
+        """What saving under `name` would do: {"folder", "exists" (it holds transforms already), "ours", "error"}."""
+        try:
+            folder = self.save_target(name)
+        except ValueError as e:
+            return {"folder": "", "exists": False, "ours": False, "error": str(e)}
+        exists = folder.is_dir() and any(aa.FILE_RE.match(p.name) for p in folder.iterdir())
+        ours = is_ours(folder)
+        error = "" if not exists or ours else ("That is one of NeuroInfo's folders: Step 6 never writes into those. "
+                                               "Choose another name.")
+        return {"folder": str(folder), "exists": exists, "ours": ours, "error": error}
+
+    def save(self, name=None, overwrite=False):
         """Writes every section's ITK file into the output folder (eight at a time: a network drive costs a request per
-        file); NeuroInfo's own folders are never written to. Returns the folder."""
+        file): the default '<stack>_edited_transforms', or `name` + SUFFIX, beside the JPX. NeuroInfo's own folders are never
+        written to; one saved before is written over only with overwrite. Returns the folder."""
+        if name is not None:
+            check = self.save_check(name)
+            if check["error"]:
+                raise ValueError(check["error"])
+            if check["exists"] and not overwrite:
+                raise ValueError(f"{Path(check['folder']).name} exists already.")
         with self.lock:
-            folder = self.output_folder()
+            folder = self.output_folder() if name is None else self.save_target(name)
             folder.mkdir(parents=True, exist_ok=True)
             name = self.reg.stack_name
             items = sorted(self.reg.sections.items())
@@ -300,6 +374,7 @@ class RegistrationEditor:
                 self._autosave_timer.cancel()
             self._remove_autosave()
             self.pending_restore = ""
+        _add_saved_folder(folder)
         if self.on_saved is not None:
             try:
                 self.on_saved(folder)

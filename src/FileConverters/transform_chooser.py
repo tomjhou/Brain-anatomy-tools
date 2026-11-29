@@ -24,7 +24,8 @@ COLUMNS = [  # (key, heading, width, anchor)
 
 
 def _kind(folder):
-    return "Step 6 (your edits)" if folder.name.lower().endswith("_edited_transforms") else "NeuroInfo"
+    import atlas_edit
+    return "Step 6 (your edits)" if atlas_edit.is_ours(folder) else "NeuroInfo"
 
 
 def _with_remembered(folders, remembered):

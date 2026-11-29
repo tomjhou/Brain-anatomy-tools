@@ -1,0 +1,197 @@
+// The 2D panel beside the 3D view: the selected section with the atlas cut along its plane, zoom and pan, region names
+// under the pointer, and the panel's bar (previous / next, level, fill, opacity, Fit).
+//
+// Two ways to show the selected section in 2D:
+//   aligned to the atlas (the default): the atlas held still in one plane frame shared by all sections (u left-right,
+//     v dorsal-ventral, um; from the server), the picture placed into it by its own 2D transform (rotated, shifted and
+//     stretched as NeuroInfo's registration places it); the cut covers the frame's fixed window (the brain's extent).
+//   as in the JPX: the picture as the frame holds it, the cut drawn into its square.
+// Each keeps its own zoom and pan while stepping through the sections; Fit frames the brain (aligned) or every
+// section's outline together (JPX).
+//
+// The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: drag moves the
+// section, Shift-drag turns it; Ctrl- or right-drag still pans).
+import * as THREE from 'three';
+import { $, state } from './state.js';
+import { sections, borders, setMatrix, applyVisibility, resize, step, draw } from './scene3d.js';
+import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
+import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
+
+export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
+const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
+export const viewNow = () => views[aligned() ? 'atlas' : 'jpx'];
+export function unfitViews() { views.atlas.fitted = views.jpx.fitted = false; }
+
+function rowMajor(m4) { const e = m4.elements; return [0, 1, 2, 3].map(r => [0, 1, 2, 3].map(c => e[c * 4 + r])); }
+export function pictureTransform(s) {
+  // [a, b, c, d, e, f]: texture (s, t) -> the 2D view's coordinates (x = a s + c t + e, y = b s + d t + f): frame um when
+  // aligned (the frame's rows times the section's matrix), or the section's square with its true shape in the JPX
+  if (!aligned()) return [1, 0, 0, s.aspect, 0, 0];
+  const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m;
+  const A = (r, c) => P[r * 4] * M[0][c] + P[r * 4 + 1] * M[1][c] + P[r * 4 + 2] * M[2][c] + P[r * 4 + 3] * M[3][c];
+  return [A(0, 0), A(1, 0), A(0, 1), A(1, 1), A(0, 3), A(1, 3)];
+}
+
+// the server's cut (without the GPU cut): a picture of the borders, asked for at most every 60 ms
+let cutImage = null, cutMode = null, cutBusy = false, cutAgain = false, cutTimer = null;
+export function forgetServerCut() { cutImage = null; $('cutMsg').textContent = ''; }
+export function refreshCut() {   // (at most every 60 ms, even while edits keep coming; one request at a time, a change meanwhile asks again)
+  if (gpu.ready) { if (state.selected !== null) placeGpuBorders(); applyVisibility(); drawCut(); return; }
+  if (cutTimer) return;
+  cutTimer = setTimeout(() => {
+    cutTimer = null;
+    if (state.selected === null) return;
+    if (cutBusy) { cutAgain = true; return; }
+    cutBusy = true;
+    const id = state.selected, mode = aligned() ? 'atlas' : 'jpx';
+    const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` +
+                (mode === 'atlas' ? '&frame=atlas' : '') + `&_=${Date.now()}`;
+    let placed = null;
+    fetch(url).then(async r => {
+      if (!r.ok) throw new Error(await r.text());
+      placed = (r.headers.get('X-Cut-Matrix') || '').split(',').map(Number);
+      const img = new Image();                    // (an <img>, not an ImageBitmap: WebGL ignores flipY for those)
+      const blobUrl = URL.createObjectURL(await r.blob());
+      img.src = blobUrl; await img.decode(); URL.revokeObjectURL(blobUrl);
+      return img;
+    }).then(img => {
+      if (id !== state.selected || mode !== (aligned() ? 'atlas' : 'jpx')) return;
+      cutImage = img; cutMode = mode; $('cutMsg').textContent = '';
+      const tex = new THREE.Texture(img); tex.colorSpace = THREE.SRGBColorSpace; tex.needsUpdate = true;
+      borders.material.map?.dispose(); borders.material.map = tex; borders.material.needsUpdate = true;
+      if (placed && placed.length === 16) setMatrix(borders, placed);     // (where the server made this cut)
+      applyVisibility(); drawCut();
+    }).catch(e => { $('cutMsg').textContent = 'No atlas cut: ' + e.message; drawCut(); })
+      .finally(() => { cutBusy = false; if (cutAgain) { cutAgain = false; refreshCut(); } });
+  }, 60);
+}
+
+export const cut = $('cut');
+const ctx = cut.getContext('2d');
+export function layout() {
+  const split = $('show2d').checked && state.selected !== null;
+  document.body.classList.toggle('split', split);
+  resize();
+}
+function sizeCut() {
+  const r = cut.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  if (cut.width !== Math.round(r.width * dpr) || cut.height !== Math.round(r.height * dpr)) {
+    cut.width = Math.round(r.width * dpr); cut.height = Math.round(r.height * dpr);
+  }
+  return [r.width, r.height, dpr];
+}
+function fit() {
+  const v = viewNow();
+  const [w, h] = sizeCut();
+  let box;
+  if (aligned()) box = state.planeFrame.box;
+  else {                                          // (every section's outline, in its square: the stack's extent)
+    box = [Infinity, Infinity, -Infinity, -Infinity];
+    let aspect = 1;
+    for (const s of sections.values()) {
+      aspect = s.aspect;
+      box = [Math.min(box[0], s.box[0]), Math.min(box[1], s.box[1] * s.aspect),
+             Math.max(box[2], s.box[2]), Math.max(box[3], s.box[3] * s.aspect)];
+    }
+    if (!isFinite(box[0])) box = [0, 0, 1, aspect];
+  }
+  v.k = Math.min(w / Math.max(box[2] - box[0], 1e-9), h / Math.max(box[3] - box[1], 1e-9)) * 0.94;
+  v.ox = w / 2 - v.k * (box[0] + box[2]) / 2; v.oy = h / 2 - v.k * (box[1] + box[3]) / 2;
+  v.fitted = true;
+}
+export function drawCut() {
+  if (!document.body.classList.contains('split')) return;
+  clearGpuCut();
+  const [w, h, dpr] = sizeCut();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#0d0f14'; ctx.fillRect(0, 0, w, h);
+  const s = sections.get(state.selected); if (!s) return;
+  const v = viewNow();
+  if (!v.fitted) fit();
+  $('twodTitle').textContent = 'Section ' + s.label;
+  ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
+  ctx.imageSmoothingEnabled = true;
+  if (s.image) {
+    ctx.save(); ctx.transform(...pictureTransform(s)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
+  }
+  if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
+  if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx')) {
+    ctx.globalAlpha = +$('cutOp').value / 100;
+    if (aligned()) {
+      const [u0, v0, u1, v1] = state.planeFrame.box;
+      ctx.imageSmoothingEnabled = v.k * (u1 - u0) > cutImage.width;      // (sharp borders when zoomed in)
+      ctx.drawImage(cutImage, u0, v0, u1 - u0, v1 - v0);
+    } else {
+      ctx.imageSmoothingEnabled = v.k > cutImage.width;
+      ctx.drawImage(cutImage, 0, 0, 1, s.aspect);
+    }
+    ctx.globalAlpha = 1;
+  }
+}
+function viewToTexture(s, x, y) {                 // view coordinates -> texture (s, t), through the picture's transform
+  const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;
+  const X = x - e, Y = y - f;
+  return [(d * X - c * Y) / det, (a * Y - b * X) / det];
+}
+export function viewPoint(e) {                    // a pointer event's position in the 2D view's coordinates
+  const v = viewNow(), r = cut.getBoundingClientRect();
+  return [(e.clientX - r.left - v.ox) / v.k, (e.clientY - r.top - v.oy) / v.k];
+}
+
+// the mouse
+cut.addEventListener('wheel', e => {
+  e.preventDefault();
+  const v = viewNow(), r = cut.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const f = Math.exp(-e.deltaY * 0.0015);
+  v.ox = x - (x - v.ox) * f; v.oy = y - (y - v.oy) * f; v.k *= f;
+  drawCut();
+}, { passive: false });
+let drag = null;
+cut.addEventListener('contextmenu', e => e.preventDefault());
+cut.addEventListener('pointerdown', e => {
+  cut.setPointerCapture(e.pointerId);
+  if (startEditDrag(e)) return;
+  const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy];
+});
+cut.addEventListener('pointerup', () => { drag = null; endEditDrag(); });
+let whereBusy = false, whereNext = null;
+cut.addEventListener('pointermove', e => {
+  const v = viewNow();
+  updateCutCursor(e);
+  if (editDragging()) { moveEditDrag(e); return; }
+  if (drag) { v.ox = drag[2] + e.clientX - drag[0]; v.oy = drag[3] + e.clientY - drag[1]; drawCut(); return; }
+  const s = sections.get(state.selected); if (!s) return;
+  const [u, t] = viewToTexture(s, ...viewPoint(e));
+  if (!aligned() && (u < 0 || u > 1 || t < 0 || t > 1)) { $('where').innerHTML = '<span class="dim">Outside the section.</span>'; return; }
+  if (gpu.ready) { showWhere(regionHere(s, u, t)); return; }
+  whereNext = [state.selected, u, t];
+  if (!whereBusy) askWhere();
+});
+function askWhere() {                            // (the newest pointer position only, one request at a time)
+  if (!whereNext) return;
+  const [id, u, v] = whereNext; whereNext = null; whereBusy = true;
+  fetch(`region?id=${id}&s=${u}&t=${v}`).then(r => r.json()).then(showWhere)
+    .catch(() => {}).finally(() => { whereBusy = false; if (whereNext) askWhere(); });
+}
+function showWhere(info) {
+  if (info.error) { $('where').textContent = info.error; return; }
+  const lv = info.levels || {}, a = info.atlas || [0, 0, 0];
+  const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span>`;
+  const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  $('where').innerHTML = lv.substructure
+    ? `<span class="acr">${esc(lv.substructure[0])}</span> ${esc(lv.substructure[1])}<br>` +
+      `<span class="dim">${esc(lv.structure[1])} · ${esc(lv.division[1])}</span> · ${at}`
+    : `<span class="dim">Outside the brain</span> · ${at}`;
+}
+cut.addEventListener('pointerleave', () => { whereNext = null; });
+
+// the bar
+$('prev').addEventListener('click', () => step(-1));
+$('next').addEventListener('click', () => step(1));
+$('fit').addEventListener('click', () => { fit(); drawCut(); });
+$('close2d').addEventListener('click', () => { $('show2d').checked = false; layout(); });
+$('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
+$('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
+$('aligned').addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
+$('cutOp').addEventListener('input', () => { restyleBorders(); drawCut(); draw(); });
+$('show2d').addEventListener('change', () => { layout(); if (state.selected !== null) refreshCut(); });

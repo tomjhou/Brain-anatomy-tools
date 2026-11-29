@@ -1,0 +1,10 @@
+// What the page's modules share. Modules can read each other's exports but not assign them, so anything one module
+// changes and others read lives here, in one object.
+export const $ = id => document.getElementById(id);
+
+export const state = {
+  selected: null,       // the selected section's id, or null
+  planeFrame: null,     // the atlas-aligned 2D view's frame (scene.json 'frame'): {m: 16 numbers, row by row, atlas ->
+                        // (u, v, w); box: [u0, v0, u1, v1], the brain's extent in it}
+  editOK: true,         // false once the Section Assembler says editing is not available here (POST /edit: 503)
+};

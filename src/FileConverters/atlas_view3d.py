@@ -2,10 +2,12 @@
 """
 atlas_view3d.py
 
-Step 6: the sections placed in the atlas, in 3D, around a see-through brain. The page (atlas_view3d_page.py, Three.js) is
-served from this process on 127.0.0.1 and opened in the browser; everything it shows comes from here:
+Step 6: the sections placed in the atlas, in 3D, around a see-through brain. The page (the atlas_page folder: index.html,
+page.css, ES modules in js/; Three.js) is served from this process on 127.0.0.1 and opened in the browser; everything it
+shows comes from here:
 
-  GET  /                  the page
+  GET  /                  the page (atlas_page/index.html, its title filled in)
+  GET  /page/<path>       the page's other files (atlas_page/<path>)
   GET  /scene.json        the brain shell's size and every section (its texture's url and its 4x4 matrix)
   GET  /shell.bin         the brain shell: float32 vertices (x, y, z), then uint32 triangles
   GET  /tex/<id>.png      a section's picture (RGBA: outside its outline is transparent)
@@ -30,6 +32,7 @@ from annotation_25.nii.gz (the ABC atlas browser's download, or any CCF annotati
 """
 import gzip
 import hashlib
+import html
 import io
 import json
 import math
@@ -50,6 +53,22 @@ SHELL_SMOOTH_ITERATIONS = 12   # Taubin (shrink-free) smoothing passes of the vo
 TEXTURE_MAX_PX = 512           # longest side of a section's picture in 3D
 NO_OUTLINE_THRESHOLD = 0.04    # a section without an outline shows where its picture is brighter than this (0..1)
 CCF_VOXEL_UM = 25.0
+PAGE_DIR = Path(__file__).resolve().parent / "atlas_page"   # (packaged: beside the modules too; assembler.spec copies it)
+PAGE_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+              ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml"}
+
+
+def page_file(rel):
+    """atlas_page/<rel> as (bytes, content type), or None: only files inside the folder, of the types above."""
+    try:
+        path = (PAGE_DIR / rel).resolve()
+        path.relative_to(PAGE_DIR.resolve())            # (no '..' out of the folder)
+    except (ValueError, OSError):
+        return None
+    kind = PAGE_TYPES.get(path.suffix.lower())
+    if kind is None or not path.is_file():
+        return None
+    return path.read_bytes(), kind
 
 
 # ---- the brain shell -----------------------------------------------------------------------------------------------
@@ -383,8 +402,11 @@ class AtlasView3D:
                 def do_GET(self):
                     path = self.path.split("?", 1)[0]
                     if path in ("/", "/index.html"):
-                        from atlas_view3d_page import PAGE
-                        self._send(PAGE.replace("__TITLE__", view.title).encode("utf-8"), "text/html; charset=utf-8")
+                        page = (PAGE_DIR / "index.html").read_text(encoding="utf-8")
+                        self._send(page.replace("__TITLE__", html.escape(view.title)).encode("utf-8"), "text/html; charset=utf-8")
+                    elif path.startswith("/page/"):
+                        found = page_file(path[len("/page/"):])
+                        self._send(*found) if found else self._send(b"", "text/plain", 404)
                     elif path == "/scene.json":
                         with view._lock:
                             body = json.dumps(view._scene).encode()

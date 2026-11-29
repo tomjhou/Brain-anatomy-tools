@@ -1,0 +1,77 @@
+// Step 6's page (served by atlas_view3d): the sections placed in the atlas in 3D around a see-through brain, the selected
+// one beside it in 2D with the atlas cut along its plane, and editing of the atlas registration. Everything it shows
+// comes from the Section Assembler; changes arrive as server-sent events (/events).
+//
+//   state.js    what the modules share (the selected section, the 2D frame, whether editing is available)
+//   scene3d.js  the 3D view, the sections, selecting
+//   gpucut.js   the atlas cut drawn on the graphics card (2D panel and 3D borders)
+//   view2d.js   the 2D panel: picture, cut, zoom / pan, region names, its bar
+//   edit.js     editing the registration (left panel's alignment box, the section's fields, drag / Shift-drag)
+//   main.js     this: the left panel, the keyboard, the server's events, starting up
+//
+// The modules import each other in a circle; that is fine as long as module top level only builds its own things and
+// adds listeners: everything that calls across modules runs from here, after all of them are loaded.
+import { $, state } from './state.js';
+import { sections, borders, addSection, disposeSection, firstViewOnce, applyVisibility, setMatrix, select, step,
+         setView, draw, resize, loadScene } from './scene3d.js';
+import { gpu, loadGpu } from './gpucut.js';
+import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
+import { askState, undo } from './edit.js';
+
+// the settings panel folds up to its title (remembered in this browser)
+function setPanelCollapsed(on) {
+  $('panel').classList.toggle('collapsed', on);
+  try { localStorage.setItem('atlas3d.panelCollapsed', on ? '1' : '0'); } catch (e) {}
+}
+$('panelHead').addEventListener('click', () => setPanelCollapsed(!$('panel').classList.contains('collapsed')));
+try { setPanelCollapsed(localStorage.getItem('atlas3d.panelCollapsed') === '1'); } catch (e) {}
+for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
+document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+
+// the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
+  if (e.target.tagName === 'SELECT') return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
+  if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }
+  else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }
+});
+
+window.addEventListener('resize', () => { unfitViews(); resize(); });
+resize();
+borders.material.opacity = +$('cutOp').value / 100;
+
+// the Section Assembler's news
+const events = new EventSource('events');
+events.onmessage = e => {
+  const msg = JSON.parse(e.data);
+  if (msg.kind === 'reload') loadScene();
+  else if (msg.kind === 'add') {
+    for (const info of msg.sections) {
+      const old = sections.get(info.id);
+      if (old) { disposeSection(old); sections.delete(info.id); }
+      addSection(info, info.order);
+    }
+    $('busy').style.display = 'none';
+    firstViewOnce();
+    applyVisibility();
+  }
+  else if (msg.kind === 'matrices') {
+    for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
+    if (state.selected !== null && msg.m[state.selected]) {
+      if (gpu.ready) setMatrix(borders, msg.m[state.selected]);        // (drawn here: always where the section is)
+      else if (!aligned()) setMatrix(borders, msg.m[state.selected]);  // (the old borders move with it until the new cut arrives)
+      drawCut();                                 // (aligned: the picture moves in the still atlas)
+      refreshCut();
+    }
+    window.movesReceived = (window.movesReceived || 0) + 1;
+    draw();
+  } else if (msg.kind === 'select') select(msg.id, false);
+};
+events.onerror = () => { $('status').textContent = 'Not connected to the Section Assembler (closed?).'; };
+events.onopen = () => { $('status').textContent =
+  'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.'; };
+loadScene();
+loadGpu();
+askState();

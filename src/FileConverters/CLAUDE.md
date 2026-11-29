@@ -133,7 +133,13 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `*_transforms` folder NeuroInfo writes beside a detection run; all of G3's were identical). The transform (NOT ITK's usual
   ScaleVersor3D) is in the module docstring; checked against marker exports (*_points.csv) to 0.07 um; written back byte for byte.
   Atlas um = CCF um (x ML, y DV down, z AP), verified: G3's cells fall in the CCF annotation_25 as they are.
-- `atlas_view3d.py`: Three.js page (`atlas_view3d_page.py`, a string so it packages) served on 127.0.0.1 with server-sent events.
+- `atlas_view3d.py`: serves the page on 127.0.0.1 with server-sent events: `/` is `atlas_page/index.html` (title filled in),
+  `/page/<path>` the rest of `atlas_page/` (`page_file`: only inside that folder, known types). The page: `page.css`,
+  `nowebgl.js`, and ES modules in `atlas_page/js/` (no build step): `state.js` (what modules share: selected section, plane
+  frame, editOK; modules cannot assign each other's exports), `scene3d.js`, `gpucut.js`, `view2d.js`, `edit.js`, `main.js`
+  (startup, keyboard, events). The modules import each other in a circle: module top level only builds its own things and
+  adds listeners; cross-module calls start from main.js. New features get their own module. Packaged: assembler.spec copies
+  the folder (`datas`), and `--selftest` checks it is there. Three.js r160 still comes from jsDelivr (import map in index.html).
   A section = its preview as a texture (alpha = its outline) + one 4x4 matrix (texture unit square -> atlas um, through the
   aligner's edit and NeuroInfo's transform), so edits send matrices only. Brain shell: 100 um voxel surface of annotation_25,
   Taubin-smoothed, cached in jpx_aligner_cache.

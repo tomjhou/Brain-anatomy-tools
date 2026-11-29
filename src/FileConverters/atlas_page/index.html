@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<!-- Step 6's page (atlas_view3d serves this folder at /page/, and this file at / with __TITLE__ filled in).
+     The script is ES modules in js/ (main.js loads the rest); Three.js r160 through the import map below. -->
+<link rel="stylesheet" href="page/page.css">
+<script src="page/nowebgl.js"></script>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="busy">Loading…</div>
+<div id="panel">
+  <h1 id="panelHead" title="Show or hide these settings"><span class="chev">▼</span>__TITLE__</h1>
+  <div id="panelBody">
+  <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
+  <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="15">
+  <label for="every">Show every <span id="everyN">1</span> section</label>
+  <input id="every" type="range" min="1" max="20" value="1">
+  <div class="check"><input id="only" type="checkbox"><label for="only">Only the selected section</label></div>
+  <div class="check"><input id="show2d" type="checkbox" checked><label for="show2d">Atlas cut beside it (2D)</label></div>
+  <div class="check"><input id="borders3d" type="checkbox" checked><label for="borders3d">Atlas borders on it in 3D</label></div>
+  <div class="row">
+    <button data-view="side">Side</button><button data-view="top">Top</button>
+    <button data-view="front">Front</button><button data-view="oblique">Oblique</button>
+  </div>
+  <div id="picked"></div>
+  <details id="alignBox" open>
+    <summary>Atlas alignment (all sections)</summary>
+    <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
+      <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
+    <div id="alignRows"></div>
+    <div class="row"><button id="undoBtn" title="Undo the last change (Ctrl+Z)" disabled>Undo</button>
+      <button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+    <div id="alignStatus" class="astatus"></div>
+  </details>
+  </div>
+</div>
+<div id="twod">
+  <div id="twodBar">
+    <div class="title" id="twodTitle"></div>
+    <div class="group"><button id="prev" title="Previous section (←)">◄</button><button id="next" title="Next section (→)">►</button></div>
+    <div class="group"><label for="level">Regions</label>
+      <select id="level"><option value="division">Divisions</option><option value="structure" selected>Structures</option>
+        <option value="substructure">Substructures</option></select></div>
+    <div class="group" title="Checked: the atlas held still, each picture placed into it (rotated, shifted and stretched as the registration places it). Unchecked: the picture as in the JPX, with the atlas drawn into it.">
+      <input id="aligned" type="checkbox" checked><label for="aligned">Aligned to the atlas</label></div>
+    <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
+    <div class="group"><label for="cutOp">Atlas</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
+    <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
+    <div class="group" id="secEdit" hidden title="This section's place in the atlas (NeuroInfo's registration): its rotation in its own plane and its shift (µm, before the shrinkage scale). Drag the picture to move it, Shift-drag to turn it, Ctrl-drag to pan the view.">
+      <label for="secRot">Rotation</label><input id="secRot" type="number" step="0.1">°
+      <label for="secX">Shift</label><input id="secX" type="number" step="5"><input id="secY" type="number" step="5">µm
+      <button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div>
+    <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button>
+      <button id="close2d" title="Close the 2D panel">✕</button></div>
+  </div>
+  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="cutMsg"></div></div>
+  <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
+</div>
+<div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
+<script type="module" src="page/js/main.js"></script>
+</body>
+</html>

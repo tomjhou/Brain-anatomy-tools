@@ -104,8 +104,15 @@ def selftest():
     def program():
         import neuroinfo_stack, section_loader, section_project, jpx_aligner, SerialAssembler, neuroinfo_dialogs  # noqa: F401,E401
 
+    def atlas_page():                        # (Step 6's web page: a folder of files, which the spec must copy in)
+        import atlas_view3d
+        for rel in ("index.html", "page.css", "nowebgl.js", "js/main.js"):
+            if atlas_view3d.page_file(rel) is None:
+                raise FileNotFoundError(atlas_view3d.PAGE_DIR / rel)
+
     for name, fn in (("the program's own modules", program), ("JPEG 2000 (imagecodecs)", jpeg2000), ("OpenCV", opencv), ("Pillow", pillow),
-                     ("HDF5 (h5py)", hdf5), ("Zeiss .czi reader (czifile)", czi), ("rasterio / GDAL windows", rasterio_window), ("Tk", tk_window)):
+                     ("HDF5 (h5py)", hdf5), ("Zeiss .czi reader (czifile)", czi), ("rasterio / GDAL windows", rasterio_window), ("Tk", tk_window),
+                     ("Step 6's web page (atlas_page)", atlas_page)):
         check(name, fn)
     from app_version import VERSION
     say(f"version {VERSION}; " + ("ALL FINE" if not problems else "PROBLEMS: " + ", ".join(problems)))

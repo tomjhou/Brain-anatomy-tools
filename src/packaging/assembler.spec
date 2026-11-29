@@ -11,6 +11,8 @@ source = os.path.join(root, "FileConverters")
 # These libraries load their compiled parts and data files by names that PyInstaller cannot see from the imports (imagecodecs imports its
 # codecs lazily; rasterio needs GDAL's data folder and modules it names as strings), so everything of them is taken.
 datas, binaries, hiddenimports = [], [], ["PIL.ImageTk", "psutil"]
+# Step 6's web page (atlas_view3d serves it from the folder beside its module)
+datas += [(os.path.join(source, "atlas_page"), "atlas_page")]
 for package in ("imagecodecs", "rasterio", "czifile", "h5py"):
     package_datas, package_binaries, package_hidden = collect_all(package)
     datas += package_datas

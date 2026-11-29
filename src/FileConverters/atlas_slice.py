@@ -60,7 +60,7 @@ class Atlas:
         self._gpu_lock = threading.Lock()
 
     def gpu_payload(self):
-        """(header dict, gzip bytes) for the page's own drawing of cuts (WebGL, atlas_view3d_page): the volume cropped to the
+        """(header dict, gzip bytes) for the page's own drawing of cuts (WebGL, atlas_page/js/gpucut.js): the volume cropped to the
         brain, uint16 little-endian, x = left-right fastest, then dorsal-ventral, then anterior-posterior (its own [AP, DV, ML]
         order, as a WebGL 3D texture wants it); the header gives its size, where it starts (voxels), each label's region code
         at every level, and the names. Made once and cached on disk (compressing takes some seconds)."""

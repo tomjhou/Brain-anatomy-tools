@@ -1,0 +1,63 @@
+/* The Step 6 page's look (atlas_page/index.html). */
+:root { --bg: #12141a; --panel: rgba(28, 31, 40, 0.92); --text: #dde3ee; --muted: #8b94a7; --accent: #ffd166;
+        --line: #3c4458; --twod: 46%; }
+[hidden] { display: none !important; }   /* (the 'hidden' attribute wins over display: flex / block set by a class) */
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+             font: 13px/1.4 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+#view { position: fixed; top: 0; left: 0; bottom: 0; right: 0; }
+body.split #view { right: var(--twod); }
+#panel { position: fixed; top: 12px; left: 12px; width: 250px; padding: 12px 14px; background: var(--panel);
+         border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
+#panel h1 { font-size: 14px; margin: 0; font-weight: 600; cursor: pointer; display: flex; align-items: center; gap: 6px;
+            user-select: none; }
+#panel h1 .chev { color: var(--muted); font-size: 11px; width: 10px; transition: transform .15s; }
+#panel.collapsed h1 .chev { transform: rotate(-90deg); }
+#panelBody { margin-top: 8px; }
+#panel.collapsed #panelBody { display: none; }
+label { display: block; margin: 8px 0 2px; color: var(--muted); }
+input[type=range] { width: 100%; }
+.row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+button, select { background: #2c3242; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+                 padding: 3px 9px; cursor: pointer; font: inherit; }
+button:hover { background: #38405a; }
+.check { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text); }
+.check label { margin: 0; color: inherit; }
+#status { position: fixed; left: 12px; bottom: 10px; color: var(--muted); }
+#picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
+#busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
+        font-size: 15px; pointer-events: none; }
+#twod { position: fixed; top: 0; right: 0; bottom: 0; width: var(--twod); display: none; flex-direction: column;
+        background: #0d0f14; border-left: 1px solid var(--line); }
+body.split #twod { display: flex; }
+#twodBar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 8px 10px;
+           border-bottom: 1px solid var(--line); background: #171a22; }
+#twodBar .title { color: var(--accent); font-weight: 600; flex: 1 1 100%; overflow: hidden; text-overflow: ellipsis;
+                  white-space: nowrap; }
+#twodBar .group { display: flex; align-items: center; gap: 6px; }
+#twodBar input[type=range] { width: 90px; }
+#twodBar label { margin: 0; }
+#cutHost { position: relative; flex: 1; min-height: 0; }
+#cut { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+#cutGL { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#cutMsg { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: var(--muted); pointer-events: none; }
+#where { padding: 6px 10px; border-top: 1px solid var(--line); min-height: 2.8em; color: var(--text); background: #171a22; }
+#where .acr { color: var(--accent); font-weight: 600; }
+#where .dim { color: var(--muted); }
+.warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
+.warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
+          color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
+#alignBox { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+#alignBox summary { cursor: pointer; font-weight: 600; }
+#panel { max-height: calc(100vh - 60px); overflow-y: auto; }
+.arow label { margin: 6px 0 1px; }
+.pair { display: flex; gap: 6px; align-items: center; }
+.pair input[type=range] { flex: 1; min-width: 0; }
+.pair input[type=number], #secEdit input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
+.astatus { margin-top: 6px; color: var(--muted); }
+.astatus.changed { color: var(--accent); }
+.astatus.bad { color: #ff8a8a; }
+#restoreBar { margin-top: 6px; padding: 6px; border: 1px solid var(--accent); border-radius: 4px; }
+button:disabled { opacity: 0.45; cursor: default; }
+#noWebGL { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px;
+           background: #3a1517; border: 1px solid #e5484d; z-index: 10; }

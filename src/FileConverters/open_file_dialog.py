@@ -32,16 +32,15 @@ IDLE_HOVER_BG = "#d8d8d8"
 DEFAULT_COLUMNS = (("name", "File", 280, "w", True), ("folder", "Folder", 400, "w", True))
 
 
-def place_on_parent_monitor(dlg, parent, dx=120, dy=100, margin=8):
-    """Put the built dialog at (dx, dy) from the parent's top left, kept on the parent's monitor (its work area, without the
-    taskbar): moved left / up where it would stick out on the right / at the bottom (a wide dialog over a window in the middle
-    of the screen ran off its right edge), never past the monitor's left / top edge. Monitors to the left of the main one have
-    negative x (see CLAUDE.md), so no clamping at 0."""
+def place_on_parent_monitor(dlg, parent, dy=100, margin=8):
+    """Put the built dialog in the horizontal middle of the parent's monitor (its work area, without the taskbar), dy below
+    the parent's top; moved up where it would stick out at the bottom, never past the monitor's edges. Monitors to the left
+    of the main one have negative x (see CLAUDE.md), so no clamping at 0."""
     dlg.update_idletasks()
     w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
     px, py = parent.winfo_rootx(), parent.winfo_rooty()
     left, top, right, bottom = monitor_area(parent, px + parent.winfo_width() // 2, py + parent.winfo_height() // 2)
-    x = max(left + margin, min(px + dx, right - w - margin))
+    x = max(left + margin, min(left + (right - left - w) // 2, right - w - margin))
     y = max(top + margin, min(py + dy, bottom - h - margin))
     dlg.geometry(f"+{int(x)}+{int(y)}")
 

@@ -3191,13 +3191,18 @@ class Aligner:
     def open_log_folder(self):
         """Tools > Open the log folder: an Explorer window on the folder the program keeps its logs, settings and picture cache in (the export
         log is shown selected when there is one)."""
-        folder = os.path.dirname(EXPORT_LOG)
+        folder, log = os.path.dirname(EXPORT_LOG), EXPORT_LOG
         try:
             os.makedirs(folder, exist_ok=True)
+            try:            # (a Microsoft Store Python keeps what it writes under AppData in its own folder: Explorer is shown that one)
+                from app_identity import visible_path   # (in src, above this folder; not in the packaged .exe)
+                folder, log = visible_path(folder), visible_path(log)
+            except ImportError:
+                pass
             if sys.platform.startswith("win"):
                 import subprocess
-                if os.path.isfile(EXPORT_LOG):
-                    subprocess.Popen(["explorer", "/select,", os.path.normpath(EXPORT_LOG)])      # (explorer reports failure even when it works)
+                if os.path.isfile(log):
+                    subprocess.Popen(["explorer", "/select,", os.path.normpath(log)])      # (explorer reports failure even when it works)
                 else:
                     os.startfile(folder)
             else:

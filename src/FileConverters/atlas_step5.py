@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import messagebox, simpledialog
 
 import atlas_alignment as aa
 import atlas_view3d as v3
@@ -115,27 +115,33 @@ def open_atlas_view(app):
 
     def find():
         try:
-            folders = [(remembered, None)] if remembered else v3.find_transform_folders(
-                stack.jpx_path, progress=lambda text: app.msgs.put(("status", f"Step 6: atlas transforms: {text}...")))                 if stack.jpx_path else []
+            folders = v3.find_transform_folders(
+                stack.jpx_path, progress=lambda text: app.msgs.put(("status", f"Step 6: atlas transforms: {text}..."))) \
+                if stack.jpx_path else []
         except OSError:
             folders = []
-        app.msgs.put(("call", lambda: _with_folder(app, stack, folders[0][0] if folders else None, len(folders))))
+        app.msgs.put(("call", lambda: _chosen(app, stack, folders, remembered)))
     threading.Thread(target=find, daemon=True, name="atlas-find").start()
+
+
+def _chosen(app, stack, folders, remembered):
+    """(Tk thread) Which transform folder: transform_chooser asks when there are several."""
+    import transform_chooser
+    if stack is not app.stack:
+        app.atlas = None
+        return
+    folder = transform_chooser.choose_transform_folder(app.root, stack.jpx_path or stack.folder, folders, remembered)
+    if folder is None:
+        app.atlas = None
+        app.var_status.set("")
+        return
+    _with_folder(app, stack, folder, len(folders))
 
 
 def _with_folder(app, stack, folder, n_found, read=None):
     if stack is not app.stack:
         app.atlas = None
         return
-    if folder is None:
-        folder = filedialog.askdirectory(
-            parent=app.root, initialdir=stack.folder, mustexist=True,
-            title="NeuroInfo's atlas transforms of this stack (a folder of <stack>s00000001.txt ... files)")
-        if not folder:
-            app.atlas = None
-            app.var_status.set("")
-            return
-        folder = Path(folder)
     if read is None:           # (read off the Tk thread, then back here)
         read_in_background(
             folder, stack, lambda i, n: app.msgs.put(("status", f"Step 6: reading the atlas transforms, {i} of {n}...")),
@@ -164,7 +170,7 @@ def _with_folder(app, stack, folder, n_found, read=None):
     if abs(px - stack.pixel_um) > 1e-6:
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
     app.var_status.set(f"Step 6: atlas transforms from {folder.name}"
-                       + (f" (the newest of {n_found} folders)" if n_found > 1 else "") + "; making the 3D view...")
+                       + (f" (chosen from {n_found} folders)" if n_found > 1 else "") + "; making the 3D view...")
     _build(app, sia, open_browser=True)
     if problems:
         messagebox.showwarning("Step 6: the transforms may not fit this stack",
@@ -428,18 +434,13 @@ class StandaloneAtlasView:
             self.put("call", lambda: self.joined(opened=stack))
 
         def search():
-            remembered = _remembered_folder_of(path)
-            if remembered:
-                self.put("search", f"Atlas transforms: {remembered.name} (used last time)")
-                self.put("call", lambda: self.joined(found=([(remembered, None)],)))
-                return
             self.put("search", "Atlas transforms: looking beside the JPX...")
             try:
                 folders = v3.find_transform_folders(path, progress=lambda text: self.put("search", f"Atlas transforms: {text}..."))
             except OSError:
                 folders = []
             self.put("search", f"Atlas transforms: {len(folders)} folder{'' if len(folders) == 1 else 's'} found"
-                               + (f", using {folders[0][0].name}" if folders else ""))
+                               + (f", using {folders[0][0].name}" if len(folders) == 1 else ""))
             self.put("call", lambda: self.joined(found=(folders,)))
         threading.Thread(target=open_jpx, daemon=True, name="atlas-open").start()
         threading.Thread(target=search, daemon=True, name="atlas-search").start()
@@ -499,8 +500,15 @@ class StandaloneAtlasView:
         if self.found is None:
             self.set_phase("Waiting for the search for the atlas transforms...", True)
             return
+        import transform_chooser
         folders = self.found[0]
-        self.with_folder(self.opened, folders[0][0] if folders else None, len(folders))
+        self.set_phase("Choosing the atlas transforms...", False)
+        folder = transform_chooser.choose_transform_folder(self.root, self.path, folders, _remembered_folder_of(self.path))
+        if folder is None:
+            self.close()
+            return
+        self.var_search.set(f"Atlas transforms: {folder.name}")
+        self.with_folder(self.opened, folder, len(folders))
 
     def fail(self, text):
         if not self.closed:
@@ -510,14 +518,6 @@ class StandaloneAtlasView:
     def with_folder(self, stack, folder, n_found, read=None):
         if self.closed:
             return
-        if folder is None:
-            folder = filedialog.askdirectory(
-                parent=self.root, initialdir=stack.folder, mustexist=True,
-                title="NeuroInfo's atlas transforms of this stack (a folder of <stack>s00000001.txt ... files)")
-            if not folder:
-                self.close()
-                return
-            folder = Path(folder)
         if read is None:           # (read off the Tk thread, then back here)
             self.set_phase(f"Reading the atlas transforms in {folder.name}...", False)
             read_in_background(folder, stack, lambda i, n: self.put("progress", (i, n)),
@@ -542,7 +542,7 @@ class StandaloneAtlasView:
         problems = self.sia.mismatch()
         if abs(px - stack.pixel_um) > 1e-6:
             problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")
-        self.set_phase(f"Atlas transforms from {folder.name}" + (f" (the newest of {n_found} folders)" if n_found > 1 else "")
+        self.set_phase(f"Atlas transforms from {folder.name}" + (f" (chosen from {n_found} folders)" if n_found > 1 else "")
                        + ". Reading the pictures...", True)
         if problems:
             messagebox.showwarning("Step 6: the transforms may not fit this stack",

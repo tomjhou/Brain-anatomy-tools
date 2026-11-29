@@ -537,7 +537,7 @@ def _subfolders(folder):
 
 def find_transform_folders(jpx_path, progress=None):
     """NeuroInfo's '<name>_transforms' folders beside a JPX (and one level down) holding transforms of this stack,
-    newest first, as (folder, number of section files). `progress(text)` hears how far it got. Folder listings only
+    newest first, as (folder, number of section files, date of its newest section file). `progress(text)` hears how far it got. Folder listings only
     (os.scandir: on Windows the files' dates come with the listing, not one network request per file)."""
     import atlas_alignment as aa
     folder = Path(jpx_path).parent
@@ -562,7 +562,7 @@ def find_transform_folders(jpx_path, progress=None):
             continue
         if times:
             found.append((max(times), d, len(times)))
-    return [(d, n) for _, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
+    return [(d, n, t) for t, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
 def frame_of_registration(reg):

@@ -7,7 +7,7 @@
 // once. Until a tile is in, coarser tiles in hand are shown in its place. A server may answer 202 ("being read"): the
 // tile then waits until forgetWaiting() is called for it (when the server says the frame is in), and is asked again.
 import { $ } from './state.js';
-import { cut, drawCut } from './view2d.js';
+import { cut, drawCut, fitView } from './view2d.js';
 
 const TILE_KEEP = 300, MAX_IN_FLIGHT = 4;
 const tiles = new Map();              // key -> {state: 'loading' | 'waiting' | 'ready' | 'failed', img}; least recently used first
@@ -114,7 +114,7 @@ export function drawTileLayer(ctx, s, v, T, layer) {
   return { missing, bare };
 }
 
-// ---- the normal view's colour picture (frame_tiles.py): only where it is sharper than the section's own picture ------
+// ---- the normal view's colour picture (frame_tiles.py): only zoomed in, where it is sharper than the section's picture ---
 let frameInfo = null;                 // {w, h, tile} of the JPX frames, or null (no frame tiles here)
 export async function startFrameTiles() {
   try { const r = await fetch('frame/info'); if (r.ok) { const j = await r.json(); if (j.available) frameInfo = j; } } catch (e) {}
@@ -122,6 +122,9 @@ export async function startFrameTiles() {
 export function onFrameReady(msg) { forgetWaiting(`frame|${msg.id}|`); drawCut(); }
 export function drawFrameTiles(ctx, s, v, T, id) {
   if (!frameInfo || !s.image) { showLoading(''); return; }
+  // (nothing is read until you zoom in past the starting view: on a sharp screen the starting view could already use
+  // finer pixels than the section's picture, but a read on every section selected costs the network too much)
+  if (v.k <= fitView().k * 1.05) { showLoading(''); return; }
   const W = frameInfo.w, H = frameInfo.h;
   // (sharper than the section's own picture only below this level: until then, nothing is read)
   const pictureLevel = Math.floor(Math.log2(W / s.image.width));

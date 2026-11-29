@@ -82,7 +82,7 @@ function sizeCut() {
   return [r.width, r.height, dpr];
 }
 // the starting (fitted) view for the panel's present size: the farthest a zoom out goes
-function fitView() {
+export function fitView() {
   const [w, h] = sizeCut();
   let box;
   if (aligned()) box = state.planeFrame.box;

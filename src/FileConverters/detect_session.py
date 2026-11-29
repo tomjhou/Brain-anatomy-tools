@@ -18,8 +18,9 @@ is what is searched).
                             "preview"}: a section's cells, as [s, t, diameter um] (texture units) and atlas [x, y, z]
 
 Preview: the section is read and decoded once per size (kept: about 1.1 GB at full size), its signal once per channel
-and surroundings, its peaks once per smallest-cell size; a threshold or size change then only re-finds cells (a few
-seconds at full size). The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
+and surroundings, its peaks and their pixels (cell_detect.prepare_basins) once per smallest-cell size, for thresholds
+down to FLOOR_FRACTION of the one asked for; a threshold or size change then takes milliseconds (cells_at). A
+threshold below that floor prepares again, once. The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
 the slowest step rather than their sum (FINDERS sections are searched at once: that step is the slowest).
 """
 import csv
@@ -37,6 +38,7 @@ import cell_detect as cd
 
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
+FLOOR_FRACTION = 0.4         # a preview prepares the cells of thresholds down to this fraction of the one asked for
 FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
@@ -65,7 +67,8 @@ class DetectionSession:
         self.times = {0: {}, 1: {}}            # measured seconds per section: read / decode / find
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
-                   "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {}}
+                   "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {},
+                   "basins": None}
         self.tile_cache = {}                   # (gen, channel, level, x, y) -> PNG bytes, oldest first
         self.pv_request = None
         self.pv_event = threading.Event()
@@ -183,7 +186,7 @@ class DetectionSession:
         self._tell()
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             with self.lock:
-                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, cells=None, key_sig=None, key_pk=None, levels=None,
+                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, cells=None, key_sig=None, key_pk=None, levels=None,
                           dims=None, display={})
                 self.tile_cache.clear()
             t0 = time.time()
@@ -210,17 +213,24 @@ class DetectionSession:
             s_t = sig[::8, ::8]
             s_t = s_t[s_t > 0]
             with self.lock:
-                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None,
+                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None,
                           levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0})
             if self._superseded():
                 return
         if pv["key_pk"] != p.min_um:
             peaks = cd.find_peaks(pv["sig"], px, p.min_um)
             with self.lock:
-                pv.update(peaks=peaks, key_pk=p.min_um)
+                pv.update(peaks=peaks, key_pk=p.min_um, basins=None)
             if self._superseded():
                 return
-        cells = cd.find_cells(pv["sig"], px, p, scale=2 ** p.skip, peaks=pv["peaks"])
+        B = pv.get("basins")
+        if B is None or p.threshold < B.floor:            # (prepared once, for thresholds down to a floor below this one)
+            B = cd.prepare_basins(pv["sig"], px, p.min_um, p.threshold * FLOOR_FRACTION, pv["peaks"])
+            with self.lock:
+                pv["basins"] = B
+            if self._superseded():
+                return
+        cells = cd.cells_at(B, px, p, scale=2 ** p.skip)     # (milliseconds: any threshold or size above the floor)
         with self.lock:
             if not self.times[p.skip].get("find") or key_sig != pv.get("timed_key"):
                 self.times[p.skip]["find"] = time.time() - tf + 4.0     # (+ the run's channel means and atlas positions)

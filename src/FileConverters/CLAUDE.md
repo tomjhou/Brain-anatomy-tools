@@ -179,18 +179,24 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
 - `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
   smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
-  rims of dark holes into "cells"); pixels above `threshold` form blobs; a blob with 2+ brightness peaks (find_peaks:
-  maxima at least min_um/2 apart, threshold-independent, so a preview finds them once) is split by watershed (dense CTB
-  regions are touching cells: without it most were lost as too large); size gate min_um..max_um (equivalent diameter).
+  rims of dark holes into "cells"); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least
+  min_um/2 apart); every pixel above a floor belongs to the peak its steepest uphill path reaches (prepare_basins:
+  8-neighbour argmax + pointer jumping, unkept maxima to the nearest peak by a labelled distance transform), so touching
+  cells part along their valley (dense CTB regions are touching cells); a cell = a peak's pixels above `threshold`
+  (cells_at: bincount over the pixels, milliseconds), size gate min_um..max_um (equivalent diameter); strength = its
+  brightest pixel. A run's find_cells = prepare_basins at floor = threshold + cells_at, so a preview prepared with a lower
+  floor gives exactly a run's cells.
   Works in strips (STRIP_ROWS + margins) so a full-size G3 frame (15780 x 11488 x 3, 1.1 GB) fits. Frames are read whole
   (read_payload): over the network one large read is quicker, and partial reads were starved of Python by the finders.
-  Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): about 60% / 72% found at
-  threshold 5000 in EGFP; NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
+  Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): 93/125 CTB and 49/58 GFP
+  found at threshold 5000 in EGFP (the earlier blob-and-split method: 75 and 42; it dropped bright regions over 300 um); NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
 - `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
   the decoded frame; GET /detect/results.json), events detect / detect_cells / detect_clear. Preview keeps the decoded
-  frame, signal and peaks (only a threshold or size change is then quick); the run is read -> decode -> FINDERS find
+  frame, signal, peaks and their pixels (prepare_basins with floor = FLOOR_FRACTION x the threshold; a lower threshold
+  prepares again): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a second;
+  its status shows "Finding…" only after 0.3 s); the run is read -> decode -> FINDERS find
   threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
   latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
   "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left

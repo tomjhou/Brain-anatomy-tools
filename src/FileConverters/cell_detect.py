@@ -10,13 +10,15 @@ How a cell is found, in the frame decoded at full size (0.65 um/px for G3) or ha
   1. signal = the channel smoothed a little (smooth_um, against pixel noise) minus its surroundings (a rolling-ball
      background background_um wide: see signal_image), so a cell is "brighter than the tissue around it" wherever the
      tissue is brighter or darker, and the rim of a dark hole is not.
-  2. pixels whose signal is above `threshold` (in the channel's own units, e.g. 0..65535 for 16 bits) are cell pixels;
-     touching ones are one blob. A blob with more than one brightness peak (peaks at least a smallest cell's radius
-     apart) is several touching cells: it is split between its peaks along the dimmer valleys (watershed). Densely
-     labelled regions are mostly such blobs: without the split, their cells are lost as "too large".
-  3. a cell is kept when its size, as the diameter of a circle of the same area, is between min_um and max_um: smaller
-     ones are speckles, larger ones blood vessels or unsplit clumps. Blobs larger than CLUMP_MAX_UM across are not cells
-     at all (the threshold is below the tissue's own brightness there) and are skipped.
+  2. every pixel belongs to a brightness peak (find_peaks: maxima at least a smallest cell's radius apart): the one it
+     reaches by stepping always to its brightest neighbour (prepare_basins). Touching cells part along the dimmer valley
+     between them, as a watershed parts them; densely labelled regions are mostly touching cells.
+  3. a peak's pixels whose signal is above `threshold` (the channel's own units, e.g. 0..65535 for 16 bits) are its cell
+     (cells_at), kept when its size, as the diameter of a circle of the same area, is between min_um and max_um: smaller
+     ones are speckles, larger ones blood vessels or bright tissue.
+
+Steps 1 and 2 do not depend on the threshold or the sizes: a preview prepares them once (with a floor below the
+threshold) and then finds the cells for any threshold or size in milliseconds.
 
 Each cell: its centre in the frame's full-size pixels (u, v), diameter (um), strength (its peak signal) and the mean of
 every channel over its pixels (as NeuroInfo's _points.csv lists them).
@@ -32,7 +34,6 @@ from dataclasses import dataclass, asdict
 import numpy as np
 
 STRIP_ROWS = 2048           # rows per strip (plus margins)
-CLUMP_MAX_UM = 300.0        # blobs up to this size (as a circle's diameter, and in height) are split into cells; larger ones skipped
 
 
 @dataclass
@@ -136,104 +137,146 @@ def find_peaks(signal, px_um, min_um):
     return (np.concatenate(xs), np.concatenate(ys), np.concatenate(vs)) if xs else (np.zeros(0, int),) * 2 + (np.zeros(0),)
 
 
+@dataclass
+class Basins:
+    """Every pixel brighter than `floor`, with the brightness peak it belongs to: what cells_at needs to find the cells
+    at any threshold >= floor in milliseconds (a count and two sums per peak), without looking at the image again.
+
+    A pixel belongs to the peak it reaches by always stepping to its brightest neighbour on the signal smoothed as
+    find_peaks smooths it (its drainage basin, seen upside down): touching cells part along the dimmer valley between
+    them, as a watershed would part them. A local maximum that find_peaks did not keep (a brighter peak is within a
+    smallest cell's radius) belongs to the nearest kept peak."""
+    floor: float
+    shape: tuple
+    peak_x: np.ndarray          # per peak (cell candidate): position in detection pixels, and its signal there
+    peak_y: np.ndarray
+    peak_s: np.ndarray          # (its brightest pixel's signal: the cell's strength)
+    pix_b: np.ndarray           # per pixel above the floor: its peak, position, signal
+    pix_x: np.ndarray
+    pix_y: np.ndarray
+    pix_v: np.ndarray
+
+
+def prepare_basins(signal, px_um, min_um, floor, peaks=None):
+    """Basins of the pixels whose signal is above `floor` (see Basins). peaks: find_peaks' for min_um (found if not given)."""
+    import cv2
+    if peaks is None:
+        peaks = find_peaks(signal, px_um, min_um)
+    pk_x, pk_y, _ = peaks
+    h, w = signal.shape
+    floor = max(0, int(math.floor(floor)))
+    sigma = max(0.5, min_um / 4 / px_um)                    # (as find_peaks: their maxima are its peaks)
+    # an uphill path stays near its cell; a margin of a large cell plus the smoothing keeps strip edges out of it
+    margin = int(math.ceil(3 * sigma + 40 / px_um)) + 2
+    order = np.argsort(pk_y, kind="stable")
+    sy = pk_y[order]
+    parts = []
+    W2 = w + 2
+    for r0, r1, a, b in _strips(h, margin):
+        core = signal[r0:r1] > floor
+        if not core.any():
+            continue
+        starts_y, starts_x = np.nonzero(core)
+        starts_y += r0 - a                                   # (rows of the work block a..b)
+        smooth = cv2.GaussianBlur(signal[a:b].astype(np.float32), (0, 0), sigma)
+        hb = b - a
+        # the pixels an uphill path from a start can visit: at least as bright (smoothed) as the dimmest start
+        lb = float(smooth[starts_y, starts_x].min())
+        P = np.full((hb + 2, W2), -np.inf, np.float32)       # (a border no path steps onto)
+        P[1:-1, 1:-1] = smooth
+        S = np.flatnonzero(P >= lb)                          # (padded flat indices)
+        best = S.copy()
+        bestv = P.ravel()[S]
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy or dx:
+                    nb = S + (dy * W2 + dx)
+                    nv = P.ravel()[nb]
+                    up = nv > bestv
+                    best[up] = nb[up]
+                    bestv[up] = nv[up]
+        lut = np.full(P.size, -1, np.int32)
+        lut[S] = np.arange(len(S), dtype=np.int32)
+        parent = lut[best]                                   # (compact indices: uphill neighbours are in S too)
+        del best, bestv, lut
+        root = parent
+        while True:                                          # (pointer jumping: each pixel to the top of its path)
+            nxt = root[root]
+            if np.array_equal(nxt, root):
+                break
+            root = nxt
+        # the tops (local maxima), each to the nearest kept peak (distance transform with labels: in the work block)
+        tops = np.unique(root)
+        ty, tx = np.divmod(S[tops], W2)
+        ty -= 1
+        tx -= 1
+        lo_i, hi_i = np.searchsorted(sy, a), np.searchsorted(sy, b)
+        blk = order[lo_i:hi_i]
+        if not len(blk):
+            continue
+        src = np.full((hb, w), 255, np.uint8)
+        src[pk_y[blk] - a, pk_x[blk]] = 0
+        _d, labels = cv2.distanceTransformWithLabels(src, cv2.DIST_L2, 3, labelType=cv2.DIST_LABEL_PIXEL)
+        label_peak = np.zeros(int(labels.max()) + 1, np.int64)
+        label_peak[labels[pk_y[blk] - a, pk_x[blk]]] = blk
+        top_peak = np.full(len(S), -1, np.int64)
+        top_peak[tops] = label_peak[labels[ty, tx]]
+        del labels, src
+        # each start: its top's peak
+        start_compact = np.searchsorted(S, (starts_y + 1) * W2 + (starts_x + 1))
+        peak_of = top_peak[root[start_compact]]
+        vals = signal[starts_y + a, starts_x]
+        parts.append((peak_of.astype(np.int32), starts_x.astype(np.uint16 if w < 65536 else np.int32),
+                      (starts_y + a).astype(np.uint16 if h < 65536 else np.int32), vals))
+    cat = lambda i, dt: np.concatenate([p[i] for p in parts]) if parts else np.zeros(0, dt)
+    pix_b, pix_v = cat(0, np.int32), cat(3, np.uint16)
+    # a cell's strength: its brightest pixel's signal (the same at any threshold it shows at)
+    peak_s = np.zeros(len(pk_x), np.float32)
+    np.maximum.at(peak_s, pix_b, pix_v)
+    return Basins(floor=floor, shape=(h, w), peak_x=pk_x, peak_y=pk_y, peak_s=peak_s,
+                  pix_b=pix_b, pix_x=cat(1, np.uint16), pix_y=cat(2, np.uint16), pix_v=pix_v)
+
+
+def cells_at(B, px_um, p, img=None, scale=1.0):
+    """The cells at threshold p.threshold (>= B.floor) and sizes p.min_um..p.max_um: each peak's pixels above the
+    threshold are its cell. Same dict as find_cells."""
+    if p.threshold < B.floor:
+        raise ValueError(f"threshold {p.threshold} is below the prepared floor {B.floor}")
+    thr = min(65535, max(0, int(math.floor(p.threshold))))
+    m = B.pix_v > thr
+    b = B.pix_b[m]
+    n = len(B.peak_x)
+    cnt = np.bincount(b, minlength=n).astype(np.float64)
+    min_area = math.pi * (p.min_um / px_um / 2) ** 2
+    max_area = math.pi * (p.max_um / px_um / 2) ** 2
+    keep = np.flatnonzero((cnt >= min_area) & (cnt <= max_area) & (cnt > 0))
+    nch = 0 if img is None else (1 if img.ndim == 2 else img.shape[2])
+    if not len(keep):
+        out = {k: np.zeros(0) for k in ("u", "v", "diameter_um", "area_um2", "strength")}
+        if nch:
+            out["channels"] = np.zeros((0, nch))
+        return out
+    x, y = B.pix_x[m].astype(np.float64), B.pix_y[m].astype(np.float64)
+    c = cnt[keep]
+    cells = {"u": (np.bincount(b, weights=x, minlength=n)[keep] / c + 0.5) * scale - 0.5,
+             "v": (np.bincount(b, weights=y, minlength=n)[keep] / c + 0.5) * scale - 0.5,
+             "diameter_um": 2 * np.sqrt(c / math.pi) * px_um, "area_um2": c * px_um ** 2,
+             "strength": B.peak_s[keep]}
+    if nch:
+        xi, yi = B.pix_x[m].astype(np.intp), B.pix_y[m].astype(np.intp)
+        block = img if img.ndim == 3 else img[..., None]
+        cells["channels"] = np.column_stack([np.bincount(b, weights=block[yi, xi, k].astype(np.float64), minlength=n)[keep] / c
+                                             for k in range(nch)])
+    return cells
+
+
 def find_cells(signal, px_um, p, img=None, scale=1.0, peaks=None):
     """The cells in a signal image (signal_image), as a dict of arrays: u, v (centre, in full-size frame pixels: detection
     pixels times `scale` = 2**skip), diameter_um, area_um2, strength (peak signal), and channels (n x C: each channel's
-    mean over the cell's pixels; only when `img`, the decoded frame, is given). peaks: find_peaks' (found for p.min_um)."""
-    import cv2
-    if peaks is None:
-        peaks = find_peaks(signal, px_um, p.min_um)
-    pk_x, pk_y, _pk_v = peaks
-    h, w = signal.shape
-    min_area = math.pi * (p.min_um / px_um / 2) ** 2
-    max_area = math.pi * (p.max_um / px_um / 2) ** 2
-    clump_px = max(p.max_um, CLUMP_MAX_UM) / px_um
-    clump_area = math.pi * (clump_px / 2) ** 2
-    margin = int(math.ceil(clump_px)) + 2      # (a blob whose top row is in a strip's core, and not too big, lies wholly in its margins)
-    thr = min(65535, max(0, int(math.floor(p.threshold))))
-    nch = 0 if img is None else (1 if img.ndim == 2 else img.shape[2])
-    out = {k: [] for k in ("u", "v", "area", "strength", "channels")}
-    for r0, r1, a, b in _strips(h, margin):
-        sig = signal[a:b]
-        mask = (sig > thr).view(np.uint8)
-        n, lab, stats, cent = cv2.connectedComponentsWithStats(mask, connectivity=8, ltype=cv2.CV_32S)
-        if n <= 1:
-            continue
-        top, height, area = stats[:, cv2.CC_STAT_TOP], stats[:, cv2.CC_STAT_HEIGHT], stats[:, cv2.CC_STAT_AREA]
-        ok = (top + a >= r0) & (top + a < r1)                                 # (each blob once: in the strip of its top row)
-        ok &= ~((top + height >= b - a) & (b < h))                            # (cut off by the strip's lower edge: too big)
-        ok &= (area >= min_area) & (area <= clump_area) & (height <= clump_px)
-        ok[0] = False
-        if not ok.any():
-            continue
-        # the peaks in this strip, and the blob each is in (0: below the threshold)
-        sel_pk = (pk_y >= a) & (pk_y < b)
-        px_, py_ = pk_x[sel_pk], pk_y[sel_pk] - a
-        pk_blob = lab[py_, px_]
-        inside = pk_blob > 0
-        px_, py_, pk_blob = px_[inside], py_[inside], pk_blob[inside]
-        per_blob = np.bincount(pk_blob, minlength=n)
-        whole = np.flatnonzero(ok & (per_blob <= 1))                          # one cell each, as they are
-        split = np.flatnonzero(ok & (per_blob >= 2))                          # touching cells: split between their peaks
-        cells_lab = np.zeros_like(lab)                                        # this strip's cells, numbered 1..
-        next_id = 1
-        if len(whole):
-            remap = np.zeros(n, np.int32)
-            remap[whole] = np.arange(1, len(whole) + 1)
-            cells_lab = remap[lab]
-            next_id = len(whole) + 1
-        order = np.argsort(pk_blob, kind="stable")
-        starts = np.searchsorted(pk_blob[order], split)
-        ends = np.searchsorted(pk_blob[order], split, side="right")
-        for blob, s0, s1 in zip(split, starts, ends):
-            x0, y0 = stats[blob, cv2.CC_STAT_LEFT], stats[blob, cv2.CC_STAT_TOP]
-            bw, bh = stats[blob, cv2.CC_STAT_WIDTH], stats[blob, cv2.CC_STAT_HEIGHT]
-            x0p, y0p = max(0, x0 - 1), max(0, y0 - 1)
-            x1p, y1p = min(w, x0 + bw + 1), min(b - a, y0 + bh + 1)
-            inblob = lab[y0p:y1p, x0p:x1p] == blob
-            markers = np.where(inblob, 0, 1).astype(np.int32)                 # 1: outside the blob
-            sel = order[s0:s1]
-            markers[py_[sel] - y0p, px_[sel] - x0p] = np.arange(2, 2 + len(sel))
-            crop = sig[y0p:y1p, x0p:x1p].astype(np.float32)
-            hi = float(crop[inblob].max()) or 1.0
-            gray = np.clip(255 - crop * (255.0 / hi), 0, 255).astype(np.uint8)  # (bright cell centres low: flooded first)
-            cv2.watershed(cv2.merge([gray, gray, gray]), markers)
-            pieces = (markers >= 2) & inblob
-            target = cells_lab[y0p:y1p, x0p:x1p]
-            target[pieces] = markers[pieces] - 2 + next_id
-            next_id += len(sel)
-        # every cell of this strip: size, centre, peak, channel means
-        idx = np.flatnonzero(cells_lab)
-        if not len(idx):
-            continue
-        which = cells_lab.ravel()[idx]
-        m = next_id
-        cnt = np.bincount(which, minlength=m).astype(np.float64)
-        ys, xs = np.divmod(idx, w)
-        cu = np.bincount(which, weights=xs, minlength=m)
-        cv = np.bincount(which, weights=ys, minlength=m)
-        pk = np.zeros(m, np.float32)
-        np.maximum.at(pk, which, sig.ravel()[idx])
-        keep = (cnt >= min_area) & (cnt <= max_area)
-        keep[0] = False
-        ids = np.flatnonzero(keep)
-        if not len(ids):
-            continue
-        out["u"].append(((cu[ids] / cnt[ids]) + 0.5) * scale - 0.5)
-        out["v"].append(((cv[ids] / cnt[ids]) + a + 0.5) * scale - 0.5)
-        out["area"].append(cnt[ids])
-        out["strength"].append(pk[ids])
-        if nch:
-            block = img[a:b].reshape(-1, nch)
-            out["channels"].append(np.column_stack([np.bincount(which, weights=block[idx, c].astype(np.float64), minlength=m)[ids]
-                                                    / cnt[ids] for c in range(nch)]))
-    cat = lambda k, shape=(0,): np.concatenate(out[k]) if out[k] else np.zeros(shape)
-    area = cat("area")
-    cells = {"u": cat("u"), "v": cat("v"), "diameter_um": 2 * np.sqrt(area / math.pi) * px_um, "area_um2": area * px_um ** 2,
-             "strength": cat("strength")}
-    if nch:
-        cells["channels"] = cat("channels", (0, nch))
-    return cells
+    mean over the cell's pixels; only when `img`, the decoded frame, is given). peaks: find_peaks' (found for p.min_um).
+    One threshold: the basins of just the pixels above it (a preview keeps a Basins with a lower floor instead, and
+    tries thresholds with cells_at)."""
+    return cells_at(prepare_basins(signal, px_um, p.min_um, p.threshold, peaks), px_um, p, img=img, scale=scale)
 
 
 def detect_frame(jpx_path, frame_box, px_full_um, p, timings=None):

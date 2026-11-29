@@ -49,10 +49,10 @@ function setParam(key, value) {
   params[key] = value; saveParams(); fillControls();
   if (pvActive) preview();
 }
-let thrTimer = null;                  // (dragging the threshold: at most four previews a second; the newest wins)
+let thrTimer = null;                  // (dragging the threshold: at most ten previews a second; the newest wins)
 $('dThr').addEventListener('input', () => {
   $('dThrN').value = $('dThr').value;
-  if (!thrTimer) thrTimer = setTimeout(() => { thrTimer = null; setParam('threshold', +$('dThr').value); }, 250);
+  if (!thrTimer) thrTimer = setTimeout(() => { thrTimer = null; setParam('threshold', +$('dThr').value); }, 100);
 });
 $('dThr').addEventListener('change', () => { clearTimeout(thrTimer); thrTimer = null; setParam('threshold', +$('dThr').value); });
 $('dThrN').addEventListener('change', () => setParam('threshold', +$('dThrN').value));
@@ -88,6 +88,7 @@ $('dSave').addEventListener('click', async () => {
   show(st);
 });
 
+let busyTimer = null;
 function show(st) {
   dstate = st;
   $('detectOn').hidden = false; $('detectOff').hidden = true;
@@ -104,9 +105,15 @@ function show(st) {
   // the preview
   const pv = st.preview, pvs = $('dPvStatus');
   pvs.className = 'astatus';
+  clearTimeout(busyTimer);
   if (!pvActive) pvs.textContent = 'Turn the preview on to see what these settings find in the selected section.';
   else if (state.selected === null) pvs.textContent = 'Select a section to preview it.';
-  else if (pv.busy) pvs.textContent = pv.id === state.selected && pv.dims ? 'Finding the cells in this section…' : 'Reading the section…';
+  else if (pv.busy) {
+    const text = pv.id === state.selected && pv.dims ? 'Finding the cells in this section…' : 'Reading the section…';
+    // (most changes are answered in milliseconds: the count stays until an answer is clearly slow, rather than flicker)
+    if (pv.cells === null || pv.id !== state.selected) pvs.textContent = text;
+    else busyTimer = setTimeout(() => { if (dstate && dstate.preview.busy) $('dPvStatus').textContent = text; }, 300);
+  }
   else if (pv.error) { pvs.textContent = pv.error; pvs.className = 'astatus bad'; }
   else if (pv.cells !== null) {
     const label = sections.get(pv.id)?.label || pv.id;

@@ -1506,9 +1506,14 @@ class PointCanvas:
                         cv2.circle(img, (X, Y), r, c, -1)
                     continue
                 px, py = px + d, py + d
+                # (a cell right at the edge of the margin, or a rounding past it, would fall just outside: index h + 2d, or -1, which
+                # wraps to the far side)
+                inside = (px >= 0) & (px < w + 2 * d) & (py >= 0) & (py < h + 2 * d)
+                if not inside.all():
+                    px, py, rgb = px[inside], py[inside], rgb[inside]
                 # each point writes its number (later = on top) at its pixel; a bigger dot is that number grown by a maximum filter
                 lab = np.zeros((h + 2 * d, w + 2 * d), np.float32)
-                lab[py, px] = np.arange(1, len(idx) + 1, dtype=np.float32)
+                lab[py, px] = np.arange(1, len(px) + 1, dtype=np.float32)
                 if lay.get("shape") == "half" and d > 1:                     # (the right half of a disc, flat side on the cell)
                     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
                     k[:, :d // 2] = 0

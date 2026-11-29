@@ -367,10 +367,15 @@ class AtlasView3D:
             self._scene["sections"] = [s for s in self._scene["sections"] if s["id"] not in ids] + entries
         self._broadcast({"kind": "add", "sections": entries})
 
-    def set_expected(self, n):
-        """How many sections there will be (the page picks how many to show from it while they are still loading)."""
+    def set_expected(self, n, slots=None):
+        """How many sections there will be (the page picks how many to show from it while they are still loading), and
+        optionally all of them in advance as [{"id", "order", "label"}]: the page's section slider then spans them all
+        from the start, rather than growing (and its knob jumping) as their pictures arrive."""
         with self._lock:
             self._scene["expected"] = int(n)
+            if slots is not None:
+                self._scene["slots"] = [{"id": str(s["id"]), "order": int(s["order"]), "label": str(s.get("label", ""))}
+                                        for s in slots]
 
     def set_matrices(self, matrices):
         """{id: 4x4}: move sections."""

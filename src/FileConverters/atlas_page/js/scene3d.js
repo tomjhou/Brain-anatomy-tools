@@ -116,6 +116,7 @@ export async function loadScene() {
   data.sections.forEach((s, i) => addSection(s, i));
   $('busy').style.display = data.sections.length || data.shell ? 'none' : 'flex';
   expected = data.expected || data.sections.length;
+  slots = (data.slots || []).slice().sort((a, b) => a.order - b.order);
   state.planeFrame = data.frame;
   if (state.selected !== null && !sections.has(state.selected)) state.selected = null;
   applyVisibility();
@@ -125,6 +126,7 @@ export async function loadScene() {
 }
 
 let expected = 0, viewed = false;
+let slots = [];                                  // every section to come, in stack order (when the server says): the slider's steps
 export function firstViewOnce() {                // about 40 sections, evenly spread (all of them look solid)
   if (viewed) return;
   $('every').value = Math.max(1, Math.min(20, Math.round(expected / 40)));
@@ -156,19 +158,29 @@ export function applyVisibility() {
 // the section bar under the 3D view: how many sections (while loading: how many of how many are in), and the slider
 // that follows the selected section (dragging it selects as it goes)
 function inOrder() { return [...sections.entries()].sort((a, b) => a[1].order - b[1].order).map(e => e[0]); }
+// the slider's steps: every section to come when known (so its range and the knob stay put while pictures arrive), else
+// the sections in so far
+function sliderSteps() { return slots.length ? slots.map(s => s.id) : inOrder(); }
+const shortLabel = label => String(label).split(':')[0];
 export function updateSectionBar() {
   const n = sections.size, total = Math.max(expected, n);
   $('loadStatus').textContent = n < total ? `Loading sections: ${n} of ${total}` : `${n} section${n === 1 ? '' : 's'} in this project`;
-  const list = inOrder(), slider = $('secSlider');
-  slider.max = Math.max(0, list.length - 1);
-  slider.disabled = list.length < 2;
+  const list = sliderSteps(), slider = $('secSlider');
+  if (+slider.max !== Math.max(0, list.length - 1)) slider.max = Math.max(0, list.length - 1);
+  slider.disabled = list.length < 2 || n === 0;
   const i = state.selected === null ? -1 : list.indexOf(state.selected);
   if (i >= 0 && document.activeElement !== slider) slider.value = i;
-  $('secSliderLabel').textContent = i >= 0 ? `Section ${String(sections.get(state.selected).label).split(':')[0]}` : '';
+  if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
+  else if (state.selected === null) $('secSliderLabel').textContent = '';
 }
 $('secSlider').addEventListener('input', () => {
-  const list = inOrder(), id = list[+$('secSlider').value];
-  if (id !== undefined && id !== state.selected) select(id, true);
+  const list = sliderSteps(), id = list[+$('secSlider').value];
+  if (id === undefined || id === state.selected) return;
+  if (sections.has(id)) select(id, true);
+  else {                                         // (its picture is not in yet: say so, keep the selection)
+    const slot = slots.find(s => s.id === id);
+    $('secSliderLabel').textContent = `Section ${shortLabel(slot ? slot.label : id)} (not loaded yet)`;
+  }
 });
 
 export function select(id, tell) {

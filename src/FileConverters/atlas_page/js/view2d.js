@@ -154,15 +154,16 @@ cut.addEventListener('contextmenu', e => e.preventDefault());
 cut.addEventListener('pointerdown', e => {
   cut.setPointerCapture(e.pointerId);
   if (gaugeDown(e)) return;
-  if (startEditDrag(e)) return;
+  if (startEditDrag(e)) { updateCutCursor(e); return; }
   const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy];
+  updateCutCursor(e, true);                       // (panning: the grabbing hand, whichever button)
 });
-cut.addEventListener('pointerup', () => { drag = null; endEditDrag(); });
+cut.addEventListener('pointerup', e => { drag = null; endEditDrag(); updateCutCursor(e); });
 let whereBusy = false, whereNext = null;
 cut.addEventListener('pointermove', e => {
   const v = viewNow();
   if (gaugeMove(e)) return;
-  updateCutCursor(e);
+  updateCutCursor(e, !!drag);
   if (editDragging()) { moveEditDrag(e); return; }
   if (drag) { v.ox = drag[2] + e.clientX - drag[0]; v.oy = drag[3] + e.clientY - drag[1]; drawCut(); return; }
   const s = sections.get(state.selected); if (!s) return;

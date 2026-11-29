@@ -564,7 +564,8 @@ class StandaloneAtlasView:
         except (OSError, ValueError) as e:
             self.put("status", f"No brain outline ({e}); the sections are shown without it.")
         secs = [s for s in stack.sections if not s.placeholder and sia.section_number(s) in sia.reg.sections]
-        sia.view.set_expected(len(secs))
+        sia.view.set_expected(len(secs), [{"id": s.frame, "order": sia.section_number(s) - 1,
+                                           "label": f"{sia.section_number(s)}: {s.name}"} for s in secs])
         url = sia.view.start(open_browser=True)
         # (out of the way once the page is open: the window only has to stay open, which its note says)
         self.put("call", lambda: (self.show_button.state(["!disabled"]), self.root.iconify()))

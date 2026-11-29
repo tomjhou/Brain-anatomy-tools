@@ -118,6 +118,6 @@ export function moveEditDrag(e) {
   }
   d.last = p;
 }
-export function updateCutCursor(e) {
-  cut.style.cursor = !aligned() || !state.editOK ? 'grab' : e.ctrlKey ? 'grab' : e.shiftKey ? 'alias' : 'move';
+export function updateCutCursor(e, panning = false) {
+  cut.style.cursor = panning ? 'grabbing' : !aligned() || !state.editOK ? 'grab' : e.ctrlKey ? 'grab' : e.shiftKey ? 'alias' : 'move';
 }

@@ -142,6 +142,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `StandaloneAtlasView` (`run_standalone`) is the start window's "Step 6" card: a JPX as it is (no aligner, no source images,
   no slide locating); its own frames decoded at ~600 px, 4 at a time, coarse to fine (every 16th first), cached as *_small.npz.
   Sections without an outline (read-only JPX) show where the picture is brighter than NO_OUTLINE_THRESHOLD.
+  Which transforms (both entry points): `find_transform_folders` lists every `*_transforms` folder beside the JPX (and one
+  level down) holding this stack's section files, with their newest file's date; `transform_chooser.py` asks when there
+  are 2+ (newest first, sortable headings, the folder used last time preselected and listed even if not found; Step 6's own
+  `_edited_transforms` marked), uses a single one without asking, and browses when there are none.
 - `atlas_slice.py`: the 2D view's atlas cut. Samples annotation_25 (labels = ABC parcellation indices, names at division /
   structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
   through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.

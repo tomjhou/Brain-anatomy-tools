@@ -1,12 +1,14 @@
 """Step 6: which of a JPX's atlas-transform folders to use, when there are several (NeuroInfo's exports, and the
 '<stack>_edited_transforms' folders saved from the Step 6 page).
 
-    choose_transform_folder(parent, jpx_path, folders, remembered=None)
+    choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False)
 
 folders are atlas_view3d.find_transform_folders' (folder, number of section files, date of its newest section file).
 Returns the folder (a Path), or None when cancelled. With no folder found, the folder is browsed for; with exactly one
 (and nothing else remembered), that one is used without asking. Otherwise a list: newest first by default (a heading
 sorts by that column; clicked again, the other way), the folder used last time selected, Enter or a double-click uses it.
+always_ask (the Step 6 page's Load transforms): the list even for a single folder. The list comes to the front (it may be asked
+for from the browser, with this program's window behind it).
 """
 import os
 import time
@@ -43,11 +45,11 @@ def _browse(parent, jpx_path):
     return Path(folder) if folder else None
 
 
-def choose_transform_folder(parent, jpx_path, folders, remembered=None):
+def choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False):
     folders = _with_remembered(folders, remembered)
     if not folders:
         return _browse(parent, jpx_path)
-    if len(folders) == 1:
+    if len(folders) == 1 and not always_ask:
         return Path(folders[0][0])
     return _ask(parent, jpx_path, folders, remembered)
 
@@ -60,7 +62,8 @@ def _ask(parent, jpx_path, folders, remembered):
     dlg.transient(parent)
     f = ttk.Frame(dlg, padding=12)
     f.pack(fill=tk.BOTH, expand=True)
-    ttk.Label(f, text=f"{len(folders)} folders hold atlas transforms of {Path(jpx_path).name}. Which one should be shown?",
+    ttk.Label(f, text=(f"{len(folders)} folders hold" if len(folders) > 1 else "One folder holds")
+              + f" atlas transforms of {Path(jpx_path).name}. Which one should be shown?",
               wraplength=760, justify="left").pack(anchor="w")
     ttk.Label(f, foreground="gray30", wraplength=760, justify="left",
               text="Newest first (by the date of the newest section file inside). Click a heading to sort by it, again for the "
@@ -143,6 +146,9 @@ def _ask(parent, jpx_path, folders, remembered):
     place_on_parent_monitor(dlg, parent)
     dlg.deiconify()
     dlg.lift()
+    dlg.attributes("-topmost", True)                     # (in front of the browser, if that is where it was asked for)
+    dlg.after(300, lambda: dlg.winfo_exists() and dlg.attributes("-topmost", False))
+    dlg.focus_force()
     tree.focus_set()
     dlg.grab_set()
     dlg.wait_window()

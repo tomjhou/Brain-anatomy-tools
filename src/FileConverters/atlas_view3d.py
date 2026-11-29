@@ -639,6 +639,14 @@ class StackInAtlas:
         self._lock = threading.RLock()
         self.editor = None
         self.view.set_frame(frame_of_registration(registration))
+        # the page's "Load transforms...": the host (atlas_step5) sets on_load_transforms(), which asks for a folder in its own
+        # window and reads it, then calls use_registration(); listeners (e.g. cell detection) are told of the new registration
+        self.transforms_folder = None
+        self.on_load_transforms = None
+        self.registration_listeners = []
+        self._on_saved = None
+        self.view.routes[("GET", "/transforms")] = self._transforms_info
+        self.view.routes[("POST", "/transforms/load")] = self._transforms_load
 
     def section_number(self, sec):
         """Which of NeuroInfo's sections this is: its place in the stack (1 = first), as the JPX's frames were when
@@ -706,6 +714,7 @@ class StackInAtlas:
     def start_editing(self, base_folder, on_saved=None):
         """Let the page edit the atlas registration (atlas_edit.RegistrationEditor); its edits come in through view.on_edit."""
         import atlas_edit
+        self.transforms_folder, self._on_saved = Path(base_folder), on_saved
         pivots = {}
         for sec in self.stack.sections:
             n = self.section_number(sec)
@@ -720,6 +729,39 @@ class StackInAtlas:
         self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, self.stack.jpx_path or "", base_folder,
                                                     CACHE_DIR, on_saved=on_saved)
         self.view.on_edit = self.edit
+
+    def _transforms_info(self, query, data):
+        return {"available": self.on_load_transforms is not None,
+                "folder": self.transforms_folder.name if self.transforms_folder else "",
+                "path": str(self.transforms_folder or "")}
+
+    def _transforms_load(self, query, data):
+        """(server thread) The page's Load transforms button: the host asks for the folder (in its window) and reads it."""
+        if self.on_load_transforms is None:
+            return {"available": False}
+        self.on_load_transforms()
+        return {"ok": True}
+
+    def use_registration(self, registration, folder):
+        """Other transforms for the same stack (read in full already): every section moves to its place in them, the
+        atlas-aligned view's frame follows, and editing starts afresh on them. The pictures stay as they are."""
+        with self._lock:
+            self.reg = registration
+            self.view.set_frame(frame_of_registration(registration))
+            if self.editor is not None and self.editor._autosave_timer is not None:
+                self.editor._autosave_timer.cancel()
+                if self.editor.dirty:
+                    self.editor._autosave()          # (the edits left behind: offered again when those transforms are loaded)
+            self.start_editing(folder, self._on_saved)
+            self._refresh()
+        for listener in list(self.registration_listeners):
+            try:
+                listener(registration)
+            except Exception as e:
+                print(f"atlas_view3d: after new transforms: {type(e).__name__}: {e}", flush=True)
+        with self.view._lock:
+            frame = dict(self.view._scene["frame"])
+        self.view._broadcast({"kind": "transforms", "folder": Path(folder).name, "path": str(folder), "frame": frame})
 
     def edit(self, data):
         """(server thread) One edit from the page; the sections it moved are sent on; returns the editor's state."""

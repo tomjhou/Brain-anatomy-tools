@@ -181,6 +181,12 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   rotation about its outline centre, shift solved from a move in the 2D frame. Undo per gesture; autosave in the picture
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
   (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
+- Load transforms… (page, beside Save): POST /transforms/load -> `sia.on_load_transforms` (set by both hosts) ->
+  `atlas_step5.load_other_transforms` on the Tk thread: find folders (worker), `choose_transform_folder(always_ask=True)`
+  (comes to the front), read (worker), `StackInAtlas.use_registration(reg, folder)`: new reg + frame, fresh editor (a dirty
+  one's edits autosaved first; the page confirms), matrices sent, then {"kind": "transforms", folder, frame} (page: planeFrame,
+  cut, state). Pictures are not re-read. `registration_listeners`: DetectionSession re-places its cells (its `reg` is a
+  property of sia's). GET /transforms -> {available, folder, path}.
 - `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
   smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
   rims of dark holes into "cells"); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least

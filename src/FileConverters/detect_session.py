@@ -51,10 +51,22 @@ DEFAULT_TIMES = {0: {"read": 7.0, "decode": 7.5, "find": 11.5}, 1: {"read": 7.0,
 
 
 class DetectionSession:
+    @property
+    def reg(self):
+        """The registration now shown (the page's Load transforms can replace it)."""
+        return self.sia.reg
+
+    def _new_registration(self, reg):
+        """Other transforms were loaded: the cells found so far are placed in the atlas by them (the page asks for them again)."""
+        with self.lock:
+            for sid, cells in self.results.items():
+                n = self.sections[sid][1]
+                u, v = cells["u"] + 0.5, cells["v"] + 0.5
+                cells["atlas"] = reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
+
     def __init__(self, sia, frame_boxes):
         self.sia = sia
         self.stack = sia.stack
-        self.reg = sia.reg
         self.view = sia.view
         self.jpx = self.stack.jpx_path
         self.boxes = frame_boxes
@@ -68,6 +80,7 @@ class DetectionSession:
                 self.sections[str(sec.frame)] = (sec, n)
         self.order = sorted(self.sections, key=lambda i: self.sections[i][1])
         self.lock = threading.RLock()
+        sia.registration_listeners.append(self._new_registration)
         self.times = {0: {}, 1: {}}            # measured seconds per section: read / decode / find
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,

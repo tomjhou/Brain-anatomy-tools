@@ -35,11 +35,12 @@ body.split #view { right: var(--twod); }
 #dLoaded .set { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
 #dLoaded .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; }
 #dLoaded .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#editBar { position: fixed; top: 12px; right: 12px; max-width: 260px; padding: 6px 10px 8px; background: var(--panel);
+#editBar { position: fixed; top: 12px; right: 12px; max-width: 340px; padding: 6px 10px 8px; background: var(--panel);
            border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
-#editBar .row { margin-top: 2px; justify-content: flex-end; }
+#editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; }
 #editBar .astatus { text-align: right; }
+#editBar .astatus.muted { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 label { display: block; margin: 8px 0 2px; color: var(--muted); }
 input[type=range] { width: 100%; }
 .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }

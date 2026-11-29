@@ -6,7 +6,7 @@
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state } from './state.js';
-import { aligned, viewPoint, cut } from './view2d.js';
+import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut } from './view2d.js';
 
 const GLOBALS = [
   ['altitude', 'Cutting angle, up-down (°)', -15, 15, 0.05], ['azimuth', 'Cutting angle, left-right (°)', -15, 15, 0.05],
@@ -84,6 +84,35 @@ function showEditState(st, forId) {
   }
 }
 $('undoBtn').addEventListener('click', undo);
+
+// ---- Load transforms…: other transforms of this stack (the Section Assembler asks which, in its window) ------------------
+function showTransformsFolder(name, path) {
+  $('tfFolder').textContent = name ? 'Transforms: ' + name : '';
+  $('tfFolder').title = path || '';
+}
+export async function startTransforms() {
+  try {
+    const r = await (await fetch('transforms')).json();
+    $('loadTfBtn').hidden = !r.available;
+    showTransformsFolder(r.folder, r.path);
+  } catch (e) {}
+}
+$('loadTfBtn').addEventListener('click', async () => {
+  if (editState && editState.dirty && !confirm('Your atlas edits are not saved. Load other transforms anyway?\n\n' +
+      '(The edits are kept aside: when these transforms are loaded again, you are offered them back.)')) return;
+  $('loadTfBtn').disabled = true;
+  $('alignStatus').textContent = "Choose the transforms in the Section Assembler's window…"; $('alignStatus').className = 'astatus';
+  try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; }
+});
+export function onTransforms(msg) {            // (the sections' new places came just before, as 'matrices')
+  $('loadTfBtn').disabled = false;
+  if (msg.folder) {
+    state.planeFrame = msg.frame;
+    showTransformsFolder(msg.folder, msg.path);
+    unfitViews(); forgetServerCut(); refreshCut(); drawCut();
+  } else if (msg.message) { $('alignStatus').textContent = msg.message; $('alignStatus').className = 'astatus changed'; }
+  askState();
+}
 $('saveBtn').addEventListener('click', () => {
   $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
   sendEdit({ op: 'save', id: state.selected });

@@ -185,11 +185,15 @@ export async function startDetect() {
   try { st = await post({ op: 'state' }); } catch (e) {}
   if (!st || !st.available) { $('detectOff').hidden = false; $('detectOn').hidden = true; return; }
   show(st);
-  if (st.results.sections) {             // (a page opened or reloaded after a run: its cells)
-    const r = await (await fetch('detect/results.json')).json();
-    for (const [id, cells] of Object.entries(r.sections)) runCells.set(id, cells);
-    rebuildPoints(); drawCut();
-  }
+  if (st.results.sections) await reloadRunCells();     // (a page opened or reloaded after a run: its cells)
+}
+// the run's cells as the Section Assembler has them (also after other transforms were loaded: their atlas places changed)
+export async function reloadRunCells() {
+  if (!dstate || !dstate.available) return;
+  const r = await (await fetch('detect/results.json')).json();
+  runCells.clear();
+  for (const [id, cells] of Object.entries(r.sections)) runCells.set(id, cells);
+  rebuildPoints(); drawCut();
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----

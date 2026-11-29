@@ -18,8 +18,8 @@ import { sections, borders, addSection, disposeSection, firstViewOnce, applyVisi
          setView, draw, resize, loadScene, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
-import { askState, undo } from './edit.js';
-import { startDetect, onDetectEvent, cancelGauge } from './detect.js';
+import { askState, undo, startTransforms, onTransforms } from './edit.js';
+import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
 
 // the panel's sections fold up each on its own; all start folded (index.html)
@@ -106,6 +106,7 @@ events.onmessage = e => {
     window.movesReceived = (window.movesReceived || 0) + 1;
     draw();
   } else if (msg.kind === 'select') select(msg.id, false);
+  else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells(); }
 };
 events.onerror = () => { $('status').textContent = 'Not connected to the Section Assembler (closed?).'; };
 events.onopen = () => { $('status').textContent =
@@ -113,5 +114,6 @@ events.onopen = () => { $('status').textContent =
 loadScene();
 loadGpu();
 askState();
+startTransforms();
 startDetect();
 startFrameTiles();

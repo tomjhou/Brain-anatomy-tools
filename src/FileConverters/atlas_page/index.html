@@ -80,7 +80,8 @@
 </div>
 <!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
 <div id="editBar">
-  <div class="row"><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+  <div class="row"><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a new folder beside the JPX (for NeuroInfo's transform import); NeuroInfo's own folders are not changed">Save atlas transforms</button></div>
+  <div id="tfFolder" class="astatus muted"></div>
   <div id="alignStatus" class="astatus"></div>
   <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>

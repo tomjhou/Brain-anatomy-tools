@@ -77,6 +77,60 @@ def read_in_background(folder, stack, report, done):
     threading.Thread(target=work, daemon=True, name="atlas-read").start()
 
 
+def load_other_transforms(root, call, status, sia, stack):
+    """(Tk thread) The Step 6 page's "Load transforms...": find the stack's transform folders (worker), ask which (the list
+    even for one; "Another folder..." browses), read it (worker), then put the sections where it says (sia.use_registration),
+    keeping their pictures. call(fn) runs fn on the Tk thread; status(text, busy) shows how it goes."""
+    if getattr(sia, "_loading_transforms", False):
+        return
+    sia._loading_transforms = True
+    view = sia.view
+
+    def finish(message="", ok=False):
+        sia._loading_transforms = False
+        status(message, False)
+        if not ok:
+            view._broadcast({"kind": "transforms", "message": message})
+
+    status("Looking for the atlas transforms of this stack...", True)
+
+    def find():
+        try:
+            folders = v3.find_transform_folders(stack.jpx_path) if stack.jpx_path else []
+        except OSError:
+            folders = []
+        call(lambda: choose(folders))
+
+    def choose(folders):
+        import transform_chooser
+        status("Choose the atlas transforms (in the Section Assembler's window)...", False)
+        folder = transform_chooser.choose_transform_folder(root, stack.jpx_path or stack.folder, folders,
+                                                           sia.transforms_folder, always_ask=True)
+        if folder is None:
+            finish("")
+            return
+        status(f"Reading the atlas transforms in {folder.name}...", True)
+        read_in_background(folder, stack, lambda i, n: None,
+                           lambda reg, geometry, error: call(lambda: use(folder, reg, geometry, error)))
+
+    def use(folder, reg, geometry, error):
+        if error is not None:
+            messagebox.showerror("Step 6", f"Couldn't read the transforms in\n{folder}\n\n{error}", parent=root)
+            finish(f"Couldn't read the transforms in {folder.name}")
+            return
+        px, z0, dz, _source = geometry
+        reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz or sia.reg.z_spacing_um
+        _remember_folder(stack, folder)
+        sia.use_registration(reg, folder)
+        finish(f"Atlas transforms from {folder.name}", ok=True)
+        problems = sia.mismatch()
+        if problems:
+            messagebox.showwarning("Step 6: the transforms may not fit this stack",
+                                   "These atlas transforms may not fit this stack:\n\n- " + "\n- ".join(problems), parent=root)
+
+    threading.Thread(target=find, daemon=True, name="atlas-find").start()
+
+
 def _colorizer(app):
     """A colorize(img) that works off the Tk thread: the channel settings as they are now."""
     levels = [(bool(vis.get()), float(lo.get()), float(hi.get())) for vis, lo, hi in app.chan_vars]
@@ -166,6 +220,9 @@ def _with_folder(app, stack, folder, n_found, read=None):
                           on_select=lambda frame: app.msgs.put(("call", lambda: _picked(app, frame))))
     app.atlas.update(sia=sia, folder=folder)
     sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
+    sia.on_load_transforms = lambda: app.msgs.put(("call", lambda: stack is app.stack and load_other_transforms(
+        app.root, lambda fn: app.msgs.put(("call", fn)), lambda text, busy: app.var_status.set(text and f"Step 6: {text}"),
+        sia, stack)))
     problems = sia.mismatch()
     if abs(px - stack.pixel_um) > 1e-6:
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
@@ -510,6 +567,15 @@ class StandaloneAtlasView:
         self.var_search.set(f"Atlas transforms: {folder.name}")
         self.with_folder(self.opened, folder, len(folders))
 
+    def transforms_status(self, text, busy):
+        """How the page's Load transforms is going, in this window's status line."""
+        if busy:
+            self.set_phase(text, True)
+        else:
+            self.phase = None
+            self.progress.stop()
+            self.var_status.set(text)
+
     def fail(self, text):
         if not self.closed:
             messagebox.showerror("Step 6", text, parent=self.root)
@@ -539,6 +605,8 @@ class StandaloneAtlasView:
         _remember_folder(stack, folder)
         self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
         self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
+        self.sia.on_load_transforms = lambda: self.put("call", lambda: not self.closed and load_other_transforms(
+            self.root, lambda fn: self.put("call", fn), self.transforms_status, self.sia, stack))
         if self.boxes:                  # (cell detection searches the JPX's own frames: only here, where they are what is shown)
             import detect_session
             self.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])

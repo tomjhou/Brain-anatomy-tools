@@ -12,6 +12,9 @@ import { borders, sections, applyVisibility } from './scene3d.js';
 import { aligned, pictureTransform, drawCut, forgetServerCut } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
+// "Divisions, shaded": the brain tinted, except the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS)
+const VENTRICLES = ['VL', 'V3', 'V4', 'AQ', 'c'];
+const SHADE_ALPHA = (70 / 255).toFixed(4);
 const CUT_VERTEX = `
   uniform mat4 toAtlas;
   out vec3 vAtlas;
@@ -20,7 +23,7 @@ const CUT_FRAGMENT = `
   precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
   uniform usampler3D labels; uniform usampler2D codes;
   uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
-  uniform int level; uniform int fill; uniform float opacity;
+  uniform int level; uniform int fill; uniform int shade; uniform float opacity;
   in vec3 vAtlas;
   out highp vec4 fragColor;
   uint labelAt(vec3 p) {
@@ -43,6 +46,8 @@ const CUT_FRAGMENT = `
     bool rim = inside != (lx > 0u) || inside != (ly > 0u) || inside != (lxm > 0u) || inside != (lym > 0u);
     bool edge = c != codeOf(lx) || c != codeOf(ly);
     vec4 col = vec4(0.0);
+    if (shade == 1 && inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u)   // (row 3: tissue, not ventricle)
+      col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
     if (fill == 1 && c > 0u) col = vec4(hue(c), 80.0 / 255.0);
     if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
     if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
@@ -55,7 +60,7 @@ function cutMaterial() {
     glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
     uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
                 origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
-                fill: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
+                fill: { value: 0 }, shade: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
     transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
@@ -67,9 +72,11 @@ function integerTexture3D(data, nx, ny, nz) {
 }
 function setCutLook(mat) {
   const u = mat.uniforms;
-  u.level.value = ['division', 'structure', 'substructure'].indexOf($('level').value);
+  const lv = $('level').value;                   // (off: nothing drawn; division_shaded: divisions over the tinted brain)
+  u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv.replace('_shaded', '')));
+  u.shade.value = lv === 'division_shaded' ? 1 : 0;
   u.fill.value = $('fill').checked ? 1 : 0;
-  u.opacity.value = +$('cutOp').value / 100;
+  u.opacity.value = lv === 'off' ? 0 : +$('cutOp').value / 100;
 }
 
 // the 2D panel's layer: its own WebGL canvas over the picture's canvas, drawing one quad in the panel's view coordinates
@@ -92,9 +99,11 @@ export async function loadGpu() {
     catch (err) { throw Object.assign(err, { webgl: true }); }
     if (!r2.capabilities.isWebGL2) throw Object.assign(new Error('this browser has WebGL 1 only, not WebGL2'), { webgl: true });
     r2.setClearColor(0x000000, 0);
-    const n = header.labels, codes = new Uint16Array(n * 3);
+    const n = header.labels, codes = new Uint16Array(n * 4);
     header.codes.forEach((row, lv) => row.forEach((c, i) => { codes[lv * n + i] = c; }));
-    const codeTex = () => { const t = new THREE.DataTexture(codes, n, 3, THREE.RedIntegerFormat, THREE.UnsignedShortType);
+    for (const [i, nm] of Object.entries(header.names))         // (row 3: 1 = brain tissue, tinted by "Divisions, shaded")
+      if (+i > 0 && +i < n && !VENTRICLES.includes(nm[0][0])) codes[3 * n + +i] = 1;
+    const codeTex = () => { const t = new THREE.DataTexture(codes, n, 4, THREE.RedIntegerFormat, THREE.UnsignedShortType);
       t.internalFormat = 'R16UI'; t.minFilter = t.magFilter = THREE.NearestFilter; t.unpackAlignment = 1; t.needsUpdate = true; return t; };
     // 2D: the full volume
     mat2 = cutMaterial();

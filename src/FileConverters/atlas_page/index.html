@@ -102,13 +102,14 @@
   <div id="twodBar">
     <div class="title" id="twodTitle"></div>
     <div class="group"><button id="prev" title="Previous section (←)">◄</button><button id="next" title="Next section (→)">►</button></div>
-    <div class="group"><label for="level">Regions</label>
-      <select id="level"><option value="division">Divisions</option><option value="structure" selected>Structures</option>
+    <div class="group" title="The atlas overlay: off, or the regions' borders at one level. Divisions, shaded: the brain also tinted, all but the ventricles, so they show dark."><label for="level">Atlas</label>
+      <select id="level"><option value="off">Off</option><option value="division_shaded">Divisions, shaded</option>
+        <option value="division">Divisions</option><option value="structure" selected>Structures</option>
         <option value="substructure">Substructures</option></select></div>
     <div class="group" title="Checked: the atlas held still, each picture placed into it (rotated, shifted and stretched as the registration places it). Unchecked: the picture as in the JPX, with the atlas drawn into it.">
       <input id="aligned" type="checkbox" checked><label for="aligned">Aligned to the atlas</label></div>
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
-    <div class="group"><label for="cutOp">Atlas</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
+    <div class="group"><label for="cutOp">Opacity</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
     <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
     <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z)" disabled>Undo</button></div>
     <div class="group" id="secEdit" hidden title="Drag the picture: move the section&#10;Shift-drag: rotate it&#10;Right-drag: pan the view&#10;&#10;Shift is in µm, before the shrinkage scale.">

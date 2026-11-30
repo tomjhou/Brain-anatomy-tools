@@ -19,6 +19,8 @@ CUT_MAX_PX = 900                   # longest side of a cut (the 2D view's overla
 BORDER_RGBA = (255, 255, 255, 230)
 OUTSIDE_RGBA = (255, 214, 102, 255)   # the brain's own outline
 FILL_ALPHA = 80
+SHADE_RGBA = (219, 227, 245, 70)      # "division_shaded": the brain tinted, all but the ventricles (as atlas_page/js/gpucut.js)
+VENTRICLE_DIVISIONS = ("VL", "V3", "V4", "AQ", "c")
 
 _lock = threading.Lock()
 _atlas = None
@@ -55,6 +57,10 @@ class Atlas:
                 lut = np.arange(lut.size, dtype=np.int32)
             self.codes[lv] = lut
         self.colors = {lv: _palette(int(self.codes[lv].max()) + 1) for lv in LEVELS}
+        self.tissue = np.zeros(self.codes["division"].size, bool)      # label -> brain tissue (not ventricle, not outside)
+        for idx, nm in self.names.items():
+            if 0 < idx < self.tissue.size and nm["division"][0] not in VENTRICLE_DIVISIONS:
+                self.tissue[idx] = True
         self.path = path
         self._gpu = None
         self._gpu_lock = threading.Lock()
@@ -135,15 +141,24 @@ class Atlas:
         return out
 
     def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX):
-        """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width."""
+        """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width. Level
+        "division_shaded": the division borders over the brain tinted, all but the ventricles; "off": nothing."""
         import cv2
         w, h = (max_px, max(1, round(max_px * aspect))) if aspect <= 1 else (max(1, round(max_px / aspect)), max_px)
         lab = self.sample(matrix, w, h)
-        code = self.codes.get(level, self.codes["structure"])[lab]
         rgba = np.zeros((h, w, 4), np.uint8)
+        if level == "off":
+            ok, data = cv2.imencode(".png", rgba)
+            return data.tobytes()
+        shaded = level == "division_shaded"
+        if shaded:
+            level = "division"
+            if self.names:                     # (without names the ventricles are not known: no tint)
+                rgba[self.tissue[lab]] = SHADE_RGBA
+        code = self.codes.get(level, self.codes["structure"])[lab]
         if fill:
-            rgba[...] = self.colors.get(level, self.colors["structure"])[code]
-            rgba[code == 0] = 0
+            filled = code > 0
+            rgba[filled] = self.colors.get(level, self.colors["structure"])[code][filled]
         edge = np.zeros((h, w), bool)
         edge[:, 1:] |= code[:, 1:] != code[:, :-1]
         edge[1:, :] |= code[1:, :] != code[:-1, :]

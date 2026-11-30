@@ -159,7 +159,8 @@ export function applyVisibility() {
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
-  borders.visible = $('borders3d').checked && state.selected !== null && (gpu.ready || !!borders.material.map);
+  borders.visible = $('borders3d').checked && state.selected !== null && $('level').value !== 'off' &&
+                    (gpu.ready || !!borders.material.map);
   draw();
 }
 

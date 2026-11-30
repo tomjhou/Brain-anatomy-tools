@@ -43,6 +43,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
     cutTimer = null;
     if (state.selected === null) return;
     if (cutBusy) { cutAgain = true; return; }
+    if ($('level').value === 'off') { forgetServerCut(); applyVisibility(); drawCut(); return; }   // (no overlay to ask for)
     cutBusy = true;
     const id = state.selected, mode = aligned() ? 'atlas' : 'jpx';
     const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` +
@@ -118,7 +119,7 @@ export function drawCut() {
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
-  if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx')) {
+  if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx') && $('level').value !== 'off') {
     ctx.globalAlpha = +$('cutOp').value / 100;
     if (aligned()) {
       const [u0, v0, u1, v1] = state.planeFrame.box;

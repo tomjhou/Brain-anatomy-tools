@@ -68,6 +68,16 @@ button:hover { background: #38405a; }
 body.split #sectionBar { right: calc(var(--twod) + 12px); }
 #loadStatus { color: var(--muted); white-space: nowrap; }
 #secSlider { flex: 1; min-width: 60px; }
+/* The section slider marks a position, not a percent done: one blue track on both sides of the thumb
+   (the browser's own slider fills the left side), and a blue thumb. */
+#secSlider { -webkit-appearance: none; appearance: none; height: 16px; background: transparent; cursor: pointer; }
+#secSlider:disabled { cursor: default; }
+#secSlider::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: #2f6fd6; }
+#secSlider::-moz-range-track { height: 4px; border-radius: 2px; background: #2f6fd6; }
+#secSlider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px;
+  margin-top: -5px; border-radius: 50%; background: #5b9bff; border: 2px solid #dde3ee; }
+#secSlider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: #5b9bff;
+  border: 2px solid #dde3ee; }
 #secSliderLabel { color: var(--accent); white-space: nowrap; min-width: 6em; text-align: right; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);

@@ -13,7 +13,7 @@
 // section, Shift-drag turns it; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
 import { $, state } from './state.js';
-import { sections, borders, setMatrix, applyVisibility, resize, step, draw } from './scene3d.js';
+import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
@@ -118,6 +118,11 @@ export function drawCut() {
     ctx.save(); ctx.transform(...pictureTransform(s)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
+  const prev = $('showPrev').checked ? sections.get(neighbour(state.selected, -1)) : null;
+  if (prev && prev.image) {                       // (the previous section half see-through on top, placed by its own transform)
+    ctx.save(); ctx.globalAlpha = 0.5; ctx.transform(...pictureTransform(prev));
+    ctx.drawImage(prev.image, 0, 0, 1, 1); ctx.restore();
+  }
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx') && $('level').value !== 'off') {
     ctx.globalAlpha = +$('cutOp').value / 100;
@@ -201,6 +206,7 @@ $('fit').addEventListener('click', () => { fit(); drawCut(); });
 $('close2d').addEventListener('click', () => { $('show2d').checked = false; layout(); });
 $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
+$('showPrev').addEventListener('change', drawCut);
 $('aligned').addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
 $('cutOp').addEventListener('input', () => { restyleBorders(); drawCut(); draw(); });
 $('show2d').addEventListener('change', () => { layout(); if (state.selected !== null) refreshCut(); });

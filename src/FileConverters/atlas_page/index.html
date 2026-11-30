@@ -109,6 +109,8 @@
     <div class="group" title="Checked: the atlas held still, each picture placed into it (rotated, shifted and stretched as the registration places it). Unchecked: the picture as in the JPX, with the atlas drawn into it.">
       <input id="aligned" type="checkbox" checked><label for="aligned">Aligned to the atlas</label></div>
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
+    <div class="group" title="The section before this one in the stack, half see-through over it, where its own registration places it">
+      <input id="showPrev" type="checkbox"><label for="showPrev">Previous section</label></div>
     <div class="group"><label for="cutOp">Opacity</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
     <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>
     <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z)" disabled>Undo</button></div>

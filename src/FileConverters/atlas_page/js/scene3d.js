@@ -206,6 +206,11 @@ export function select(id, tell) {
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });
 }
 
+export function neighbour(id, delta) {           // the section `delta` steps from `id` in the stack (of those loaded), or null
+  const list = inOrder(), i = list.indexOf(id);
+  return i < 0 ? null : list[i + delta] ?? null;
+}
+
 export function step(delta) {                    // the previous / next section in the stack (of those loaded)
   const list = inOrder();
   if (!list.length) return;

@@ -12,7 +12,7 @@ import { borders, sections, applyVisibility } from './scene3d.js';
 import { aligned, pictureTransform, drawCut, forgetServerCut } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
-// "Divisions, shaded": the brain tinted, except the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS)
+// "Divisions, shaded" and Fill: the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS) are left empty
 const VENTRICLES = ['VL', 'V3', 'V4', 'AQ', 'c'];
 const SHADE_ALPHA = (70 / 255).toFixed(4);
 const CUT_VERTEX = `
@@ -46,9 +46,9 @@ const CUT_FRAGMENT = `
     bool rim = inside != (lx > 0u) || inside != (ly > 0u) || inside != (lxm > 0u) || inside != (lym > 0u);
     bool edge = c != codeOf(lx) || c != codeOf(ly);
     vec4 col = vec4(0.0);
-    if (shade == 1 && inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u)   // (row 3: tissue, not ventricle)
-      col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
-    if (fill == 1 && c > 0u) col = vec4(hue(c), 80.0 / 255.0);
+    bool tissue = inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u;   // (row 3: brain tissue, not ventricle)
+    if (shade == 1 && tissue) col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
+    if (fill == 1 && c > 0u && tissue) col = vec4(hue(c), 80.0 / 255.0);
     if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
     if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
     col.a *= opacity;
@@ -101,7 +101,7 @@ export async function loadGpu() {
     r2.setClearColor(0x000000, 0);
     const n = header.labels, codes = new Uint16Array(n * 4);
     header.codes.forEach((row, lv) => row.forEach((c, i) => { codes[lv * n + i] = c; }));
-    for (const [i, nm] of Object.entries(header.names))         // (row 3: 1 = brain tissue, tinted by "Divisions, shaded")
+    for (const [i, nm] of Object.entries(header.names))         // (row 3: 1 = brain tissue: tinted / filled; ventricles left empty)
       if (+i > 0 && +i < n && !VENTRICLES.includes(nm[0][0])) codes[3 * n + +i] = 1;
     const codeTex = () => { const t = new THREE.DataTexture(codes, n, 4, THREE.RedIntegerFormat, THREE.UnsignedShortType);
       t.internalFormat = 'R16UI'; t.minFilter = t.magFilter = THREE.NearestFilter; t.unpackAlignment = 1; t.needsUpdate = true; return t; };

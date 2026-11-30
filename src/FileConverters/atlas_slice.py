@@ -158,6 +158,8 @@ class Atlas:
         code = self.codes.get(level, self.codes["structure"])[lab]
         if fill:
             filled = code > 0
+            if self.names:                     # (the ventricles left empty)
+                filled &= self.tissue[lab]
             rgba[filled] = self.colors.get(level, self.colors["structure"])[code][filled]
         edge = np.zeros((h, w), bool)
         edge[:, 1:] |= code[:, 1:] != code[:, :-1]

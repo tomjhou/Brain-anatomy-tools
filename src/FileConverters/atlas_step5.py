@@ -397,10 +397,10 @@ class StandaloneAtlasView:
                        "you open this stack.").pack(anchor="w", pady=(12, 0))
         row = ttk.Frame(f)
         row.pack(fill=tk.X, pady=(14, 0))
-        ttk.Button(row, text="Close (ends the session)", command=self.close).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Close (ends the session)", command=self.ask_close).pack(side=tk.RIGHT)
         self.show_button = ttk.Button(row, text="Show in the browser again", command=self.show, state="disabled")
         self.show_button.pack(side=tk.RIGHT, padx=(0, 6))
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self.ask_close)
         try:
             import screen_area
             screen_area.center_on_home(self.root)
@@ -671,9 +671,29 @@ class StandaloneAtlasView:
         if self.sia is not None:
             self.sia.view.start(open_browser=True)
 
+    def ask_close(self):
+        """The Close button and the window's X: with atlas edits not saved yet, asks first (they are kept either way)."""
+        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
+        if editor is not None and editor.dirty:
+            self.root.deiconify()               # (the window is minimized once the page is open: the question comes up with it)
+            if not messagebox.askokcancel(
+                    "Step 6: atlas edits not saved",
+                    "Your atlas edits are not saved: no transform files have been written for them.\n\n"
+                    "To keep them as files, choose Cancel, then \"Save transforms as…\" in the browser.\n\n"
+                    "If you close now, they are kept on this computer and offered back the next time you open this "
+                    "stack with the same transforms.\n\nClose anyway?",
+                    icon="warning", default="cancel", parent=self.root):
+                return
+        self.close()
+
     def close(self):
         if self.closed:
             return
+        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
+        if editor is not None and editor.dirty:    # (the latest edits kept now, not left to the autosave timer)
+            if editor._autosave_timer is not None:
+                editor._autosave_timer.cancel()
+            editor._autosave()
         self.closed = True
         _RETIRED.append(self)                # (never freed: see __init__)
         try:

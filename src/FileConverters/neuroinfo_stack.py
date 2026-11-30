@@ -360,6 +360,57 @@ class Edit:
                 and abs(self.dx_um - other.dx_um) < tol and abs(self.dy_um - other.dy_um) < tol)
 
 
+def first_crossing(P):
+    """(i, j) with i < j for two edges of the closed outline P ((n, 2)) that cross each other (edges i -> i+1 and j -> j+1, not
+    neighbours), or None if the outline does not cross itself. Touching and collinear edges do not count."""
+    n = len(P)
+    if n < 4:
+        return None
+    A, B = P, np.roll(P, -1, axis=0)
+    d = B - A
+
+    def side(ax, ay):              # [i, j]: which side of edge i's line the point (ax[j], ay[j]) lies on (the sign of a cross product)
+        return d[:, None, 0] * (ay[None, :] - A[:, None, 1]) - d[:, None, 1] * (ax[None, :] - A[:, None, 0])
+
+    def side_of_j(ax, ay):         # [i, j]: which side of edge j's line the point (ax[i], ay[i]) lies on
+        return d[None, :, 0] * (ay[:, None] - A[None, :, 1]) - d[None, :, 1] * (ax[:, None] - A[None, :, 0])
+    straddles_i = side(A[:, 0], A[:, 1]) * side(B[:, 0], B[:, 1]) < 0                   # edge j's two ends are on opposite sides of edge i
+    straddles_j = side_of_j(A[:, 0], A[:, 1]) * side_of_j(B[:, 0], B[:, 1]) < 0         # and edge i's two ends are on opposite sides of edge j
+    hit = straddles_i & straddles_j
+    idx = np.arange(n)
+    gap = np.abs(idx[:, None] - idx[None, :])
+    hit &= (gap > 1) & (gap < n - 1)                                   # (neighbours share a vertex, they do not cross)
+    hit = np.triu(hit, 1)
+    found = np.argwhere(hit)
+    return (int(found[0][0]), int(found[0][1])) if len(found) else None
+
+
+def simple_polygon(P, max_vertices=2000):
+    """The closed outline P without self-crossings (a "bowtie": two edges crossing, as a Douglas-Peucker simplification of a stair-stepped
+    boundary can make). A crossing is untangled by reversing the run of vertices between the two edges (a 2-opt move, which always shortens
+    the outline, so this ends): the vertices stay the same, only their order changes. An outline that does not cross itself is returned as
+    it is (the same array), and one with more than max_vertices points is not looked at (the test is quadratic)."""
+    P = np.asarray(P, float).reshape(-1, 2)
+    if len(P) < 4 or len(P) > max_vertices:
+        return P
+    found = first_crossing(P)
+    if found is None:
+        return P
+    x, y = P[:, 0], P[:, 1]
+    sign = np.sign((x * np.roll(y, -1) - np.roll(x, -1) * y).sum())
+    Q = P.copy()
+    for _ in range(4 * len(Q) + 20):
+        if found is None:
+            break
+        i, j = found
+        Q[i + 1:j + 1] = Q[i + 1:j + 1][::-1].copy()
+        found = first_crossing(Q)
+    x, y = Q[:, 0], Q[:, 1]
+    if sign and np.sign((x * np.roll(y, -1) - np.roll(x, -1) * y).sum()) == -sign:
+        Q = Q[::-1].copy()                                             # (keep the winding the outline had)
+    return Q
+
+
 def polygon_area_centroid(P):
     """The centroid of the area a closed outline encloses (the mean of the vertices if the area is nil). Differs from the mean of the
     vertices where they are unevenly spaced: up to 1350 px on real sections."""
@@ -399,7 +450,8 @@ class Section:
     def __post_init__(self):
         if self.frame < 0:
             self.frame = self.index
-        self.case_points = np.asarray(self.case_points, float).reshape(-1, 2)
+        # (an outline that crosses itself, a "bowtie", is untangled: a simplified stair-stepped boundary can have one)
+        self.case_points = simple_polygon(np.asarray(self.case_points, float).reshape(-1, 2))
         if self.pivot_src is None:
             self.pivot_src = polygon_area_centroid(self.case_points)
         self.pivot_src = np.asarray(self.pivot_src, float)

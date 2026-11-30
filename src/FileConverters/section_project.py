@@ -392,7 +392,7 @@ def mask_to_polygons(mask, max_vertices=MAX_VERTICES):
         while len(approx) > max_vertices:
             approx = cv2.approxPolyDP(c, eps, True)
             eps *= 1.25
-        pts = approx.reshape(-1, 2).astype(float)
+        pts = ns.simple_polygon(approx.reshape(-1, 2).astype(float))     # (a simplification can cross itself: a "bowtie")
         if len(pts) >= 3:
             out.append(pts)
     out.sort(key=lambda p: (round(p[:, 1].mean() / 400), p[:, 0].mean()))   # (reading order, roughly)
@@ -1023,7 +1023,7 @@ def build_stack(project, margin=0.2):
             if o.get("pivot_src") is not None:
                 sec.pivot_src = np.array(o["pivot_src"], float)
             if o.get("origin_key") and o["origin_key"] == sec.origin_key:     # (the outline is the one step 1 gave it, as it was: keep it as it is
-                sec.case_points = np.array(o["case_points"], float).reshape(-1, 2)    # now, with any changes made to it in the aligner)
+                sec.case_points = ns.simple_polygon(np.array(o["case_points"], float).reshape(-1, 2))    # now, with any changes made to it in the aligner)
                 sec.saved_points = sec.case_points.copy()
         stack.sections.append(sec)
     return stack

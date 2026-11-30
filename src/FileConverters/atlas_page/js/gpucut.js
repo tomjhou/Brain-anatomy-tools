@@ -26,12 +26,34 @@ const CUT_FRAGMENT = `
   uniform int level; uniform int fill; uniform int shade; uniform float opacity;
   in vec3 vAtlas;
   out highp vec4 fragColor;
-  uint labelAt(vec3 p) {
-    vec3 i = floor(p / voxel) - origin;                       // (25 um voxel of the cropped volume)
-    if (any(lessThan(i, vec3(0.0))) || any(greaterThanEqual(i, dims))) return 0u;
-    return texelFetch(labels, ivec3(floor(i / stepv)), 0).r;  // (stepv 2: the 50 um copy)
-  }
   uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
+  uint voxelAt(ivec3 j, ivec3 size) {
+    return any(lessThan(j, ivec3(0))) || any(greaterThanEqual(j, size)) ? 0u : texelFetch(labels, j, 0).r;
+  }
+  // The label at p, found by a vote of the 8 voxels around p (each weighted as in trilinear interpolation, voted by region
+  // at the shown level): borders then run smoothly between voxel centres instead of along voxel edges, where a plane across
+  // the 25 um grid makes stairs and little hooks.  (stepv 2: the 50 um copy)
+  uint labelAt(vec3 p) {
+    vec3 q = p / voxel - origin;                              // (25 um voxels of the cropped volume; voxel j covers [j, j + 1))
+    if (any(lessThan(q, vec3(0.0))) || any(greaterThanEqual(q, dims))) return 0u;
+    vec3 t = q / stepv - 0.5;                                 // (texel centres at whole numbers)
+    ivec3 i0 = ivec3(floor(t)), size = textureSize(labels, 0);
+    vec3 f = t - vec3(i0);
+    uint ls[8]; uint cs[8]; float ws[8];
+    for (int k = 0; k < 8; k++) {
+      ivec3 o = ivec3(k & 1, (k >> 1) & 1, (k >> 2) & 1);
+      ls[k] = voxelAt(i0 + o, size); cs[k] = codeOf(ls[k]);
+      vec3 w = mix(vec3(1.0) - f, f, vec3(o));
+      ws[k] = w.x * w.y * w.z;
+    }
+    float best = -1.0; uint win = 0u;
+    for (int k = 0; k < 8; k++) {
+      float s = 0.0;
+      for (int m = 0; m < 8; m++) if (cs[m] == cs[k]) s += ws[m];
+      if (s > best) { best = s; win = ls[k]; }
+    }
+    return win;
+  }
   vec3 hue(uint c) {                                          // (as the server's palette: golden-ratio hues, pastel)
     float h = fract(float(c) * 0.618034);
     vec3 k = clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);

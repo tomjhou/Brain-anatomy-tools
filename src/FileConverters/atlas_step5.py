@@ -85,12 +85,27 @@ def load_other_transforms(root, call, status, sia, stack):
         return
     sia._loading_transforms = True
     view = sia.view
+    # The start window's Step 6 minimizes its window once the page is open. A dialog made transient for a minimized window
+    # is minimized with it (Tk: a transient window takes its master's state when first shown), so the list never appeared.
+    # The window comes back while this runs (its status line says how it goes) and is minimized again afterwards.
+    try:
+        was_minimized = root.state() in ("iconic", "withdrawn")
+        if was_minimized:
+            root.deiconify()
+            root.lift()
+    except Exception:
+        was_minimized = False
 
     def finish(message="", ok=False):
         sia._loading_transforms = False
         status(message, False)
         if not ok:
             view._broadcast({"kind": "transforms", "message": message})
+        if was_minimized:
+            try:
+                root.iconify()
+            except Exception:
+                pass
 
     status("Looking for the atlas transforms of this stack...", True)
 
@@ -297,9 +312,107 @@ def after_redraw(app, force=False):
         sia.select(cur)
 
 
+def flush_edits(sia):
+    """Unsaved atlas edits kept now (the autosave), rather than left to its timer, which may not run before the program ends."""
+    editor = getattr(sia, "editor", None) if sia is not None else None
+    if editor is not None and editor.dirty:
+        if editor._autosave_timer is not None:
+            editor._autosave_timer.cancel()
+        editor._autosave()
+
+
+def ask_unsaved_on_close(root, editor):
+    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "close" (without saving:
+    they are kept on this computer and offered back), or None (stay)."""
+    import tkinter as tk
+    from tkinter import ttk
+    dlg = tk.Toplevel(root)
+    dlg.withdraw()
+    dlg.title("Step 6: atlas edits not saved")
+    dlg.transient(root)
+    dlg.resizable(False, False)
+    f = ttk.Frame(dlg, padding=16)
+    f.pack(fill=tk.BOTH)
+    base = Path(editor.base_folder).name
+    ttk.Label(f, wraplength=440, justify="left", font=("Segoe UI", 10, "bold"),
+              text="Your atlas edits are not saved.").pack(anchor="w")
+    ttk.Label(f, wraplength=440, justify="left",
+              text="No transform files have been written for them yet. Save transforms as... writes them into a new folder "
+                   "beside the JPX (for NeuroInfo), as the page's button does.\n\nClosing without saving keeps them on this "
+                   f"computer: they are offered back the next time you open this stack with {base} (or load those "
+                   "transforms on the page).").pack(anchor="w", pady=(6, 0))
+    answer = {"choice": None}
+
+    def done(choice):
+        answer["choice"] = choice
+        dlg.destroy()
+    row = ttk.Frame(f)
+    row.pack(fill=tk.X, pady=(14, 0))
+    ttk.Button(row, text="Cancel", command=lambda: done(None)).pack(side=tk.RIGHT)
+    ttk.Button(row, text="Close without saving", command=lambda: done("close")).pack(side=tk.RIGHT, padx=(0, 6))
+    save = ttk.Button(row, text="Save transforms as...", command=lambda: done("save"), default="active")
+    save.pack(side=tk.RIGHT, padx=(0, 6))
+    dlg.bind("<Return>", lambda e: done("save"))
+    dlg.bind("<Escape>", lambda e: done(None))
+    dlg.protocol("WM_DELETE_WINDOW", lambda: done(None))
+    try:
+        from open_file_dialog import place_on_parent_monitor
+        place_on_parent_monitor(dlg, root)
+    except Exception:
+        pass
+    dlg.deiconify()
+    dlg.lift()
+    dlg.focus_force()
+    save.focus_set()
+    dlg.grab_set()
+    dlg.wait_window()
+    return answer["choice"]
+
+
+def save_as_from_window(root, editor):
+    """(Tk thread) Save transforms as..., asked in this window (the page may be closed already): the folder's name beside the
+    JPX, checked as the page checks it. True once saved; False if cancelled."""
+    import atlas_edit
+    name = editor.default_save_name()
+    where = Path(editor.jpx_path).parent
+    while True:
+        name = simpledialog.askstring(
+            "Step 6: save transforms as",
+            f"Folder name (beside the JPX, in {where}; \"{atlas_edit.SUFFIX}\" is added to it):",
+            initialvalue=name, parent=root)
+        if name is None:
+            return False
+        check = editor.save_check(name)
+        if check["error"]:
+            messagebox.showerror("Step 6: save transforms as", check["error"], parent=root)
+            continue
+        overwrite = False
+        if check["exists"]:
+            if not messagebox.askyesno("Step 6: save transforms as",
+                                       f"{Path(check['folder']).name} holds transforms saved from Step 6 before.\n\n"
+                                       "Write over them?", icon="warning", default="no", parent=root):
+                continue
+            overwrite = True
+        try:
+            root.config(cursor="watch")
+            root.update_idletasks()
+            folder = editor.save(name, overwrite=overwrite)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Step 6: save transforms as", f"Couldn't save the transforms:\n\n{e}", parent=root)
+            continue
+        finally:
+            try:
+                root.config(cursor="")
+            except Exception:
+                pass
+        messagebox.showinfo("Step 6: saved", f"The transforms are saved in\n{folder}", parent=root)
+        return True
+
+
 def close_atlas_view(app):
     state = getattr(app, "atlas", None)
     if state and state.get("sia") is not None:
+        flush_edits(state["sia"])
         state["sia"].view.stop()
     app.atlas = None
 
@@ -676,24 +789,15 @@ class StandaloneAtlasView:
         editor = getattr(self.sia, "editor", None) if self.sia is not None else None
         if editor is not None and editor.dirty:
             self.root.deiconify()               # (the window is minimized once the page is open: the question comes up with it)
-            if not messagebox.askokcancel(
-                    "Step 6: atlas edits not saved",
-                    "Your atlas edits are not saved: no transform files have been written for them.\n\n"
-                    "To keep them as files, choose Cancel, then \"Save transforms as…\" in the browser.\n\n"
-                    "If you close now, they are kept on this computer and offered back the next time you open this "
-                    "stack with the same transforms.\n\nClose anyway?",
-                    icon="warning", default="cancel", parent=self.root):
+            choice = ask_unsaved_on_close(self.root, editor)
+            if choice is None or (choice == "save" and not save_as_from_window(self.root, editor)):
                 return
         self.close()
 
     def close(self):
         if self.closed:
             return
-        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
-        if editor is not None and editor.dirty:    # (the latest edits kept now, not left to the autosave timer)
-            if editor._autosave_timer is not None:
-                editor._autosave_timer.cancel()
-            editor._autosave()
+        flush_edits(self.sia)                      # (the latest edits kept now, not left to the autosave timer)
         self.closed = True
         _RETIRED.append(self)                # (never freed: see __init__)
         try:

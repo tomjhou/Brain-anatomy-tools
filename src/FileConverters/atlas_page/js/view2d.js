@@ -71,7 +71,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
 export const cut = $('cut');
 const ctx = cut.getContext('2d');
 export function layout() {
-  const split = $('show2d').checked && state.selected !== null;
+  const split = $('show2d').checked && (state.selected !== null || state.waiting != null);   // (waiting: scene3d's goTo)
   document.body.classList.toggle('split', split);
   resize();
 }
@@ -119,8 +119,9 @@ export function drawCut() {
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
   const prev = $('showPrev').checked ? sections.get(neighbour(state.selected, -1)) : null;
-  if (prev && prev.image) {                       // (the previous section half see-through on top, placed by its own transform)
-    ctx.save(); ctx.globalAlpha = 0.5; ctx.transform(...pictureTransform(prev));
+  if (prev && prev.image) {                       // (the previous section half see-through on top, in grey to tell it apart,
+    ctx.save(); ctx.globalAlpha = 0.5; ctx.filter = 'grayscale(1)';   //  placed by its own transform)
+    ctx.transform(...pictureTransform(prev));
     ctx.drawImage(prev.image, 0, 0, 1, 1); ctx.restore();
   }
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }

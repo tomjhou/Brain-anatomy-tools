@@ -9,8 +9,15 @@ Returns the folder (a Path), or None when cancelled. With no folder found, the f
 sorts by that column; clicked again, the other way), the folder used last time selected, Enter or a double-click uses it.
 always_ask (the Step 6 page's Load transforms): the list even for a single folder. The list comes to the front (it may be asked
 for from the browser, with this program's window behind it).
+
+Cell detections: NeuroInfo's cell detection named X writes X_points.csv and the X_transforms folder it used side by side,
+so a folder <X>_transforms with an <X>_points.csv beside it holds that detection's transforms. Its cells are counted per
+marker in the background (a large file takes seconds) and shown as they come; counts are cached by the file's size and date.
 """
+import json
 import os
+import queue
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -20,7 +27,72 @@ from open_file_dialog import place_on_parent_monitor, sort_key
 
 COLUMNS = [  # (key, heading, width, anchor)
     ("name", "Folder", 260, "w"), ("kind", "Made by", 150, "w"), ("sections", "Sections", 70, "e"),
-    ("when", "Last changed", 140, "w"), ("where", "Location (beside the JPX)", 260, "w")]
+    ("cells", "Cell detections", 230, "w"), ("when", "Last changed", 140, "w"), ("where", "Location (beside the JPX)", 260, "w")]
+TRANSFORMS_SUFFIX, POINTS_SUFFIX = "_transforms", "_points.csv"
+_COUNTS_FILE = "points_counts.json"       # (in atlas_view3d's cache folder) {path|size|mtime: {marker: cells}}
+_counts_lock = threading.Lock()
+
+
+def points_file_of(folder):
+    """NeuroInfo's _points.csv of the cell detection that made this transforms folder, or None."""
+    folder = Path(folder)
+    if not folder.name.lower().endswith(TRANSFORMS_SUFFIX):
+        return None
+    p = folder.with_name(folder.name[:-len(TRANSFORMS_SUFFIX)] + POINTS_SUFFIX)
+    return p if p.is_file() else None
+
+
+def _counts_cache():
+    import atlas_view3d as v3
+    return Path(v3.CACHE_DIR) / _COUNTS_FILE
+
+
+def count_points(path):
+    """{marker: cells} of a _points.csv (two header rows, the marker first on each row); cached by size and date."""
+    st = os.stat(path)
+    key = f"{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{st.st_mtime_ns}"
+    cache_path = _counts_cache()
+    with _counts_lock:
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+    if key in cache:
+        return cache[key]
+    counts = {}
+    with open(path, "rb") as f:
+        f.readline()
+        f.readline()
+        for line in f:
+            if len(line) > 2:
+                m = line[:line.find(b",")]
+                counts[m] = counts.get(m, 0) + 1
+    counts = {(m.decode("latin-1").strip() or "(no marker)"): n for m, n in counts.items()}
+    with _counts_lock:
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache = {}
+        cache[key] = counts
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(".partial")
+            tmp.write_text(json.dumps(cache), encoding="utf-8")
+            tmp.replace(cache_path)
+        except OSError:
+            pass
+    return counts
+
+
+def describe_counts(counts):
+    """'82,139 (Marker 3)' or '10,480,571: Marker 4 8,815,942, Marker 2 1,664,629'."""
+    if not counts:
+        return "none (an empty file)"
+    if len(counts) == 1:
+        (m, n), = counts.items()
+        return f"{n:,} ({m})"
+    parts = ", ".join(f"{m} {n:,}" for m, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+    return f"{sum(counts.values()):,}: {parts}"
 
 
 def _kind(folder):
@@ -68,7 +140,10 @@ def _ask(parent, jpx_path, folders, remembered):
               wraplength=760, justify="left").pack(anchor="w")
     ttk.Label(f, foreground="gray30", wraplength=760, justify="left",
               text="Newest first (by the date of the newest section file inside). Click a heading to sort by it, again for the "
-                   "other way. Double-click a folder, or select it and click Use.").pack(anchor="w", pady=(2, 8))
+                   "other way. Double-click a folder, or select it and click Use.\nCell detections: the cells in NeuroInfo's "
+                   "<name>_points.csv beside a <name>_transforms folder (the detection those transforms were made "
+                   "with), per marker.\n\"Unsaved edits\": atlas edits made on that folder and not saved, kept on this computer; "
+                   "Restore them on the page after choosing it.").pack(anchor="w", pady=(2, 8))
 
     holder = ttk.Frame(f)
     holder.pack(fill=tk.BOTH, expand=True)
@@ -80,7 +155,15 @@ def _ask(parent, jpx_path, folders, remembered):
     bar.pack(side=tk.RIGHT, fill=tk.Y)
 
     rows = {}           # item id -> (folder, values, the date as a number)
+    cell_totals = {}    # item id -> cells in its detection (-1: none; for sorting)
+    to_count = []       # (item id, points file)
     remembered_id = None
+    try:                # (unsaved atlas edits kept on this computer, by the folder they were made on: offered back there)
+        import atlas_edit
+        import atlas_view3d as v3
+        unsaved = atlas_edit.unsaved_edits(jpx_path, v3.CACHE_DIR)
+    except Exception:
+        unsaved = {}
     for i, (folder, n, mtime) in enumerate(folders):
         folder = Path(folder)
         try:
@@ -91,23 +174,35 @@ def _ask(parent, jpx_path, folders, remembered):
         if remembered is not None and os.path.normcase(str(folder)) == os.path.normcase(str(remembered)):
             name += "   (used last time)"
             remembered_id = str(i)
+        if os.path.normcase(os.path.abspath(str(folder))) in unsaved:
+            name += f"   (unsaved edits, {unsaved[os.path.normcase(os.path.abspath(str(folder)))][1]})"
+        try:
+            points = points_file_of(folder)
+        except OSError:
+            points = None
         values = {"name": name, "kind": _kind(folder), "sections": "" if n is None else str(n),
+                  "cells": "counting..." if points else "",
                   "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "", "where": where}
         rows[str(i)] = (folder, values, mtime or 0)
+        cell_totals[str(i)] = -1
+        if points:
+            to_count.append((str(i), points))
         tree.insert("", "end", iid=str(i), values=[values[k] for k in keys])
 
     order = {"key": "when", "down": True}           # (newest first)
 
     def resort():
         key, down = order["key"], order["down"]
-        ids = sorted(rows, key=(lambda i: rows[i][2]) if key == "when" else (lambda i: sort_key(rows[i][1][key])), reverse=down)
+        by = {"when": lambda i: rows[i][2], "cells": lambda i: cell_totals[i]}.get(key, lambda i: sort_key(rows[i][1][key]))
+        ids = sorted(rows, key=by, reverse=down)
         for pos, i in enumerate(ids):
             tree.move(i, "", pos)
         for k, text, *_ in COLUMNS:
             tree.heading(k, text=text + (("  ▼" if down else "  ▲") if k == key else ""))
 
     def sort_by(key):
-        order["down"] = not order["down"] if order["key"] == key else key == "when"   # (dates: newest first on the first click)
+        # (dates: newest first on the first click; cell counts: most first)
+        order["down"] = not order["down"] if order["key"] == key else key in ("when", "cells")
         order["key"] = key
         resort()
 
@@ -119,6 +214,39 @@ def _ask(parent, jpx_path, folders, remembered):
     tree.selection_set(first)
     tree.focus(first)
     tree.see(first)
+
+    # the cell counts, read in the background (one file at a time) and shown as each comes
+    counted = queue.Queue()
+    stop = threading.Event()
+
+    def counter():
+        for iid, points in to_count:
+            if stop.is_set():
+                return
+            try:
+                counts = count_points(points)
+                counted.put((iid, describe_counts(counts), sum(counts.values())))
+            except OSError as e:
+                counted.put((iid, f"couldn't read ({e.strerror or e})", -1))
+
+    def show_counts():
+        if not dlg.winfo_exists():
+            return
+        try:
+            while True:
+                iid, text, total = counted.get_nowait()
+                rows[iid][1]["cells"] = text
+                cell_totals[iid] = total
+                tree.set(iid, "cells", text)
+                if order["key"] == "cells":
+                    resort()
+        except queue.Empty:
+            pass
+        dlg.after(150, show_counts)
+
+    if to_count:
+        threading.Thread(target=counter, daemon=True, name="points-count").start()
+        dlg.after(150, show_counts)
 
     result = {"folder": None}
 
@@ -153,4 +281,5 @@ def _ask(parent, jpx_path, folders, remembered):
     tree.focus_set()
     dlg.grab_set()
     dlg.wait_window()
+    stop.set()                                           # (the counting stops after the file it is on; its count is cached)
     return result["folder"]

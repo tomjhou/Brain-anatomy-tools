@@ -18,8 +18,10 @@ Per section: its rotation in its own plane (Rz) and its shift (t_x, t_y). Moving
 plane frame solves for the t that does it; rotating keeps the section's centre (its pivot) where it is.
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
-or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again; saving the
-transforms removes it."""
+or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
+transforms; saving the transforms removes it. Edits offered back but not restored (yet) are moved aside to
+atlas_edits_<key>_earlier.json before this session's own are kept, so working on without restoring never writes over
+them; unsaved_edits() lists them all, for the page and the transforms chooser to point at."""
 import hashlib
 import os
 import json
@@ -68,6 +70,28 @@ AUTOSAVE_DELAY_S = 1.0
 GLOBAL_KEYS = ("altitude", "azimuth", "scale_x", "scale_y", "ap_shift", "spacing")
 
 
+def _autosave_files(cache_dir):
+    return sorted(Path(cache_dir).glob("atlas_edits_*.json"))
+
+
+def unsaved_edits(jpx_path, cache_dir):
+    """{normalized transforms folder: (folder, "YYYY-MM-DD HH:MM")}: the unsaved atlas edits kept on this computer for this
+    JPX, by the transforms folder they were made on (the newest, where there are two)."""
+    out = {}
+    jpx = os.path.normcase(os.path.abspath(str(jpx_path)))
+    for p in _autosave_files(cache_dir):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if os.path.normcase(os.path.abspath(doc["jpx"])) != jpx:
+                continue
+            key, when = os.path.normcase(os.path.abspath(doc["base"])), str(doc.get("time", ""))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if key not in out or when > out[key][1]:
+            out[key] = (doc["base"], when)
+    return out
+
+
 def _copy(st):
     return replace(st, flip=st.flip.copy(), flip_offset=st.flip_offset.copy(), flip_center=st.flip_center.copy(),
                    versor=st.versor.copy(), shift=st.shift.copy(), scale=st.scale.copy(), center=st.center.copy())
@@ -101,13 +125,26 @@ class RegistrationEditor:
         self.saved_to = ""
         key = hashlib.sha1(f"{self.jpx_path.lower()}|{self.base_folder.lower()}".encode()).hexdigest()[:16]
         self.autosave_path = Path(cache_dir) / f"atlas_edits_{key}.json"
+        self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
         self._autosave_timer = None
-        self.pending_restore = ""
+        self.pending_restore = ""      # (the time of the edits offered back, while they are; their file: restore_path)
+        self.restore_path = None
+        for p in (self.autosave_path, self.earlier_path):
+            try:
+                if p.is_file():
+                    self.pending_restore = json.loads(p.read_text(encoding="utf-8")).get("time", "") or "earlier"
+                    self.restore_path = p
+                    break
+            except (OSError, ValueError):
+                pass
+        # (unsaved edits made on other transforms of this JPX: the page says where, so that they are not forgotten)
+        here = os.path.normcase(os.path.abspath(self.base_folder))
         try:
-            if self.autosave_path.is_file():
-                self.pending_restore = json.loads(self.autosave_path.read_text(encoding="utf-8")).get("time", "")
-        except (OSError, ValueError):
-            pass
+            self.elsewhere = [{"folder": f, "name": Path(f).name, "time": t}
+                              for k, (f, t) in sorted(unsaved_edits(self.jpx_path, cache_dir).items(), key=lambda kv: kv[1][1],
+                                                      reverse=True) if k != here]
+        except OSError:
+            self.elsewhere = []
 
     # ---- reading the numbers -------------------------------------------------------------------------------------
     def globals(self):
@@ -129,7 +166,7 @@ class RegistrationEditor:
         with self.lock:
             return {"globals": self.globals(), "section": self.section_state(n) if n is not None else None,
                     "dirty": self.dirty, "can_undo": bool(self.undo), "saved_to": self.saved_to,
-                    "pending_restore": self.pending_restore,
+                    "pending_restore": self.pending_restore, "elsewhere": self.elsewhere,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
 
     def _same_section(self, n):
@@ -166,8 +203,12 @@ class RegistrationEditor:
                 self._restore_autosave()
                 return self.state(n)
             if kind == "discard":
-                self._remove_autosave()
-                self.pending_restore = ""
+                if self.restore_path is not None:
+                    try:
+                        self.restore_path.unlink()
+                    except OSError:
+                        pass
+                self.restore_path, self.pending_restore = None, ""
                 return self.state(n)
             if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all"):
                 g = op.get("gesture")
@@ -273,8 +314,19 @@ class RegistrationEditor:
         self._autosave_timer.daemon = True
         self._autosave_timer.start()
 
+    def _set_aside(self):
+        """(lock held) Edits offered back and not restored are still in the autosave file: moved aside before it is written
+        (or removed) for this session's own, so that they are never lost by working on without restoring them."""
+        if self.restore_path == self.autosave_path and self.pending_restore:
+            try:
+                os.replace(self.autosave_path, self.earlier_path)
+                self.restore_path = self.earlier_path
+            except OSError:
+                pass
+
     def _autosave(self):
         with self.lock:
+            self._set_aside()
             if not self.dirty:
                 self._remove_autosave()
                 return
@@ -291,9 +343,10 @@ class RegistrationEditor:
             pass
 
     def _restore_autosave(self):
+        path, self.restore_path = self.restore_path, None
         try:
-            doc = json.loads(self.autosave_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
             self.pending_restore = ""
             return
         self.undo.append(self._snapshot())
@@ -305,6 +358,11 @@ class RegistrationEditor:
                 s.scale[:] = d["scale"]
         self.ap_shift, self.spacing = float(doc.get("ap_shift", 0.0)), float(doc.get("spacing", self.spacing0))
         self.pending_restore = ""
+        if path == self.earlier_path:      # (they are this session's edits now: kept in its own autosave from here on)
+            try:
+                path.unlink()
+            except OSError:
+                pass
         self._changed()
 
     def _remove_autosave(self):
@@ -372,8 +430,8 @@ class RegistrationEditor:
             self.dirty = False
             if self._autosave_timer is not None:
                 self._autosave_timer.cancel()
+            self._set_aside()                  # (edits still offered back are other edits: they stay offered)
             self._remove_autosave()
-            self.pending_restore = ""
         _add_saved_folder(folder)
         if self.on_saved is not None:
             try:

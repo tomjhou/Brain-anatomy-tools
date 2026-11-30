@@ -14,7 +14,7 @@
 // The modules import each other in a circle; that is fine as long as module top level only builds its own things and
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
-import { sections, borders, addSection, disposeSection, firstViewOnce, applyVisibility, setMatrix, select, step,
+import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
          setView, draw, resize, loadScene, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
@@ -86,11 +86,7 @@ events.onmessage = e => {
   else if (msg.kind === 'frame_ready') onFrameReady(msg);
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
-    for (const info of msg.sections) {
-      const old = sections.get(info.id);
-      if (old) { disposeSection(old); sections.delete(info.id); }
-      addSection(info, info.order);
-    }
+    addSections(msg.sections);              // (scene3d: also kept for a loadScene that is under way)
     $('busy').style.display = 'none';
     firstViewOnce();
     applyVisibility();

@@ -73,6 +73,7 @@ function setPreview(on) {
 }
 $('dPreview').addEventListener('click', () => setPreview(!pvActive));
 $('dDetail').addEventListener('change', drawCut);
+$('dSignal').addEventListener('change', () => { showSignalKey(); drawCut(); });
 $('dRun').addEventListener('click', () => {
   if (!dstate) return;
   const size = dstate.sizes.find(z => z.skip === params.skip);
@@ -92,6 +93,18 @@ $('dSave').addEventListener('click', async () => {
 
 const minThreshold = () => (dstate && dstate.min_threshold) || 1000;
 let busyTimer = null;
+// the preview's slow steps (reading, decoding, preparing: the server says which), with their seconds counting up
+let stageStart = 0, stageTick = null;
+function stageLine() {
+  const pv = dstate && dstate.preview;
+  if (!pvActive || !pv || !pv.busy || !pv.stage) return null;
+  return `${pv.stage}… ${Math.max(0, Math.round((performance.now() - stageStart) / 1000))} s`;
+}
+function tickStage() {
+  const text = stageLine();
+  if (text) $('dPvStatus').textContent = text;
+  else { clearInterval(stageTick); stageTick = null; }
+}
 function show(st) {
   dstate = st;
   $('detectOn').hidden = false; $('detectOff').hidden = true;
@@ -111,6 +124,11 @@ function show(st) {
   clearTimeout(busyTimer);
   if (!pvActive) pvs.textContent = 'Turn the preview on to see what these settings find in the selected section.';
   else if (state.selected === null) pvs.textContent = 'Select a section to preview it.';
+  else if (pv.busy && pv.stage) {
+    stageStart = performance.now() - (pv.stage_s || 0) * 1000;
+    pvs.textContent = stageLine();
+    if (!stageTick) stageTick = setInterval(tickStage, 1000);
+  }
   else if (pv.busy) {
     const text = pv.id === state.selected && pv.dims ? 'Finding the cells in this section…' : 'Reading the section…';
     // (most changes are answered in milliseconds: the count stays until an answer is clearly slow, rather than flicker)
@@ -122,6 +140,7 @@ function show(st) {
     const label = sections.get(pv.id)?.label || pv.id;
     pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells`;
   }
+  showSignalKey();
   if (+$('dThr').min !== st.min_threshold) { $('dThr').min = st.min_threshold; $('dThrN').min = st.min_threshold; }
   if (params.threshold < st.min_threshold) { params.threshold = st.min_threshold; fillControls(); }
   if (pv.levels && pv.levels.signal_max) {
@@ -203,17 +222,34 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
 }
 // The channel in full detail comes as tiles (detect_session.tile_png; tiles.js draws them): the whole frame is always
 // asked for first, so after the first moment there is always something to show ("Loading sharper image…" over it).
+// "Show brightness above surroundings": the preview's signal instead (tiles of the same frame, show=signal), once it is
+// measured for this channel; until then the picture, with a note.
+const signalReady = pv => !!pv && !!pv.sig_gen && pv.sig_channel === params.channel;
 function drawTiles(ctx, s, v, T, pv) {
-  const [W, H] = pv.dims;
-  const got = drawTileLayer(ctx, s, v, T, { prefix: `det|${pv.id}|${pv.gen}|${params.channel}|`, W, H, tile: pv.tile || 512, top: true,
-    url: (L, x, y) => `detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}` });
-  showLoading(!got.missing ? '' : got.bare ? 'Loading…' : 'Loading sharper image…');
+  const [W, H] = pv.dims, sig = $('dSignal').checked && signalReady(pv);
+  const got = drawTileLayer(ctx, s, v, T, {
+    prefix: sig ? `det|sig|${pv.id}|${pv.gen}|${pv.sig_gen}|${params.channel}|` : `det|${pv.id}|${pv.gen}|${params.channel}|`,
+    W, H, tile: pv.tile || 512, top: true,
+    url: (L, x, y) => `detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}` +
+                      (sig ? `&show=signal&sg=${pv.sig_gen}` : '') });
+  if ($('dSignal').checked && !sig) showLoading('Measuring the brightness above the surroundings…');
+  else showLoading(!got.missing ? '' : got.bare ? 'Loading…' : 'Loading sharper image…');
+}
+function showSignalKey() {
+  const pv = dstate && dstate.preview, key = $('dSignalKey');
+  key.hidden = !$('dSignal').checked;
+  if (key.hidden) return;
+  const white = pv && pv.levels && pv.levels.signal_white;
+  key.textContent = !pvActive ? 'Turn the preview on to see it.' : !white || !signalReady(pv) ? 'Not measured yet.' :
+    `Black: no brighter than the surroundings. White: ${fmtN(Math.round(white))} or more above them. ` +
+    `Your threshold: ${fmtN(params.threshold)}.`;
 }
 
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = pictureTransform(s), pv = dstate && dstate.preview;
-  if (pvActive && pv && $('dDetail').checked && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
-  else if (pvActive && pv && $('dDetail').checked && id !== null && !pv.error) {
+  const detail = $('dDetail').checked || $('dSignal').checked;
+  if (pvActive && pv && detail && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
+  else if (pvActive && pv && detail && id !== null && !pv.error) {
     // (the preview is on but this section's channel is still being read: its picture will look different, one channel)
     const ch = dstate.channels[params.channel];
     showLoading(`Loading ${ch ? ch.name : 'the channel'}…`);

@@ -74,6 +74,11 @@ function showEditState(st, forId) {
   else { status.textContent = "NeuroInfo's registration, unchanged"; status.className = 'astatus'; status.title = ''; }
   $('restoreBar').hidden = !st.pending_restore;
   $('restoreWhen').textContent = st.pending_restore || '';
+  // unsaved edits kept from other transforms of this stack: offered back when those are loaded (Load transforms…)
+  const other = st.elsewhere || [];
+  $('elsewhere').hidden = !other.length;
+  $('elsewhere').textContent = other.length ? 'Also unsaved: your edits on ' +
+    other.map(e => `${e.name} (${e.time})`).join(', ') + '. To get them back: Load transforms…, choose that folder, then Restore them.' : '';
   const s = st.section;
   $('secEdit').hidden = !s;
   if (s) {

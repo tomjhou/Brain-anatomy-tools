@@ -116,11 +116,32 @@ export function addSection(info, order) {
   sections.set(info.id, entry);
 }
 
+// sections sent (the server's "add") while loadScene waits for scene.json and the brain: newer than its list, so added
+// again after it clears the sections (else one read just then, e.g. early on with the pictures cached, is lost for good)
+let lateAdds = null, loadSeq = 0;
+export function addSections(infos) {
+  for (const info of infos) {
+    if (lateAdds) lateAdds.set(info.id, info);
+    const old = sections.get(info.id);
+    if (old) { disposeSection(old); sections.delete(info.id); }
+    addSection(info, info.order);
+  }
+  if (state.waiting !== null && infos.some(info => info.id === state.waiting)) select(state.waiting, true);   // (stepped to before it came)
+}
+
 export async function loadScene() {
+  const seq = ++loadSeq, late = lateAdds = new Map();
   const data = await (await fetch('scene.json', { cache: 'no-store' })).json();
   await loadShell(data.shell);
+  if (seq !== loadSeq) return;                   // (a newer reload started meanwhile: it does the rest)
+  lateAdds = null;
   clearSections();
   data.sections.forEach((s, i) => addSection(s, i));
+  for (const info of late.values()) {
+    const old = sections.get(info.id);
+    if (old) { disposeSection(old); sections.delete(info.id); }
+    addSection(info, info.order);
+  }
   $('busy').style.display = data.sections.length || data.shell ? 'none' : 'flex';
   expected = data.expected || data.sections.length;
   slots = (data.slots || []).slice().sort((a, b) => a.order - b.order);
@@ -130,6 +151,7 @@ export async function loadScene() {
   if (data.sections.length || data.shell) firstViewOnce();
   updateSectionBar();
   if (state.selected !== null) refreshCut();
+  if (state.waiting !== null && sections.has(state.waiting)) select(state.waiting, true);
 }
 
 let expected = 0, viewed = false;
@@ -177,22 +199,36 @@ export function updateSectionBar() {
   const list = sliderSteps(), slider = $('secSlider');
   if (+slider.max !== Math.max(0, list.length - 1)) slider.max = Math.max(0, list.length - 1);
   slider.disabled = list.length < 2 || n === 0;
-  const i = state.selected === null ? -1 : list.indexOf(state.selected);
+  const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);
   if (i >= 0 && document.activeElement !== slider) slider.value = i;
-  if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
+  if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not loaded yet)`;
+  else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
 }
 $('secSlider').addEventListener('input', () => {
   const list = sliderSteps(), id = list[+$('secSlider').value];
-  if (id === undefined || id === state.selected) return;
-  if (sections.has(id)) select(id, true);
-  else {                                         // (its picture is not in yet: say so, keep the selection)
-    const slot = slots.find(s => s.id === id);
-    $('secSliderLabel').textContent = `Section ${shortLabel(slot ? slot.label : id)} (not loaded yet)`;
-  }
+  if (id === undefined || id === (state.waiting ?? state.selected)) return;
+  goTo(id);
 });
 
+// a section stepped to (slider, arrows, buttons) whose picture is not in yet: the 2D view says so, empty, and shows it
+// when it comes; stepping on goes from there (rather than jumping over it to the next one loaded)
+function slotName(id) {
+  const slot = slots.find(s => s.id === id);
+  return shortLabel(slot ? slot.label : sections.has(id) ? sections.get(id).label : id);
+}
+function goTo(id) {
+  if (sections.has(id)) { select(id, true); return; }
+  select(null, false);
+  state.waiting = id;
+  $('twodTitle').textContent = `Section ${slotName(id)}`;
+  $('cutMsg').textContent = `Section ${slotName(id)} isn't loaded yet: it is shown here when it comes.`;
+  layout(); drawCut();                           // (the 2D panel stays open, empty)
+  updateSectionBar();
+}
+
 export function select(id, tell) {
+  if (state.waiting !== null) { state.waiting = null; $('cutMsg').textContent = ''; }
   state.selected = id !== null && sections.has(id) ? id : null;
   $('picked').textContent = state.selected === null ? '' : 'Section ' + sections.get(state.selected).label;
   // (stepping keeps the zoom; the previous cut stays until the new one arrives: when aligned, it is of the same window)
@@ -206,17 +242,17 @@ export function select(id, tell) {
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });
 }
 
-export function neighbour(id, delta) {           // the section `delta` steps from `id` in the stack (of those loaded), or null
-  const list = inOrder(), i = list.indexOf(id);
-  return i < 0 ? null : list[i + delta] ?? null;
+export function neighbour(id, delta) {           // the section `delta` steps from `id` in the stack, or null (also if not loaded)
+  const list = sliderSteps(), i = list.indexOf(id), n = i < 0 ? null : list[i + delta] ?? null;
+  return n !== null && sections.has(n) ? n : null;
 }
 
-export function step(delta) {                    // the previous / next section in the stack (of those loaded)
-  const list = inOrder();
+export function step(delta) {                    // the previous / next section in the stack (loaded or not yet)
+  const list = sliderSteps();
   if (!list.length) return;
-  const i = state.selected === null ? -1 : list.indexOf(state.selected);
+  const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);
   const j = i < 0 ? 0 : Math.max(0, Math.min(list.length - 1, i + delta));
-  select(list[j], true);
+  if (list[j] !== at) goTo(list[j]);
 }
 
 export function setView(kind) {

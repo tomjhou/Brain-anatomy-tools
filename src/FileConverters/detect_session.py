@@ -85,7 +85,7 @@ class DetectionSession:
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
                    "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {},
-                   "basins": None}
+                   "basins": None, "stage": None, "stage_t": 0.0, "sig_gen": 0}
         self.tile_cache = {}                   # (gen, channel, level, x, y) -> PNG bytes, oldest first
         self.pv_request = None
         self.pv_event = threading.Event()
@@ -135,8 +135,12 @@ class DetectionSession:
                 "sizes": [{"skip": k, "label": "Full size" if k == 0 else "Half size", "pixel_um": self.px * 2 ** k,
                            "estimate_s": self.estimate(k), "measured": bool(self.times[k])} for k in (0, 1)],
                 "preview": {"id": pv["id"], "skip": pv["skip"], "busy": pv["busy"], "error": pv["error"],
+                            "stage": pv["stage"] if pv["busy"] else None,       # (what it is doing, for how long so far)
+                            "stage_s": round(time.time() - pv["stage_t"], 1) if pv["busy"] and pv["stage"] else 0,
                             "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"],
-                            "gen": pv["gen"], "dims": pv["dims"], "tile": TILE},
+                            "gen": pv["gen"], "dims": pv["dims"], "tile": TILE,
+                            "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
+                            "sig_channel": pv["key_sig"][0] if pv["key_sig"] else None},
                 "run": run,
                 "results": {"sections": len(self.results), "cells": int(sum(len(r["u"]) for r in self.results.values()))},
                 "saved_to": self.saved_to,
@@ -203,6 +207,12 @@ class DetectionSession:
                     self.pv.update(busy=False, error=f"{type(e).__name__}: {e}")
                 self._tell()
 
+    def _stage(self, text):
+        """The preview's present step, told to the page (the first preview of a section takes many seconds: it says why)."""
+        with self.lock:
+            self.pv.update(stage=text, stage_t=time.time())
+        self._tell()
+
     def _superseded(self):
         return self.pv_request is not None
 
@@ -210,16 +220,19 @@ class DetectionSession:
         sec, n = self.sections[sid]
         pv = self.pv
         with self.lock:
-            pv.update(busy=True, error="")
+            pv.update(busy=True, error="", stage=None)
         self._tell()
+        size = "full" if p.skip == 0 else "half"
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             with self.lock:
                 pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, cells=None, key_sig=None, key_pk=None, levels=None,
                           dims=None, display={})
                 self.tile_cache.clear()
+            self._stage("Reading the section's picture from the JPX (the whole frame: slow over a network drive)")
             t0 = time.time()
             stream, frame = cd.read_stream(self.jpx, self.boxes[sec.frame], p.skip)
             t1 = time.time()
+            self._stage(f"Decoding the picture at {size} size")
             img = cd.decode(stream, p.skip, frame)
             del stream
             t2 = time.time()
@@ -233,19 +246,24 @@ class DetectionSession:
         key_sig = (p.channel, p.background_um, p.smooth_um)
         tf = time.time()
         if pv["key_sig"] != key_sig:
+            self._stage("Measuring each pixel against its surroundings (done again only when the channel, surroundings or "
+                        "smoothing change)")
             ch = cd.channel_of(img, p.channel)
             sig = cd.signal_image(ch, px, p)
             tissue = ch[::8, ::8]
             tissue = tissue[tissue > 0]
             lv = [float(np.percentile(tissue, 1)), float(np.percentile(tissue, 99.9))] if tissue.size else [0.0, 65535.0]
             s_t = sig[::8, ::8]
+            in_tissue = s_t[ch[::8, ::8] > 0]          # (the signal over the tissue, zeros too: what its picture shows)
             s_t = s_t[s_t > 0]
             with self.lock:
-                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None,
-                          levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0})
+                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, sig_gen=pv["sig_gen"] + 1,
+                          levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0,
+                                  "signal_white": max(1.0, float(np.percentile(in_tissue, 99.5))) if in_tissue.size else 65535.0})
             if self._superseded():
                 return
         if pv["key_pk"] != p.min_um:
+            self._stage("Finding the bright spots (done again only when the smallest cell size changes)")
             peaks = cd.find_peaks(pv["sig"], px, p.min_um)
             with self.lock:
                 pv.update(peaks=peaks, key_pk=p.min_um, basins=None)
@@ -253,6 +271,8 @@ class DetectionSession:
                 return
         B = pv.get("basins")
         if B is None or p.threshold < B.floor:            # (prepared once, for thresholds down to a floor below this one)
+            self._stage("Preparing the cells for this brightness and lower ones (after this, brightness and diameter "
+                        "changes show at once)")
             try:                                          # (stops as soon as a newer request is waiting: see _superseded)
                 B = cd.prepare_basins(pv["sig"], px, p.min_um, max(self.min_threshold(), p.threshold * FLOOR_FRACTION), pv["peaks"],
                                       should_stop=self._superseded)
@@ -269,7 +289,7 @@ class DetectionSession:
             if not self.times[p.skip].get("find") or key_sig != pv.get("timed_key"):
                 self.times[p.skip]["find"] = time.time() - tf + 4.0     # (+ the run's channel means and atlas positions)
                 pv["timed_key"] = key_sig
-            pv.update(cells=cells, busy=False)
+            pv.update(cells=cells, busy=False, stage=None)
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n),
                               "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um}})
         self._tell()
@@ -295,7 +315,13 @@ class DetectionSession:
             return b"", "text/plain", 400
         if pv["img"] is None or pv["id"] != query.get("id") or gen != pv["gen"] or not 0 <= L <= 12 or x < 0 or y < 0:
             return b"", "text/plain", 404
-        key = (gen, channel, L, x, y)
+        # show=signal: the brightness above the surroundings (what the threshold is compared with), as the preview has it
+        # for its channel and settings; `sg` names that signal (a tile of an older one is refused)
+        signal = query.get("show") == "signal"
+        if signal and (pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel
+                       or str(pv["sig_gen"]) != query.get("sg")):
+            return b"", "text/plain", 404
+        key = (gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ())
         with self.lock:
             png = self.tile_cache.pop(key, None)
             if png is not None:
@@ -309,11 +335,20 @@ class DetectionSession:
             if x1 <= x0 or y1 <= y0:
                 return b"", "text/plain", 404
             crop = img[y0:y1, x0:x1]
+            size = (max(1, -(-(x1 - x0) // f)), max(1, -(-(y1 - y0) // f)))
             if f > 1:
-                crop = cv2.resize(crop, (max(1, -(-(x1 - x0) // f)), max(1, -(-(y1 - y0) // f))), interpolation=cv2.INTER_AREA)
-            lo, hi = self._display_levels(channel, img)
-            g = np.clip((crop.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
-            color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+                crop = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
+            if signal:                  # (grey: black at or below the surroundings, white at signal_white above them)
+                shown = pv["sig"][y0:y1, x0:x1]
+                if f > 1:
+                    shown = cv2.resize(shown, size, interpolation=cv2.INTER_AREA)
+                lo, hi = 0.0, (pv["levels"] or {}).get("signal_white", 65535.0)
+                color = (255, 255, 255)
+            else:
+                shown = crop
+                lo, hi = self._display_levels(channel, img)
+                color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+            g = np.clip((shown.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
             rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [np.where(crop > 0, 255, 0).astype(np.uint8)])
             ok, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
             png = enc.tobytes()

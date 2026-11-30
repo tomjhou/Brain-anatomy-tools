@@ -60,6 +60,8 @@
       </details>
       <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button></div>
       <div class="check"><input id="dDetail" type="checkbox" checked><label for="dDetail">Show the channel in full detail</label></div>
+      <div class="check" title="The 2D view shows, instead of the picture, how much brighter each pixel is than its surroundings (the rolling-ball background): what the threshold is compared with. Grey: black where the tissue is no brighter than its surroundings."><input id="dSignal" type="checkbox"><label for="dSignal">Show brightness above surroundings</label></div>
+      <div id="dSignalKey" class="astatus" hidden></div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
       <progress id="dProg" max="1" value="0" hidden></progress>
@@ -85,6 +87,7 @@
   <div id="alignStatus" class="astatus"></div>
   <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
+  <div id="elsewhere" class="astatus changed" hidden></div>
 </div>
 <!-- Save transforms as…: the folder's name (beside the JPX; it always ends in _transforms, so that it is found again) -->
 <dialog id="saveDlg">
@@ -109,7 +112,7 @@
     <div class="group" title="Checked: the atlas held still, each picture placed into it (rotated, shifted and stretched as the registration places it). Unchecked: the picture as in the JPX, with the atlas drawn into it.">
       <input id="aligned" type="checkbox" checked><label for="aligned">Aligned to the atlas</label></div>
     <div class="group"><input id="fill" type="checkbox"><label for="fill">Fill</label></div>
-    <div class="group" title="The section before this one in the stack, half see-through over it, where its own registration places it">
+    <div class="group" title="The section before this one in the stack, in grey and half see-through over it, where its own registration places it">
       <input id="showPrev" type="checkbox"><label for="showPrev">Previous section</label></div>
     <div class="group"><label for="cutOp">Opacity</label><input id="cutOp" type="range" min="0" max="100" value="85"></div>
     <div class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</div>

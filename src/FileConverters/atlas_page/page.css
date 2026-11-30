@@ -108,7 +108,14 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
 .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
           color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
-#panel { max-height: calc(100vh - 110px); overflow-y: auto; }     /* (clear of the section bar below) */
+#panel { max-height: calc(100vh - 150px); overflow-y: auto; }     /* (clear of the section bar and scale bar below) */
+/* scale bars, lower left of the 3D view (above the section bar) and of the 2D panel */
+.scaleBar { position: absolute; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; color: var(--text);
+            font-size: 12px; text-shadow: 0 0 3px #000, 0 0 3px #000; pointer-events: none; z-index: 3; }
+.scaleBar .line { display: block; height: 6px; box-sizing: border-box; border: 2px solid var(--text); border-top: none;
+                  filter: drop-shadow(0 0 2px #000); }
+#scale3d { position: fixed; left: 16px; bottom: 78px; pointer-events: auto; }
+#scale2d { left: 14px; bottom: 12px; }
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
 .pair input[type=range] { flex: 1; min-width: 0; }

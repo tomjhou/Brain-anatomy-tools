@@ -17,6 +17,7 @@ import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neig
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
+import { setScaleBar } from './scalebar.js';
 
 export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
 const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
@@ -101,7 +102,14 @@ export function fitView() {
   return { k, ox: w / 2 - k * (box[0] + box[2]) / 2, oy: h / 2 - k * (box[1] + box[3]) / 2 };
 }
 function fit() { Object.assign(viewNow(), fitView(), { fitted: true }); }
-export function drawCut() {
+export function drawCut() { paintCut(); updateScale2d(); }
+function updateScale2d() {                       // um per CSS pixel: the view is in um when aligned, else in the section's own width
+  const s = sections.get(state.selected), el = $('scale2d');
+  if (!s || !document.body.classList.contains('split')) { el.hidden = true; return; }
+  const m = s.mesh.matrix.elements, perUnit = aligned() ? 1 : Math.hypot(m[0], m[1], m[2]);
+  setScaleBar(el, perUnit / viewNow().k);       // (k: CSS pixels per view unit)
+}
+function paintCut() {
   if (!document.body.classList.contains('split')) return;
   clearGpuCut();
   const [w, h, dpr] = sizeCut();

@@ -124,13 +124,14 @@
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button>
       <button id="close2d" title="Close the 2D panel">✕</button></div>
   </div>
-  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div></div>
+  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div></div>
   <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->
 <div id="sectionBar"><span id="loadStatus"></span>
   <input id="secSlider" type="range" min="0" max="0" value="0" step="1" disabled title="The selected section: drag to step through them">
   <span id="secSliderLabel"></span></div>
+<div id="scale3d" class="scaleBar" hidden title="The scale at the centre of the view (the 3D view is in perspective: nearer things are larger, farther ones smaller)"></div>
 <div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
 <script type="module" src="page/js/main.js"></script>
 </body>

@@ -10,6 +10,7 @@ import { gpu } from './gpucut.js';
 import { refreshCut, drawCut, layout } from './view2d.js';
 import { askState } from './edit.js';
 import { onSectionSelected } from './detect.js';
+import { setScaleBar } from './scalebar.js';
 
 const host = $('view');
 export const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -289,7 +290,11 @@ function alphaAt(texture, uv) {                  // (a click on the transparent 
 // drawing: at most once per animation frame, only when something changed
 let pending = false;
 export function draw() { if (!pending) { pending = true; requestAnimationFrame(frame); } }
-function frame() { pending = false; if (controls.update()) draw(); renderer.render(scene, camera); }
+function frame() { pending = false; if (controls.update()) draw(); renderer.render(scene, camera); updateScale(); }
+function updateScale() {                         // um per pixel where the camera looks (the orbit centre): a perspective view has no one scale
+  const h = host.clientHeight, d = camera.position.distanceTo(controls.target);
+  setScaleBar($('scale3d'), h > 0 ? 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / h : 0);
+}
 controls.addEventListener('change', draw);
 export function resize() {
   const w = host.clientWidth, h = host.clientHeight; renderer.setSize(w, h); camera.aspect = w / h;

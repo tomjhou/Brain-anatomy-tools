@@ -992,8 +992,8 @@ class StackInAtlas:
             return {"running": True}
         with self._lock:
             items, ids = self._level_items()
-            # (anchors are held still: the page asks first whether to clear them)
-            version, anchors = self.editor.version, list(self.editor.anchors)
+            # (anchors are estimated like any other section: Level adjusts each section on its own, anchors too)
+            version, anchors = self.editor.version, []
         if len(items) < 2:
             return {"error": "the sections' pictures are not loaded yet"}
         # (what there was: back if the estimate is stopped or fails; with keep, its hand-levelled rows stay as they are)
@@ -1138,11 +1138,10 @@ class StackInAtlas:
             if data.get("op") == "level_tweak":
                 # (the page's hand adjustments of sections' corrections, one or many (rows: [{id, deg, du, dv, tweaked}]):
                 # not edits of the sections yet)
-                # (anchors as they are now, not as when the rows were made: a cleared anchor can be levelled. The page counts
-                # what was taken ("ok") against what it sent ("sent") and says so loudly if any was not.)
+                # (every section, anchors too. The page counts what was taken ("ok") against what it sent ("sent") and says so
+                # loudly if any was not.)
                 j = self._level
-                anchors = set(self.editor.anchors) if self.editor is not None else set()
-                rows = {str(r.get("id")): r for r in j["result"] or [] if r.get("n") not in anchors}
+                rows = {str(r.get("id")): r for r in j["result"] or []}      # (anchors too: Level adjusts each on its own)
                 asked = data.get("rows") or ([dict(data, id=sid)] if sid not in (None, "") else [])
                 done = 0
                 for t in asked:

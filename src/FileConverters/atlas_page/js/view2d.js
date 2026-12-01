@@ -9,12 +9,12 @@
 // Each keeps its own zoom and pan while stepping through the sections; Fit frames the brain (aligned) or every
 // section's outline together (JPX).
 //
-// The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: drag moves the
-// section, Shift-drag turns it; Ctrl- or right-drag still pans).
+// The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: a drag on the
+// section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
 import { $, state, overlayOpacity } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour } from './scene3d.js';
-import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
+import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
 import { setScaleBar } from './scalebar.js';
@@ -148,8 +148,11 @@ function paintCut() {
     ctx.transform(...displayTransform(prev, prevId));
     ctx.drawImage(prev.image, 0, 0, 1, 1); ctx.restore();
   }
-  if (levelling()) { drawCrosshair(s, v, w, h, dpr); return; }
-  if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
+  // B open: the cross hair; the atlas too once anchors are chosen (it helps with up-down), else none at all (the GPU's cut
+  // is on its own canvas over this one: cleared, not left as it was)
+  const cross = levelling();
+  if (cross && !anchorsChosen) { hideGpuCut(); drawCrosshair(s, v, w, h, dpr); return; }
+  if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); if (cross) drawCrosshair(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx') && $('level').value !== 'off') {
     ctx.globalAlpha = cutAlpha();
     if (aligned()) {
@@ -162,9 +165,15 @@ function paintCut() {
     }
     ctx.globalAlpha = 1;
   }
+  if (cross) drawCrosshair(s, v, w, h, dpr);
 }
-// B: Level the sections open: no atlas yet (leveling only straightens each section's turn and centres it left-right), so
-// instead of the atlas cut, a cross hair: up-down, the atlas's midline (the line Level centres sections on) at this
+let anchorsChosen = false;                       // (from edit.js's newest state: B shows the atlas once there are anchors)
+window.addEventListener('editstate', e => {
+  const any = !!(e.detail && e.detail.anchors && e.detail.anchors.length);
+  if (any !== anchorsChosen) { anchorsChosen = any; drawCut(); refreshCut(); }
+});
+// B: Level the sections open: a cross hair (and, before anchors are chosen, no atlas: leveling only straightens each
+// section's turn and centres it left-right): up-down, the atlas's midline (the line Level centres sections on) at this
 // section's depth; across, the middle of the view's frame (the middle of the 2D view as fitted). It moves with zoom and pan.
 const ATLAS_CENTRE = [5687.5, 3987.5];           // (um: as atlas_alignment.ATLAS_CENTRE_UM, ML and DV)
 const levelling = () => $('levelBox').open && aligned();
@@ -180,6 +189,24 @@ function drawCrosshair(s, v, w, h, dpr) {
   ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, h);
   ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(w, Math.round(y) + 0.5);
   ctx.stroke();
+}
+// Whether the pointer is over the selected section's tissue as drawn (its outline, through displayTransform: with Level's
+// preview, where the preview shows it). edit.js: a drag there moves the section, a drag outside it turns it.
+export function overSection(e) {
+  const id = state.selected, s = sections.get(id);
+  if (!s) return false;
+  const [a, b, c, d, ex, f] = displayTransform(s, id), det = a * d - b * c;
+  if (Math.abs(det) < 1e-12) return false;
+  const [x, y] = viewPoint(e), X = x - ex, Y = y - f;
+  const u = (d * X - c * Y) / det, t = (a * Y - b * X) / det;          // (texture (s, t) under the pointer)
+  const o = s.outline || [];
+  if (o.length < 6) return u >= 0 && u <= 1 && t >= 0 && t <= 1;       // (no outline: the picture's square)
+  let inside = false;                                                   // (even-odd rule over the outline's edges)
+  for (let i = 0, j = o.length - 2; i < o.length; j = i, i += 2) {
+    const xi = o[i], yi = o[i + 1], xj = o[j], yj = o[j + 1];
+    if ((yi > t) !== (yj > t) && u < (xj - xi) * (t - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
 }
 function viewToTexture(s, x, y) {                 // view coordinates -> texture (s, t), through the picture's transform
   const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;

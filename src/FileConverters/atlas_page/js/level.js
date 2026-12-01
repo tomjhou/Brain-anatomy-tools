@@ -17,7 +17,7 @@ const previewOn = () => $('lvPreview').checked;
 export function previewTransform(id) {          // 2D affine [a, b, c, d, e, f] in the frame (u, v), or null
   if (!result || loading || !previewOn() || !aligned()) return null;
   const r = byId.get(String(id));
-  if (!r || isAnchorNow(r) || (!r.deg && !r.du && !r.dv)) return null;
+  if (!r || (!r.deg && !r.du && !r.dv)) return null;
   const t = r.deg * Math.PI / 180, c = Math.cos(t), s = Math.sin(t), [pu, pv] = r.pivot;
   // x' = R (x - p) + p + (du, dv), R turning u toward v (as atlas_edit's in-frame turn)
   return [c, s, -s, c, pu - c * pu + s * pv + r.du, pv - s * pu - c * pv + (r.dv || 0)];
@@ -30,7 +30,7 @@ let tweakUndo = [];
 export function levelRowToEdit(id) {            // the estimate's row for section id, if a drag there adjusts it
   if (!result || loading || !previewOn() || !aligned()) return null;
   const r = byId.get(String(id));
-  return r && !isAnchorNow(r) ? r : null;
+  return r || null;                             // (anchors too: each section on its own)
 }
 export function levelPivot(r) { return [r.pivot[0] + r.du, r.pivot[1] + (r.dv || 0)]; }   // (where the preview's centre is)
 let tweakStart = null;                          // (a drag's starting values: one Undo step, kept once it changes something)
@@ -123,7 +123,7 @@ window.addEventListener('editstate', e => {
   if (result) { drawCut(); drawCharts(); updateApply(); }   // (an anchor made or cleared since: shown as Apply will treat it)
   if (blankAfterApply) { blankAfterApply = false; blankIfNone(); }
 });
-const isAnchorNow = r => anchorsNow.includes(r.n);    // (as they are now: an anchor cleared since can be levelled)
+const isAnchorNow = r => anchorsNow.includes(r.n);    // (as they are now: only marked on the chart; levelled like the others)
 
 async function post(path, body = {}) {
   try { return await (await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(); }
@@ -147,7 +147,7 @@ function blankIfNone() {
 // (drawCut: with B open, the 2D view shows a cross hair instead of the atlas: view2d.js)
 $('levelBox').addEventListener('toggle', () => { drawCut(); if ($('levelBox').open) { blankIfNone(); if (result) { $('levelChart').hidden = false; drawCharts(); } } });
 // Estimate all three (B's button), or one (each chart's own): the others stay as they are in the chart.
-// With anchors chosen already (C comes after B), leveling holds them still: ask first whether to clear them instead.
+// Anchors are levelled like any other section here (B adjusts each section on its own: nothing is carried along).
 $('lvEstimate').addEventListener('click', () => startEstimate(ALL));
 for (const b of document.querySelectorAll('#levelChart [data-est]')) b.addEventListener('click', () => startEstimate([b.dataset.est]));
 function startEstimate(params) {
@@ -159,24 +159,7 @@ function startEstimate(params) {
     keepTweaks = confirm(`You have levelled ${byHand} section${byHand > 1 ? 's' : ''} by hand.\n\nOK: keep them as you set them, ` +
                          `and estimate ${what} of the others.\nCancel: estimate ${what} of every section (your hand levelling of it is replaced).`);
   }
-  if (!anchorsNow.length) { estimate(); return; }
-  $('levelAskText').textContent = `Sections ${anchorsNow.join(', ')} are anchors. Leveling holds anchors still, so they would ` +
-    'keep their turn and place while every other section is levelled. Or clear them (nothing moves), level every section, ' +
-    'and choose anchors again afterwards (C).';
-  const dlg = $('levelAsk');
-  dlg.returnValue = 'cancel';
-  dlg.onclose = async () => {
-    if (dlg.returnValue === 'keep') estimate();
-    else if (dlg.returnValue === 'clear') {
-      try {
-        await fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ op: 'clear_anchors', id: state.selected }) });
-      } catch (e) {}
-      askState();                                 // (the page shows them gone; the server has them gone already)
-      estimate();
-    }
-  };
-  dlg.showModal();
+  estimate();
 }
 $('lvStop').addEventListener('click', () => post('level/cancel'));
 $('lvShow').addEventListener('click', () => { $('levelChart').hidden = false; drawCharts(); });
@@ -226,7 +209,7 @@ export async function startLevel() {          // (an estimate made before the pa
 }
 
 function updateApply() {                       // (nothing to apply while every correction is zero, e.g. not estimated nor levelled)
-  $('lvApply').disabled = $('lcApply').disabled = tweakLost > 0 || !(result && result.some(r => !isAnchorNow(r) && (r.deg || r.du || r.dv)));
+  $('lvApply').disabled = $('lcApply').disabled = tweakLost > 0 || !(result && result.some(r => r.deg || r.du || r.dv));
 }
 function showResult() {
   tweakUndo = []; tweakRedo = []; tweakStart = null; picked.clear(); showPicked();
@@ -286,7 +269,7 @@ function drawChart(canvas, ownKey, solvedKey, minRange, unit) {
   ctx.beginPath(); ctx.moveTo(left, yOf(0)); ctx.lineTo(right, yOf(0)); ctx.stroke();
   const sel = result.findIndex(r => String(r.id) === String(state.selected));         // (the selected section)
   if (sel >= 0) vline(xs[sel], '#5b9bff');
-  result.forEach((r, i) => { if (isAnchorNow(r)) vline(xs[i], '#ffd16688', [3, 3]); });   // (anchors: held still)
+  result.forEach((r, i) => { if (isAnchorNow(r)) vline(xs[i], '#ffd16688', [3, 3]); });   // (where the anchors are)
   if (ownKey) result.forEach((r, i) => {                                             // own estimates
     if (r[ownKey] === null) return;
     const x = xs[i], y = yOf(r[ownKey]);
@@ -322,8 +305,8 @@ for (const [id] of CHARTS) {
     if (!result || !xs.length) return;
     hover = indexAt(e);
     const r = result[hover], own = r.own_deg === null ? 'not measured' : `own ${r.own_deg >= 0 ? '+' : ''}${r.own_deg.toFixed(2)}°, ${r.own_du >= 0 ? '+' : ''}${r.own_du.toFixed(0)} µm`;
-    $('lcInfo').textContent = `Section ${r.n}: ${isAnchorNow(r) ? 'anchor, left as it is' : `turn ${r.deg >= 0 ? '+' : ''}${r.deg.toFixed(2)}°, move ${r.du >= 0 ? '+' : ''}${r.du.toFixed(0)} µm` +
-      (r.dv ? `, ${r.dv >= 0 ? '+' : ''}${r.dv.toFixed(0)} µm up-down` : '') + (r.tweaked ? ', adjusted by hand' : '')}` +
+    $('lcInfo').textContent = `Section ${r.n}${isAnchorNow(r) ? ' (anchor)' : ''}: turn ${r.deg >= 0 ? '+' : ''}${r.deg.toFixed(2)}°, move ${r.du >= 0 ? '+' : ''}${r.du.toFixed(0)} µm` +
+      (r.dv ? `, ${r.dv >= 0 ? '+' : ''}${r.dv.toFixed(0)} µm up-down` : '') + (r.tweaked ? ', adjusted by hand' : '') +
       `  (${own}; sure ${(r.conf * 100).toFixed(0)}%${r.flag ? '; not followed' : ''})`;
     drawCharts();
   });
@@ -383,7 +366,7 @@ function interpolate(keys) {
   const lo = x[0], hi = x[x.length - 1], changed = [];
   result.forEach((r, i) => {
     const t = pos(r, i);
-    if (t <= lo || t >= hi || picked.has(String(r.id)) || isAnchorNow(r)) return;
+    if (t <= lo || t >= hi || picked.has(String(r.id))) return;
     changed.push(rowValues(r));
     for (const key of keys) r[key] = curves[key](t);
     r.tweaked = true;

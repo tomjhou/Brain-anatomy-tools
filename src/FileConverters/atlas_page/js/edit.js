@@ -6,7 +6,7 @@
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state } from './state.js';
-import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut } from './view2d.js';
+import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
 import { select } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
 
@@ -35,8 +35,11 @@ const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
 // one request at a time; later values of the same kind replace waiting ones, moves and turns add up
 let editBusy = false, editQueue = [];
 const NOT_EDITS = new Set(['state', 'undo', 'redo', 'save', 'save_check', 'discard']);
+const ONE_SECTION = new Set(['move', 'rotate', 'set_section', 'reset_section']);
 function sendEdit(op, merge) {
   if (!NOT_EDITS.has(op.op)) forgetRedo();          // (a new edit: what Undo took back can't be redone any more)
+  // (with B, Level the sections, open, a section is adjusted on its own: an anchor does not carry the sections around it)
+  if (ONE_SECTION.has(op.op) && $('levelBox').open) op.alone = true;
   if (merge) {
     const last = editQueue[editQueue.length - 1];
     if (last && merge(last, op)) { kickEdits(); return; }
@@ -300,7 +303,8 @@ export function startEditDrag(e) {              // true: this press edits the se
   const row = levelRowToEdit(state.selected);
   if (row) beginLevelTweak(row);
   const pivot = row ? levelPivot(row) : editState && editState.section && editState.section.pivot;
-  editDrag = { rotate: e.shiftKey && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId), row };
+  // (a drag on the section moves it; outside its outline, or with Shift, it turns it: fewer trips to the Shift key)
+  editDrag = { rotate: (e.shiftKey || !overSection(e)) && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId), row };
   return true;
 }
 export const editDragging = () => editDrag !== null;
@@ -321,6 +325,15 @@ export function moveEditDrag(e) {
   }
   d.last = p;
 }
+// (turning: a round arrow, white edged in black so that it shows on any picture; its middle is the hot spot)
+const TURN_CURSOR = 'url("data:image/svg+xml;utf8,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
+  '<g fill="none" stroke-linecap="round" stroke-linejoin="round">' +
+  '<path d="M19 12a7 7 0 1 1-2.05-4.95" stroke="#000" stroke-width="4.5"/><path d="M19 4v4.5h-4.5" stroke="#000" stroke-width="4.5"/>' +
+  '<path d="M19 12a7 7 0 1 1-2.05-4.95" stroke="#fff" stroke-width="2"/><path d="M19 4v4.5h-4.5" stroke="#fff" stroke-width="2"/>' +
+  '</g></svg>') + '") 12 12, alias';
 export function updateCutCursor(e, panning = false) {
-  cut.style.cursor = panning ? 'grabbing' : !aligned() || !state.editOK ? 'grab' : e.ctrlKey ? 'grab' : e.shiftKey ? 'alias' : 'move';
+  if (editDrag) { cut.style.cursor = editDrag.rotate ? TURN_CURSOR : 'move'; return; }     // (what the drag under way does)
+  cut.style.cursor = panning ? 'grabbing' : !aligned() || !state.editOK || state.selected === null ? 'grab' : e.ctrlKey ? 'grab'
+    : e.shiftKey || !overSection(e) ? TURN_CURSOR : 'move';
 }

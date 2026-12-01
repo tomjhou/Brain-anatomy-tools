@@ -303,8 +303,10 @@ class RegistrationEditor:
                     self.redo.clear()
                 self.gesture = g
                 # (an anchor moved: the sections up to the next anchors follow it; see the module's text)
-                before = self._anchor_params() if n in self.anchors and kind in ("move", "rotate", "set_section",
-                                                                                "reset_section") else None
+                # (op "alone": the page's B, Level the sections: an anchor is adjusted on its own, as any section)
+                carries = n in self.anchors and not op.get("alone") and kind in ("move", "rotate", "set_section",
+                                                                                 "reset_section")
+                before = self._anchor_params() if carries else None
                 if kind == "global":
                     self._set_global(op.get("key"), float(op.get("value")))
                 elif kind == "anchors_hold":
@@ -381,13 +383,13 @@ class RegistrationEditor:
         """Level the sections (section_symmetry): [[number, deg, du(, dv(, pu, pv))], ...], each turned by deg in the 2D
         view's frame about (pu, pv) (the frame point its pivot was at when estimated; default: where it is now), then moved
         du um left-right (and dv up-down: the page's hand adjustment of the estimate). Turning about the estimate's point,
-        not today's pivot, keeps Apply exactly what the page previewed after the section was edited since. Anchors are left
-        as they are (the estimate holds them still)."""
-        anchors = set(self.anchors)
+        not today's pivot, keeps Apply exactly what the page previewed after the section was edited since. Anchors are
+        levelled like any other section, each on its own: nothing is carried along (the positions are what is kept; the
+        anchors' line through the stack is derived from them, so the sections between keep their places)."""
         for c in corrections:
             n, deg, du = int(c[0]), float(c[1]), float(c[2])
             dv = float(c[3]) if len(c) > 3 else 0.0
-            if n not in self.reg.sections or n in anchors:
+            if n not in self.reg.sections:
                 continue
             if len(c) > 5:                  # (a turn about the old point = the same turn about today's pivot + a shift)
                 now = self._frame_point(n, self.pivots.get(n, self.reg.sections[n].center))[:2]

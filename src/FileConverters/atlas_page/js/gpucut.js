@@ -204,6 +204,7 @@ export function restyleBorders() {               // (the 2D bar's level / fill /
 }
 
 export function clearGpuCut() { if (r2 && !gpu.ready) r2.clear(); }
+export function hideGpuCut() { if (r2) r2.clear(); }      // (no atlas in the 2D view at all: view2d.js, while leveling)
 
 function viewToAtlasMatrix(s) {                  // 4x4: 2D view coordinates (x, y, 0, 1) -> atlas um, on the section's plane
   const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;

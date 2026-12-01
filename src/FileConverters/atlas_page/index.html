@@ -44,7 +44,9 @@
     <div class="foldBody">
       <div id="lvLoading" class="astatus changed" hidden>Waiting for every section to load…</div>
       <div class="astatus">Turns each section, and centres it left-right, so that its two halves mirror each other about the atlas's
-        midline. Do this before choosing anchors (C): anchors are held still.</div>
+        midline. Each section is adjusted on its own here, anchors too: nothing is carried along, so you can come back
+        to fix one after choosing anchors (C). The 2D view shows a cross hair; once anchors are chosen, the atlas too
+        (a help with up-down).</div>
       <div class="row"><button id="lvEstimate" title="Estimate all three corrections: turn and left-right by each section's symmetry, up-down by its neighbours (about 10–20 s; nothing changes until Apply). The chart has an Estimate for each alone.">Estimate all</button>
         <button id="lvStop" hidden>Stop</button><button id="lvShow" hidden title="Show the chart of the estimate again">Show chart</button></div>
       <progress id="lvProg" max="1" value="0" hidden></progress>
@@ -152,15 +154,6 @@
     Shift-click: select points (white rings), then Interpolate.</div>
 </div>
 <!-- Save transforms as…: the folder's name (beside the JPX; it always ends in _transforms, so that it is found again) -->
-<!-- B: Level the sections, with anchors already chosen: clear them, or keep them held still (level.js) -->
-<dialog id="levelAsk">
-  <form method="dialog">
-    <div class="dlgTitle">This stack has anchors</div>
-    <div id="levelAskText"></div>
-    <div class="row dlgButtons"><button value="cancel">Cancel</button><button value="keep" title="Level every other section; the anchors stay exactly as they are">Keep the anchors (held still)</button>
-      <button value="clear" title="No anchors (nothing moves), then level every section; choose anchors again afterwards (C)">Clear anchors, level all</button></div>
-  </form>
-</dialog>
 <dialog id="saveDlg">
   <form method="dialog" id="saveForm">
     <div class="dlgTitle">Save transforms as</div>
@@ -191,7 +184,7 @@
     <div class="group" title="The section before this one in the stack, in grey and half see-through over it, where its own registration places it">
       <input id="showPrev" type="checkbox"><label for="showPrev">Previous section</label></div>
     <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z)" disabled>Undo</button><button id="redoBtn" title="Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)" disabled>Redo</button></div>
-    <div class="group" id="secEdit" hidden title="Drag the picture: move the section&#10;Shift-drag: rotate it&#10;Right-drag: pan the view&#10;&#10;Shift is in µm, before the shrinkage scale.">
+    <div class="group" id="secEdit" hidden title="Drag on the section: move it&#10;Drag outside its outline (or Shift-drag anywhere): turn it&#10;Right-drag: pan the view&#10;&#10;Shift is in µm, before the shrinkage scale.">
       <label for="secRot">Rotation</label><input id="secRot" type="number" step="0.1">°
       <label for="secX">Shift</label><input id="secX" type="number" step="5"><input id="secY" type="number" step="5">µm
       <button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div>

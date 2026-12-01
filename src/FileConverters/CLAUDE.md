@@ -212,7 +212,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   slider step) of deg/du/dv between the first and last selected, anchors skipped, marked tweaked, one Undo entry
   ({rows: [...], after}); level_tweak takes rows: [...] in one request. While sections load (scene3d 'sectionsloading'
   event) B and the chart are greyed (.busy), preview/hand-levelling off, no blank estimate. With B open (and aligned)
-  view2d.paintCut draws no atlas cut, only a cross hair: vertical at the atlas midline (ATLAS_CENTRE ML at the picture's
+  view2d.paintCut draws the cross hair, and the atlas cut only once anchors are chosen (else hideGpuCut clears
+  the GPU cut canvas, which sits over the 2D one); the cross hair: vertical at the atlas midline (ATLAS_CENTRE ML at the picture's
   depth, through planeFrame.m), horizontal at the frame box's middle.
   Per correction: each chart row has its own Estimate (POST /level/estimate {"params": ["deg"|"du"|"dv"]}) and
   Interpolate; B's "Estimate all" and the header's "Interpolate all" do all three. level_stack(params): deg/du need the
@@ -224,7 +225,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   whole leveling session was silently lost). Restart the program (or the test harness) to see page changes.
   level_tweak answers {ok: taken, sent}; level.js tweaksLost() on any shortfall: red status, an alert, Apply blocked
   until the chart is the server's again (showResult). Apply first waits for queued tweaks (drainTweaks).
-  Anchors in Level are the current ones (isAnchorNow = anchorsNow, server uses editor.anchors), not the rows' flags.
+  B adjusts each section on its own, anchors too: the estimate holds nothing fixed, level_tweak and Apply include anchors,
+  atlas_edit._level never propagates, and with B open the page sends move/rotate/set_section/reset_section with
+  "alone": true (apply() then skips _propagate). Positions are what is kept, the anchors' baseline is derived, so the
+  sections between keep their places. Outside B, moving an anchor still carries its neighbours. The chart only marks
+  where the anchors are (isAnchorNow = current anchors).
   3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
   can_redo). The page's Undo/Redo interleave the sections' edits with Level's hand adjustments: edit.js redoKinds

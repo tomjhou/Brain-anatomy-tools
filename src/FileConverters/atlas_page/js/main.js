@@ -16,7 +16,7 @@
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
-         setView, draw, resize, loadScene, reloadShell, updateSectionBar } from './scene3d.js';
+         setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
@@ -95,6 +95,7 @@ events.onmessage = e => {
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
     addSections(msg.sections);              // (scene3d: also kept for a loadScene that is under way)
+    placeAnchorArrows();
     $('busy').style.display = 'none';
     firstViewOnce();
     applyVisibility();
@@ -102,6 +103,7 @@ events.onmessage = e => {
   }
   else if (msg.kind === 'matrices') {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
+    placeAnchorArrows();                         // (the anchors' arrows go with their sections)
     if (state.selected !== null && msg.m[state.selected]) {
       if (gpu.ready) setMatrix(borders, msg.m[state.selected]);        // (drawn here: always where the section is)
       else if (!aligned()) setMatrix(borders, msg.m[state.selected]);  // (the old borders move with it until the new cut arrives)

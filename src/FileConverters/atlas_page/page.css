@@ -41,6 +41,9 @@ body.split #view { right: var(--twod); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
 #editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; }
 #editBar .astatus { text-align: right; }
+/* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
+#editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
+#editBar #closeBtn:hover { background: #3a1517; }
 #levelAsk, #saveDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
            width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
 #levelAsk::backdrop, #saveDlg::backdrop { background: rgba(0,0,0,.45); }

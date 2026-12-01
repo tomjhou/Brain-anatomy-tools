@@ -86,7 +86,7 @@ const SELECTED_SHOW = 0.5;           // how much the selected section shows thro
 export function addSection(info, order) {
   const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, alphaTest: 0.5,
                                                  opacity: 1, depthWrite: true });
-  const entry = { label: info.label, aspect: info.aspect || 1, image: null, box: [0, 0, 1, 1] };
+  const entry = { label: info.label, aspect: info.aspect || 1, image: null, box: [0, 0, 1, 1], outline: info.outline || [] };
   const o = info.outline || [];                  // (Fit frames the section's outline, not the whole canvas)
   if (o.length >= 6) {
     const xs = o.filter((_, i) => i % 2 === 0), ys = o.filter((_, i) => i % 2 === 1);
@@ -122,6 +122,67 @@ export function addSection(info, order) {
   Object.assign(entry, { mesh, edge, over, order });
   sections.set(info.id, entry);
 }
+
+// ---- anchors: an orange arrow above each anchor section, on the atlas's midline in the section's own plane, pointing
+// down (ventral) at the top of its tissue. Placed again whenever the anchors change (edit.js's 'editstate') or a section
+// moves (main.js calls placeAnchorArrows after 'matrices' and 'add').
+const MIDLINE_X = 5687.5;                        // (um: atlas_alignment.ATLAS_CENTRE_UM's ML)
+const ARROW = { gap: 200, shaft: 330, head: 210, shaftR: 45, headR: 120, color: 0xff8c1a };
+// (shaded, so that they look solid: lit by a light at the camera, a little from above, and an even fill; the rest of the
+// scene's materials are unlit, so these lights touch only the arrows)
+const arrowMaterial = new THREE.MeshLambertMaterial({ color: ARROW.color, emissive: 0x3a1800 });
+const shaftGeom = new THREE.CylinderGeometry(ARROW.shaftR, ARROW.shaftR, ARROW.shaft, 24);
+const headGeom = new THREE.ConeGeometry(ARROW.headR, ARROW.head, 32);
+scene.add(new THREE.AmbientLight(0xffffff, 0.55));
+const arrowLight = new THREE.DirectionalLight(0xffffff, 1.6);
+arrowLight.position.set(0.5, 1, 1);             // (in the camera's frame: from above the eye, a little to the right,
+arrowLight.target.position.set(0, 0, -1);       //  shining into the view; both move with the camera)
+camera.add(arrowLight, arrowLight.target);
+scene.add(camera);
+const arrows = new Map();                        // section id -> its arrow (a Group)
+let anchorIds = new Set();
+function makeArrow() {                           // (pointing along +y, its tip at the origin; the group is turned to point down)
+  const g = new THREE.Group();
+  const shaft = new THREE.Mesh(shaftGeom, arrowMaterial), head = new THREE.Mesh(headGeom, arrowMaterial);
+  head.position.y = -ARROW.head / 2;             // (a cone points along +y: its point at the origin, the tip)
+  shaft.position.y = -ARROW.head - ARROW.shaft / 2;
+  g.add(shaft, head);
+  g.renderOrder = 11;
+  scene.add(g);
+  return g;
+}
+export function placeAnchorArrows() {
+  for (const [id, g] of arrows) if (!anchorIds.has(id) || !sections.has(id)) { scene.remove(g); arrows.delete(id); }
+  for (const id of anchorIds) {
+    const s = sections.get(id);
+    if (!s) continue;
+    const e = s.mesh.matrix.elements;            // (texture (s, t) -> atlas: x = e0 s + e4 t + e12, and so on)
+    if (Math.abs(e[0]) < 1e-9) continue;
+    // the midline in the picture: s(t) such that x = MIDLINE_X; along it, the atlas point and its direction as t grows
+    const sOf = t => (MIDLINE_X - e[12] - e[4] * t) / e[0];
+    const at = t => { const u = sOf(t); return new THREE.Vector3(e[0] * u + e[4] * t + e[12], e[1] * u + e[5] * t + e[13], e[2] * u + e[6] * t + e[14]); };
+    const p0 = at(0), dir = at(1).sub(p0).normalize();
+    if (dir.y < 0) dir.negate();                 // (pointing ventral: +y)
+    // the top of the tissue: its outline's most dorsal point (smallest y), as a place along the midline
+    let top = Infinity;
+    const o = s.outline;
+    for (let i = 0; i + 1 < o.length; i += 2) top = Math.min(top, e[1] * o[i] + e[5] * o[i + 1] + e[13]);
+    if (!isFinite(top)) top = Math.min(p0.y, at(1).y);
+    const k = Math.abs(dir.y) > 1e-6 ? (top - ARROW.gap - p0.y) / dir.y : 0;   // (the tip: just above the tissue)
+    const tip = p0.clone().addScaledVector(dir, k);
+    const g = arrows.get(id) || makeArrow();
+    arrows.set(id, g);
+    g.position.copy(tip);
+    g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  }
+  draw();
+}
+window.addEventListener('editstate', e => {
+  const ids = new Set(((e.detail && e.detail.anchor_ids) || []).map(([, id]) => String(id)));
+  if (ids.size === anchorIds.size && [...ids].every(i => anchorIds.has(i))) return;
+  anchorIds = ids;
+  placeAnchorArrows();
+});
 
 // sections sent (the server's "add") while loadScene waits for scene.json and the brain: newer than its list, so added
 // again after it clears the sections (else one read just then, e.g. early on with the pictures cached, is lost for good)
@@ -165,6 +226,7 @@ export async function loadScene() {
   applyVisibility();
   if (data.sections.length || data.shell) firstViewOnce();
   updateSectionBar();
+  placeAnchorArrows();
   if (state.selected !== null) refreshCut();
   if (state.waiting !== null && sections.has(state.waiting)) select(state.waiting, true);
 }

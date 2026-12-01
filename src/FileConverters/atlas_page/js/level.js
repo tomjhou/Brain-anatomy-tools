@@ -84,9 +84,29 @@ function sendTweaks(rows) {
   const op = { op: 'level_tweak', rows: [...tweakWaiting.values()] };
   tweakWaiting.clear(); tweakBusy = true;
   fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
-    .catch(() => {})
+    .then(r => r.json())
+    .then(j => { const taken = +j.ok || 0; if (j.error || taken < op.rows.length) tweaksLost(op.rows.length - taken); })
+    .catch(() => tweaksLost(op.rows.length))
     .finally(() => { tweakBusy = false; sendTweaks(null); });
 }
+// Adjustments the Section Assembler did not take (an older program than this page, or no estimate there): Apply would
+// leave them out while the preview shows them, so it is blocked, and said loudly, until the chart is the server's again
+// (a new estimate, or the stack opened again).
+let tweakLost = 0, lostTold = false;
+function tweaksLost(n) {
+  tweakLost += Math.max(n, 1);
+  $('lvStatus').textContent = `${tweakLost} hand adjustment${tweakLost > 1 ? 's' : ''} did not reach the Section Assembler, so Apply ` +
+    'would leave them out: Apply is blocked. Close the Section Assembler and open the stack again (it may be older than this page).';
+  $('lvStatus').className = 'astatus bad';
+  $('lcSelInfo').textContent = 'Adjustments not received: Apply blocked'; $('lcSelInfo').style.color = '#ff6b6b';
+  updateApply();
+  if (!lostTold) {
+    lostTold = true;
+    alert('Your leveling adjustments are not reaching the Section Assembler, so Apply would not apply them.\n\n' +
+          'Apply is blocked. Close the Section Assembler and open the stack again.');
+  }
+}
+const drainTweaks = async () => { while (tweakBusy || tweakWaiting.size) await new Promise(q => setTimeout(q, 30)); };
 function setPreview(on) {
   $('lvPreview').checked = $('lcPreview').checked = on;
   drawCut();
@@ -100,10 +120,10 @@ window.addEventListener('editstate', e => {
   if (!e.detail) return;
   anchorsNow = e.detail.anchors || [];
   if (typeof e.detail.undo_count === 'number') undoCount = e.detail.undo_count;
-  if (result) drawCut();                        // (an anchor made or cleared since: shown as Apply will treat it)
+  if (result) { drawCut(); drawCharts(); updateApply(); }   // (an anchor made or cleared since: shown as Apply will treat it)
   if (blankAfterApply) { blankAfterApply = false; blankIfNone(); }
 });
-const isAnchorNow = r => r.anchor || anchorsNow.includes(r.n);
+const isAnchorNow = r => anchorsNow.includes(r.n);    // (as they are now: an anchor cleared since can be levelled)
 
 async function post(path, body = {}) {
   try { return await (await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json(); }
@@ -161,8 +181,11 @@ function startEstimate(params) {
 $('lvStop').addEventListener('click', () => post('level/cancel'));
 $('lvShow').addEventListener('click', () => { $('levelChart').hidden = false; drawCharts(); });
 $('lcClose').addEventListener('click', () => { $('levelChart').hidden = true; });
-function apply() {
+async function apply() {
   if (!result) return;
+  $('lvApply').disabled = $('lcApply').disabled = true;
+  await drainTweaks();                            // (every adjustment there first: else Apply would go without the last)
+  if (tweakLost || !result) { updateApply(); return; }
   sendOp({ op: 'level', id: state.selected });
   result = null; showResult();
   blankAfterApply = true;                         // (B still open: a flat chart again, once the Apply is done: editstate)
@@ -203,10 +226,11 @@ export async function startLevel() {          // (an estimate made before the pa
 }
 
 function updateApply() {                       // (nothing to apply while every correction is zero, e.g. not estimated nor levelled)
-  $('lvApply').disabled = $('lcApply').disabled = !(result && result.some(r => !isAnchorNow(r) && (r.deg || r.du || r.dv)));
+  $('lvApply').disabled = $('lcApply').disabled = tweakLost > 0 || !(result && result.some(r => !isAnchorNow(r) && (r.deg || r.du || r.dv)));
 }
 function showResult() {
   tweakUndo = []; tweakRedo = []; tweakStart = null; picked.clear(); showPicked();
+  tweakLost = 0; $('lcSelInfo').style.color = '';        // (the chart is the server's again)
   const has = !!(result && result.length);
   byId = new Map((result || []).map(r => [String(r.id), r]));
   drawCut();

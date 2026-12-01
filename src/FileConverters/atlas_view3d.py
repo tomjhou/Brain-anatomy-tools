@@ -62,17 +62,31 @@ PAGE_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; char
               ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml"}
 
 
-def page_file(rel):
-    """atlas_page/<rel> as (bytes, content type), or None: only files inside the folder, of the types above."""
+def _read_page_dir():
+    """{relative posix path: (bytes, content type)} of every page file, as they are now."""
+    out = {}
     try:
-        path = (PAGE_DIR / rel).resolve()
-        path.relative_to(PAGE_DIR.resolve())            # (no '..' out of the folder)
-    except (ValueError, OSError):
+        for p in PAGE_DIR.rglob("*"):
+            kind = PAGE_TYPES.get(p.suffix.lower())
+            if kind is not None and p.is_file():
+                out[p.relative_to(PAGE_DIR).as_posix()] = (p.read_bytes(), kind)
+    except OSError:
+        pass
+    return out
+
+
+# The page as it was when this module was loaded: served from memory, never re-read from disk. The page and this server's
+# code must be of the same version: a page changed on disk while the program ran (a newer page talking to an older server)
+# once sent hand adjustments in a form the server did not know, and they were silently lost. A restart serves the new page.
+PAGE_SNAPSHOT = _read_page_dir()
+
+
+def page_file(rel):
+    """atlas_page/<rel> as (bytes, content type), or None: only files of the page (PAGE_SNAPSHOT), of the types above."""
+    rel = str(rel).replace("\\", "/").lstrip("/")
+    if ".." in rel.split("/"):
         return None
-    kind = PAGE_TYPES.get(path.suffix.lower())
-    if kind is None or not path.is_file():
-        return None
-    return path.read_bytes(), kind
+    return PAGE_SNAPSHOT.get(rel)
 
 
 # ---- which atlas ---------------------------------------------------------------------------------------------------
@@ -578,7 +592,7 @@ class AtlasView3D:
                     if self._route("GET", path):
                         return
                     if path in ("/", "/index.html"):
-                        page = (PAGE_DIR / "index.html").read_text(encoding="utf-8")
+                        page = (page_file("index.html") or (b"", ""))[0].decode("utf-8")
                         self._send(page.replace("__TITLE__", html.escape(view.title)).encode("utf-8"), "text/html; charset=utf-8")
                     elif path.startswith("/page/"):
                         found = page_file(path[len("/page/"):])
@@ -1124,10 +1138,14 @@ class StackInAtlas:
             if data.get("op") == "level_tweak":
                 # (the page's hand adjustments of sections' corrections, one or many (rows: [{id, deg, du, dv, tweaked}]):
                 # not edits of the sections yet)
+                # (anchors as they are now, not as when the rows were made: a cleared anchor can be levelled. The page counts
+                # what was taken ("ok") against what it sent ("sent") and says so loudly if any was not.)
                 j = self._level
-                rows = {str(r.get("id")): r for r in j["result"] or [] if not r.get("anchor")}
+                anchors = set(self.editor.anchors) if self.editor is not None else set()
+                rows = {str(r.get("id")): r for r in j["result"] or [] if r.get("n") not in anchors}
+                asked = data.get("rows") or ([dict(data, id=sid)] if sid not in (None, "") else [])
                 done = 0
-                for t in data.get("rows") or [dict(data, id=sid)]:
+                for t in asked:
                     row = rows.get(str(t.get("id")))
                     if row is not None:
                         row.update(deg=float(t.get("deg", row["deg"])), du=float(t.get("du", row["du"])),
@@ -1135,7 +1153,7 @@ class StackInAtlas:
                         done += 1
                 if done:
                     self._keep_level()
-                return {"ok": done}
+                return {"ok": done, "sent": len(asked), "has_estimate": bool(j["result"])}
             if data.get("op") == "level":
                 # (the estimate's corrections, as the page previews them: on top of the sections as they are now, turned
                 # about where each pivot was when estimated. So edits made since, by hand or not, do not void it.)
@@ -1144,8 +1162,9 @@ class StackInAtlas:
                     state = self.editor.state(n)
                     state["error"] = "There is no estimate to apply: Estimate first."
                     return state
+                # (every row: the editor leaves the sections that are anchors now as they are)
                 data = dict(data, corrections=[[r["n"], r["deg"], r["du"], r.get("dv", 0.0), r["pivot"][0], r["pivot"][1]]
-                                               for r in j["result"] if not r.get("anchor")])
+                                               for r in j["result"]])
                 applied, j["result"] = j["result"], None
             state = self.editor.apply(data, n) if data.get("op") != "state" else self.editor.state(n)
             j = self._level

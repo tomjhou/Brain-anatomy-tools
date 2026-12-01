@@ -219,6 +219,13 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   symmetry scan; dv = chain solve of the ECC links' v (mv + pivot v difference) with a weak pull to 0 (DV_PULL 0.03:
   removes section-to-section jitter, keeps the course; G4: a second pass after Apply leaves median 6 um, max jump 18 um).
   _merge_level puts the new params into the existing rows (others, and their pivot, kept; tweaked rows kept with keep).
+  Page version = server version: atlas_view3d.PAGE_SNAPSHOT reads atlas_page/ once at import and page_file serves
+  only that (a page edited on disk while the program ran once sent level_tweak batches an older server ignored, and a
+  whole leveling session was silently lost). Restart the program (or the test harness) to see page changes.
+  level_tweak answers {ok: taken, sent}; level.js tweaksLost() on any shortfall: red status, an alert, Apply blocked
+  until the chart is the server's again (showResult). Apply first waits for queued tweaks (drainTweaks).
+  Anchors in Level are the current ones (isAnchorNow = anchorsNow, server uses editor.anchors), not the rows' flags.
+  3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
   can_redo). The page's Undo/Redo interleave the sections' edits with Level's hand adjustments: edit.js redoKinds
   remembers which kind each Undo took back, level.js keeps tweakRedo; a new edit of either kind forgets all redo.

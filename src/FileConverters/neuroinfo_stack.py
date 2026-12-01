@@ -225,6 +225,7 @@ DEFAULT_QUALITY_DB = 60.0
 XMP_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 # Private box holding this tool's JSON description of the stack
 JP2_EXTENSIONS = (".jp2", ".j2k", ".j2c", ".jpx")   # the section images this tool can re-render (others, e.g. Zeiss .czi, cannot)
+LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_images.py), one section each, re-rendered like a .jp2
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
 JSON_FORMAT = "jhoulab-jpx-aligner"
 JSON_VERSION = 2   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot)
@@ -496,7 +497,8 @@ class Section:
         edited). A .czi source counts once its position on the slide is known (czi_origin, found by calibrate_czi). Otherwise the
         section only has its frame in the JPX, which is shown as it is; its outline can still be edited."""
         path = self.source_path.lower()
-        return bool(path) and (path.endswith(JP2_EXTENSIONS) or (path.endswith(".czi") and self.czi_origin is not None))
+        return bool(path) and (path.endswith(JP2_EXTENSIONS + LEICA_EXTENSIONS)
+                               or (path.endswith(".czi") and self.czi_origin is not None))
 
     @property
     def center(self):
@@ -2396,6 +2398,9 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
             scene = czi_scene_of(section, stack)
             source = czi_read(section.source_path, scene, 0)
             offset = section_source_offset(section, stack)
+        elif section.source_path.lower().endswith(LEICA_EXTENSIONS):
+            import leica_images
+            source = leica_images.read_image(section.source_path)
         else:
             source = read_jp2_image(section.source_path)
     if source.ndim == 2:
@@ -2410,9 +2415,15 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
                                      flags=interpolation | cv2.WARP_INVERSE_MAP,
                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     t_warp = time.time()
-    if section.source_path.lower().endswith(".czi") and len(section.case_points) >= 3:
+    src = section.source_path.lower()
+    masked = src.endswith(".czi")
+    if src.endswith(LEICA_EXTENSIONS):          # (a brightfield Leica scan: its white background and the stitching's corners go)
+        import leica_images
+        masked = leica_images.is_brightfield(leica_images.image(section.source_path))
+    if masked and len(section.case_points) >= 3:
         # A slide scan holds more than one section (and debris); NeuroInfo's frames keep only what is inside the section's
-        # outline, so everything outside the (possibly edited) outline is blanked here too.
+        # outline, so everything outside the (possibly edited) outline is blanked here too. (So is a brightfield scan's white
+        # background, which would otherwise frame each section in a white rectangle on the black canvas.)
         P = section.stack_points if use_edit else (R @ section.case_points.T).T + t
         mask = np.zeros(out.shape[:2], np.uint8)
         cv2.fillPoly(mask, [np.column_stack([P[:, 0] / stack.pixel_um, -P[:, 1] / stack.pixel_um]).round().astype(np.int32)], 1)

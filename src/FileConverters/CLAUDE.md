@@ -46,6 +46,19 @@
   `order_editor.OrderEditor` is the shared editor of both order windows (grid, Reverse/Reset/Undo, sizes, right-click menu, history): each
   window is its "host" (`order_caption`, `order_new_placeholder`, `order_reset_keys`, ... see the module's docstring). Deleting a section
   takes it out of the order (JPX: `apply_jpx_order` drops the frames not named, counted in `stack.deleted`). The thumbnail size resets each run.
+- Leica LAS X projects (.xlef), built in stages (2026-12-01: stages 1-3 done; stage 4's render is in, the export untested). `leica_images.py` is the one place
+  the assembler reads Leica data: it calls src/xlef_viewer.py's reading (load_experiment / load_entry / pyramid_level /
+  read_plane_whole / pyramid_to_original), so that code can be moved into it later. A Leica image is a slide known by its own
+  .xlif path (`sp.is_leica`; `sp.is_single` = .jp2 or Leica: one section, no scenes); the project's folder is the .xlef's
+  (`li.project_root`), slide paths are relative below it, the project file is `<brain folder>_project.json`. `leica_picker.py`
+  chooses the images in the project's tree (tick boxes, thumbnails, order "as listed" or "by number": LAS X may list images in
+  scan order, e.g. BF452 S1: section 1, 8, 2, 9...). Overviews come from LAS X's pyramid (~0.2-3 s); brightfield RGB (thionin)
+  gets an inverted gray for detection (`sp.leica_overview`). Only stitched, single-z images are taken (`li.why_not`). No mixing
+  with other file types. Aligner: Leica sections are `renderable` (ns.LEICA_EXTENSIONS) and take the .jp2 route:
+  jpx_aligner.load_preview builds the preview from LAS X's pyramid (li.preview, ~0.3 s), ns.render_section reads the image whole
+  (li.read_image: 3 s fluorescence, ~33 s for a 12-bit RGB thionin scan over OneDrive). Brightfield sections are masked to their
+  outline at render, like .czi (li.is_brightfield: R, G, B in one file); fluorescence ones are not. `sp.match_alignment` still groups
+  by file basename.
 
 # jpx_aligner / neuroinfo_stack
 

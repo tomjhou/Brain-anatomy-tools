@@ -286,7 +286,7 @@ class SectionLoader:
         for s in self.project.slides:
             self.want(s.path, "gray")
         for s in self.project.slides:
-            if not sp.is_jp2(s.path):       # (a .jp2's color comes with its gray)
+            if not sp.is_single(s.path):    # (a .jp2's or Leica image's color comes with its gray)
                 self.want(s.path, "color")
 
     def ov_worker(self):
@@ -322,7 +322,7 @@ class SectionLoader:
             if kind == "gray" and self.waiting_for == path:
                 self.waiting_for = None
                 self.var_status.set("")
-                messagebox.showerror("Can't read the image", f"{os.path.basename(path)}\n\n{type(res).__name__}: {res}", parent=self.root)
+                messagebox.showerror("Can't read the image", f"{sp.slide_name(path)}\n\n{type(res).__name__}: {res}", parent=self.root)
             return
         if kind == "gray":
             self.ov[path] = res[:2]
@@ -415,7 +415,7 @@ class SectionLoader:
                     return
                 self.show_stage(2)
                 return
-            unknown = [os.path.basename(s.path) for s in self.project.slides if s.path in self.infos and not self.slide_px(s)]
+            unknown = [sp.slide_name(s.path) for s in self.project.slides if s.path in self.infos and not self.slide_px(s)]
             if unknown:
                 messagebox.showinfo("Pixel size needed", "These files don't say what their pixel size is. Select them and use "
                                     "\"Set pixel size...\":\n\n" + "\n".join(unknown[:8]), parent=self.root)
@@ -425,7 +425,7 @@ class SectionLoader:
             self.show_stage(1)
         elif self.stage == 1:
             self.leave_detect()
-            bad = [os.path.basename(s.path) for s in self.project.slides if not s.accepted]
+            bad = [sp.slide_name(s.path) for s in self.project.slides if not s.accepted]
             n = sum(len(s.polygons) for s in self.project.slides)
             if not n:
                 messagebox.showinfo("No outlines", "No section outlines yet: accept the outlines of at least one image.", parent=self.root)
@@ -567,8 +567,9 @@ class SectionLoader:
         for i, s in enumerate(self.project.slides):
             info = self.infos.get(s.path)
             px = self.slide_px(s)
+            shown = sp.leica_images.display_name(s.path) if sp.is_leica(s.path) else s.path
             self.slide_tree.insert("", tk.END, iid=str(i), values=(
-                s.path, (f"{info.scenes} sections" if sp.is_jpx(s.path) else info.scenes) if info else "counting...",
+                shown, (f"{info.scenes} sections" if sp.is_jpx(s.path) else info.scenes) if info else "counting...",
                 human_size(info.size_bytes) if info else "determining...",     # (until the file has been read)
                 (f"{px:g}" if px else "unknown") if info else "", self.neuro_text(s.path)))
         self.update_next_button()
@@ -630,7 +631,7 @@ class SectionLoader:
                 self.project.slides[i].pixel_um = float(value)
             self.refresh_slide_list()
 
-    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpx", ".xml")      # what the Add images dialog offers first
+    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpx", ".xml", ".xlef")      # what the Add images dialog offers first
 
     def enable_file_drop(self, widget):
         """Let files be dragged from Windows Explorer onto `widget` (the list of images): they are added as if chosen in Add images. Needs
@@ -655,7 +656,7 @@ class SectionLoader:
         paths = [p for p in dropped if os.path.isfile(p) and p.lower().endswith(self.DROPPABLE)]
         ignored = [p for p in dropped if p not in paths]
         if ignored:
-            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpx and NeuroInfo .xml files):\n\n"
+            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpx, Leica .xlef and NeuroInfo .xml files):\n\n"
                                 + "\n".join(os.path.basename(p) or p for p in ignored[:10]) + ("\n..." if len(ignored) > 10 else ""), parent=self.root)
         if paths:
             self.add_slides(sorted(paths, key=lambda p: os.path.basename(p).lower()))
@@ -669,8 +670,10 @@ class SectionLoader:
         if paths is None:
             paths = filedialog.askopenfilenames(
                 parent=self.root, title="Slide scans, section images, JPX stacks, or a NeuroInfo reconstruction (.xml)", initialdir=folder or None,
-                filetypes=[("Slide scans, section images, JPX stacks and NeuroInfo .xml", "*.czi *.jp2 *.j2k *.j2c *.jpx *.xml"),
+                filetypes=[("Slide scans, section images, JPX stacks, Leica projects and NeuroInfo .xml",
+                            "*.czi *.jp2 *.j2k *.j2c *.jpx *.xlef *.xml"),
                            ("Zeiss .czi", "*.czi"), ("JPEG 2000 section images", "*.jp2 *.j2k *.j2c"), ("JPX stack of sections", "*.jpx"),
+                           ("Leica LAS X project (its images are chosen in a list)", "*.xlef"),
                            ("NeuroInfo reconstruction .xml (its JPX and case file are found from it)", "*.xml"), ("All files", "*.*")])
         if not paths:
             return
@@ -679,6 +682,15 @@ class SectionLoader:
             if not jpx:
                 return
             paths = [jpx]                                # (from here on, as if the JPX had been chosen: its XML and case file are known)
+        if any(p.lower().endswith(".xlef") for p in paths):
+            paths = self.leica_images_from(paths)       # (its images, chosen in the project's tree: leica_picker.py)
+            if not paths:
+                return
+        elif self.project.is_leica:
+            messagebox.showinfo("Leica project", "This project holds images of a Leica project: other files can't be added to it. Add "
+                                "more of its images with Add images and its .xlef, or start a new project (\"Close project\").",
+                                parent=self.root)
+            return
         if any(sp.is_jpx(p) for p in paths) or self.project.is_jpx:
             # a JPX is a stack of sections already, with their outlines: a project of its own, not mixed with scans or other stacks
             if self.project.slides or len(paths) > 1:
@@ -704,7 +716,8 @@ class SectionLoader:
                     return
         same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
         folder = folder or os.path.dirname(os.path.abspath(paths[0]))
-        refused = [p for p in paths if not same(os.path.dirname(os.path.abspath(p)), folder)]
+        inside = lambda p, d: os.path.normcase(os.path.abspath(p)).startswith(os.path.normcase(os.path.abspath(d)) + os.sep)
+        refused = [p for p in paths if not (inside(p, folder) if sp.is_leica(p) else same(os.path.dirname(os.path.abspath(p)), folder))]
         if refused:
             messagebox.showinfo(
                 "Images from another folder",
@@ -721,6 +734,34 @@ class SectionLoader:
         self.refresh_slide_list()
         self.update_title()
         self.read_infos()
+
+    def leica_images_from(self, paths):
+        """A Leica LAS X project (.xlef) was chosen: its images, chosen in a tree of its folders (leica_picker.py), in order, or None.
+        One project at a time, and not mixed with other kinds of files; more images of the same project can be added later."""
+        import leica_images
+        import leica_picker
+        if len(paths) != 1:
+            messagebox.showinfo("Leica project", "Choose one Leica project (.xlef) at a time.", parent=self.root)
+            return None
+        xlef = os.path.normpath(paths[0])
+        if self.project.slides and not self.project.is_leica:
+            messagebox.showinfo("Leica project", "A Leica project's images can't be mixed with other files: start a new project for "
+                                "them (\"Close project\").", parent=self.root)
+            return None
+        if self.project.is_leica and os.path.normcase(leica_images.project_root(self.project.slides[0].path)) != \
+                os.path.normcase(os.path.dirname(os.path.abspath(xlef))):
+            messagebox.showinfo("Leica project", "This project holds images of another Leica project. Start a new project for "
+                                "this one (\"Close project\").", parent=self.root)
+            return None
+        self.var_status.set(f"Reading {os.path.basename(xlef)}...")
+        self.root.update_idletasks()
+        try:
+            chosen = leica_picker.choose_images(self.root, xlef, thumb=lambda x: sp.overview(x, 1200, color=True)[2])
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Leica project", f"{os.path.basename(xlef)}: {e}", parent=self.root)
+            chosen = None
+        self.var_status.set("")
+        return chosen
 
     def jpx_from_reconstruction_xml(self, paths):
         """A NeuroInfo reconstruction .xml was chosen: find its JPX and its case file (.h5) beside it, as far as they can be told from the
@@ -1106,7 +1147,7 @@ class SectionLoader:
 
     def refresh_image_menu(self):
         n = len(self.project.slides)
-        names = [f"Image {i + 1} of {n}:  {os.path.basename(s.path)}" for i, s in enumerate(self.project.slides)]
+        names = [f"Image {i + 1} of {n}:  {sp.slide_name(s.path)}" for i, s in enumerate(self.project.slides)]
         self.combo.config(values=names)
         for b in self.grid_buttons:             # (a grid of all the images means nothing with just one)
             b.config(state="normal" if n > 1 else "disabled")
@@ -1158,7 +1199,7 @@ class SectionLoader:
             self.set_grid_mode(False)
         self.update_nav_buttons()
         self.refresh_image_menu()
-        self.var_slide.set(f"Image {i + 1} of {len(self.project.slides)}:  {os.path.basename(s.path)}")
+        self.var_slide.set(f"Image {i + 1} of {len(self.project.slides)}:  {sp.slide_name(s.path)}")
         if s.path in self.ov:
             self.waiting_for = None
             self.slide_ready()
@@ -1603,9 +1644,9 @@ class SectionLoader:
         # (scenes are a .czi's: an image of one section has none to merge within)
         # (on the grid it acts on all the images shown, so it needs just one with scenes; otherwise on the image on show)
         if self.grid_mode:
-            usable = any(not sp.is_jp2(s.path) and s.accepted for s in self.project.slides)
+            usable = any(not sp.is_single(s.path) and s.accepted for s in self.project.slides)
         else:
-            usable = bool(self.project.slides) and not sp.is_jp2(self.slide().path)
+            usable = bool(self.project.slides) and not sp.is_single(self.slide().path)
         self.btn_merge_scenes.config(state="normal" if usable else "disabled",
                                      text="Merge contours within scenes (all images)" if self.grid_mode else "Merge contours within scenes")
         self.btn_delete.config(state="normal" if sel and self.mode == "edit" else "disabled")
@@ -1638,7 +1679,7 @@ class SectionLoader:
         plan = []
         for i in shown:
             s = slides[i]
-            if not s.accepted or len(s.polygons) < 2 or sp.is_jp2(s.path):      # (only a .czi has scenes)
+            if not s.accepted or len(s.polygons) < 2 or sp.is_single(s.path):   # (only a .czi has scenes)
                 continue
             boxes = sp.scene_boxes(s.path)
             groups = sp.scene_groups(s.polygons, boxes)          # (the scenes with more than one outline, and which outlines)
@@ -1935,7 +1976,7 @@ class SectionLoader:
                 c.create_text((box[0] + box[2]) / 2, (box[1] + box[3]) / 2, text="loading...", fill="#a0a0a0", font=("Segoe UI", 10))
             if i == self.cur:
                 c.create_rectangle(box[0] - 2, box[1] - 2, box[2] + 2, box[3] + 2, outline=ACCENT, width=3)
-            name = os.path.basename(s.path)
+            name = sp.slide_name(s.path)
             c.create_text(x0 + 2, y0 + h + 3, anchor="nw", fill="white", font=("Segoe UI", 9, "bold" if i == self.cur else "normal"),
                           text=f"{i + 1}  {name if len(name) < 34 else name[:15] + '...' + name[-16:]}" + ("   \u2713" if s.accepted else ""))
             self.grid_cells.append((box[0], box[1], box[2], box[3] + GRID_LABEL, i))
@@ -1994,7 +2035,7 @@ class SectionLoader:
         self.photo = ImageTk.PhotoImage(Image.fromarray(out), master=self.root)
         c.create_image(0, 0, image=self.photo, anchor="nw")
         c.create_text(8, ch - 6, anchor="sw", fill="#a0a0a0", font=("Segoe UI", 9), text="Wheel: zoom    Right button: pan")
-        if self.var_scenes.get() and not sp.is_jp2(self.slide().path):
+        if self.var_scenes.get() and not sp.is_single(self.slide().path):
             # the scenes of the scan, as dashed rectangles (a black line under the white one keeps them visible on bright tissue)
             x0, y0, k = self.ov[self.slide().path][1]
             for n, (bx, by, bw, bh) in enumerate(sp.scene_boxes(self.slide().path), 1):
@@ -2484,9 +2525,10 @@ class SectionLoader:
             sec = self.jpx_by_frame.get(key[1])
             if sec is not None and sec.placeholder:      # (one NeuroInfo made is a frame of the JPX; one made here is new)
                 return f"{i + 1}   placeholder", "new" if ns.is_new_placeholder(sec) else f"#{key[1] + 1}"
-            return f"{i + 1}   {os.path.splitext(sec.name)[0][-9:] if sec else ''}", f"#{key[1] + 1}"
+            return f"{i + 1}   {os.path.splitext(sec.name)[0] if sec else ''}", f"#{key[1] + 1}"
         slide = self.project.slides[key[0]]
-        return f"{i + 1}   {os.path.splitext(os.path.basename(slide.path))[0][-9:]}", f"#{key[1] + 1}"   # (#: its outline's number in tab 2)
+        # (the whole name: the grid fits it to the cell, with an ellipsis where it cuts: section_order.OrderGrid._fit)
+        return f"{i + 1}   {sp.slide_name(slide.path) if sp.is_leica(slide.path) else os.path.splitext(os.path.basename(slide.path))[0]}", f"#{key[1] + 1}"   # (#: its outline's number in tab 2)
 
     def order_new_placeholder(self, position):
         """A placeholder, a blank section, to go in the order: in a JPX project a section of the stack with a frame number of its own (its blank

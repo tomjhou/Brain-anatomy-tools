@@ -84,6 +84,31 @@ class OrderGrid:
 
     # ------------------------------------------------------------------ drawing
 
+    def _width(self, text, bold=False):
+        """`text`'s width in pixels in the captions' font (measured once, then remembered)."""
+        cache = self.__dict__.setdefault("_widths", {})
+        if (text, bold) not in cache:
+            import tkinter.font as tkfont
+            fonts = self.__dict__.setdefault("_fonts", {})
+            if bold not in fonts:
+                fonts[bold] = tkfont.Font(root=self.canvas, family="Segoe UI", size=9, weight="bold" if bold else "normal")
+            cache[(text, bold)] = fonts[bold].measure(text)
+        return cache[(text, bold)]
+
+    def _fit(self, text, room):
+        """A caption that fits in `room` pixels: whole if it does, else the section's number kept and the start of its name cut,
+        shown by an ellipsis ("18   …ection 18"): the end of a name is what tells sections apart."""
+        if room <= 0 or self._width(text) <= room:
+            return text
+        import re
+        m = re.match(r"^(\d+\s+)(.*)$", text)
+        head, name = (m.group(1), m.group(2)) if m else ("", text)
+        for k in range(1, len(name) + 1):
+            candidate = head + "…" + name[k:]
+            if self._width(candidate) <= room:
+                return candidate
+        return head.rstrip() or text[:1]
+
     def draw(self):
         c = self.canvas
         c.delete("all")
@@ -103,7 +128,8 @@ class OrderGrid:
             if key == self.selected:
                 c.create_rectangle(x - 1, y - 1, x + self.tw + 1, y + self.th + 1, outline=self.accent, width=3)
             left, right = self.caption(key, i)
-            c.create_text(x + 2, y + self.th + 2, anchor="nw", fill="black", font=("Segoe UI", 9), text=left)
+            room = self.tw - 4 - (0 if self.two_line or not right else self._width(right, True) + 8)
+            c.create_text(x + 2, y + self.th + 2, anchor="nw", fill="black", font=("Segoe UI", 9), text=self._fit(left, room))
             if self.two_line:
                 c.create_text(x + 2, y + self.th + 16, anchor="nw", fill=self.accent, font=("Segoe UI", 9, "bold"), text=right)
             else:

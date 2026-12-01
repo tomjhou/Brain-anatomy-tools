@@ -144,6 +144,14 @@ def load_preview(src):
                 return d["img"], float(d["kx"]), float(d["ky"])
         except Exception:
             pass  # rebuild a damaged cache file
+    if src.lower().endswith(ns.LEICA_EXTENSIONS):     # (a Leica image: from LAS X's reduced copies, not the image whole)
+        import leica_images
+        img, kx, ky = leica_images.preview(src, PREVIEW_MAX_PX)
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        tmp = path + ".partial.npz"
+        np.savez(tmp, img=img, kx=kx, ky=ky)
+        os.replace(tmp, path)
+        return img, kx, ky
     full = ns.read_jp2_image(src)
     if full.ndim == 2:
         full = full[..., None]
@@ -511,7 +519,7 @@ class OrderDialog:
         if sec.placeholder:
             return f"{i + 1}  placeholder", "new" if ns.is_new_placeholder(sec) else ""
         scene = ns.czi_scene_if_known(sec, self.stack)
-        return f"{i + 1}  {os.path.splitext(sec.name)[0][-9:]}", f"scene {scene + 1}" if scene is not None else ""
+        return f"{i + 1}  {os.path.splitext(sec.name)[0]}", f"scene {scene + 1}" if scene is not None else ""   # (fitted by the grid)
 
     def order_double(self, frame, i):
         self.apply(frame)

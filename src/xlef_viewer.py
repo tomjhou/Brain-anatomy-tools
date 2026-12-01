@@ -893,7 +893,9 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
             entry.nz = int(dims["3"].get("NumberOfElements"))
         length, unit = float(dims["1"].get("Length")), dims["1"].get("Unit", "m")
         scale = {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0}.get(unit, 1e6)
-        entry.pixel_um = length * scale / entry.width if entry.width else None
+        # (LAS X's Length runs from the first pixel's centre to the last's: n - 1 pixels, as lif_to_xlef works it out too. Over n,
+        # images of one scan came out a little apart, 0.57494-0.57497 um for 0.575002, by their widths.)
+        entry.pixel_um = length * scale / (entry.width - 1) if entry.width > 1 else None
     except (KeyError, TypeError, ValueError):
         entry.problem = "The image size is missing from the metadata."
     if any(k not in ("1", "2", "3") for k in dims):

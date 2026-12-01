@@ -13,6 +13,7 @@ import cv2
 import imagecodecs
 import numpy as np
 
+import leica_images
 import neuroinfo_stack as ns
 
 PROJECT_FORMAT = "section-project"
@@ -168,6 +169,22 @@ def is_jpx(path):
     return path.lower().endswith(JPX_SUFFIXES)
 
 
+def is_leica(path):
+    """An image of a Leica LAS X project (.xlef), known by its own .xlif file (leica_images.py): one section each, like a .jp2."""
+    return path.lower().endswith(".xlif")
+
+
+def is_single(path):
+    """A file of one section (a .jp2, or a Leica image): no scenes, its whole picture is the section's."""
+    return is_jp2(path) or is_leica(path)
+
+
+def slide_name(path):
+    """How a slide is named to the user: its file's name, or for a Leica image "<brain folder> / <image>" (all its .xlif files are
+    called alike, e.g. "section 1.xlif", in every brain's folder)."""
+    return leica_images.display_name(path) if is_leica(path) else os.path.basename(path)
+
+
 def jpx_slide_info(path):
     """What step 1 shows for a JPX stack: its sections (frames), pixel size and channels."""
     boxes = ns.read_boxes(path)
@@ -219,6 +236,9 @@ def jp2_header(path):
 
 def scene_boxes(path):
     """The scenes of a slide as (x, y, width, height) in its pixel grid: a .czi's, or the whole of a single-image file."""
+    if is_leica(path):
+        e = leica_images.image(path)
+        return [(0, 0, e.width, e.height)]
     if is_jp2(path):
         w, h = jp2_header(path)[:2]
         return [(0, 0, w, h)]
@@ -230,6 +250,13 @@ def slide_info(path):
     say) and channels."""
     if is_jpx(path):
         return jpx_slide_info(path)
+    if is_leica(path):
+        e = leica_images.image(path)
+        if leica_images.why_not(e):
+            raise ValueError(f"{leica_images.display_name(path)}: {leica_images.why_not(e)}")
+        chans = [ns.ChannelInfo(c.name or f"channel {i}", rgb)
+                 for i, (c, rgb) in enumerate(zip(e.channels, leica_images.channel_colors(e)))]
+        return SlideInfo(path, 1, float(e.pixel_um or 0.0), chans, int(getattr(e, "full_bytes", 0) or 0))
     if is_jp2(path):
         w, h, nc, px = jp2_header(path)
         chans = [c for c in ns.read_xmp_channels(path)[:nc]] if not path.lower().endswith((".j2k", ".j2c")) else []
@@ -269,6 +296,29 @@ def compose(chans, colors):
     return gray, (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
 
 
+def leica_overview(path, max_px):
+    """(gray, (x0, y0, k), RGB) of a Leica image, from LAS X's pyramid (leica_images.overview_channels). A brightfield scan (dark
+    tissue on a white background, e.g. thionin) has its gray picture turned round for outline detection: how much darker than the
+    background each pixel is (the stitching's empty corners, all zero, are background too); its RGB picture is as it looks."""
+    e = leica_images.image(path)
+    chans, k = leica_images.overview_channels(e, max_px)
+    colors = leica_images.channel_colors(e)
+    if leica_images.is_brightfield(e):
+        empty = chans.max(2) <= 0
+        mean = chans.mean(2)
+        bg = float(np.percentile(mean[~empty], 95)) if (~empty).any() else 1.0
+        dark = np.clip((bg - mean) / max(bg, 1.0), 0, 1)
+        dark[empty] = 0
+        hi = max(float(np.percentile(dark[dark > 0], 99.5)) if (dark > 0).any() else 1.0, 1e-6)
+        gray = (np.clip(dark / hi, 0, 1) ** 0.6 * 255).astype(np.uint8)
+        top = max(float(np.percentile(chans[~empty], 99.5)) if (~empty).any() else 1.0, 1.0)
+        rgb = (np.clip(chans / top, 0, 1) * 255).astype(np.uint8)
+        rgb[empty] = 0
+    else:
+        gray, rgb = compose(chans, colors)
+    return gray, (0.0, 0.0, float(k)), rgb
+
+
 def _overview_cache_file(path, max_px):
     st = os.stat(path)
     key = f"overview1|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{max_px}"
@@ -294,7 +344,9 @@ def overview(path, max_px=OVERVIEW_PX, color=False):
     colors = [c.color for c in info.channels]
     rgb = None
     if gray is not None:             # (the gray picture was cached; only the color is missing)
-        rgb = ns.czi_slide_thumbnail(path, max_px, colors=colors)[2]
+        rgb = leica_overview(path, max_px)[2] if is_leica(path) else ns.czi_slide_thumbnail(path, max_px, colors=colors)[2]
+    elif is_leica(path):
+        gray, geo, rgb = leica_overview(path, max_px)
     elif is_jp2(path):
         w, h = jp2_header(path)[:2]
         r = max(0, int(math.ceil(math.log2(max(w, h) / max_px))))     # (the picture is decoded at 1/2**r: quick, whatever the size)
@@ -621,10 +673,19 @@ class Project:
         self.path = path
 
     def folder(self):
-        """The folder the project lives in: its file's, or (not saved yet) its first image's; "" if there is neither."""
+        """The folder the project lives in: its file's, or (not saved yet) its first image's; "" if there is neither. (A Leica image's:
+        its LAS X project's folder, the .xlef's: its images are in folders below it.)"""
         if self.path:
             return os.path.dirname(os.path.abspath(self.path))
-        return os.path.dirname(os.path.abspath(self.slides[0].path)) if self.slides else ""
+        if not self.slides:
+            return ""
+        first = self.slides[0].path
+        return leica_images.project_root(first) if is_leica(first) else os.path.dirname(os.path.abspath(first))
+
+    @property
+    def is_leica(self):
+        """Images of a Leica LAS X project (a project holds those only, or none)."""
+        return bool(self.slides) and is_leica(self.slides[0].path)
 
     @staticmethod
     def load(path):
@@ -666,6 +727,8 @@ class Project:
 
     def default_path(self):
         first = self.slides[0].path
+        if is_leica(first):              # (beside the .xlef, named after the brain's folder: one project per brain)
+            return os.path.join(leica_images.project_root(first), leica_images.brain_name(first) + PROJECT_SUFFIX)
         return os.path.join(os.path.dirname(os.path.abspath(first)), os.path.splitext(os.path.basename(first))[0] + PROJECT_SUFFIX)
 
 
@@ -744,7 +807,7 @@ def _order_items(project):
             items.append((None, pi, "Placeholder"))
             continue
         slide = project.slides[si]
-        items.append((slide, slide.polygons[pi], f"{os.path.splitext(os.path.basename(slide.path))[0]} #{pi + 1}"))   # (# is the outline's number in step 1, whatever order it ends up in)
+        items.append((slide, slide.polygons[pi], f"{os.path.splitext(slide_name(slide.path))[0] if not is_leica(slide.path) else slide_name(slide.path)} #{pi + 1}"))   # (# is the outline's number in step 1, whatever order it ends up in)
     return items
 
 
@@ -975,13 +1038,13 @@ def build_stack(project, margin=0.2):
     def px_of(slide):
         px = slide.pixel_um or infos[slide.path].pixel_um
         if px <= 0:
-            raise ValueError(f"The pixel size of {os.path.basename(slide.path)} isn't known: set it in step 1.")
+            raise ValueError(f"The pixel size of {slide_name(slide.path)} isn't known: set it in step 1.")
         return px
 
     px = px_of(project.slides[0])
     for s in project.slides:
         if abs(px_of(s) / px - 1) > 0.01:
-            raise ValueError(f"{os.path.basename(s.path)} has a pixel size of {px_of(s):g} um, but {os.path.basename(project.slides[0].path)} "
+            raise ValueError(f"{slide_name(s.path)} has a pixel size of {px_of(s):g} um, but {slide_name(project.slides[0].path)} "
                              f"has {px:g} um. Sections are aligned in one stack, so the pixel sizes must match.")
     if any(len(infos[s.path].channels) != len(first.channels) for s in project.slides):
         raise ValueError("The slides have different numbers of channels, so their sections can't go in one stack.")
@@ -1014,7 +1077,7 @@ def build_stack(project, margin=0.2):
             continue
         c = polygon_centroid(p)
         sec = ns.Section(n, name, slide.path, p, np.eye(2), centre - c, pivot_src=c,
-                         czi_origin=None if is_jp2(slide.path) else (0.0, 0.0), origin_key=outline_key(poly))
+                         czi_origin=None if is_single(slide.path) else (0.0, 0.0), origin_key=outline_key(poly))
         if n in assign:
             o = old["sections"][assign[n]]
             # the image keeps the placement it was given: same base transform, same edit about the same pivot (a point of the image)

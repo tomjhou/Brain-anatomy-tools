@@ -4,8 +4,10 @@ show, drawn as their borders (and optionally filled) over its picture, and named
 
 Labels: the ABC atlas's annotation_25.nii.gz holds parcellation indices (not Allen structure ids); their names, at three
 levels (division, structure, substructure), are the ABC's parcellation_to_parcellation_term_membership_{acronym,name}.csv
-beside it in the download (metadata/Allen-CCF-2020/<version>/views)."""
-import colorsys
+beside it in the download (metadata/Allen-CCF-2020/<version>/views). NeuroInfo's atlases (and custom ones with an
+Allen-style ontology .csv) hold Allen structure ids instead: their levels come from the ontology's st_level (division: the
+level-5 ancestor, as Isocortex or TH; structure: the deepest at level 8 or above, as MOp or VTA; substructure: the region
+itself, as MOp1), and their ids are renumbered 1, 2, ... (they go past 16 bits; the page's volume is 16-bit)."""
 import csv
 import threading
 from pathlib import Path
@@ -18,8 +20,7 @@ LEVELS = ("division", "structure", "substructure")
 CUT_MAX_PX = 900                   # longest side of a cut (the 2D view's overlay)
 BORDER_RGBA = (255, 255, 255, 230)
 OUTSIDE_RGBA = (255, 214, 102, 255)   # the brain's own outline
-FILL_ALPHA = 80
-SHADE_RGBA = (219, 227, 245, 70)      # "division_shaded": the brain tinted, all but the ventricles (as atlas_page/js/gpucut.js)
+SHADE_RGBA = (219, 227, 245, 70)      # Fill: the brain tinted, all but the ventricles (as atlas_page/js/gpucut.js)
 VENTRICLE_DIVISIONS = ("VL", "V3", "V4", "AQ", "c")
 
 _lock = threading.Lock()
@@ -29,15 +30,26 @@ _atlas = None
 class Atlas:
     """The annotation volume [AP, DV, ML] at 25 um, and the names of its labels."""
 
-    def __init__(self, annotation_path=None):
-        path = Path(annotation_path or v3.find_ccf_annotation() or "")
+    def __init__(self, annotation_path=None, ontology_path=None):
+        if annotation_path is None:
+            annotation_path, ontology_path = v3.atlas_files()
+        path = Path(annotation_path or "")
         if not path.is_file():
-            raise FileNotFoundError("no CCF annotation volume (annotation_25.nii.gz) found")
-        self.labels = np.ascontiguousarray(v3.read_ccf_labels(path))
+            raise FileNotFoundError(v3.NO_ATLAS)
+        labels = v3.read_ccf_labels(path)
+        self.names = {}                      # index -> {level: (acronym, name)}
+        if ontology_path:                    # (Allen structure ids: renumbered, and named from the ontology)
+            ids = np.unique(labels)
+            if ids[0] != 0:                  # (0: outside the brain, kept as 0)
+                ids = np.concatenate([[0], ids])
+            if len(ids) > 65535:
+                raise ValueError(f"{path.name}: {len(ids)} regions; at most 65535 can be shown")
+            labels = np.searchsorted(ids, labels).astype(np.uint16)
+            self.names = self._ontology_names(Path(ontology_path), ids)
+        self.labels = np.ascontiguousarray(labels)
         self.shape = np.array(self.labels.shape)
         n = int(self.labels.max()) + 1
-        self.names = {}                      # index -> {level: (acronym, name)}
-        views = self._views_folder(path)
+        views = None if ontology_path else self._views_folder(path)
         if views is not None:
             acr = self._read(views / "parcellation_to_parcellation_term_membership_acronym.csv")
             full = self._read(views / "parcellation_to_parcellation_term_membership_name.csv")
@@ -56,12 +68,12 @@ class Atlas:
             if not self.names:          # (no names: every label is its own region)
                 lut = np.arange(lut.size, dtype=np.int32)
             self.codes[lv] = lut
-        self.colors = {lv: _palette(int(self.codes[lv].max()) + 1) for lv in LEVELS}
         self.tissue = np.zeros(self.codes["division"].size, bool)      # label -> brain tissue (not ventricle, not outside)
         for idx, nm in self.names.items():
             if 0 < idx < self.tissue.size and nm["division"][0] not in VENTRICLE_DIVISIONS:
                 self.tissue[idx] = True
         self.path = path
+        self.ontology = Path(ontology_path) if ontology_path else None
         self._gpu = None
         self._gpu_lock = threading.Lock()
 
@@ -77,7 +89,11 @@ class Atlas:
             if self._gpu is not None:
                 return self._gpu
             st = self.path.stat()
-            key = hashlib.sha1(f"labels|{str(self.path).lower()}|{st.st_size}|{st.st_mtime_ns}|v1".encode()).hexdigest()[:16]
+            onto = ""
+            if self.ontology is not None:
+                ot = self.ontology.stat()
+                onto = f"{str(self.ontology).lower()}|{ot.st_size}|{ot.st_mtime_ns}"
+            key = hashlib.sha1(f"labels|{str(self.path).lower()}|{st.st_size}|{st.st_mtime_ns}|{onto}|v2".encode()).hexdigest()[:16]
             cache = v3.CACHE_DIR / f"labels_{key}"
             bin_path, json_path = cache.with_suffix(".bin.gz"), cache.with_suffix(".json")
             if bin_path.is_file() and json_path.is_file():
@@ -120,6 +136,59 @@ class Atlas:
             return None
 
     @staticmethod
+    def _ontology_names(path, ids):
+        """{new index: {level: (acronym, name)}} for the Allen structure ids `ids` (index i is ids[i]), from an Allen-style
+        ontology .csv (id, name, acronym, st_level, parent_structure_id). Ventricles (under VS) take their own structure as
+        their division too, as the ABC's tables do, so that Fill leaves them empty."""
+        rows = {}
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace", newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        rows[int(r["id"])] = r
+                    except (KeyError, ValueError, TypeError):
+                        pass
+        except OSError:
+            return {}
+
+        def level(r):
+            try:
+                return int(r.get("st_level") or -1)
+            except ValueError:
+                return -1
+
+        def chain(i):                        # (the region, then its parents up to the root)
+            out, seen = [], set()
+            while i in rows and i not in seen:
+                seen.add(i)
+                out.append(rows[i])
+                try:
+                    i = int(rows[i].get("parent_structure_id") or rows[i].get("parent_id") or -1)
+                except ValueError:
+                    break
+            return out
+
+        names = {}
+        for idx, sid in enumerate(ids):
+            sid = int(sid)
+            if idx == 0 or sid not in rows:
+                continue
+            c = chain(sid)
+            pick = lambda r: (r.get("acronym", "").strip(), r.get("name", "").strip())
+            ventricle = any(r.get("acronym", "").strip() == "VS" for r in c)
+            structure = next((r for r in c if 5 < level(r) <= 8), None)
+            division = next((r for r in c if 0 < level(r) <= 5), None)
+            whole = next((r for r in c if r.get("acronym", "").strip() in ("CB", "fiber tracts")), None)
+            if whole is not None:            # (one division each, as the ABC has them: not cerebellar cortex / nuclei, or each tract)
+                division = whole
+            if ventricle:
+                division = structure or c[0]
+            structure = structure or division or c[0]
+            division = division or structure
+            names[idx] = {"division": pick(division), "structure": pick(structure), "substructure": pick(c[0])}
+        return names
+
+    @staticmethod
     def _read(path):
         try:
             with open(path, encoding="utf-8", newline="") as f:
@@ -141,8 +210,8 @@ class Atlas:
         return out
 
     def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX):
-        """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width. Level
-        "division_shaded": the division borders over the brain tinted, all but the ventricles; "off": nothing."""
+        """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width. Fill: the brain
+        tinted in one shade, all but the ventricles; level "off": nothing."""
         import cv2
         w, h = (max_px, max(1, round(max_px * aspect))) if aspect <= 1 else (max(1, round(max_px / aspect)), max_px)
         lab = self.sample(matrix, w, h)
@@ -150,17 +219,11 @@ class Atlas:
         if level == "off":
             ok, data = cv2.imencode(".png", rgba)
             return data.tobytes()
-        shaded = level == "division_shaded"
-        if shaded:
-            level = "division"
-            if self.names:                     # (without names the ventricles are not known: no tint)
-                rgba[self.tissue[lab]] = SHADE_RGBA
+        if level == "division_shaded":         # (an older page's name for Divisions with Fill)
+            level, fill = "division", True
+        if fill:                               # (without names the ventricles are not known: the whole brain tinted)
+            rgba[self.tissue[lab] if self.names else lab > 0] = SHADE_RGBA
         code = self.codes.get(level, self.codes["structure"])[lab]
-        if fill:
-            filled = code > 0
-            if self.names:                     # (the ventricles left empty)
-                filled &= self.tissue[lab]
-            rgba[filled] = self.colors.get(level, self.colors["structure"])[code][filled]
         edge = np.zeros((h, w), bool)
         edge[:, 1:] |= code[:, 1:] != code[:, :-1]
         edge[1:, :] |= code[1:, :] != code[:-1, :]
@@ -231,13 +294,11 @@ def window_matrix(M, P, box):
     return M @ G
 
 
-def _palette(n):
-    """n RGBA colours, well spread (golden-ratio hues), for filled regions; 0 is transparent."""
-    out = np.zeros((max(n, 1), 4), np.uint8)
-    for i in range(1, n):
-        r, g, b = colorsys.hsv_to_rgb((i * 0.618034) % 1.0, 0.55, 0.95)
-        out[i] = (int(r * 255), int(g * 255), int(b * 255), FILL_ALPHA)
-    return out
+def forget():
+    """The atlas is read again when next needed (another one was chosen in Settings)."""
+    global _atlas
+    with _lock:
+        _atlas = None
 
 
 def atlas():

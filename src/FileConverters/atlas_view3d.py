@@ -29,7 +29,7 @@ so an edit (in the aligner now, here later) sends a few numbers, not a picture. 
 (down), z anterior-posterior, the CCF's (checked on G3: NeuroInfo's atlas positions fall in the CCF annotation as they are).
 
 The brain shell: the outer surface of the 25 um CCF annotation (every labelled voxel), at 100 um, smoothed; built once
-from annotation_25.nii.gz (the ABC atlas browser's download, or any CCF annotation .nii.gz/.nrrd) and cached.
+from the atlas chosen in the start window's Settings (see atlas_choice) and cached.
 """
 import gzip
 import hashlib
@@ -72,8 +72,20 @@ def page_file(rel):
     return path.read_bytes(), kind
 
 
-# ---- the brain shell -----------------------------------------------------------------------------------------------
-def find_ccf_annotation():
+# ---- which atlas ---------------------------------------------------------------------------------------------------
+# The start window's Settings chooses it (saved in the aligner's settings file, "atlas"):
+#   standard   the ABC atlas browser's download (annotation_25.nii.gz; names from its parcellation tables)
+#   neuroinfo  one of the atlases installed into NeuroInfo (an .xml in NEUROINFO_ATLASES: its anatomy image, an .nrrd of
+#              Allen structure ids, and its ontology .csv). The same frame as the ABC's (checked on Allen2017: the brain
+#              agrees voxel for voxel), so NeuroInfo's registrations fit it as they are.
+#   custom     any 25 um annotation .nii(.gz) / .nrrd; names from an ontology*.csv or the ABC's tables beside it, if any
+SETTINGS_FILE = CACHE_DIR.parent / "jpx_aligner_settings.json"
+NEUROINFO_ATLASES = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "MBF Bioscience" / "Atlases"
+ATLAS_SOURCES = ("standard", "neuroinfo", "custom")
+NO_ATLAS = "no atlas annotation volume found (choose one in Settings)"
+
+
+def standard_ccf_annotation():
     """annotation_25.nii.gz of the ABC atlas browser's download (in this repository's cache settings), or None."""
     here = Path(__file__).resolve().parent.parent
     try:
@@ -82,6 +94,94 @@ def find_ccf_annotation():
         return None
     found = sorted((root / "image_volumes" / "Allen-CCF-2020").glob("*/annotation_25.nii.gz"))
     return found[-1] if found else None
+
+
+def nrrd_voxel_um(path):
+    """An .nrrd's voxel size (um) from its header alone, or None if it can't be read."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096).split(b"\n\n")[0].decode("latin-1")
+        m = re.search(r"space directions:\s*\(([^)]*)\)", head, re.I)
+        if m:
+            return abs(float(m.group(1).split(",")[0]))
+        m = re.search(r"spacings:\s*([\d.eE+-]+)", head, re.I)
+        return float(m.group(1)) if m else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def neuroinfo_atlases(folder=None):
+    """The atlases installed into NeuroInfo: [{"name", "xml", "annotation", "ontology", "voxel_um"}] from its .xml files
+    (those whose anatomy image is there), by name."""
+    import xml.etree.ElementTree as ET
+    folder = Path(folder or NEUROINFO_ATLASES)
+    found = []
+    for xml in sorted(folder.glob("*.xml")):
+        try:
+            root = ET.parse(xml).getroot()
+        except (ET.ParseError, OSError):
+            continue
+        anatomy, ontology = root.findtext("annotation/anatomy-image"), root.findtext("ontology")
+        if root.tag != "atlas" or not anatomy or not (folder / anatomy.strip()).is_file():
+            continue
+        annotation = folder / anatomy.strip()
+        onto = folder / ontology.strip() if ontology and (folder / ontology.strip()).is_file() else None
+        found.append({"name": (root.findtext("name") or xml.stem).strip(), "xml": str(xml), "annotation": str(annotation),
+                      "ontology": str(onto) if onto else None, "voxel_um": nrrd_voxel_um(annotation)})
+    return found
+
+
+def _read_settings():
+    try:
+        data = json.loads(Path(SETTINGS_FILE).read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def atlas_choice():
+    """{"source": standard | neuroinfo | custom, "path": ..., "ontology": ..., "name": ...} as saved (standard if nothing is)."""
+    c = _read_settings().get("atlas")
+    c = c if isinstance(c, dict) and c.get("source") in ATLAS_SOURCES else {"source": "standard"}
+    return {"source": c["source"], "path": c.get("path") or None, "ontology": c.get("ontology") or None, "name": c.get("name") or ""}
+
+
+def set_atlas_choice(source, path=None, ontology=None, name=""):
+    """Saves the choice (the settings file's other entries kept), and forgets the atlas read so far in this run."""
+    if source not in ATLAS_SOURCES:
+        raise ValueError(source)
+    data = _read_settings()
+    data["atlas"] = {"source": source, "path": str(path) if path else None, "ontology": str(ontology) if ontology else None,
+                     "name": name}
+    Path(SETTINGS_FILE).parent.mkdir(parents=True, exist_ok=True)
+    Path(SETTINGS_FILE).write_text(json.dumps(data, indent=1), encoding="utf-8")
+    import sys
+    slice_module = sys.modules.get("atlas_slice")
+    if slice_module is not None:
+        slice_module.forget()
+
+
+def atlas_files():
+    """(annotation Path, ontology Path or None) of the chosen atlas; (None, None) if it isn't there."""
+    c = atlas_choice()
+    if c["source"] == "standard":
+        return standard_ccf_annotation(), None
+    path = Path(c["path"]) if c["path"] else None
+    if path is None or not path.is_file():
+        return None, None
+    onto = Path(c["ontology"]) if c["ontology"] and Path(c["ontology"]).is_file() else None
+    if onto is None and c["source"] == "custom":                # (a custom file: an Allen-style ontology .csv beside it)
+        beside = sorted(path.parent.glob("ontology*.csv"))
+        onto = beside[0] if beside else None
+    return path, onto
+
+
+def find_ccf_annotation():
+    """The chosen atlas's annotation volume (see atlas_choice), or None."""
+    return atlas_files()[0]
+
+
+# ---- the brain shell -----------------------------------------------------------------------------------------------
 
 
 def read_ccf_labels(path):
@@ -165,7 +265,7 @@ def brain_shell(annotation_path=None, step=SHELL_STEP, progress=None):
     """(vertices float32 (N, 3) atlas um, triangles uint32 (M, 3)) of the outside of the brain; cached."""
     annotation_path = Path(annotation_path or find_ccf_annotation() or "")
     if not annotation_path.is_file():
-        raise FileNotFoundError("no CCF annotation volume (annotation_25.nii.gz) found")
+        raise FileNotFoundError(NO_ATLAS)
     st = annotation_path.stat()
     key = f"shell|{str(annotation_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{step}|{SHELL_SMOOTH_ITERATIONS}|v1"
     cache = CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest() + "_shell.npz")

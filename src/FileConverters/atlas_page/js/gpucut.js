@@ -12,7 +12,7 @@ import { borders, sections, applyVisibility } from './scene3d.js';
 import { aligned, pictureTransform, drawCut, forgetServerCut } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
-// "Divisions, shaded" and Fill: the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS) are left empty
+// Fill: the brain tinted in one shade, but the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS) left empty
 const VENTRICLES = ['VL', 'V3', 'V4', 'AQ', 'c'];
 const SHADE_ALPHA = (70 / 255).toFixed(4);
 const CUT_VERTEX = `
@@ -23,7 +23,7 @@ const CUT_FRAGMENT = `
   precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
   uniform usampler3D labels; uniform usampler2D codes;
   uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
-  uniform int level; uniform int fill; uniform int shade; uniform float opacity;
+  uniform int level; uniform int fill; uniform float opacity;
   in vec3 vAtlas;
   out highp vec4 fragColor;
   uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
@@ -54,11 +54,6 @@ const CUT_FRAGMENT = `
     }
     return win;
   }
-  vec3 hue(uint c) {                                          // (as the server's palette: golden-ratio hues, pastel)
-    float h = fract(float(c) * 0.618034);
-    vec3 k = clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
-    return mix(vec3(1.0), k, 0.55) * 0.95;
-  }
   void main() {
     vec3 dx = dFdx(vAtlas), dy = dFdy(vAtlas);
     uint l = labelAt(vAtlas), lx = labelAt(vAtlas + dx), ly = labelAt(vAtlas + dy);
@@ -69,8 +64,7 @@ const CUT_FRAGMENT = `
     bool edge = c != codeOf(lx) || c != codeOf(ly);
     vec4 col = vec4(0.0);
     bool tissue = inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u;   // (row 3: brain tissue, not ventricle)
-    if (shade == 1 && tissue) col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
-    if (fill == 1 && c > 0u && tissue) col = vec4(hue(c), 80.0 / 255.0);
+    if (fill == 1 && tissue) col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
     if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
     if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
     col.a *= opacity;
@@ -82,7 +76,7 @@ function cutMaterial() {
     glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
     uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
                 origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
-                fill: { value: 0 }, shade: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
+                fill: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
     transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
@@ -94,9 +88,8 @@ function integerTexture3D(data, nx, ny, nz) {
 }
 function setCutLook(mat) {
   const u = mat.uniforms;
-  const lv = $('level').value;                   // (off: nothing drawn; division_shaded: divisions over the tinted brain)
-  u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv.replace('_shaded', '')));
-  u.shade.value = lv === 'division_shaded' ? 1 : 0;
+  const lv = $('level').value;                   // (off: nothing drawn)
+  u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
   u.opacity.value = lv === 'off' ? 0 : +$('cutOp').value / 100;
 }

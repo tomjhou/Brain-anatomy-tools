@@ -257,6 +257,9 @@ def check_libraries_or_exit():
     base Python, so the message says to run them in whichever environment
     launches this script, and names that interpreter. Everything is also
     printed to the console, where it can be copied."""
+    if not RUNNING_PACKAGED:
+        import install_lock                     # (first, wait while another app is installing into this Python: see install_lock.py)
+        install_lock.wait_for_other_installs()
     missing_required = [name for name in REQUIRED_LIBRARIES if _is_missing_library(name)]
     missing_optional = [name for name in OPTIONAL_LIBRARIES if _is_missing_library(name)]
     if not missing_required and not missing_optional:

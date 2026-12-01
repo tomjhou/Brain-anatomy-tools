@@ -125,6 +125,12 @@ def ensure_packages(required=None, exit_on_failure=True):
         if still:
             raise ImportError(f"{', '.join(still)} is not part of this program.")
         return
+    if _pip_runner() is not None:                # (puts src on the path) first, wait while another app is installing into this Python
+        try:
+            import install_lock
+            install_lock.wait_for_other_installs()
+        except ImportError:
+            pass
     missing = [pip for mod, pip in required.items() if importlib.util.find_spec(mod) is None]
     if not missing:
         return

@@ -49,8 +49,12 @@ def ensure_libraries(required):
     """Install, with pip into this Python, the libraries ({import name: pip name}) that are missing, as the other tools do: the shared .venv of
     the run-*.bat files has only those of whichever tool was run first, so the browser must not assume the rest are there. A packaged
     program has its libraries inside."""
+    if getattr(sys, 'frozen', False):
+        return
+    import install_lock                         # (first, wait while another app is installing into this Python: see install_lock.py)
+    install_lock.wait_for_other_installs()
     missing = [pip for module, pip in required.items() if importlib.util.find_spec(module) is None]
-    if not missing or getattr(sys, 'frozen', False):
+    if not missing:
         return
     print(f"Installing missing libraries ({', '.join(missing)}) into {sys.executable}...", flush=True)
     import keep_awake                           # (kept awake, with network timeouts, and started again if it hangs: see keep_awake.py)

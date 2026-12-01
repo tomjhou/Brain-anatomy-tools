@@ -15,7 +15,8 @@ What it cannot do: a lid set to "Sleep" (Windows), or a Mac's lid closed on batt
 computer's own setting, which a program cannot override.
 
 pip: pip_install_command(specs) gives the command line, with network timeouts and retries, and run_pip(...) runs it, kept awake, and starts it
-again if it has printed nothing for a long time (a dead connection after the computer slept: pip can wait on it for ever).
+again if it has printed nothing for a long time (a dead connection after the computer slept: pip can wait on it for ever). It first waits while
+another app is installing into the same Python (see install_lock.py).
 
 Only the standard library is used, so it works before any other library is installed."""
 import contextlib
@@ -225,7 +226,13 @@ def run_pip(command, on_line=print, on_idle=None, quiet_limit=PIP_QUIET_LIMIT_S,
     import queue
     tail = []
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
-    with keep_awake(reason):
+    # One install at a time into this Python: another app installing into the same environment meanwhile could break it (see install_lock.py).
+    try:
+        from install_lock import install_lock
+    except ImportError:
+        install_lock = None
+    lock = install_lock(on_line, on_idle) if install_lock is not None else contextlib.nullcontext()
+    with lock, keep_awake(reason):
         for attempt in range(1, max(attempts, 1) + 1):
             try:
                 process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,

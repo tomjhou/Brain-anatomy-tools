@@ -59,51 +59,18 @@ if defined PYTHON_CMD (
 if not defined PYTHON_CMD exit /b 1
 
 :venv
-REM The virtual environment, built from the Python found above. One that doesn't start (its Python was uninstalled or replaced),
-REM or that was built from a Python version these programs don't use, is rebuilt; the message says which.
+REM The virtual environment, built from the Python found above (install_lock.py make-venv). One that doesn't start (its Python was uninstalled
+REM or replaced), or that was built from a Python version these programs don't use, is rebuilt; the message says which. That is done while
+REM holding the environment's install lock, so two apps started at once don't both build it, or one delete it while the other is building it.
+REM It is not rebuilt while programs are running from it (deleting its files would crash them): see venv_in_use.ps1.
 set "VENV_DIR=%~dp0..\.venv"
 set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
 set "VENV_CHECK=import sys;sys.exit(0 if (3,10)<=sys.version_info[:2]<=(3,13) and sys.maxsize>2**32 else 3)"
-if not exist "%VENV_PYTHON%" goto :venv_make
 "%VENV_PYTHON%" -c "%VENV_CHECK%" >nul 2>&1
-if not errorlevel 1 goto :venv_make
-REM (exit code 3: it starts, but is the wrong version; anything else: it doesn't start)
-if errorlevel 4 goto :venv_broken
-if errorlevel 3 goto :venv_version
-:venv_broken
-echo The virtual environment in %VENV_DIR% no longer starts ^(its Python was probably uninstalled or moved^), so it will be rebuilt.
-goto :venv_remove
-:venv_version
-for /f "delims=" %%W in ('call "%VENV_PYTHON%" -c "import sys,platform;print(platform.python_version(), 64 if sys.maxsize>2**32 else 32)" 2^>nul') do echo The virtual environment in %VENV_DIR% was built with Python %%W-bit, but these programs need 3.10 to 3.13, 64-bit,
-echo so it will be rebuilt with one of those.
-:venv_remove
-echo.
-REM A program running from the environment (the atlas browser, the CCF browser, ...) would crash when its files were deleted, and deleting a folder whose
-REM files are open can leave it half-deleted. So it is not rebuilt while any is running: see venv_in_use.ps1 (it writes the ids of the programs, if any).
-set "VENV_BUSY="
-for /f "delims=" %%P in ('powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0venv_in_use.ps1" "%VENV_DIR%" 2^>nul') do set "VENV_BUSY=%%P"
-if defined VENV_BUSY goto :venv_in_use
-rmdir /s /q "%VENV_DIR%"
-:venv_make
-if not exist "%VENV_PYTHON%" (
-  echo Setting up a private Python environment in %VENV_DIR% ^(this happens once and takes a minute^)...
-  "%PYTHON_CMD%" -m venv "%VENV_DIR%"
-  if errorlevel 1 (
-    echo.
-    echo The virtual environment could not be created, so the Python of the computer will be used instead.
-    echo.
-    if exist "%VENV_DIR%" rmdir /s /q "%VENV_DIR%"
-    exit /b 0
-  )
-  "%VENV_PYTHON%" -m pip install --quiet --timeout 30 --retries 3 --upgrade pip >nul 2>&1
-)
-set "PYTHON_CMD=%VENV_PYTHON%"
-exit /b 0
+if errorlevel 1 "%PYTHON_CMD%" "%~dp0install_lock.py" make-venv "%VENV_DIR%"
+if exist "%VENV_PYTHON%" set "PYTHON_CMD=%VENV_PYTHON%"
 
-:venv_in_use
-echo The virtual environment in %VENV_DIR% needs to be rebuilt, but programs are running from it right now ^(process %VENV_BUSY%^),
-echo and deleting it would crash them. It is used as it is this time. To rebuild it, close the atlas browser, the CCF browser and
-echo any other of these programs, and start this one again.
-echo.
-set "PYTHON_CMD=%VENV_PYTHON%"
+REM If another of these apps is installing libraries into it right now, wait until it is done (with a message): checking for libraries, or
+REM installing them, while the other app is half-way through could break the environment or start this app with half a library.
+"%PYTHON_CMD%" "%~dp0install_lock.py" wait
 exit /b 0

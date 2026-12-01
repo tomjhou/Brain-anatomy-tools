@@ -26,20 +26,13 @@ if [ -z "$_found" ]; then
     echo "Install Python 3.13 from https://www.python.org/downloads/macos/ (the macOS 64-bit universal2 installer), then run this again."
     echo "(Homebrew's Python works too, with its Tk package:  brew install python@3.13 python-tk@3.13)"
 else
-    # The virtual environment: rebuilt if it no longer starts (its Python was removed or upgraded) or is the wrong version.
-    if [ -x "$_venv/bin/python" ] && ! _acceptable "$_venv/bin/python"; then
-        echo "The virtual environment in $_venv no longer works with a suitable Python, so it will be rebuilt."
-        rm -rf "$_venv"
-    fi
-    if [ ! -x "$_venv/bin/python" ]; then
-        echo "Setting up a private Python environment in $_venv (this happens once and takes a minute)..."
-        if "$_found" -m venv "$_venv"; then
-            "$_venv/bin/python" -m pip install --quiet --timeout 30 --retries 3 --upgrade pip >/dev/null 2>&1
-        else
-            echo "The virtual environment could not be created, so $_found will be used instead."
-            rm -rf "$_venv"
-        fi
+    # The virtual environment: made, or rebuilt if it no longer starts (its Python was removed or upgraded) or is the wrong version, while
+    # holding its install lock, so two apps started at once don't both build it (see install_lock.py make-venv).
+    if [ ! -x "$_venv/bin/python" ] || ! _acceptable "$_venv/bin/python"; then
+        "$_found" "$_here/install_lock.py" make-venv "$_venv"
     fi
     if [ -x "$_venv/bin/python" ]; then PYTHON_CMD="$_venv/bin/python"; else PYTHON_CMD="$_found"; fi
+    # If another of these apps is installing libraries into it right now, wait until it is done (with a message).
+    "$PYTHON_CMD" "$_here/install_lock.py" wait
 fi
 unset _here _venv _found _v _p

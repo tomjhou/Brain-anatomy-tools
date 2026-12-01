@@ -2,9 +2,10 @@
 from CSVs on them.
 
 The volume is the 25 um CCF annotation (annotation_25.nii.gz) from the ABC atlas download that ABC_atlas_browser.py
-uses: it is looked up in the same atlas cache folder, and downloaded (3.6 MB, after asking) if it is not there yet.
+uses: it is looked up in the same atlas cache folder, and downloaded (3.6 MB) if it is not there yet. Settings can
+choose the 10 um one instead (annotation_10.nii.gz: 27.5 MB, and about 2.4 GB of memory).
 Each coronal slice is shown with its regions coloured as in the atlas; the scroll bar along the bottom (also the mouse
-wheel and the arrow keys) moves through the 528 slices, front to back.
+wheel and the arrow keys) moves through the slices (528 at 25 um), front to back.
 
 Cells come from up to two CSVs, each chosen with its button, pasted as a path into its box, or dragged from Windows
 Explorer into it (dropped anywhere else, a file goes into the next empty slot, else replaces the older of the two). Two layouts are recognised:
@@ -95,12 +96,27 @@ def wheel_notches(delta):
 
 
 VOLUME_DIRECTORY = 'Allen-CCF-2020'
-VOLUME_FILE_NAME = 'annotation_25'
 REGION_TABLES = ('acronym', 'name', 'color')   # parcellation_to_parcellation_term_membership_<this>
 VOXEL_UM = 25.0
 N_AP, N_DV, N_ML = 528, 320, 456        # the volume as [anterior-posterior, dorsal-ventral, left-right]
 VOLUME_SHAPE = (N_AP, N_DV, N_ML)
 CCF_SHAPE, CCF_VOXEL_UM = VOLUME_SHAPE, VOXEL_UM
+# The CCF's grids in the ABC atlas download (annotation_<um>.nii.gz): the same space, the same region numbers. 10 um is 15.6 times as many
+# voxels: a 27.5 MB download, and about 2.4 GB of memory (5 GB while it loads), against 0.15 GB for 25 um.
+CCF_GRIDS = {25: CCF_SHAPE, 10: (1320, 800, 1140)}
+CCF_DOWNLOAD_MB = {25: 3.6, 10: 27.5}
+
+
+def ccf_file_name(um=25):
+    return f'annotation_{int(um)}'
+
+
+def ccf_grid_um(shape, voxel_um):
+    """The CCF resolution (25, 10) whose grid this is, or None for any other volume."""
+    for um, grid in CCF_GRIDS.items():
+        if tuple(shape) == grid and abs(voxel_um - um) < 1e-6:
+            return um
+    return None
 MIDLINE_UM = N_ML * VOXEL_UM / 2        # left-right positions at or beyond this are the left hemisphere (as in the atlas)
 BACKGROUND = (24, 24, 24)
 MAX_GROUPS = 12
@@ -416,35 +432,38 @@ def import_project_cache(say=None):
     raise ImportError(_abc_atlas_access_problem or 'abc_atlas_access is not installed')
 
 
-def volume_status(base):
-    """(local path or None, expected size in bytes or None, is_present) of the annotation volume under `base`,
+def volume_status(base, um=25):
+    """(local path or None, expected size in bytes or None, is_present) of the annotation volume of resolution `um` (25 or 10) under `base`,
     without downloading anything."""
+    name = ccf_file_name(um)
     try:
         from abc_atlas_access.abc_atlas_cache.abc_project_cache import AbcProjectCache
         cache = AbcProjectCache.from_local_cache(base)
-        attributes = cache.cache._manifest.get_file_attributes(directory=VOLUME_DIRECTORY, file_name=VOLUME_FILE_NAME)
+        attributes = cache.cache._manifest.get_file_attributes(directory=VOLUME_DIRECTORY, file_name=name)
         path = Path(attributes.local_path)
         return path, int(attributes.file_size), path.exists()
     except Exception:
-        matches = sorted(Path(base).glob(f'image_volumes/{VOLUME_DIRECTORY}/*/{VOLUME_FILE_NAME}.nii.gz'))
+        matches = sorted(Path(base).glob(f'image_volumes/{VOLUME_DIRECTORY}/*/{name}.nii.gz'))
         return (matches[0] if matches else None), None, bool(matches)
 
 
-def load_atlas(base, download, progress=None):
-    """(volume [AP, DV, ML] uint16, region table or None, colour lookup (n, 3) uint8). Blocking: run it on a thread.
-    `download` says the volume may be fetched if it is missing. `progress` (a LoadProgress) is told each stage as it begins."""
+def load_atlas(base, download, progress=None, um=25):
+    """(volume [AP, DV, ML] uint16, region table or None, colour lookup (n, 3) uint8, info) of the CCF at `um` (25 or 10) um. Blocking: run
+    it on a thread. `download` says the volume may be fetched if it is missing. `progress` (a LoadProgress) is told each stage as it begins."""
     stage = progress.begin if progress is not None else (lambda *a, **k: None)
-    path, _size, present = volume_status(base)
+    um = int(um)
+    file_name = ccf_file_name(um)
+    path, _size, present = volume_status(base, um)
     cache = None
     if not present:
         if not download:
-            raise FileNotFoundError("the CCF annotation volume is not in the atlas cache")
+            raise FileNotFoundError(f"the {um} um CCF annotation volume is not in the atlas cache")
         AbcProjectCache = import_project_cache(say=stage)
         stage("Getting the list of atlas files")
         cache = AbcProjectCache.from_cache_dir(base)
         total = where = None
         try:
-            attributes = cache.cache._manifest.get_file_attributes(directory=VOLUME_DIRECTORY, file_name=VOLUME_FILE_NAME)
+            attributes = cache.cache._manifest.get_file_attributes(directory=VOLUME_DIRECTORY, file_name=file_name)
             total, where = int(attributes.file_size), Path(attributes.local_path)
         except Exception:
             pass
@@ -456,12 +475,13 @@ def load_atlas(base, download, progress=None):
                 note_fn = lambda: resumable_download.status_note(where)
             except Exception:
                 total = None
-        stage("Downloading the CCF volume", total=total, bytes_fn=bytes_fn, note_fn=note_fn)
-        path = Path(cache.get_data_path(directory=VOLUME_DIRECTORY, file_name=VOLUME_FILE_NAME))
-    stage("Reading the volume")
-    volume = np.ascontiguousarray(read_nifti_volume(path))
-    if tuple(volume.shape) != CCF_SHAPE:   # not VOLUME_SHAPE: that follows the atlas on screen
+        stage(f"Downloading the {um} um CCF volume", total=total, bytes_fn=bytes_fn, note_fn=note_fn)
+        path = Path(cache.get_data_path(directory=VOLUME_DIRECTORY, file_name=file_name))
+    stage("Reading the volume" + (" (10 um: about half a minute)" if um == 10 else ""))
+    volume = read_nifti_volume(path)
+    if tuple(volume.shape) != CCF_GRIDS[um]:   # not VOLUME_SHAPE: that follows the atlas on screen
         raise ValueError(f"unexpected annotation volume shape {volume.shape}")
+    volume = np.ascontiguousarray(volume)       # (a copy: the file's bytes, read-only, are let go of)
 
     table = None
     stage("Getting the region names and colors")
@@ -488,7 +508,7 @@ def load_atlas(base, download, progress=None):
     except Exception as e:
         print(f"Region names and colours unavailable ({e}); regions are coloured by label number only.")
 
-    return volume, table, region_colors(volume, table), {'voxel_um': CCF_VOXEL_UM, 'legacy': True}
+    return volume, table, region_colors(volume, table), {'voxel_um': float(um), 'legacy': True}
 
 
 def quiet_atlas_cache_dir():
@@ -811,7 +831,7 @@ def nifti_space(header):
 
 def oriented_volume(path, extra_flips=(False, False, False)):
     """(volume [AP, DV, ML], info) from a .nrrd / .nii / .nii.gz volume of any size. A volume with the CCF's dimensions
-    (in any axis order) is taken as the CCF grid, 25 um; any other is turned into [AP, DV, ML] using the orientation in
+    (in any axis order: 25 or 10 um, CCF_GRIDS) is taken as the CCF grid; any other is turned into [AP, DV, ML] using the orientation in
     its header. `info` has 'voxel_um', 'legacy' (CCF grid) and, for the others, what write_volume needs to save it back
     in the file's own layout. Raises ValueError for a volume it cannot orient or with non-cubic voxels."""
     path = Path(path)
@@ -825,9 +845,10 @@ def oriented_volume(path, extra_flips=(False, False, False)):
         raise ValueError("the file name must end in .nrrd, .nii or .nii.gz")
     if file_array.ndim != 3:
         raise ValueError(f"expected a 3-D volume, got {file_array.shape}")
-    if sorted(file_array.shape) == sorted(CCF_SHAPE):
-        return (np.transpose(file_array, [file_array.shape.index(n) for n in CCF_SHAPE]),
-                {'voxel_um': CCF_VOXEL_UM, 'legacy': True})
+    for um, grid in CCF_GRIDS.items():
+        if sorted(file_array.shape) == sorted(grid):
+            return (np.transpose(file_array, [file_array.shape.index(n) for n in grid]),
+                    {'voxel_um': float(um), 'legacy': True})
     vectors, words, sizes = nrrd_space(fields) if fmt == '.nrrd' else nifti_space(header)
     if sizes.max() > sizes.min() * 1.02:
         raise ValueError(f"the voxels are not cubic ({', '.join(f'{x:.4g}' for x in sizes)} um): not supported")
@@ -1464,10 +1485,9 @@ class CCFBrowser:
 
     @property
     def on_ccf_grid(self):
-        """Whether the atlas on screen is on the CCF's grid (25 um, 528 x 320 x 456): bregma and the comparison with the
-        standard CCF only make sense there."""
-        return (self.volume is None or (tuple(self.volume.shape) == CCF_SHAPE
-                                        and abs(self.atlas_info['voxel_um'] - CCF_VOXEL_UM) < 1e-6))
+        """Whether the atlas on screen is on one of the CCF's grids (25 um, 528 x 320 x 456, or 10 um: CCF_GRIDS): bregma and the comparison
+        with the standard CCF only make sense there."""
+        return self.volume is None or ccf_grid_um(self.volume.shape, self.atlas_info['voxel_um']) is not None
 
     @property
     def slice(self):
@@ -1510,10 +1530,16 @@ class CCFBrowser:
         self.photo = None
         self.view_name = self.settings.get('view', VIEWS[0]) if self.settings.get('view') in VIEWS else VIEWS[0]
         saved_slices = self.settings.get('slices', {})
-        self.slices = {name: int(saved_slices.get(name, VOLUME_SHAPE[VIEW_AXIS[name]] // 2)) for name in VIEWS}
+        basis = self.settings.get('slices_voxel_um')        # (the grid the saved slice numbers count on: 25 um unless saved at 10)
+        if basis in CCF_GRIDS:
+            set_geometry(CCF_GRIDS[basis], basis)
+        self.slices ={name: int(saved_slices.get(name, VOLUME_SHAPE[VIEW_AXIS[name]] // 2)) for name in VIEWS}
         self.lut_view = None           # the region colours at the chosen saturation
         self.follow_var = tk.BooleanVar(value=bool(self.settings.get('follow_info', True)))
         self.atlas_path = self.settings.get('atlas_path', '')   # '' = the CCF from the ABC atlas cache
+        self.ccf_um = self.settings.get('ccf_um', 25) if self.settings.get('ccf_um') in CCF_GRIDS else 25   # ...at this resolution
+        self.loaded_ccf_um = None      # the resolution of the CCF on screen (None: another atlas)
+        self.loading_ccf_um = self.ccf_um
         self.atlas_flips = {k: tuple(bool(x) for x in v) for k, v in self.settings.get('atlas_flips', {}).items()}
         self.loaded_flips = (False, False, False)   # orientation corrections the atlas on screen was loaded with
         self.loading_flips = (False, False, False)
@@ -1938,7 +1964,7 @@ class CCFBrowser:
             return
         used = self.used_values()
         lines = [("ATLAS", 'head'),
-                 (Path(self.atlas_path).name if self.atlas_path else "Allen CCF 2020 (ABC atlas cache)", None),
+                 (Path(self.atlas_path).name if self.atlas_path else f"Allen CCF 2020, {self.loaded_ccf_um or self.ccf_um} µm (ABC atlas cache)", None),
                  (f"{N_AP} x {N_DV} x {N_ML} voxels of {VOXEL_UM:g} um", None),
                  ("PIXEL VALUES IN USE", 'head')]
         if len(used):
@@ -2064,7 +2090,7 @@ class CCFBrowser:
         default = default or '.nii.gz'
         generic = not self.atlas_info.get('legacy', True)   # not on the CCF grid: saved in its own format and layout
         order = [default] + ([] if generic else [ext for ext in SAVE_FORMATS if ext != default])
-        stem = source.name[:-len(default)] if source and source.name.lower().endswith(default) else 'annotation_25'
+        stem = source.name[:-len(default)] if source and source.name.lower().endswith(default) else ccf_file_name(self.loaded_ccf_um or 25)
         kind = tk.StringVar()
         chosen = filedialog.asksaveasfilename(
             title="Save the edited volume", parent=parent, initialdir=str((source.parent if source else BESIDE_REPOSITORY)),
@@ -2518,6 +2544,13 @@ class CCFBrowser:
         self.settings_status.set('')
         ttk.Radiobutton(box, text="Allen CCF 2020, from the ABC atlas cache (default)", value='abc',
                         variable=mode).pack(anchor='w')
+        um_var = tk.IntVar(value=self.ccf_um)
+        um_row = ttk.Frame(box)
+        um_row.pack(fill='x', padx=(20, 0))
+        ttk.Label(um_row, text="Resolution:").pack(side='left')
+        for um, text in ((25, "25 µm"), (10, f"10 µm (sharper boundaries; a {CCF_DOWNLOAD_MB[10]:g} MB download the first time, "
+                                            "and about 2.5 GB of memory)")):
+            ttk.Radiobutton(um_row, text=text, value=um, variable=um_var, command=lambda: mode.set('abc')).pack(side='left', padx=(8, 0))
         ttk.Radiobutton(box, text="Another annotation volume (.nrrd, .nii or .nii.gz, any size, e.g. Allen2017 or Waxholm rat):",
                         value='custom', variable=mode).pack(anchor='w', pady=(6, 0))
         row = ttk.Frame(box)
@@ -2615,13 +2648,20 @@ class CCFBrowser:
         def wanted_flips():
             return tuple(var.get() for var in flip_vars)
 
+        def same_atlas():
+            """Whether the box asks for the atlas already in use."""
+            wanted = wanted_atlas()
+            if wanted != self.atlas_path:
+                return False
+            return wanted_flips() == self.loaded_flips if wanted else um_var.get() == self.ccf_um
+
         def apply_atlas():
             """Switch to the atlas the box asks for; True if the switch started (or was not needed)."""
             wanted = wanted_atlas()
             if mode.get() == 'custom' and not Path(wanted).is_file():
                 self.settings_status.set("Choose an existing atlas file first.")
                 return False
-            if wanted == self.atlas_path and (not wanted or wanted_flips() == self.loaded_flips):
+            if same_atlas():
                 self.settings_status.set("That atlas is already in use.")
                 return True
             if self.busy_label:
@@ -2636,7 +2676,9 @@ class CCFBrowser:
             if wanted:
                 self.alt_atlas_path = wanted
                 self.atlas_flips[wanted] = wanted_flips()
-            self.settings.update({'atlas_path': wanted, 'alt_atlas_path': self.alt_atlas_path,
+            else:
+                self.ccf_um = um_var.get()
+            self.settings.update({'atlas_path': wanted, 'alt_atlas_path': self.alt_atlas_path, 'ccf_um': self.ccf_um,
                                   'atlas_flips': {k: list(v) for k, v in self.atlas_flips.items()}})
             save_settings(self.settings)
             self.start_atlas()
@@ -2648,7 +2690,7 @@ class CCFBrowser:
             """OK: load the atlas chosen here if it is a different one, then close (the picture shows "Loading Atlas…")."""
             if self.busy_label:   # the OK button is greyed out while something loads; the window's own X is ignored too
                 return
-            if (wanted_atlas() != self.atlas_path or (wanted_atlas() and wanted_flips() != self.loaded_flips))                     and not apply_atlas():
+            if not same_atlas() and not apply_atlas():
                 return   # the reason is in the status line; the window stays open
             window.destroy()
 
@@ -2768,11 +2810,13 @@ class CCFBrowser:
         if base is None:
             self.message.configure(text="No atlas folder chosen.")
             return
-        path, size, present = volume_status(base)
-        download = not present          # (it comes with the MERFISH browser's first download; else, a few MB, fetched without asking)
+        um = self.ccf_um
+        path, size, present = volume_status(base, um)
+        download = not present          # (25 um comes with the MERFISH browser's first download; else, a few MB (10 um: 27.5), fetched without asking)
         self.load_progress = progress = LoadProgress()
-        self.run_in_thread("Loading the CCF atlas…" if present else "Downloading the CCF volume…",
-                           lambda: load_atlas(base, download, progress), self.atlas_ready, overlay="Loading Atlas…")
+        self.loading_ccf_um = um
+        self.run_in_thread(f"Loading the {um} µm CCF atlas…" if present else f"Downloading the {um} µm CCF volume…",
+                           lambda: load_atlas(base, download, progress, um), self.atlas_ready, overlay="Loading Atlas…")
 
     def atlas_ready(self, result, error):
         if error is not None:
@@ -2781,17 +2825,21 @@ class CCFBrowser:
             if self.volume is not None:   # a switch that failed: the previous atlas is still the one on screen
                 self.atlas_path = self.loaded_atlas_path
                 self.settings['atlas_path'] = self.atlas_path
-            if self.atlas_path and self.volume is None:   # a bad custom file at startup: fall back to the default
-                self.atlas_path = ''
+                if self.loaded_ccf_um:
+                    self.ccf_um = self.settings['ccf_um'] = self.loaded_ccf_um
+            if self.volume is None and (self.atlas_path or self.ccf_um != 25):   # a bad custom file (or no 10 um volume) at startup: the default
+                self.atlas_path, self.ccf_um = '', 25
                 self.start_atlas()
             return
+        previous_shape, previous_um = tuple(VOLUME_SHAPE), VOXEL_UM
         self.volume, self.region_table, self.lut, self.atlas_info = result
-        previous = tuple(VOLUME_SHAPE), VOXEL_UM
         set_geometry(self.volume.shape, self.atlas_info['voxel_um'])
-        for name in VIEWS:   # another size of atlas: start in the middle; the same size: keep the places
+        same_space = all(abs(n * previous_um - m * VOXEL_UM) < 1e-3 for n, m in zip(previous_shape, VOLUME_SHAPE))
+        for name in VIEWS:   # the same space (the CCF at 25 or 10 um): the same places; another atlas: start in the middle
             count = VOLUME_SHAPE[VIEW_AXIS[name]]
-            self.slices[name] = count // 2 if previous != (tuple(VOLUME_SHAPE), VOXEL_UM) \
-                else min(max(self.slices[name], 0), count - 1)
+            here = int(round((self.slices[name] + 0.5) * previous_um / VOXEL_UM - 0.5)) if same_space else count // 2
+            self.slices[name] = min(max(here, 0), count - 1)
+        self.loaded_ccf_um = None if self.atlas_path else self.loading_ccf_um
         self.loaded_atlas_path = self.atlas_path
         self.loaded_flips = self.loading_flips if self.atlas_path else (False, False, False)
         self.update_comparison_mode()
@@ -2800,16 +2848,17 @@ class CCFBrowser:
         # The painted (red) overlay belongs to positions, not to an atlas: an atlas of the same size and resolution keeps it. The edits
         # already applied were made in the old volume, so they and their undo steps go with it.
         keep_overlay = (self.overlay is not None and self.overlay.shape == tuple(VOLUME_SHAPE)
-                        and previous == (tuple(VOLUME_SHAPE), VOXEL_UM))
+                        and (previous_shape, previous_um) == (tuple(VOLUME_SHAPE), VOXEL_UM))
         if not keep_overlay:
             self.overlay, self.overlay_count = None, 0
         self.edit_count, self.undo_stack = 0, []
         self.edit_version = self.saved_version = 0
         self.value_cache, self.stroke = None, None
         self.set_tool('none')
-        self.settings_status.set("Atlas loaded: " + (Path(self.atlas_path).name if self.atlas_path else "default CCF")
+        self.settings_status.set("Atlas loaded: " + (Path(self.atlas_path).name if self.atlas_path else f"Allen CCF 2020, {self.loaded_ccf_um} µm")
                                  + (" (a greyscale image: shown in grey, no regions)" if self.atlas_info.get('intensity') else ""))
-        self.root.title("CCF browser" + (f" - {Path(self.atlas_path).name}" if self.atlas_path else ""))
+        self.root.title("CCF browser" + (f" - {Path(self.atlas_path).name}" if self.atlas_path
+                                         else " - 10 µm" if self.loaded_ccf_um == 10 else ""))
         self.apply_saturation()
         self.fit_to_window()
         self.refresh_all()
@@ -2829,16 +2878,20 @@ class CCFBrowser:
         self.diff_cache = None
         if alternate:
             self.mode_box.configure(values=ATLAS_MODES + DIFF_MODES)
+            um = ccf_grid_um(VOLUME_SHAPE, VOXEL_UM)            # (the standard CCF at the same resolution: compared voxel by voxel)
+            if self.reference is not None and self.reference['volume'].shape != tuple(VOLUME_SHAPE):
+                self.reference = None
             if self.reference is None and not self.reference_loading:
                 base = quiet_atlas_cache_dir()
-                _path, _size, present = volume_status(base) if base is not None else (None, None, False)
+                _path, _size, present = volume_status(base, um) if base is not None else (None, None, False)
                 if present:
                     self.reference_loading = True
                     self.run_in_thread("Loading the standard CCF to compare with…",
-                                       lambda: load_atlas(base, False), self.reference_ready,
+                                       lambda: load_atlas(base, False, um=um), self.reference_ready,
                                        overlay="Loading Atlas…")
                 else:
-                    self.message.configure(text="The standard CCF is not in the atlas cache, so differences cannot be shown.")
+                    self.message.configure(text=f"The standard {um} µm CCF is not in the atlas cache, so differences cannot be shown"
+                                                + (" (choose it once in Settings to download it)." if um != 25 else "."))
         else:
             self.reference = None
             self.mode_box.configure(values=ATLAS_MODES)
@@ -4014,6 +4067,7 @@ class CCFBrowser:
         self.settings.update({'follow_info': bool(self.follow_var.get()), 'wheel_zoom': bool(self.wheel_zoom_var.get()), 'atlas_path': self.atlas_path,
                               'alt_atlas_path': self.alt_atlas_path,
                               'brush_radius': self.brush_radius() + 1, 'paint_value': self.paint_value_var.get().strip(), 'view': self.view_name, 'slices': self.slices,
+                              'slices_voxel_um': ccf_grid_um(VOLUME_SHAPE, VOXEL_UM), 'ccf_um': self.ccf_um,
                               'saturation': int(round(float(self.sat_var.get()))), 'slab': int(self.slab_var.get() or 0),
                               'dot': int(self.dot_var.get() or 1), 'mode': self.mode_var.get(),
                               'outlines': bool(self.outline_var.get())})

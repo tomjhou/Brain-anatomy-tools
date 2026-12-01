@@ -97,9 +97,14 @@ body.split #twod { display: flex; }
 body.split #divider { display: block; }
 #divider:hover, #divider.dragging { background: rgba(255, 209, 102, 0.35); }
 body.resizing, body.resizing * { cursor: col-resize !important; user-select: none; }
-#twodBar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 8px 10px;
+#twodBar { position: relative; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 8px 10px;
            border-bottom: 1px solid var(--line); background: #171a22; }
-#twodBar .title { color: var(--accent); font-weight: 600; flex: 1 1 100%; overflow: hidden; text-overflow: ellipsis;
+/* the 2D panel's close box: in the far top right, where a window's X is (the title stops short of it) */
+#close2d { position: absolute; top: 0; right: 0; width: 40px; height: 32px; padding: 0; border: none; border-radius: 0;
+           background: transparent; font-size: 15px; color: var(--muted); }
+#close2d:hover { background: #c42b1c; color: #fff; }
+
+#twodBar .title { color: var(--accent); font-weight: 600; flex: 1 1 100%; padding-right: 36px; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis;
                   white-space: nowrap; }
 #twodBar .group { display: flex; align-items: center; gap: 6px; }
 #twodBar input[type=range] { width: 90px; }

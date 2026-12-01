@@ -8,7 +8,7 @@
 import { $, state } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut } from './view2d.js';
 import { select } from './scene3d.js';
-import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, levelTweaked } from './level.js';
+import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
 
 const GLOBALS = [
   ['altitude', 'Cutting angle, up-down (°)', -15, 15, 0.05], ['azimuth', 'Cutting angle, left-right (°)', -15, 15, 0.05],
@@ -34,7 +34,9 @@ const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
 
 // one request at a time; later values of the same kind replace waiting ones, moves and turns add up
 let editBusy = false, editQueue = [];
+const NOT_EDITS = new Set(['state', 'undo', 'redo', 'save', 'save_check', 'discard']);
 function sendEdit(op, merge) {
+  if (!NOT_EDITS.has(op.op)) forgetRedo();          // (a new edit: what Undo took back can't be redone any more)
   if (merge) {
     const last = editQueue[editQueue.length - 1];
     if (last && merge(last, op)) { kickEdits(); return; }
@@ -60,7 +62,27 @@ const sendGlobal = (key, value, gesture) =>
     last.op === 'global' && last.key === op.key && last.gesture === op.gesture ? (last.value = op.value, true) : false);
 export const askState = () => sendEdit({ op: 'state', id: state.selected },     // (stepping fast: only the newest is asked)
   (last, op) => last.op === 'state' ? (last.id = op.id, true) : false);
-export const undo = () => { if (!undoLevelTweak()) sendEdit({ op: 'undo', id: state.selected }); };   // (Level's hand adjustments first)
+// Undo and Redo: the sections' edits (atlas_edit's stacks) and Level's hand adjustments (level.js's) in the order they were
+// made; redoKinds remembers what each Undo took back, newest last, so Redo puts back the same kind.
+let redoKinds = [];
+export function forgetRedo() { redoKinds = []; updateRedo(); }
+function updateRedo() {
+  const top = redoKinds[redoKinds.length - 1];
+  $('redoBtn').disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
+}
+export const undo = () => {
+  if (undoLevelTweak()) redoKinds.push('tweak');   // (Level's hand adjustments first, when they are the newest)
+  else if (editState && editState.can_undo) { sendEdit({ op: 'undo', id: state.selected }); redoKinds.push('edit'); }
+  updateRedo();
+};
+export const redo = () => {
+  while (redoKinds.length) {
+    const kind = redoKinds.pop();
+    if (kind === 'tweak') { if (redoLevelTweak()) break; }     // (gone with its estimate, e.g. after an Apply: on to the next)
+    else { sendEdit({ op: 'redo', id: state.selected }); break; }
+  }
+  updateRedo();
+};
 
 function showEditState(st, forId) {
   if (forId !== state.selected) st = Object.assign({}, st, { section: editState && editState.section });  // (an answer about a section left since)
@@ -72,6 +94,7 @@ function showEditState(st, forId) {
     if (document.activeElement !== num) num.value = fmt(v, step);
   }
   $('undoBtn').disabled = !st.can_undo && !levelTweaked();
+  updateRedo();
   const status = $('alignStatus');
   if (st.dirty) { status.textContent = 'Changed: not saved yet'; status.className = 'astatus changed'; status.title = ''; }
   else if (st.saved_to) { status.textContent = 'Saved to ' + st.saved_to.split(/[\\/]/).pop(); status.className = 'astatus'; status.title = st.saved_to; }
@@ -180,6 +203,7 @@ $('interpBtn').addEventListener('click', () => {
   sendEdit({ op: 'interpolate', id: state.selected });
 });
 $('undoBtn').addEventListener('click', undo);
+$('redoBtn').addEventListener('click', redo);
 
 // ---- Load transforms…: other transforms of this stack (the Section Assembler asks which, in its window) ------------------
 function showTransformsFolder(name, path) {

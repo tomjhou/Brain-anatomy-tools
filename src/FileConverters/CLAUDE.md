@@ -219,6 +219,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   symmetry scan; dv = chain solve of the ECC links' v (mv + pivot v difference) with a weak pull to 0 (DV_PULL 0.03:
   removes section-to-section jitter, keeps the course; G4: a second pass after Apply leaves median 6 um, max jump 18 um).
   _merge_level puts the new params into the existing rows (others, and their pivot, kept; tweaked rows kept with keep).
+  Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
+  can_redo). The page's Undo/Redo interleave the sections' edits with Level's hand adjustments: edit.js redoKinds
+  remembers which kind each Undo took back, level.js keeps tweakRedo; a new edit of either kind forgets all redo.
+  Redo of a Level Apply removes the estimate again (_level["unapplied"]). Keys: Ctrl+Y, Ctrl+Shift+Z.
   Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending
   " (from scratch)", not a dir); choosing it returns the scratch folder, the Start from scratch button returns SCRATCH.
   atlas_step5._from_chooser -> (folder, restore): restore unless SCRATCH; start_editing(restore=True) restores a pending

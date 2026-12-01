@@ -184,6 +184,7 @@ class RegistrationEditor:
         self.anchor_depth = {a: 0.0 for a in self.anchors}     # (each anchor's t_z from the loaded files': see _depth)
         self.original_anchors, self.original_hold = list(self.anchors), self.anchors_hold
         self.undo, self.gesture = [], None
+        self.redo = []                 # (what Undo took back, newest last: Redo puts it back; any new edit forgets it)
         self.undo_count = 0            # (undo steps taken minus undone, never trimmed: the page orders its own Undo by it)
         self.dirty = False
         self.version = 0               # (counts changes: an estimate made on one state is not applied to another)
@@ -236,7 +237,7 @@ class RegistrationEditor:
                     "anchors": list(self.anchors), "anchors_hold": self.anchors_hold, "from_scratch": self.from_scratch,
                     "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors}, "beyond_spacing": self.beyond_spacing(),
                     "anchor_gaps": self.anchor_gaps(),
-                    "dirty": self.dirty, "can_undo": bool(self.undo), "undo_count": self.undo_count, "saved_to": self.saved_to,
+                    "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
                     "pending_restore": self.pending_restore, "elsewhere": self.elsewhere,
                     "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
@@ -258,8 +259,17 @@ class RegistrationEditor:
             kind = op.get("op")
             if kind == "undo":
                 if self.undo:
+                    self.redo.append(self._snapshot())
                     self._restore_snapshot(self.undo.pop())
                     self.undo_count -= 1
+                    self.gesture = None
+                    self._changed()
+                return self.state(n)
+            if kind == "redo":
+                if self.redo:
+                    self.undo.append(self._snapshot())
+                    self.undo_count += 1
+                    self._restore_snapshot(self.redo.pop())
                     self.gesture = None
                     self._changed()
                 return self.state(n)
@@ -290,6 +300,7 @@ class RegistrationEditor:
                     self.undo.append(self._snapshot())
                     self.undo_count += 1
                     del self.undo[:-UNDO_MAX]
+                    self.redo.clear()
                 self.gesture = g
                 # (an anchor moved: the sections up to the next anchors follow it; see the module's text)
                 before = self._anchor_params() if n in self.anchors and kind in ("move", "rotate", "set_section",
@@ -658,6 +669,7 @@ class RegistrationEditor:
             return
         self.undo.append(self._snapshot())
         self.undo_count += 1
+        self.redo.clear()
         for key, d in doc.get("sections", {}).items():
             s = self.reg.sections.get(int(key))
             if s is not None:

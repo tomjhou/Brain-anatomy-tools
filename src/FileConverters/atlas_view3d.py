@@ -1156,9 +1156,19 @@ class StackInAtlas:
                 untouched_blank = j["result"] and all(r.get("blank") and not r.get("tweaked") for r in j["result"])
                 if (not j["result"] or untouched_blank) and not j["running"]:
                     j["result"] = j["applied"][0]
+                    j["unapplied"] = j["applied"]           # (Redo applies it again)
                     self._keep_level()
                     self.view._broadcast(dict(kind="level", **self._level_status()))
                 j["applied"] = None
+            elif data.get("op") == "redo" and j.get("unapplied") and self.editor.undo_count == j["unapplied"][1]:
+                # (the Apply redone: its corrections are in the sections again, so the estimate goes, as after Apply)
+                if not j["running"]:
+                    j["applied"], j["result"] = j["unapplied"], None
+                    self._keep_level()
+                    self.view._broadcast(dict(kind="level", **self._level_status()))
+                j["unapplied"] = None
+            elif data.get("op") not in ("undo", "redo", "state", "save", "save_check", "discard"):
+                j["unapplied"] = None                       # (a new edit: Redo is gone, the Apply with it)
             self.refresh()
             state["level_current"] = bool(self._level["result"])      # (an estimate is waiting to be applied)
         # (the page knows sections by their id: the anchors' ids and numbers, for its anchor list)

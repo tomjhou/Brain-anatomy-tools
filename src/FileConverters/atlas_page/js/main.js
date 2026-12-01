@@ -19,7 +19,7 @@ import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatr
          setView, draw, resize, loadScene, reloadShell, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
-import { askState, undo, startTransforms, onTransforms } from './edit.js';
+import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
 import { onLevelEvent, startLevel } from './level.js';
@@ -31,14 +31,16 @@ try { sessionStorage.removeItem('pageReloads'); } catch (e) {}
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
 document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 
-// the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit
+// the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit, Ctrl+Y (or Ctrl+Shift+Z) redoes it
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') cancelGauge();
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.id === 'secSlider') return;                           // (its own arrow keys step it, and so the section)
   if (e.target.tagName === 'SELECT') return;
   if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && state.editOK && (k === 'y' || (k === 'z' && e.shiftKey))) { redo(); e.preventDefault(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
   if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }
   else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }

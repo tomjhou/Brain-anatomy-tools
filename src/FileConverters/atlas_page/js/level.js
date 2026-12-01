@@ -5,7 +5,7 @@
 // Progress and the result come as {"kind": "level"} events (main.js passes them here).
 import { $, state } from './state.js';
 import { select, sliderSteps } from './scene3d.js';
-import { sendOp, askState } from './edit.js';
+import { sendOp, askState, forgetRedo } from './edit.js';
 import { aligned, drawCut } from './view2d.js';
 
 let result = null, hover = -1, shownSel = null, byId = new Map();
@@ -39,7 +39,7 @@ const rowValues = r => ({ id: String(r.id), deg: r.deg, du: r.du, dv: r.dv || 0,
 export function beginLevelTweak(r) { tweakStart = { rows: [rowValues(r)], after: undoCount }; }
 export const levelTweaked = () => !!result && tweakUndo.length > 0;
 export function tweakLevel(r, ddeg, ddu, ddv) {
-  if (tweakStart) { tweakUndo.push(tweakStart); tweakStart = null; $('undoBtn').disabled = false; }
+  if (tweakStart) { tweakUndo.push(tweakStart); tweakStart = null; $('undoBtn').disabled = false; tweakRedo = []; forgetRedo(); }
   // (a turn about the shown centre keeps the shift as it is: R'(x - p) + p + d with the shown centre p + d fixed)
   r.deg += ddeg; r.du += ddu; r.dv = (r.dv || 0) + ddv; r.tweaked = true;
   sendTweak(r); drawCut(); drawCharts(); updateApply();
@@ -52,12 +52,26 @@ export function undoLevelTweak() {              // true: the last adjustment was
   if (tweakUndo[tweakUndo.length - 1].after < undoCount) return false;   // (a section edit made after it: that is undone first)
   const u = tweakUndo.pop(), rows = u.rows.map(v => [v, byId.get(v.id)]).filter(([, r]) => r);
   if (!rows.length) return false;
+  tweakRedo.push({ rows: rows.map(([, r]) => rowValues(r)), after: u.after });     // (Redo puts these back)
   for (const [v, r] of rows) Object.assign(r, { deg: v.deg, du: v.du, dv: v.dv, tweaked: v.tweaked });
   sendTweaks(rows.map(([, r]) => r)); drawCut(); drawCharts(); updateApply();
   $('lvStatus').textContent = rows.length === 1 ? `Section ${rows[0][1].n}: adjustment taken back.`
                                                 : `${rows.length} sections: interpolation taken back.`;
   $('lvStatus').className = 'astatus';
   if (!tweakUndo.length) askState();            // (the Undo button: whether the sections have edits to undo)
+  return true;
+}
+// Redo of an adjustment Undo took back (edit.js calls it in turn with the sections' own Redo)
+let tweakRedo = [];
+export function redoLevelTweak() {
+  if (!result || !tweakRedo.length) return false;
+  const u = tweakRedo.pop(), rows = u.rows.map(v => [v, byId.get(v.id)]).filter(([, r]) => r);
+  if (!rows.length) return false;
+  tweakUndo.push({ rows: rows.map(([, r]) => rowValues(r)), after: u.after }); $('undoBtn').disabled = false;
+  for (const [v, r] of rows) Object.assign(r, { deg: v.deg, du: v.du, dv: v.dv, tweaked: v.tweaked });
+  sendTweaks(rows.map(([, r]) => r)); drawCut(); drawCharts(); updateApply();
+  $('lvStatus').textContent = rows.length === 1 ? `Section ${rows[0][1].n}: adjustment put back.` : `${rows.length} sections: put back.`;
+  $('lvStatus').className = 'astatus';
   return true;
 }
 let tweakBusy = false;
@@ -192,7 +206,7 @@ function updateApply() {                       // (nothing to apply while every 
   $('lvApply').disabled = $('lcApply').disabled = !(result && result.some(r => !isAnchorNow(r) && (r.deg || r.du || r.dv)));
 }
 function showResult() {
-  tweakUndo = []; tweakStart = null; picked.clear(); showPicked();
+  tweakUndo = []; tweakRedo = []; tweakStart = null; picked.clear(); showPicked();
   const has = !!(result && result.length);
   byId = new Map((result || []).map(r => [String(r.id), r]));
   drawCut();
@@ -351,7 +365,7 @@ function interpolate(keys) {
     r.tweaked = true;
   });
   if (!changed.length) return;
-  tweakUndo.push({ rows: changed, after: undoCount }); $('undoBtn').disabled = false;
+  tweakUndo.push({ rows: changed, after: undoCount }); $('undoBtn').disabled = false; tweakRedo = []; forgetRedo();
   sendTweaks(changed.map(u => byId.get(u.id)));
   drawCut(); drawCharts(); updateApply();
   $('lvStatus').textContent = `${changed.length} sections between ${knots[0][1].n} and ${knots[knots.length - 1][1].n}: ` +

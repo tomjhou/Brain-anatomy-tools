@@ -8,6 +8,7 @@
 //   view2d.js   the 2D panel: picture, cut, zoom / pan, region names, its bar
 //   edit.js     editing the registration (left panel's alignment box, the section's fields, drag / Shift-drag)
 //   detect.js   cell detection (left panel's Cell detection, cells in 2D and 3D, loading _points.csv files)
+//   level.js    Level the sections (left panel's fold, the strip charts over the 3D view, Apply)
 //   tiles.js    the 2D panel's sharper pictures as tiles (detection's channel; the normal view's colour picture)
 //   main.js     this: the left panel, the keyboard, the server's events, starting up
 //
@@ -21,6 +22,10 @@ import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } f
 import { askState, undo, startTransforms, onTransforms } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
+import { onLevelEvent, startLevel } from './level.js';
+
+window.pageStarted = true;                     // (every module arrived: index.html's watchdog need not reload the page)
+try { sessionStorage.removeItem('pageReloads'); } catch (e) {}
 
 // the panel's sections fold up each on its own; all start folded (index.html)
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
@@ -83,6 +88,7 @@ const events = new EventSource('events');
 events.onmessage = e => {
   const msg = JSON.parse(e.data);
   if (msg.kind.startsWith('detect')) onDetectEvent(msg);
+  else if (msg.kind === 'level') onLevelEvent(msg);
   else if (msg.kind === 'frame_ready') onFrameReady(msg);
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
@@ -118,11 +124,29 @@ function onAtlasChanged(msg) {
 // sent before that, or while it was away, would otherwise be missed for good (a section that never comes). The server
 // listens before it says it is connected, so nothing falls between the two.
 let everConnected = false;
+// Lost: after a moment without the news coming back (a blip reconnects at once), the page is greyed out and blocked under
+// a "Disconnected" banner (#disconnected), so that no edits are made that would go nowhere; the browser keeps retrying.
+let lostTimer = 0;
+const showDisconnected = on => {
+  state.disconnected = on;
+  if (on && state.closingOnPurpose) {            // (closed by the page's own Close button: edit.js)
+    document.querySelector('#disconnected .dcBanner').innerHTML = '<div class="dcTitle">Closed</div>' +
+      '<div class="dcText">The Section Assembler\'s Step 6 is closed. You can close this tab.</div>';
+  }
+  $('disconnected').hidden = !on;
+};
 events.onerror = () => {
   $('status').textContent = 'Not connected to the Section Assembler (closed?).';
   if (!everConnected) { everConnected = true; loadScene(); }       // (no news at all: what there is, once)
+  if (!lostTimer) lostTimer = setTimeout(() => { lostTimer = 0; if (events.readyState !== EventSource.OPEN) showDisconnected(true); }, 1500);
 };
+for (const type of ['keydown', 'keyup', 'wheel', 'pointerdown', 'mousedown', 'click', 'contextmenu'])   // (nothing gets past it)
+  window.addEventListener(type, e => {
+    if (state.disconnected && !(e.target.closest && e.target.closest('.dcBanner'))) { e.stopPropagation(); e.preventDefault(); }
+  }, { capture: true, passive: false });
 events.onopen = () => {
+  clearTimeout(lostTimer); lostTimer = 0;
+  if (state.disconnected) { showDisconnected(false); askState(); startLevel(); }   // (back: the editor's state afresh)
   everConnected = true;
   $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.';
   loadScene();
@@ -132,3 +156,4 @@ askState();
 startTransforms();
 startDetect();
 startFrameTiles();
+startLevel();

@@ -10,12 +10,37 @@ Shared by all sections (each file holds its own copy; they are set together):
                       (NeuroInfo's summary.csv values: G3 2.049 and 0.365 degrees)
   scale_x, scale_y    S, left-right and dorsal-ventral (%)
   ap_shift            all sections moved along anterior-posterior (um, from NeuroInfo's registration)
-  spacing             the distance between sections (um); the middle section stays where it is
+  spacing             the distance between sections (um); the middle section stays where it is (with one anchor: from it;
+                      with two or more, the anchors decide: see Anchors)
 The last two have no field of their own in NeuroInfo's files: they are written into each section's t_z (its shift
 along the stack axis, in experiment um, before the scale), so the files carry them exactly.
 
 Per section: its rotation in its own plane (Rz) and its shift (t_x, t_y). Moving a section by (du, dv) in the 2D view's
 plane frame solves for the t that does it; rotating keeps the section's centre (its pivot) where it is.
+
+Anchors (Step 7): sections marked as anchors set a baseline for the rest. A section's in-plane place is (theta, q): its rotation,
+and q = t + (I - Rz)(p - c), where its pivot p goes, which a turn about the pivot leaves as it is. The baseline at section n is
+(theta, q) interpolated in a straight line between the anchors on either side (beyond the first or last anchor: that anchor's).
+Every section is its baseline plus its own offset, which is never stored: it is what the files say minus the baseline.
+  - Moving or turning an anchor moves the baseline, so the sections up to the next anchors on either side follow it, fading to
+    nothing at those anchors; each keeps its own offset. Editing any other section changes only its offset.
+  - "Anchors hold" (on by default): after a change of the cutting angle or the scale (which turn and stretch the stack about its
+    centre, so sections far from it move most), each anchor is put back where it was in the 2D view's plane frame and along
+    AP, and the sections between follow as above.
+  - Interpolating between anchors sets every section between the first and last anchor to its baseline (offsets dropped).
+  - Along AP (the page's stage C owns it once there are anchors): each anchor has its own place (its AP position, um from the
+    atlas's front); the sections between two anchors are spaced evenly between them, and those beyond the first and last
+    anchor go on at the spacing of the two nearest anchors (one anchor only: at the spacing setting, from it). Without
+    anchors, the spacing is about the middle section. Positions are along the stack (section z + t_z), so this holds whatever
+    the loaded files' t_z were. Making a section an anchor moves nothing; removing one respaces the sections around it.
+    Move all anchors along AP shifts them all (and so everything) together. (_depth)
+  - Choose anchors automatically (default_anchors): the sections at 1/6, 1/2 and 5/6 of the stack (fewer than 8 sections:
+    1/4 and 3/4), so that no section is more than about a sixth (a quarter) of the stack from one. Clear anchors drops them
+    all and keeps every section where it is (the AP spacing they made too: _bake_depths). There are no anchors until one of
+    these, or a section's own Anchor button, makes some (a stack saved with anchors has them when it is opened).
+  - Level the sections holds anchors still (the page asks first: clear them, or keep them held).
+What is saved is still NeuroInfo's files, each with its section's whole values, so NeuroInfo reads them as before; the anchors
+are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone).
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
@@ -68,6 +93,40 @@ def is_ours(folder):
     return folder.name.lower().endswith("_edited" + SUFFIX) or os.path.normcase(os.path.abspath(folder)) in saved_folders()
 AUTOSAVE_DELAY_S = 1.0
 GLOBAL_KEYS = ("altitude", "azimuth", "scale_x", "scale_y", "ap_shift", "spacing")
+HOLD_KEYS = ("altitude", "azimuth", "scale_x", "scale_y")      # (what "anchors hold" undoes at the anchors)
+ANCHOR_FILE = "step6_anchors.json"
+
+
+def read_anchor_file(folder, stack_name=""):
+    """(anchor section numbers, anchors hold) saved with a transforms folder, or ([], True) if there are none."""
+    try:
+        doc = json.loads((Path(folder) / ANCHOR_FILE).read_text(encoding="utf-8"))
+        if stack_name and doc.get("stack") not in (None, "", stack_name):
+            return [], True
+        return sorted({int(n) for n in doc.get("anchors", [])}), bool(doc.get("anchors_hold", True))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return [], True
+
+
+AUTO_FRACTIONS = (1 / 6, 1 / 2, 5 / 6)       # (three anchors: no section is more than ~1/6 of the stack from one)
+AUTO_FRACTIONS_FEW = (1 / 4, 3 / 4)          # (fewer than AUTO_FEW sections: two, no section more than ~1/4 from one)
+AUTO_FEW = 8
+
+
+def default_anchors(numbers):
+    """Choose anchors automatically: the sections at 1/6, 1/2 and 5/6 along the stack (front to back), so that no
+    section is more than about a sixth of the stack from an anchor; with fewer than AUTO_FEW sections, at 1/4 and 3/4."""
+    numbers = sorted(numbers)
+    if not numbers:
+        return []
+    fractions = AUTO_FRACTIONS if len(numbers) >= AUTO_FEW else AUTO_FRACTIONS_FEW
+    last = len(numbers) - 1
+
+    def place(f):                    # (halves rounded toward the nearer end, the back ones mirroring the front: symmetric)
+        if f <= 0.5:
+            return int(math.ceil(f * last - 0.5))
+        return last - int(math.ceil((1 - f) * last - 0.5))
+    return sorted({numbers[place(f)] for f in fractions})
 
 
 def _autosave_files(cache_dir):
@@ -120,14 +179,21 @@ class RegistrationEditor:
         self.ap_shift, self.spacing = 0.0, self.spacing0
         numbers = sorted(reg.sections)
         self.middle = numbers[len(numbers) // 2] if numbers else 1
+        anchors, self.anchors_hold = read_anchor_file(base_folder, reg.stack_name)
+        self.anchors = [n for n in anchors if n in reg.sections]
+        self.anchor_depth = {a: 0.0 for a in self.anchors}     # (each anchor's t_z from the loaded files': see _depth)
+        self.original_anchors, self.original_hold = list(self.anchors), self.anchors_hold
         self.undo, self.gesture = [], None
+        self.undo_count = 0            # (undo steps taken minus undone, never trimmed: the page orders its own Undo by it)
         self.dirty = False
+        self.version = 0               # (counts changes: an estimate made on one state is not applied to another)
         self.saved_to = ""
         key = hashlib.sha1(f"{self.jpx_path.lower()}|{self.base_folder.lower()}".encode()).hexdigest()[:16]
         self.autosave_path = Path(cache_dir) / f"atlas_edits_{key}.json"
         self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
         self._autosave_timer = None
         self.pending_restore = ""      # (the time of the edits offered back, while they are; their file: restore_path)
+        self.auto_restored, self.auto_restored_undo = "", -1     # (restored by themselves at the start: when, and the undo count then)
         self.restore_path = None
         for p in (self.autosave_path, self.earlier_path):
             try:
@@ -160,13 +226,19 @@ class RegistrationEditor:
         s = self.reg.sections[n]
         pivot = self._frame_point(n, self.pivots.get(n))
         return {"number": n, "rotation": s.in_plane_deg, "shift_x": float(s.shift[0]), "shift_y": float(s.shift[1]),
-                "changed": not self._same_section(n), "pivot": [float(pivot[0]), float(pivot[1])] if pivot is not None else None}
+                "changed": not self._same_section(n), "pivot": [float(pivot[0]), float(pivot[1])] if pivot is not None else None,
+                "anchor": n in self.anchors, "offset": self.offset(n) if n not in self.anchors else None,
+                "ap": self.ap_position(n)}
 
     def state(self, n=None):
         with self.lock:
             return {"globals": self.globals(), "section": self.section_state(n) if n is not None else None,
-                    "dirty": self.dirty, "can_undo": bool(self.undo), "saved_to": self.saved_to,
+                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold, "from_scratch": self.from_scratch,
+                    "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors}, "beyond_spacing": self.beyond_spacing(),
+                    "anchor_gaps": self.anchor_gaps(),
+                    "dirty": self.dirty, "can_undo": bool(self.undo), "undo_count": self.undo_count, "saved_to": self.saved_to,
                     "pending_restore": self.pending_restore, "elsewhere": self.elsewhere,
+                    "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
 
     def _same_section(self, n):
@@ -187,6 +259,7 @@ class RegistrationEditor:
             if kind == "undo":
                 if self.undo:
                     self._restore_snapshot(self.undo.pop())
+                    self.undo_count -= 1
                     self.gesture = None
                     self._changed()
                 return self.state(n)
@@ -210,14 +283,46 @@ class RegistrationEditor:
                         pass
                 self.restore_path, self.pending_restore = None, ""
                 return self.state(n)
-            if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all"):
+            if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all", "anchor", "anchors_hold",
+                        "interpolate", "anchor_ap", "level", "auto_anchors", "clear_anchors", "anchors_ap_shift"):
                 g = op.get("gesture")
                 if g is None or g != self.gesture:            # (a whole drag is one undo step)
                     self.undo.append(self._snapshot())
+                    self.undo_count += 1
                     del self.undo[:-UNDO_MAX]
                 self.gesture = g
+                # (an anchor moved: the sections up to the next anchors follow it; see the module's text)
+                before = self._anchor_params() if n in self.anchors and kind in ("move", "rotate", "set_section",
+                                                                                "reset_section") else None
                 if kind == "global":
                     self._set_global(op.get("key"), float(op.get("value")))
+                elif kind == "anchors_hold":
+                    self.anchors_hold = bool(op.get("on"))
+                elif kind == "interpolate":
+                    self._interpolate()
+                elif kind == "anchor":
+                    a = int(op.get("number", n if n is not None else -1))       # (stage C's table names the anchor itself)
+                    if a in self.reg.sections:
+                        on = bool(op.get("on", a not in self.anchors))
+                        self._set_anchors(sorted(set(self.anchors) | {a}) if on else [b for b in self.anchors if b != a])
+                elif kind == "anchor_ap":
+                    a = int(op.get("number", n if n is not None else -1))       # (stage C's table names the anchor itself)
+                    if a in self.anchors:
+                        self._set_anchor_ap(a, float(op.get("value")))
+                elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
+                    self._bake_depths()
+                    self._set_anchors(default_anchors(self.reg.sections))
+                elif kind == "clear_anchors":
+                    self._bake_depths()
+                elif kind == "anchors_ap_shift":
+                    by = float(op.get("by", 0))
+                    for a in self.anchors:
+                        k = self._ap_gain(a)
+                        if abs(k) > 1e-9:
+                            self.anchor_depth[a] += by / k
+                    self._set_depths()
+                elif kind == "level":
+                    self._level(op.get("corrections") or [])
                 elif n in self.reg.sections:
                     if kind == "move":
                         self._move(n, float(op.get("du", 0)), float(op.get("dv", 0)))
@@ -233,6 +338,8 @@ class RegistrationEditor:
                             s.shift[1] = float(op["shift_y"])
                     elif kind == "reset_section":
                         self._reset_section(n)
+                if before is not None:
+                    self._propagate(before)
                 if kind == "reset_all":
                     for m in self.reg.sections:
                         self._reset_section(m)
@@ -242,6 +349,201 @@ class RegistrationEditor:
     def _set_global(self, key, value):
         if key not in GLOBAL_KEYS:
             raise ValueError(f"unknown setting {key!r}")
+        held = None
+        if key in HOLD_KEYS and self.anchors_hold and self.anchors:      # (where each anchor's centre is now: 2D view and AP)
+            held = {a: (self._frame_point(a, self._pivot(a))[:2], self.ap_position(a)) for a in self.anchors}
+        self._set_global_values(key, value)
+        if held:
+            for _ in range(3):                  # (the tilt couples the two a little: a few rounds put both back)
+                before = self._anchor_params()
+                for a, ((u, v), _ap) in held.items():
+                    now = self._frame_point(a, self._pivot(a))
+                    self._move(a, u - now[0], v - now[1])
+                self._propagate(before)
+                for a, (_uv, ap) in held.items():
+                    k = self._ap_gain(a)
+                    if abs(k) > 1e-9:
+                        self.anchor_depth[a] += (ap - self.ap_position(a)) / k
+                self._set_depths()
+
+    def _level(self, corrections):
+        """Level the sections (section_symmetry): [[number, deg, du(, dv(, pu, pv))], ...], each turned by deg in the 2D
+        view's frame about (pu, pv) (the frame point its pivot was at when estimated; default: where it is now), then moved
+        du um left-right (and dv up-down: the page's hand adjustment of the estimate). Turning about the estimate's point,
+        not today's pivot, keeps Apply exactly what the page previewed after the section was edited since. Anchors are left
+        as they are (the estimate holds them still)."""
+        anchors = set(self.anchors)
+        for c in corrections:
+            n, deg, du = int(c[0]), float(c[1]), float(c[2])
+            dv = float(c[3]) if len(c) > 3 else 0.0
+            if n not in self.reg.sections or n in anchors:
+                continue
+            if len(c) > 5:                  # (a turn about the old point = the same turn about today's pivot + a shift)
+                now = self._frame_point(n, self.pivots.get(n, self.reg.sections[n].center))[:2]
+                t = math.radians(deg)
+                R = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
+                d = (np.eye(2) - R) @ (np.array([float(c[4]), float(c[5])]) - now)
+                du, dv = du + float(d[0]), dv + float(d[1])
+            self._rotate(n, math.radians(deg), in_frame=True)
+            self._move(n, du, dv)
+
+    # ---- anchors ---------------------------------------------------------------------------------------------------
+    def _set_anchors(self, anchors):
+        """The anchor list becomes `anchors`: a new anchor keeps its depth where it is now (nothing moves); without a removed
+        one, the sections around it are spaced evenly again between the anchors left (see _depth)."""
+        anchors = sorted(set(anchors))
+        new = {a: self._depth(a) for a in anchors if a not in self.anchor_depth}
+        self.anchor_depth = {a: self.anchor_depth.get(a, new.get(a, 0.0)) for a in anchors}
+        self.anchors = anchors
+        self._set_depths()
+
+    def _base_place(self, n):
+        """Section n's place along the stack as loaded (or as Clear anchors left it): its z plus its t_z, the AP shift aside."""
+        return self.reg.section_z(n) + self.tz0[n]
+
+    def _depth(self, n):
+        """Section n's t_z relative to tz0 (the AP shift aside). No anchors: the spacing, about the middle section. Anchors:
+        places along the stack (_base_place + anchor_depth) on a straight line between two anchors (the sections between spaced
+        evenly); beyond the first and last, on at the spacing of the two nearest anchors (one anchor: the spacing setting)."""
+        sign = 1.0 if self.reg.z_spacing_um > 0 else -1.0
+        d = self.anchor_depth
+        if not d:
+            return sign * (self.spacing - self.spacing0) * (n - self.middle)
+        nums = sorted(d)
+        place = {a: self._base_place(a) + d[a] for a in nums}
+        if len(nums) == 1:
+            a = nums[0]
+            p = place[a] + sign * self.spacing * (n - a)
+        elif n <= nums[0] or n >= nums[-1]:
+            a, b = (nums[0], nums[1]) if n <= nums[0] else (nums[-2], nums[-1])
+            step = (place[b] - place[a]) / (b - a)
+            end = nums[0] if n <= nums[0] else nums[-1]
+            p = place[end] + step * (n - end)
+        else:
+            i = int(np.searchsorted(nums, n))
+            a, b = nums[i - 1], nums[i]
+            w = (n - a) / (b - a)
+            p = (1 - w) * place[a] + w * place[b]
+        return p - self._base_place(n)
+
+    def _bake_depths(self):
+        """Clear the anchors, every section staying where it is: its present t_z becomes its baseline (tz0), less what the
+        AP shift and spacing settings add without anchors."""
+        sign = 1.0 if self.reg.z_spacing_um > 0 else -1.0
+        for n, s in self.reg.sections.items():
+            k = self._ap_gain(n)
+            self.tz0[n] = (float(s.shift[2]) - (self.ap_shift / k if abs(k) > 1e-9 else 0.0)
+                           - sign * (self.spacing - self.spacing0) * (n - self.middle))
+        self.anchors, self.anchor_depth = [], {}
+        self._set_depths()
+
+    def beyond_spacing(self):
+        """How far apart (AP um) the sections beyond the end anchors are: {"front", "back"}, or None without anchors."""
+        if not self.anchors:
+            return None
+        nums = sorted(self.reg.sections)
+
+        def gap(a, b):
+            return abs(self.ap_position(b) - self.ap_position(a)) / abs(b - a) if a != b else None
+        first, last = self.anchors[0], self.anchors[-1]
+        front = gap(first, first - 1) if first - 1 in self.reg.sections else None
+        back = gap(last, last + 1) if last + 1 in self.reg.sections else None
+        return {"front": front, "back": back, "first": first, "last": last, "sections": [nums[0], nums[-1]]}
+
+    def _ap_gain(self, n):
+        """Atlas AP um per um of section n's t_z."""
+        s = self.reg.sections[n]
+        return (s.flip @ s.tilt_matrix @ np.diag(s.scale))[2, 2]
+
+    def ap_position(self, n):
+        """Where section n's centre is along the atlas's anterior-posterior axis (um from its front)."""
+        return float(self.reg.experiment_to_atlas(n, self._pivot(n))[0][2])
+
+    def _set_anchor_ap(self, n, value):
+        """Anchor n's centre to `value` um along AP; the sections between it and the next anchors are spaced evenly again, and
+        those beyond the end anchors go on at the end pair's spacing."""
+        k = self._ap_gain(n)
+        if abs(k) < 1e-9:
+            return
+        self.anchor_depth[n] = self.anchor_depth.get(n, self._depth(n)) + (value - self.ap_position(n)) / k
+        self._set_depths()
+
+    def anchor_gaps(self):
+        """[[anchor, next anchor, AP um per section between them]] for the anchor list."""
+        out = []
+        for a, b in zip(self.anchors, self.anchors[1:]):
+            out.append([a, b, abs(self.ap_position(b) - self.ap_position(a)) / (b - a)])
+        return out
+
+    def _pivot(self, n):
+        return np.asarray(self.pivots.get(n, self.reg.sections[n].center), float)
+
+    def params(self, n):
+        """Section n's in-plane place as (theta radians, q_x, q_y): see the module's text."""
+        s = self.reg.sections[n]
+        theta = 2 * math.asin(max(-1.0, min(1.0, s.versor[2])))
+        d = (self._pivot(n) - s.center)[:2]
+        c, si = math.cos(theta), math.sin(theta)
+        return np.array([theta, s.shift[0] + c * d[0] - si * d[1] - d[0], s.shift[1] + si * d[0] + c * d[1] - d[1]])
+
+    def set_params(self, n, p):
+        s = self.reg.sections[n]
+        theta = float(p[0])
+        s.versor[2] = math.sin(theta / 2)
+        d = (self._pivot(n) - s.center)[:2]
+        c, si = math.cos(theta), math.sin(theta)
+        s.shift[0] = p[1] - (c * d[0] - si * d[1]) + d[0]
+        s.shift[1] = p[2] - (si * d[0] + c * d[1]) + d[1]
+
+    def _anchor_params(self):
+        return {a: self.params(a) for a in self.anchors}
+
+    def baseline(self, anchor_params, n):
+        """The baseline (theta, q_x, q_y) at section n from the anchors' {number: params}, or None with no anchors."""
+        if not anchor_params:
+            return None
+        nums = sorted(anchor_params)
+        if n <= nums[0]:
+            return anchor_params[nums[0]]
+        if n >= nums[-1]:
+            return anchor_params[nums[-1]]
+        i = int(np.searchsorted(nums, n))
+        a, b = nums[i - 1], nums[i]
+        w = (n - a) / (b - a)
+        return (1 - w) * anchor_params[a] + w * anchor_params[b]
+
+    def _propagate(self, before):
+        """The anchors have moved from `before` ({number: params}) to where they are now: every other section moves by the
+        change of its baseline, keeping its own offset."""
+        after = self._anchor_params()
+        if not after or set(before) != set(after):
+            return
+        anchors = set(self.anchors)
+        for m in self.reg.sections:
+            if m in anchors:
+                continue
+            delta = self.baseline(after, m) - self.baseline(before, m)
+            if np.any(np.abs(delta) > 1e-12):
+                self.set_params(m, self.params(m) + delta)
+
+    def _interpolate(self):
+        """Every section between the first and last anchor: set to its baseline (its own offset dropped)."""
+        if len(self.anchors) < 2:
+            return
+        ap = self._anchor_params()
+        for m in self.reg.sections:
+            if self.anchors[0] < m < self.anchors[-1] and m not in ap:
+                self.set_params(m, self.baseline(ap, m))
+
+    def offset(self, n):
+        """Section n's own offset from the baseline (theta degrees, q_x, q_y um), or None with no anchors."""
+        b = self.baseline(self._anchor_params(), n)
+        if b is None:
+            return None
+        o = self.params(n) - b
+        return float(math.degrees(o[0])), float(o[1]), float(o[2])
+
+    def _set_global_values(self, key, value):
         if key in ("altitude", "azimuth"):
             i = 0 if key == "altitude" else 1
             v = math.sin(math.radians(-value) / 2)
@@ -259,12 +561,10 @@ class RegistrationEditor:
             self._set_depths()
 
     def _set_depths(self):
-        """Every section's t_z from NeuroInfo's, the AP shift and the spacing (the middle section keeps its place)."""
-        sign = 1.0 if self.reg.z_spacing_um > 0 else -1.0
+        """Every section's t_z from the loaded transforms', the AP shift, and the spacing and anchors (_depth)."""
         for n, s in self.reg.sections.items():
-            k = (s.flip @ s.tilt_matrix @ np.diag(s.scale))[2, 2]        # (atlas AP um per experiment um along the stack)
-            s.shift[2] = (self.tz0[n] + sign * (self.spacing - self.spacing0) * (n - self.middle)
-                          + (self.ap_shift / k if abs(k) > 1e-9 else 0.0))
+            k = self._ap_gain(n)                                          # (atlas AP um per experiment um along the stack)
+            s.shift[2] = self.tz0[n] + self._depth(n) + (self.ap_shift / k if abs(k) > 1e-9 else 0.0)
 
     def _move(self, n, du, dv):
         s = self.reg.sections[n]
@@ -290,15 +590,19 @@ class RegistrationEditor:
         s.shift[:2] = o.shift[:2]
 
     def _snapshot(self):
-        return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing)
+        return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing, list(self.anchors),
+                self.anchors_hold, dict(self.anchor_depth), dict(self.tz0))
 
     def _restore_snapshot(self, snap):
-        sections, self.ap_shift, self.spacing = snap
+        sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0 = snap
+        self.anchors, self.anchor_depth, self.tz0 = list(anchors), dict(depth), dict(tz0)
         for n, s in sections.items():
             self.reg.sections[n] = _copy(s)
 
     def _changed(self):
-        self.dirty = any(not self._same_all(n) for n in self.reg.sections) or self.ap_shift != 0 or self.spacing != self.spacing0
+        self.version += 1
+        self.dirty = (any(not self._same_all(n) for n in self.reg.sections) or self.ap_shift != 0 or self.spacing != self.spacing0
+                      or self.anchors != self.original_anchors or self.anchors_hold != self.original_hold)
         self._schedule_autosave()
 
     def _same_all(self, n):
@@ -332,6 +636,9 @@ class RegistrationEditor:
                 return
             doc = {"jpx": self.jpx_path, "base": self.base_folder, "time": time.strftime("%Y-%m-%d %H:%M"),
                    "ap_shift": self.ap_shift, "spacing": self.spacing,
+                   "anchors": list(self.anchors), "anchors_hold": self.anchors_hold,
+                   "tz0": {str(n): v for n, v in self.tz0.items()},
+                   "anchor_depth": {str(a): v for a, v in self.anchor_depth.items()},
                    "sections": {str(n): {"versor": s.versor.tolist(), "shift": s.shift.tolist(), "scale": s.scale.tolist()}
                                 for n, s in self.reg.sections.items()}}
         try:
@@ -350,6 +657,7 @@ class RegistrationEditor:
             self.pending_restore = ""
             return
         self.undo.append(self._snapshot())
+        self.undo_count += 1
         for key, d in doc.get("sections", {}).items():
             s = self.reg.sections.get(int(key))
             if s is not None:
@@ -357,6 +665,14 @@ class RegistrationEditor:
                 s.shift[:] = d["shift"]
                 s.scale[:] = d["scale"]
         self.ap_shift, self.spacing = float(doc.get("ap_shift", 0.0)), float(doc.get("spacing", self.spacing0))
+        if "anchors" in doc:
+            self.anchors = sorted({int(a) for a in doc["anchors"] if int(a) in self.reg.sections})
+            self.anchors_hold = bool(doc.get("anchors_hold", True))
+            depth = {int(a): float(v) for a, v in (doc.get("anchor_depth") or {}).items()}
+            self.anchor_depth = {a: depth.get(a, 0.0) for a in self.anchors}
+        for key, v in (doc.get("tz0") or {}).items():          # (Clear anchors keeps places by moving this baseline: see _bake_depths)
+            if int(key) in self.tz0:
+                self.tz0[int(key)] = float(v)
         self.pending_restore = ""
         if path == self.earlier_path:      # (they are this session's edits now: kept in its own autosave from here on)
             try:
@@ -381,7 +697,14 @@ class RegistrationEditor:
         for folder in (self.saved_to, self.base_folder):
             if folder and is_ours(folder) and Path(folder).name.endswith(SUFFIX):
                 return Path(folder).name[:-len(SUFFIX)]
+        if self.from_scratch:                           # (not '<stack>_edited': that may hold edits of NeuroInfo's registration)
+            return f"{self.reg.stack_name or Path(self.jpx_path).stem}_scratch"
         return self.output_folder().name[:-len(SUFFIX)]
+
+    @property
+    def from_scratch(self):
+        """Whether this started from no transforms (atlas_step5.scratch_folder: a folder name that is never made)."""
+        return Path(self.base_folder).name.endswith(" (from scratch)")
 
     def save_target(self, name):
         """The folder a name (SUFFIX added) means: beside the JPX. ValueError says what is wrong with the name."""
@@ -423,10 +746,16 @@ class RegistrationEditor:
             name = self.reg.stack_name
             items = sorted(self.reg.sections.items())
             texts = [(folder / f"{name}s{n:08d}.txt", aa.transform_text(s)) for n, s in items]
+            anchors, hold = list(self.anchors), self.anchors_hold
+            anchor_doc = json.dumps({"stack": name, "anchors": anchors, "anchors_hold": hold,
+                                     "note": "Step 6 of the section assembler: which sections are anchors. NeuroInfo does not use this file."},
+                                    indent=1)
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda pt: pt[0].write_text(pt[1], encoding="latin-1", newline="\r\n"), texts))
+        (folder / ANCHOR_FILE).write_text(anchor_doc, encoding="utf-8")
         with self.lock:
             self.saved_to = str(folder)
+            self.original_anchors, self.original_hold = anchors, hold
             self.dirty = False
             if self._autosave_timer is not None:
                 self._autosave_timer.cancel()

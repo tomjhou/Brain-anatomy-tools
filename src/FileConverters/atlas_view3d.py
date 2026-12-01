@@ -19,6 +19,8 @@ shows comes from here:
                           {"kind": "atlas", "error": ...} when another atlas was chosen in Settings (atlas_changed)
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
   POST /edit              an edit of the atlas registration ({"op": ..., "id": ...}; atlas_edit), answered with the new state
+  POST /level/estimate, /level/cancel, GET /level   Level the sections (section_symmetry), in the background; events
+                          {"kind": "level", ...}; applied by POST /edit {"op": "level"}
   (routes)                more requests that other modules add to view.routes (cell detection: detect_session)
 
 Live editing: a section's picture is drawn once, in its own (source) pixels; where it is in the atlas is only its matrix:
@@ -797,10 +799,22 @@ class StackInAtlas:
         # window and reads it, then calls use_registration(); listeners (e.g. cell detection) are told of the new registration
         self.transforms_folder = None
         self.on_load_transforms = None
+        # (the page's Close: the host closes as its window's X does, asking first about unsaved edits; None: no such button)
+        self.on_close_request = None
         self.registration_listeners = []
         self._on_saved = None
         self.view.routes[("GET", "/transforms")] = self._transforms_info
         self.view.routes[("POST", "/transforms/load")] = self._transforms_load
+        self.view.routes[("POST", "/close")] = self._close_request
+        # "Level the sections" (section_symmetry): estimated in the background; the page shows it and applies it (POST /edit
+        # {"op": "level"}). One job at a time; its result is kept through edits made since (Apply composes it on top of them,
+        # as the page previews it) until applied, estimated again, or other transforms are loaded.
+        self._level = {"running": False, "done": 0, "total": 0, "result": None, "version": None, "error": "", "stop": False,
+                       "applied": None}
+        self.view.routes[("POST", "/level/estimate")] = self._level_estimate
+        self.view.routes[("POST", "/level/cancel")] = self._level_cancel
+        self.view.routes[("POST", "/level/blank")] = self._level_blank
+        self.view.routes[("GET", "/level")] = lambda query, data: self._level_status()
 
     def section_number(self, sec):
         """Which of NeuroInfo's sections this is: its place in the stack (1 = first), as the JPX's frames were when
@@ -865,10 +879,13 @@ class StackInAtlas:
             self.view.add_sections(items)
         return len(items)
 
-    def start_editing(self, base_folder, on_saved=None):
-        """Let the page edit the atlas registration (atlas_edit.RegistrationEditor); its edits come in through view.on_edit."""
+    def start_editing(self, base_folder, on_saved=None, restore=False):
+        """Let the page edit the atlas registration (atlas_edit.RegistrationEditor); its edits come in through view.on_edit.
+        restore: the folder was chosen in the transforms list, so its unsaved edits kept on this computer (if any) are put
+        back at once (one Undo step; the page says so), rather than offered (Restore them)."""
         import atlas_edit
         self.transforms_folder, self._on_saved = Path(base_folder), on_saved
+        self._level.update(result=None, version=None, applied=None)   # (an estimate of the transforms before: not for these)
         pivots = {}
         for sec in self.stack.sections:
             n = self.section_number(sec)
@@ -885,12 +902,188 @@ class StackInAtlas:
         frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
         self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, self.stack.jpx_path or "", base_folder,
                                                     CACHE_DIR, on_saved=on_saved)
+        if restore and self.editor.pending_restore:
+            when = self.editor.pending_restore
+            self.editor.apply({"op": "restore"})
+            self.editor.auto_restored, self.editor.auto_restored_undo = when, self.editor.undo_count
         self.view.on_edit = self.edit
+        try:                                        # (an estimate not applied yet, with its hand adjustments: kept on disk)
+            rows = json.loads(self._level_file().read_text(encoding="utf-8")).get("result")
+            ids = {self.section_number(s): str(s.frame) for s in self.stack.sections}
+            rows = [dict(r, id=ids[r["n"]]) for r in rows or [] if r.get("n") in ids and r.get("n") in self.reg.sections]
+            if rows:
+                self._level["result"] = rows
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    def _level_file(self):
+        """Where the estimate waiting to be applied is kept (beside the editor's autosave): hand adjustments survive a restart."""
+        p = self.editor.autosave_path
+        return p.with_name(p.stem + "_level.json")
+
+    def _keep_level(self):
+        """(lock held) Write the waiting estimate to disk, or remove the file when there is none."""
+        try:
+            f = self._level_file()
+            if self._level["result"]:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                tmp = f.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"result": self._level["result"]}), encoding="utf-8")
+                os.replace(tmp, f)
+            elif f.is_file():
+                f.unlink()
+        except (OSError, AttributeError):
+            pass
+
+    # ---- Level the sections (section_symmetry) -------------------------------------------------------------------
+    def _level_items(self):
+        """(lock held) What section_symmetry.level_stack needs, for every section with a picture, in stack order."""
+        import atlas_alignment as aa
+        import atlas_slice
+        ed = self.editor
+        items, ids = [], {}
+        for sec in sorted(self.stack.sections, key=lambda s: s.index):
+            if sec.placeholder:
+                continue
+            parts = self._parts(sec)
+            if parts is None:
+                continue
+            img, kx, ky, is_frame, off, n = parts
+            if len(sec.case_points):
+                mask = outline_mask(sec, self.stack, is_frame, img.shape, kx, ky, off)
+            elif self.colorize is not None:
+                mask = self.colorize(img).max(axis=2) > NO_OUTLINE_THRESHOLD
+            else:
+                mask = img.max(axis=2) > 0
+            A = atlas_slice.plane_affine(self._matrix(sec, parts), ed.frame)
+            pivot = ed.pivots.get(n, self.reg.sections[n].center)
+            piv = ed._frame_point(n, pivot)[:2]
+            p = self.reg.experiment_to_atlas(n, pivot)[0].copy()
+            p[0] = aa.ATLAS_CENTRE_UM[0]                                     # (the atlas's midline, at the pivot's height and depth)
+            midline_u = float(ed.frame[0, :3] @ p + ed.frame[0, 3])
+            items.append((n, np.asarray(img, np.float32), mask, A, piv, midline_u))
+            ids[n] = str(sec.frame)
+        return items, ids
+
+    def _level_status(self):
+        j = self._level
+        return {k: j[k] for k in ("running", "done", "total", "result", "error")}
+
+    def _level_estimate(self, query, data):
+        """(server thread) Start estimating; progress and the result come as {"kind": "level", ...} events."""
+        if self.editor is None:
+            return {"error": "editing is not available here"}
+        j = self._level
+        if j["running"]:
+            return {"running": True}
+        with self._lock:
+            items, ids = self._level_items()
+            # (anchors are held still: the page asks first whether to clear them)
+            version, anchors = self.editor.version, list(self.editor.anchors)
+        if len(items) < 2:
+            return {"error": "the sections' pictures are not loaded yet"}
+        # (what there was: back if the estimate is stopped or fails; with keep, its hand-levelled rows stay as they are)
+        before = j["result"]
+        kept = {r["n"]: r for r in before or [] if r.get("tweaked")} if data.get("keep") else {}
+        # (which corrections: turn "deg", left-right "du", up-down "dv"; the others stay as they are in the chart)
+        params = tuple(p for p in ("deg", "du", "dv") if p in (data.get("params") or ("deg", "du", "dv")))
+        j.update(running=True, done=0, total=2 * len(items), result=None, error="", stop=False, version=version, applied=None)
+        self.view._broadcast({"kind": "level", "running": True, "done": 0, "total": j["total"]})
+
+        def work():
+            import section_symmetry as sy
+            last = [0.0]
+            import time as _time
+
+            def progress(done, total):
+                j["done"] = done
+                now = _time.monotonic()
+                if now - last[0] > 0.3 or done == total:
+                    last[0] = now
+                    self.view._broadcast({"kind": "level", "running": True, "done": done, "total": total})
+            try:
+                result = sy.level_stack(items, progress, stop=lambda: j["stop"], fixed=anchors, params=params)
+                if result is not None:
+                    pivots = {it[0]: it[4] for it in items}
+                    for r in result:
+                        r["id"] = ids.get(r["n"], "")
+                        r["pivot"] = [float(pivots[r["n"]][0]), float(pivots[r["n"]][1])]   # (frame u, v: the page's preview turns about it)
+                    result = self._merge_level(before, result, params, kept)
+                j.update(running=False, result=result if result is not None else before,
+                         error="" if result is not None else "stopped")
+            except Exception as e:
+                j.update(running=False, result=before, error=f"{type(e).__name__}: {e}")
+            with self._lock:
+                self._keep_level()
+            self.view._broadcast(dict(kind="level", **self._level_status()))
+        threading.Thread(target=work, daemon=True, name="level-sections").start()
+        return {"running": True}
+
+    @staticmethod
+    def _merge_level(before, new, params, kept):
+        """A new estimate of some corrections (params) put into the chart there was: each row takes the new values of those,
+        and keeps its others (and its pivot, which they turn about). Rows levelled by hand stay as they are when kept; rows
+        not estimated (no picture) stay too."""
+        sym = "deg" in params or "du" in params
+        old = {r["n"]: r for r in before or []}
+        merged = {}
+        for r in new:
+            b = old.get(r["n"])
+            if b is None:
+                row = dict(r)
+                for p in ("deg", "du", "dv"):
+                    if row.get(p) is None:
+                        row[p] = 0.0
+            else:
+                row = dict(b, anchor=r["anchor"])
+                if not (r["n"] in kept and not r["anchor"]):
+                    for p in params:
+                        row[p] = r[p]
+            if sym:
+                row.update(own_deg=r["own_deg"], own_du=r["own_du"], conf=r["conf"], flag=r["flag"], blank=False)
+            merged[r["n"]] = row
+        if not before:
+            return list(merged.values())
+        return [merged.get(b["n"], b) for b in before] + [r for n, r in merged.items() if n not in old]
+
+    def _level_blank(self, query, data):
+        """(server thread) No estimate yet: one of zeros for every section (the page's B opened), so that sections can be
+        levelled by hand in the 2D view and applied, without estimating. An estimate there already is kept."""
+        if self.editor is None:
+            return {"error": "editing is not available here"}
+        j = self._level
+        with self._lock:
+            if not j["running"] and not j["result"]:
+                ed, rows = self.editor, []
+                for sec in sorted(self.stack.sections, key=lambda s: s.index):
+                    n = self.section_number(sec)
+                    if sec.placeholder or n not in self.reg.sections:
+                        continue
+                    piv = ed._frame_point(n, ed.pivots.get(n, self.reg.sections[n].center))[:2]
+                    rows.append({"n": n, "own_deg": None, "own_du": None, "conf": 0.0, "deg": 0.0, "du": 0.0, "dv": 0.0,
+                                 "flag": False, "anchor": n in ed.anchors, "blank": True, "id": str(sec.frame),
+                                 "pivot": [float(piv[0]), float(piv[1])]})
+                if rows:
+                    j.update(result=rows, error="")         # (not "applied": Undo of an Apply still brings that back)
+                    self._keep_level()
+        self.view._broadcast(dict(kind="level", **self._level_status()))
+        return {"ok": True}
+
+    def _level_cancel(self, query, data):
+        self._level["stop"] = True
+        return {"ok": True}
 
     def _transforms_info(self, query, data):
-        return {"available": self.on_load_transforms is not None,
+        return {"available": self.on_load_transforms is not None, "can_close": self.on_close_request is not None,
                 "folder": self.transforms_folder.name if self.transforms_folder else "",
                 "path": str(self.transforms_folder or "")}
+
+    def _close_request(self, query, data):
+        """(server thread) The page's Close: passed to the host (its window asks about unsaved edits, as its X does)."""
+        if self.on_close_request is None:
+            return {"available": False}
+        self.on_close_request()
+        return {"ok": True}
 
     def _transforms_load(self, query, data):
         """(server thread) The page's Load transforms button: the host asks for the folder (in its window) and reads it."""
@@ -899,7 +1092,7 @@ class StackInAtlas:
         self.on_load_transforms()
         return {"ok": True}
 
-    def use_registration(self, registration, folder):
+    def use_registration(self, registration, folder, restore=False):
         """Other transforms for the same stack (read in full already): every section moves to its place in them, the
         atlas-aligned view's frame follows, and editing starts afresh on them. The pictures stay as they are."""
         with self._lock:
@@ -909,7 +1102,7 @@ class StackInAtlas:
                 self.editor._autosave_timer.cancel()
                 if self.editor.dirty:
                     self.editor._autosave()          # (the edits left behind: offered again when those transforms are loaded)
-            self.start_editing(folder, self._on_saved)
+            self.start_editing(folder, self._on_saved, restore=restore)
             self._refresh()
         for listener in list(self.registration_listeners):
             try:
@@ -928,8 +1121,49 @@ class StackInAtlas:
             sec = next((s for s in self.stack.sections if str(s.frame) == str(sid)), None)
             n = self.section_number(sec) if sec is not None else None
         with self._lock:
+            if data.get("op") == "level_tweak":
+                # (the page's hand adjustments of sections' corrections, one or many (rows: [{id, deg, du, dv, tweaked}]):
+                # not edits of the sections yet)
+                j = self._level
+                rows = {str(r.get("id")): r for r in j["result"] or [] if not r.get("anchor")}
+                done = 0
+                for t in data.get("rows") or [dict(data, id=sid)]:
+                    row = rows.get(str(t.get("id")))
+                    if row is not None:
+                        row.update(deg=float(t.get("deg", row["deg"])), du=float(t.get("du", row["du"])),
+                                   dv=float(t.get("dv", row.get("dv", 0.0))), tweaked=bool(t.get("tweaked", True)))
+                        done += 1
+                if done:
+                    self._keep_level()
+                return {"ok": done}
+            if data.get("op") == "level":
+                # (the estimate's corrections, as the page previews them: on top of the sections as they are now, turned
+                # about where each pivot was when estimated. So edits made since, by hand or not, do not void it.)
+                j = self._level
+                if not j["result"]:
+                    state = self.editor.state(n)
+                    state["error"] = "There is no estimate to apply: Estimate first."
+                    return state
+                data = dict(data, corrections=[[r["n"], r["deg"], r["du"], r.get("dv", 0.0), r["pivot"][0], r["pivot"][1]]
+                                               for r in j["result"] if not r.get("anchor")])
+                applied, j["result"] = j["result"], None
             state = self.editor.apply(data, n) if data.get("op") != "state" else self.editor.state(n)
+            j = self._level
+            if data.get("op") == "level":                   # (kept: Undo of the Apply brings the estimate back, adjustments too)
+                j["applied"] = (applied, self.editor.undo_count)
+                self._keep_level()
+            elif data.get("op") == "undo" and j.get("applied") and self.editor.undo_count < j["applied"][1]:
+                untouched_blank = j["result"] and all(r.get("blank") and not r.get("tweaked") for r in j["result"])
+                if (not j["result"] or untouched_blank) and not j["running"]:
+                    j["result"] = j["applied"][0]
+                    self._keep_level()
+                    self.view._broadcast(dict(kind="level", **self._level_status()))
+                j["applied"] = None
             self.refresh()
+            state["level_current"] = bool(self._level["result"])      # (an estimate is waiting to be applied)
+        # (the page knows sections by their id: the anchors' ids and numbers, for its anchor list)
+        ids = {self.section_number(s): str(s.frame) for s in self.stack.sections}       # (the page's ids are strings)
+        state["anchor_ids"] = [[a, ids[a]] for a in state.get("anchors", []) if a in ids]
         return state
 
     def refresh(self):

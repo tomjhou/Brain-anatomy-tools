@@ -206,10 +206,13 @@ export function applyVisibility() {
 function inOrder() { return [...sections.entries()].sort((a, b) => a[1].order - b[1].order).map(e => e[0]); }
 // the slider's steps: every section to come when known (so its range and the knob stay put while pictures arrive), else
 // the sections in so far
-function sliderSteps() { return slots.length ? slots.map(s => s.id) : inOrder(); }
+export function sliderSteps() { return slots.length ? slots.map(s => s.id) : inOrder(); }   // (level.js lines its chart up with them)
 const shortLabel = label => String(label).split(':')[0];
+let wasLoading = null;
 export function updateSectionBar() {
   const n = sections.size, total = Math.max(expected, n);
+  const loading = n === 0 || n < total;          // (level.js greys B out until every section is in)
+  if (loading !== wasLoading) { wasLoading = loading; window.dispatchEvent(new CustomEvent('sectionsloading', { detail: loading })); }
   $('loadStatus').textContent = n < total ? `Loading: ${n} of ${total}` : `${n} section${n === 1 ? '' : 's'}`;
   $('loadStatus').title = n < total ? `${n} of the ${total} sections are in so far` : `${n} section${n === 1 ? '' : 's'} in this project`;
   const list = sliderSteps(), slider = $('secSlider');

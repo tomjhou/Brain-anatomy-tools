@@ -216,6 +216,30 @@ def write_transforms(reg, folder, stack_name=None):
         (folder / f"{name}s{n:08d}.txt").write_text(transform_text(s), encoding='latin-1', newline='\r\n')  # as NeuroInfo's
 
 
+# Where a registration made from scratch puts the stack's centre: the middle of the CCF (25 um grid: 11400 x 8000 x 13200 um,
+# voxel centres), as NeuroInfo does (G4: F c + f = (5687.5, 3987.5, 6587.5)).
+ATLAS_CENTRE_UM = np.array([5687.5, 3987.5, 6587.5])
+NEUROINFO_FLIP = np.diag([1.0, -1.0, -1.0])      # F in every NeuroInfo file seen: experiment y (up) and z (down the stack) reversed
+
+
+def scratch_registration(numbers, stack_name, pixel_um, z0_um, z_spacing_um, canvas_w_px, canvas_h_px, centre=ATLAS_CENTRE_UM):
+    """A registration to start from, without NeuroInfo's: every section (`numbers`, 1 = the first) square to the atlas (no tilt,
+    no rotation, 100% scale), the canvas's centre on the atlas's centre line, the stack spread along anterior-posterior at its own
+    spacing, the middle section at the atlas's middle (section 1 at the front, as NeuroInfo has it). In NeuroInfo's own form:
+    c = the stack's centre, t = 0, f = centre - F c, so that tilt and scale turn and stretch about the stack's centre."""
+    numbers = sorted(int(n) for n in numbers)
+    if not numbers:
+        raise ValueError("no sections")
+    reg = Registration(stack_name=stack_name, pixel_um=pixel_um, z0_um=z0_um, z_spacing_um=z_spacing_um)
+    middle = numbers[len(numbers) // 2]
+    c = np.array([canvas_w_px * pixel_um / 2, -canvas_h_px * pixel_um / 2, reg.section_z(middle)])
+    f = np.asarray(centre, float) - NEUROINFO_FLIP @ c
+    for n in numbers:
+        reg.sections[n] = SectionTransform(flip=NEUROINFO_FLIP.copy(), flip_offset=f.copy(), flip_center=np.zeros(3),
+                                           versor=np.zeros(3), shift=np.zeros(3), scale=np.ones(3), center=c.copy())
+    return reg
+
+
 def read_stack_geometry(xml_path):
     """(pixel um, z0 um, z spacing um, slices) from the <images><image> entry of a NeuroInfo .xml (e.g. a detection
     run's or the stack's own); None for any that are missing."""

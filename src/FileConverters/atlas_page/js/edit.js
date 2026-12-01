@@ -2,11 +2,13 @@
 // goes there, comes back as the new state, and the sections it moved arrive as 'matrices' like any other change.
 // Moves and turns are sent at most one at a time: what the pointer does meanwhile is added up and sent next.
 //
-// The left panel's "Atlas alignment (all sections)" (the shared settings), the 2D bar's Undo, the top right's #editBar
+// The left panel's "Atlas alignment (all sections)" (the shared settings, and the anchors), the 2D bar's Undo and ☆ Anchor, the top right's #editBar
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut } from './view2d.js';
+import { select } from './scene3d.js';
+import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, levelTweaked } from './level.js';
 
 const GLOBALS = [
   ['altitude', 'Cutting angle, up-down (°)', -15, 15, 0.05], ['azimuth', 'Cutting angle, left-right (°)', -15, 15, 0.05],
@@ -45,60 +47,150 @@ function kickEdits() {
   fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
     .then(r => r.json().then(j => [r.status, j]))
     .then(([status, st]) => {
-      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit', 'undoGroup']) $(id).hidden = true; return; }
+      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'anchorFold', 'editBar', 'secEdit', 'anchorGroup', 'undoGroup']) $(id).hidden = true; return; }
       if (st.error) { $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad'; return; }
       showEditState(st, op.id);
     })
     .catch(e => { $('alignStatus').textContent = 'Not connected: ' + e.message; })
     .finally(() => { editBusy = false; kickEdits(); });
 }
+export const sendOp = op => sendEdit(op);          // (another module's edit, e.g. level.js's Apply)
 const sendGlobal = (key, value, gesture) =>
   sendEdit({ op: 'global', key, value, gesture, id: state.selected }, (last, op) =>
     last.op === 'global' && last.key === op.key && last.gesture === op.gesture ? (last.value = op.value, true) : false);
 export const askState = () => sendEdit({ op: 'state', id: state.selected },     // (stepping fast: only the newest is asked)
   (last, op) => last.op === 'state' ? (last.id = op.id, true) : false);
-export const undo = () => sendEdit({ op: 'undo', id: state.selected });
+export const undo = () => { if (!undoLevelTweak()) sendEdit({ op: 'undo', id: state.selected }); };   // (Level's hand adjustments first)
 
 function showEditState(st, forId) {
   if (forId !== state.selected) st = Object.assign({}, st, { section: editState && editState.section });  // (an answer about a section left since)
   editState = st;
+  window.dispatchEvent(new CustomEvent('editstate', { detail: st }));     // (level.js: is its estimate still current?)
   for (const [key, , , , step] of GLOBALS) {
     const v = st.globals[key], range = $('g_' + key), num = $('n_' + key);
     if (document.activeElement !== range) range.value = v;
     if (document.activeElement !== num) num.value = fmt(v, step);
   }
-  $('undoBtn').disabled = !st.can_undo;
+  $('undoBtn').disabled = !st.can_undo && !levelTweaked();
   const status = $('alignStatus');
   if (st.dirty) { status.textContent = 'Changed: not saved yet'; status.className = 'astatus changed'; status.title = ''; }
   else if (st.saved_to) { status.textContent = 'Saved to ' + st.saved_to.split(/[\\/]/).pop(); status.className = 'astatus'; status.title = st.saved_to; }
+  else if (st.from_scratch) { status.textContent = 'Started from scratch: nothing saved yet'; status.className = 'astatus changed'; status.title = ''; }
   else { status.textContent = "NeuroInfo's registration, unchanged"; status.className = 'astatus'; status.title = ''; }
+  $('secReset').title = st.from_scratch ? 'Back to where this section started (square to the atlas, centred)' : "Back to NeuroInfo's registration for this section";
+  // (the edits not saved last time, put back by themselves when their transforms were chosen: said until the next edit)
+  const restoredNow = !!st.auto_restored && st.undo_count === st.auto_restored_undo;
+  $('restoredNote').hidden = !restoredNow;
+  $('restoredNote').textContent = restoredNow ? `Your unsaved edits from ${st.auto_restored} are back (Undo takes them out).` : '';
   $('restoreBar').hidden = !st.pending_restore;
   $('restoreWhen').textContent = st.pending_restore || '';
   // unsaved edits kept from other transforms of this stack: offered back when those are loaded (Load transforms…)
   const other = st.elsewhere || [];
   $('elsewhere').hidden = !other.length;
   $('elsewhere').textContent = other.length ? 'Also unsaved: your edits on ' +
-    other.map(e => `${e.name} (${e.time})`).join(', ') + '. To get them back: Load transforms…, choose that folder, then Restore them.' : '';
+    other.map(e => `${e.name} (${e.time})`).join(', ') + '. To get them back: Load transforms…, choose that folder ' +
+    '(for edits made from scratch: Start from scratch), then Restore them.' : '';
   const s = st.section;
-  $('secEdit').hidden = !s;
+  $('secEdit').hidden = $('anchorGroup').hidden = !s;
   if (s) {
     if (document.activeElement !== $('secRot')) $('secRot').value = s.rotation.toFixed(2);
     if (document.activeElement !== $('secX')) $('secX').value = s.shift_x.toFixed(1);
     if (document.activeElement !== $('secY')) $('secY').value = s.shift_y.toFixed(1);
     $('secReset').disabled = !s.changed;
+    $('secAnchor').classList.toggle('on', !!s.anchor);
+    $('secAnchor').textContent = s.anchor ? '★ Anchor' : '☆ Anchor';
+    const o = s.offset;                                // (a section that is not an anchor: its own adjustment on top of the anchors')
+    $('secOffset').textContent = o ? `off the anchors' line by ${o[0].toFixed(2)}°, ${Math.hypot(o[1], o[2]).toFixed(0)} µm` : '';
   }
+  showAnchors(st);
 }
+
+// ---- C: Choose anchors (atlas_edit: moving an anchor carries the sections up to the next anchors along; once there are
+// anchors, they own the stack's AP: their places are typed here, and D's AP settings step aside) -------------------------
+const fmtUm = v => (v >= 0 ? '' : '−') + Math.abs(v).toFixed(0);
+function showAnchors(st) {
+  const list = st.anchor_ids || [], table = $('anchorTable'), ap = st.anchor_ap || {};
+  const gaps = new Map((st.anchor_gaps || []).map(([a, , um]) => [a, um]));
+  table.textContent = '';
+  if (!list.length) table.innerHTML = '<div class="astatus">No anchors yet.</div>';
+  for (const [i, [n, id]] of list.entries()) {
+    if (i > 0 && gaps.has(list[i - 1][0])) {
+      const g = document.createElement('div');
+      g.className = 'gap'; g.textContent = `${gaps.get(list[i - 1][0]).toFixed(1)} µm apart each`;
+      g.title = `Sections ${list[i - 1][0]} to ${n}: spaced evenly, this far apart along AP`;
+      table.appendChild(g);
+    }
+    const row = document.createElement('div'); row.className = 'arow2';
+    const a = document.createElement('a');
+    a.textContent = n; a.title = 'Go to section ' + n;
+    if (String(id) === String(state.selected)) a.className = 'here';
+    a.addEventListener('click', () => select(String(id), true));
+    const input = document.createElement('input');
+    input.type = 'number'; input.step = '10'; input.title = `Section ${n}'s centre along anterior-posterior: µm from the atlas's front. ` +
+      'Type a new place: the sections up to the next anchors are spaced evenly again.';
+    input.value = ap[String(n)] !== undefined ? ap[String(n)].toFixed(0) : '';
+    input.addEventListener('change', () => { if (input.value !== '') sendEdit({ op: 'anchor_ap', number: n, value: +input.value, id: state.selected }); });
+    const unit = document.createElement('span'); unit.className = 'dim'; unit.textContent = 'µm AP';
+    const rm = document.createElement('button');
+    rm.textContent = '✕'; rm.title = `Section ${n} no longer an anchor (the sections around it are spaced evenly again between the anchors left)`;
+    rm.addEventListener('click', () => sendEdit({ op: 'anchor', number: n, on: false, id: state.selected }));
+    row.append(a, input, unit, rm);
+    table.appendChild(row);
+  }
+  const b = st.beyond_spacing;
+  $('anchorBeyond').textContent = !b ? '' :
+    [b.front !== null && b.first > b.sections[0] ? `Before ${b.first}: ${b.front.toFixed(1)} µm apart` : '',
+     b.back !== null && b.last < b.sections[1] ? `after ${b.last}: ${b.back.toFixed(1)} µm apart` : ''].filter(Boolean).join('; ') +
+    (list.length === 1 ? ' (one anchor: at the section spacing in D)' : list.length ? ' (the spacing of the nearest two anchors, continued)' : '');
+  $('anchClear').disabled = !list.length;
+  $('anchorShiftRow').hidden = !list.length;
+  $('interpBtn').disabled = list.length < 2;
+  // D: along AP the anchors decide once there are any (Move all along AP gives way to C's Move all anchors; the spacing, to
+  // the anchors' own, once there are two)
+  const row = key => $('g_' + key).closest('.arow');
+  row('ap_shift').hidden = list.length > 0;
+  row('spacing').hidden = list.length > 1;
+  const spacingLabel = document.querySelector('label[for="g_spacing"]');
+  if (spacingLabel) spacingLabel.textContent = list.length === 1 ? 'Section spacing, on from the anchor (µm)' : 'Section spacing (µm)';
+  $('apNote').hidden = !list.length;
+  if (document.activeElement !== $('anchorsHold')) $('anchorsHold').checked = st.anchors_hold !== false;
+}
+$('anchAuto').addEventListener('click', () => {
+  const a = (editState && editState.anchors) || [];
+  if (a.length && !confirm(`Replace the anchors (${a.join(', ')}) with ones at 1/6, 1/2 and 5/6 of the stack?\n\nNothing moves (Undo brings the old ones back).`)) return;
+  sendEdit({ op: 'auto_anchors', id: state.selected });
+});
+$('anchClear').addEventListener('click', () => {
+  const a = (editState && editState.anchors) || [];
+  if (!a.length || !confirm(`Clear the anchors (${a.join(', ')})?\n\nEvery section stays exactly where it is (Undo brings them back).`)) return;
+  sendEdit({ op: 'clear_anchors', id: state.selected });
+});
+const shiftAnchors = sign => { const by = +$('anchShift').value; if (by) sendEdit({ op: 'anchors_ap_shift', by: sign * Math.abs(by), id: state.selected }); };
+$('anchShiftBack').addEventListener('click', () => shiftAnchors(1));      // (atlas AP grows toward the back)
+$('anchShiftFront').addEventListener('click', () => shiftAnchors(-1));$('secAnchor').addEventListener('click', () => {
+  const on = !(editState && editState.section && editState.section.anchor);
+  sendEdit({ op: 'anchor', on, id: state.selected });
+});
+$('anchorsHold').addEventListener('change', () => sendEdit({ op: 'anchors_hold', on: $('anchorsHold').checked, id: state.selected }));
+$('interpBtn').addEventListener('click', () => {
+  const a = (editState && editState.anchors) || [];
+  if (a.length < 2) return;
+  if (!confirm(`Place every section between ${a[0]} and ${a[a.length - 1]} exactly on the line between the anchors either side of it?\n\n` +
+               'Their own adjustments are dropped (Undo brings them back).')) return;
+  sendEdit({ op: 'interpolate', id: state.selected });
+});
 $('undoBtn').addEventListener('click', undo);
 
 // ---- Load transforms…: other transforms of this stack (the Section Assembler asks which, in its window) ------------------
 function showTransformsFolder(name, path) {
-  $('tfFolder').textContent = name ? 'Transforms: ' + name : '';
+  $('tfFolder').textContent = !name ? '' : name.endsWith(' (from scratch)') ? 'Transforms: none (started from scratch)' : 'Transforms: ' + name;
   $('tfFolder').title = path || '';
 }
 export async function startTransforms() {
   try {
     const r = await (await fetch('transforms')).json();
     $('loadTfBtn').hidden = !r.available;
+    $('closeBtn').hidden = !r.can_close;
     showTransformsFolder(r.folder, r.path);
   } catch (e) {}
 }
@@ -108,6 +200,16 @@ $('loadTfBtn').addEventListener('click', async () => {
   $('loadTfBtn').disabled = true;
   $('alignStatus').textContent = "Choose the transforms in the Section Assembler's window…"; $('alignStatus').className = 'astatus';
   try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; }
+});
+// ---- Close: the Section Assembler's Step 6 window closes as its own X does (asking there first about unsaved edits); once
+// it has, main.js's banner says so ---------------------------------------------------------------------------------------
+$('closeBtn').addEventListener('click', async () => {
+  state.closingOnPurpose = true;
+  $('alignStatus').textContent = editState && editState.dirty
+    ? 'Closing: your edits are not saved, so the Section Assembler asks first, in its window.' : 'Closing…';
+  $('alignStatus').className = 'astatus changed';
+  try { await fetch('close', { method: 'POST', body: '{}' }); } catch (e) {}
+  setTimeout(() => { state.closingOnPurpose = false; }, 60000);     // (answered Cancel: a later loss is not this close)
 });
 export function onTransforms(msg) {            // (the sections' new places came just before, as 'matrices')
   $('loadTfBtn').disabled = false;
@@ -170,8 +272,11 @@ $('secY').addEventListener('change', () => sendEdit({ op: 'set_section', id: sta
 let editDrag = null;
 export function startEditDrag(e) {              // true: this press edits the section (else view2d.js pans)
   if (!aligned() || !state.editOK || state.selected === null || e.ctrlKey || e.button !== 0) return false;
-  const pivot = editState && editState.section && editState.section.pivot;
-  editDrag = { rotate: e.shiftKey && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId) };
+  // (Level's preview showing this section: the drag adjusts the estimate's correction for it instead: level.js)
+  const row = levelRowToEdit(state.selected);
+  if (row) beginLevelTweak(row);
+  const pivot = row ? levelPivot(row) : editState && editState.section && editState.section.pivot;
+  editDrag = { rotate: e.shiftKey && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId), row };
   return true;
 }
 export const editDragging = () => editDrag !== null;
@@ -181,8 +286,11 @@ export function moveEditDrag(e) {
   if (d.rotate) {
     const a0 = Math.atan2(d.last[1] - d.pivot[1], d.last[0] - d.pivot[0]), a1 = Math.atan2(p[1] - d.pivot[1], p[0] - d.pivot[0]);
     let deg = (a1 - a0) * 180 / Math.PI; if (deg > 180) deg -= 360; if (deg < -180) deg += 360;
-    sendEdit({ op: 'rotate', id: state.selected, deg, gesture: d.gesture },
+    if (d.row) tweakLevel(d.row, deg, 0, 0);
+    else sendEdit({ op: 'rotate', id: state.selected, deg, gesture: d.gesture },
              (last, op) => last.op === 'rotate' && last.gesture === op.gesture ? (last.deg += op.deg, true) : false);
+  } else if (d.row) {
+    tweakLevel(d.row, 0, p[0] - d.last[0], p[1] - d.last[1]);
   } else {
     sendEdit({ op: 'move', id: state.selected, du: p[0] - d.last[0], dv: p[1] - d.last[1], gesture: d.gesture },
              (last, op) => last.op === 'move' && last.gesture === op.gesture ? (last.du += op.du, last.dv += op.dv, true) : false);

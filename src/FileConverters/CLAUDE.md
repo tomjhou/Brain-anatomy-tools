@@ -180,7 +180,62 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   find_transform_folders finds it; op save_check as typed, then save {name, replace}); folders Step 6 saved are listed in settings
   `atlas_saved_folders` (`atlas_edit.is_ours`: may be replaced, shown as "Step 6 (your edits)" in the chooser); others refused. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
   AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
-  rotation about its outline centre, shift solved from a move in the 2D frame. Undo per gesture; autosave in the picture
+  rotation about its outline centre, shift solved from a move in the 2D frame. Anchors (stage 1 of the anchor mode): sections
+  marked ★ Anchor (2D bar; list, "Anchors hold" and Interpolate in the alignment box) set a straight-line baseline of each
+  section's (rotation, pivot shift q); moving an anchor carries the sections up to the next anchors along (offsets kept,
+  never stored: file minus baseline); "anchors hold" re-places the anchors in the 2D frame after an angle or scale change;
+  saved as `step6_anchors.json` beside the ITK files (NeuroInfo ignores it), read back by read_anchor_file. Per-anchor AP
+  (stage C's table, um from the atlas front; op anchor_ap {number, value}): `_depth` gives each section's t_z offset from
+  places along the stack (section z + t_z): anchors' own, a straight line between (even spacing), the end pair's spacing on
+  beyond; no anchors: spacing about the middle. Depths are relative to tz0 (the loaded files; all 0 on reload). Page
+  stages A-E in the left panel (A View, B Level, C Choose anchors, D Atlas alignment, E Cell detection): no anchors until
+  C's "Choose automatically" (default_anchors: 1/6, 1/2, 5/6; under 8 sections 1/4, 3/4; symmetric rounding), the 2D
+  bar's ☆ Anchor, or a saved anchor file. C owns AP once there are anchors (table of anchor AP fields, Move all anchors,
+  Clear = _bake_depths: drop anchors, nothing moves); beyond the end anchors the end pair's spacing continues (one anchor:
+  D's spacing). D hides Move all along AP with anchors, and spacing with 2+. Hold keeps anchors' AP too. Level warns
+  when anchors exist (clear them / keep them held). Start from
+  scratch (the transforms chooser's button, also when none are found; the page's Load transforms… too): transform_chooser.SCRATCH
+  -> atlas_step5.scratch_folder ('<stack> (from scratch)' beside the JPX, never made: the autosave key) and
+  aa.scratch_registration (NeuroInfo's form: F = diag(1,-1,-1), c = stack centre, t = 0, f = ATLAS_CENTRE_UM - F c; no tilt,
+  100% scale; section 1 at the front); saved like any edits (default name '<stack>_scratch'). Level the sections
+  (`section_symmetry.py`, page level.js, before anchors): each section resampled into the 2D frame about its pivot; mirror
+  search over turn and left-right line (FFT row self-convolution; 0.6 picture band 80-400 um, skipping tile seams + 0.4
+  outline Dice), confidence; neighbours registered (ECC); corrections solved along the chain (robust IRLS on both) so torn
+  sections follow neighbours; anchors held. POST /level/estimate (background, {"kind": "level"} events), strip charts,
+  Apply = /edit op level: [n, deg, du, dv, pu, pv], turned about the estimate-time frame pivot (pu, pv), so it composes on
+  top of any edits made since exactly as the preview shows (the estimate is NOT dropped by edits; only Apply, a new
+  estimate or other transforms end it). Undo of the Apply restores it (_level["applied"] vs editor.undo_count). The
+  waiting estimate (with hand adjustments) is kept in <autosave stem>_level.json and reloaded by start_editing.
+  Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
+  --dock (66px, or above the chart when shown: level.js updateDock). Each row's x = its slider step's thumb centre
+  (scene3d.sliderSteps), so chart and slider line up. Shift-click selects rows; Interpolate = monotone cubic (PCHIP over
+  slider step) of deg/du/dv between the first and last selected, anchors skipped, marked tweaked, one Undo entry
+  ({rows: [...], after}); level_tweak takes rows: [...] in one request. While sections load (scene3d 'sectionsloading'
+  event) B and the chart are greyed (.busy), preview/hand-levelling off, no blank estimate. With B open (and aligned)
+  view2d.paintCut draws no atlas cut, only a cross hair: vertical at the atlas midline (ATLAS_CENTRE ML at the picture's
+  depth, through planeFrame.m), horizontal at the frame box's middle.
+  Per correction: each chart row has its own Estimate (POST /level/estimate {"params": ["deg"|"du"|"dv"]}) and
+  Interpolate; B's "Estimate all" and the header's "Interpolate all" do all three. level_stack(params): deg/du need the
+  symmetry scan; dv = chain solve of the ECC links' v (mv + pivot v difference) with a weak pull to 0 (DV_PULL 0.03:
+  removes section-to-section jitter, keeps the course; G4: a second pass after Apply leaves median 6 um, max jump 18 um).
+  _merge_level puts the new params into the existing rows (others, and their pivot, kept; tweaked rows kept with keep).
+  Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending
+  " (from scratch)", not a dir); choosing it returns the scratch folder, the Start from scratch button returns SCRATCH.
+  atlas_step5._from_chooser -> (folder, restore): restore unless SCRATCH; start_editing(restore=True) restores a pending
+  autosave at once (editor.auto_restored/_undo; the page's #restoredNote until the next edit). _remember_folder records
+  scratch too, so "(used last time)" is honest; _remembered_folder accepts is_scratch paths.
+  Page Close (#closeBtn, top right; shown when GET /transforms says can_close): POST /close -> sia.on_close_request,
+  set only by StandaloneAtlasView -> close_from_page on the Tk thread = ask_close (the X's own unsaved-edits question),
+  the window raised to ask and iconified again on Cancel. The page's banner then says "Closed" (state.closingOnPurpose).
+  Opening B with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
+  by hand and applied without estimating (also again after an Apply while B is open). Estimate {"keep": true} keeps the
+  tweaked rows as they are; a stopped/failed estimate puts back what there was. Page lost (SSE error > 1.5 s): main.js
+  greys everything out under #disconnected and swallows input until the news reconnects. G4: 16 s, re-estimate after Apply ~0. Preview (on by
+  default): view2d.displayTransform = level.previewTransform (turn about the result's frame pivot, du) composed with
+  pictureTransform, for the picture, previous overlay and detect tiles/cells only (the cut and hover keep pictureTransform);
+  skipped for sections that are anchors now. While the preview shows a non-anchor section, 2D drags adjust its row
+  (deg += turn about the shown centre pivot+(du,dv); du/dv += pan) instead of the section: /edit op level_tweak stores it
+  (no editor change, no version bump), the page's Undo interleaves tweaks with section edits by state.undo_count. Undo per gesture; autosave in the picture
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
   (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
 - Load transforms… (page, beside Save): POST /transforms/load -> `sia.on_load_transforms` (set by both hosts) ->

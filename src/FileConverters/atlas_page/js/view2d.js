@@ -18,6 +18,7 @@ import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorde
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
 import { setScaleBar } from './scalebar.js';
+import { previewTransform } from './level.js';
 
 export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
 const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
@@ -32,6 +33,16 @@ export function pictureTransform(s) {
   const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m;
   const A = (r, c) => P[r * 4] * M[0][c] + P[r * 4 + 1] * M[1][c] + P[r * 4 + 2] * M[2][c] + P[r * 4 + 3] * M[3][c];
   return [A(0, 0), A(1, 0), A(0, 1), A(1, 1), A(0, 3), A(1, 3)];
+}
+
+// Where the picture is DRAWN: pictureTransform, or with Level the sections' preview on, where Apply would put it (level.js).
+// Only the picture (and what is drawn on it: detail tiles, cells) uses this; the atlas cut and the region under the pointer
+// keep pictureTransform, the section as it really is.
+export function displayTransform(s, id) {
+  const T = pictureTransform(s), P = previewTransform(id);
+  if (!P) return T;
+  const [a, b, c, d, e, f] = T, [pa, pb, pc, pd, pe, pf] = P;
+  return [pa * a + pc * b, pb * a + pd * b, pa * c + pc * d, pb * c + pd * d, pa * e + pc * f + pe, pb * e + pd * f + pf];
 }
 
 // the server's cut (without the GPU cut): a picture of the borders, asked for at most every 60 ms
@@ -124,19 +135,20 @@ function paintCut() {
   const v = viewNow();
   if (!v.fitted) fit();
   else if (v.k < fitView().k * 0.9999) fit();      // (never farther out than the start: e.g. after the panel was widened)
-  $('twodTitle').textContent = 'Section ' + s.label;
+  $('twodTitle').textContent = 'Section ' + s.label + (previewTransform(state.selected) ? '   (preview: as Level would place it)' : '');
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
   ctx.imageSmoothingEnabled = true;
   if (s.image) {
-    ctx.save(); ctx.transform(...pictureTransform(s)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
+    ctx.save(); ctx.transform(...displayTransform(s, state.selected)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
-  const prev = $('showPrev').checked ? sections.get(neighbour(state.selected, -1)) : null;
+  const prevId = $('showPrev').checked ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
   if (prev && prev.image) {                       // (the previous section half see-through on top, in grey to tell it apart,
     ctx.save(); ctx.globalAlpha = 0.5; ctx.filter = 'grayscale(1)';   //  placed by its own transform)
-    ctx.transform(...pictureTransform(prev));
+    ctx.transform(...displayTransform(prev, prevId));
     ctx.drawImage(prev.image, 0, 0, 1, 1); ctx.restore();
   }
+  if (levelling()) { drawCrosshair(s, v, w, h, dpr); return; }
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx') && $('level').value !== 'off') {
     ctx.globalAlpha = cutAlpha();
@@ -150,6 +162,24 @@ function paintCut() {
     }
     ctx.globalAlpha = 1;
   }
+}
+// B: Level the sections open: no atlas yet (leveling only straightens each section's turn and centres it left-right), so
+// instead of the atlas cut, a cross hair: up-down, the atlas's midline (the line Level centres sections on) at this
+// section's depth; across, the middle of the view's frame (the middle of the 2D view as fitted). It moves with zoom and pan.
+const ATLAS_CENTRE = [5687.5, 3987.5];           // (um: as atlas_alignment.ATLAS_CENTRE_UM, ML and DV)
+const levelling = () => $('levelBox').open && aligned();
+function drawCrosshair(s, v, w, h, dpr) {
+  const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m, box = state.planeFrame.box;
+  const z = M[2][0] * 0.5 + M[2][1] * 0.5 + M[2][3];          // (the atlas depth of the picture's middle)
+  const p = [ATLAS_CENTRE[0], ATLAS_CENTRE[1], z];
+  const u = P[0] * p[0] + P[1] * p[1] + P[2] * p[2] + P[3], vv = (box[1] + box[3]) / 2;
+  const x = v.ox + v.k * u, y = v.oy + v.k * vv;               // (screen, CSS pixels)
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.strokeStyle = 'rgba(255, 209, 102, 0.85)'; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, h);
+  ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(w, Math.round(y) + 0.5);
+  ctx.stroke();
 }
 function viewToTexture(s, x, y) {                 // view coordinates -> texture (s, t), through the picture's transform
   const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;

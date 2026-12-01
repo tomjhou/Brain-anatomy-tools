@@ -1,6 +1,7 @@
 /* The Step 6 page's look (atlas_page/index.html). */
 :root { --bg: #12141a; --panel: rgba(28, 31, 40, 0.92); --text: #dde3ee; --muted: #8b94a7; --accent: #ffd166;
-        --line: #3c4458; --twod: 46%; }
+        --line: #3c4458; --twod: 46%;
+        --dock: 66px; }   /* (the bottom strip the 2D panel ends above: the section bar, and the Level chart when shown: level.js) */
 [hidden] { display: none !important; }   /* (the 'hidden' attribute wins over display: flex / block set by a class) */
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
              font: 13px/1.4 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
@@ -40,10 +41,11 @@ body.split #view { right: var(--twod); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
 #editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; }
 #editBar .astatus { text-align: right; }
-#saveDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+#levelAsk, #saveDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
            width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
-#saveDlg::backdrop { background: rgba(0,0,0,.45); }
-#saveDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#levelAsk::backdrop, #saveDlg::backdrop { background: rgba(0,0,0,.45); }
+#levelAsk .dlgTitle, #saveDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#levelAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
 #saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
 #saveDlg input[type=text] { flex: 1; min-width: 0; background: #12141a; color: var(--text); border: 1px solid var(--line);
                             border-radius: 4px; padding: 4px 6px; font: inherit; }
@@ -63,9 +65,10 @@ button:hover { background: #38405a; }
 .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text); }
 .check label { margin: 0; color: inherit; }
 #status { position: fixed; left: 12px; bottom: 10px; color: var(--muted); }
-#sectionBar { position: fixed; left: 12px; right: 12px; bottom: 34px; display: flex; align-items: center; gap: 10px;
+#sectionBar { position: fixed; left: 12px; right: 12px; bottom: 34px; z-index: 6; display: flex; align-items: center; gap: 10px;
               padding: 5px 10px; background: var(--panel); border-radius: 6px; }
-body.split #sectionBar { right: calc(var(--twod) + 12px); }
+/* (the section bar spans the whole width, under the 2D panel too: finer steps through many sections, and the Level chart
+   lines up with it) */
 /* (the texts beside the slider keep one width whatever they say: when "(not loaded yet)" widened the label, the slider shrank under
    the pointer, which then pointed at another section, e.g. 157 between 145 and 146) */
 #loadStatus { color: var(--muted); white-space: nowrap; flex: none; width: 9em; overflow: hidden; text-overflow: ellipsis; }
@@ -85,11 +88,11 @@ body.split #sectionBar { right: calc(var(--twod) + 12px); }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
         font-size: 15px; pointer-events: none; }
-#twod { position: fixed; top: 0; right: 0; bottom: 0; width: var(--twod); display: none; flex-direction: column;
+#twod { position: fixed; top: 0; right: 0; bottom: var(--dock); width: var(--twod); display: none; flex-direction: column;
         background: #0d0f14; border-left: 1px solid var(--line); }
 body.split #twod { display: flex; }
 /* the bar between the 3D and 2D views: drag it to share the width (main.js; remembered in this browser) */
-#divider { position: fixed; top: 0; bottom: 0; right: calc(var(--twod) - 4px); width: 8px; cursor: col-resize; z-index: 5;
+#divider { position: fixed; top: 0; bottom: var(--dock); right: calc(var(--twod) - 4px); width: 8px; cursor: col-resize; z-index: 5;
            display: none; }
 body.split #divider { display: block; }
 #divider:hover, #divider.dragging { background: rgba(255, 209, 102, 0.35); }
@@ -129,9 +132,53 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .pair input[type=number], #secEdit input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
 .astatus { margin-top: 6px; color: var(--muted); }
+#secAnchor.on { background: var(--accent); color: #000; }
+/* C: the anchors, one row each (section, AP, remove), with the spacing between them */
+#anchorTable { margin-top: 8px; }
+#anchorTable .arow2 { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+#anchorTable .arow2 a { color: var(--accent); cursor: pointer; width: 3.2em; }
+#anchorTable .arow2 a.here { text-decoration: underline; }
+#anchorTable .arow2 input { width: 70px; background: #1b1f29; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+                            padding: 1px 4px; font: inherit; }
+#anchorTable .arow2 button { padding: 0 6px; }
+#anchorTable .gap { color: var(--muted); font-size: 11px; padding-left: 3.6em; }
+#anchShift { width: 64px; background: #1b1f29; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+             padding: 1px 4px; font: inherit; }
 .astatus.changed { color: var(--accent); }
 .astatus.bad { color: #ff8a8a; }
 #restoreBar { margin-top: 6px; padding: 6px; border: 1px solid var(--accent); border-radius: 4px; }
 button:disabled { opacity: 0.45; cursor: default; }
+/* Level the sections: its controls in the panel, its chart over the bottom of the 3D view */
+#lvProg { width: 100%; margin-top: 6px; }
+#levelChart { position: fixed; left: 12px; right: 12px; bottom: 66px; z-index: 6; padding: 6px 10px 6px; background: var(--panel);
+              border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); z-index: 4; }
+/* (beside the panel when the 3D view is wide; over it, from the left edge, when that would leave the chart under ~600 px) */
+#levelChart .lcHead { display: flex; align-items: center; gap: 10px; }
+#levelChart .lcTitle { font-weight: 600; }
+#levelChart .lcHead .check { margin-top: 0; }
+#levelChart #lcInfo { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#levelChart .lcLabel { color: var(--muted); font-size: 11px; margin-top: 4px; }
+#levelChart canvas { display: block; width: 100%; height: 70px; cursor: pointer; }
+#levelChart canvas.short { height: 46px; }
+/* each chart, and on its right its own Estimate and Interpolate (right of the section slider's end, so the chart still
+   lines up with it) */
+#levelChart .lcRow { display: flex; align-items: center; gap: 8px; }
+#levelChart .lcRow canvas { flex: 1; min-width: 0; }
+#levelChart .lcBtns { display: flex; flex-direction: column; gap: 4px; width: 92px; flex: none; }
+#levelChart .lcBtns button { padding: 1px 6px; font-size: 12px; }
+#levelChart button:disabled { opacity: 0.45; cursor: default; }
+#levelChart #lcSelInfo { white-space: nowrap; }
+/* while the sections are loading: B and its chart greyed out, out of reach (level.js) */
+#levelBox.busy .foldBody > :not(#lvLoading), #levelChart.busy { opacity: 0.4; pointer-events: none; }
+#levelChart .lcKey { font-size: 11px; margin-top: 4px; }
 #noWebGL { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px;
            background: #3a1517; border: 1px solid #e5484d; z-index: 10; }
+/* the Section Assembler closed: everything greyed out and blocked under a banner (main.js) */
+#disconnected { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
+                background: rgba(20, 22, 28, 0.72); backdrop-filter: grayscale(1) blur(2px); cursor: not-allowed; }
+#disconnected[hidden] { display: none; }
+#disconnected .dcBanner { max-width: 520px; margin: 16px; padding: 22px 28px; border-radius: 10px; text-align: center;
+                          background: #2a1214; border: 2px solid #e5484d; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6); cursor: default; }
+#disconnected .dcTitle { font-size: 34px; font-weight: 700; color: #ff6b6b; letter-spacing: 0.04em; margin-bottom: 10px; }
+#disconnected .dcText { font-size: 14px; line-height: 1.45; margin-top: 8px; }
+#disconnected .dcWait { font-size: 12px; color: var(--muted); margin-top: 14px; }

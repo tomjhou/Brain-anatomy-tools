@@ -31,17 +31,51 @@ def _settings_key(stack):
 def _remembered_folder(stack):
     import jpx_aligner as ja
     folder = ja.load_settings().get("atlas_transforms", {}).get(_settings_key(stack))
-    return Path(folder) if folder and Path(folder).is_dir() else None
+    return Path(folder) if folder and (Path(folder).is_dir() or is_scratch(folder)) else None
 
 
 def _remembered_folder_of(jpx_path):
     import jpx_aligner as ja
     key = os.path.normcase(os.path.abspath(jpx_path))
     folder = ja.load_settings().get("atlas_transforms", {}).get(key)
-    return Path(folder) if folder and Path(folder).is_dir() else None
+    return Path(folder) if folder and (Path(folder).is_dir() or is_scratch(folder)) else None
+
+
+SCRATCH_SUFFIX = " (from scratch)"
+
+
+def scratch_folder(stack):
+    """What a registration started from scratch is known by (the transforms chooser's "Start from scratch"): a folder name that
+    is never made ('<stack> (from scratch)' beside the JPX); unsaved edits on it are kept and offered back by it, as for a real
+    one. Saving writes a real folder, as always."""
+    p = Path(stack.jpx_path) if stack.jpx_path else Path(stack.folder) / "stack"
+    return p.parent / (p.stem + SCRATCH_SUFFIX)
+
+
+def is_scratch(folder):
+    return folder is not None and Path(folder).name.endswith(SCRATCH_SUFFIX) and not Path(folder).is_dir()
+
+
+def _from_chooser(stack, folder):
+    """The chooser's answer as (folder, restore): SCRATCH (the Start from scratch button: a fresh start) becomes
+    scratch_folder(stack) with restore False; a folder chosen in the list (its "From scratch (unsaved edits)" row too) has
+    restore True: its unsaved edits, if it has any, are restored by themselves (StackInAtlas.start_editing)."""
+    import transform_chooser
+    if folder is transform_chooser.SCRATCH:
+        return scratch_folder(stack), False
+    return folder, folder is not None
+
+
+def scratch_registration(stack, px, z0, dz):
+    """A plain registration of every section of the stack (atlas_alignment.scratch_registration)."""
+    name = Path(stack.jpx_path).stem if stack.jpx_path else "stack"
+    return aa.scratch_registration([sec.index + 1 for sec in stack.sections], name, px, z0, dz,
+                                   stack.canvas_w * stack.pixel_um / px if px else stack.canvas_w,
+                                   stack.canvas_h * stack.pixel_um / px if px else stack.canvas_h)
 
 
 def _remember_folder(stack, folder):
+    """The folder used, for the chooser's "(used last time)": a start from scratch too (its row, while it has unsaved edits)."""
     import jpx_aligner as ja
     known = ja.load_settings().get("atlas_transforms", {})
     known = known if isinstance(known, dict) else {}
@@ -65,10 +99,11 @@ def stack_geometry(stack):
 
 def read_in_background(folder, stack, report, done):
     """(worker thread) NeuroInfo's transforms in `folder` and the stack's geometry (both read from what may be a network
-    drive, slowly), then done(reg, geometry, error) through the caller's queue. report(done, total) as files are read."""
+    drive, slowly), then done(reg, geometry, error) through the caller's queue. report(done, total) as files are read.
+    A scratch folder (is_scratch): reg is None, to be made by scratch_registration once the spacing is known."""
     def work():
         try:
-            reg = aa.read_transforms(folder, progress=report)
+            reg = None if is_scratch(folder) else aa.read_transforms(folder, progress=report)
             geometry = stack_geometry(stack)
         except (OSError, ValueError) as e:
             done(None, None, e)
@@ -119,25 +154,28 @@ def load_other_transforms(root, call, status, sia, stack):
     def choose(folders):
         import transform_chooser
         status("Choose the atlas transforms (in the Section Assembler's window)...", False)
-        folder = transform_chooser.choose_transform_folder(root, stack.jpx_path or stack.folder, folders,
-                                                           sia.transforms_folder, always_ask=True)
+        folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(
+            root, stack.jpx_path or stack.folder, folders, sia.transforms_folder, always_ask=True))
         if folder is None:
             finish("")
             return
-        status(f"Reading the atlas transforms in {folder.name}...", True)
+        status("Starting from scratch..." if is_scratch(folder) else f"Reading the atlas transforms in {folder.name}...", True)
         read_in_background(folder, stack, lambda i, n: None,
-                           lambda reg, geometry, error: call(lambda: use(folder, reg, geometry, error)))
+                           lambda reg, geometry, error: call(lambda: use(folder, reg, geometry, error, restore)))
 
-    def use(folder, reg, geometry, error):
+    def use(folder, reg, geometry, error, restore):
         if error is not None:
             messagebox.showerror("Step 6", f"Couldn't read the transforms in\n{folder}\n\n{error}", parent=root)
             finish(f"Couldn't read the transforms in {folder.name}")
             return
         px, z0, dz, _source = geometry
-        reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz or sia.reg.z_spacing_um
+        dz = dz or sia.reg.z_spacing_um
+        if reg is None:
+            reg = scratch_registration(stack, px, z0, dz)
+        reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
         _remember_folder(stack, folder)
-        sia.use_registration(reg, folder)
-        finish(f"Atlas transforms from {folder.name}", ok=True)
+        sia.use_registration(reg, folder, restore=restore)
+        finish("Started from scratch" if is_scratch(folder) else f"Atlas transforms from {folder.name}", ok=True)
         problems = sia.mismatch()
         if problems:
             messagebox.showwarning("Step 6: the transforms may not fit this stack",
@@ -199,11 +237,13 @@ def _chosen(app, stack, folders, remembered):
     if stack is not app.stack:
         app.atlas = None
         return
-    folder = transform_chooser.choose_transform_folder(app.root, stack.jpx_path or stack.folder, folders, remembered)
+    folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(app.root, stack.jpx_path or stack.folder,
+                                                                                     folders, remembered))
     if folder is None:
         app.atlas = None
         app.var_status.set("")
         return
+    app.atlas["restore"] = restore
     _with_folder(app, stack, folder, len(folders))
 
 
@@ -229,12 +269,14 @@ def _with_folder(app, stack, folder, n_found, read=None):
             app.atlas = None
             return
         dz = -abs(dz)
+    if reg is None:                                         # (Start from scratch)
+        reg = scratch_registration(stack, px, z0, dz)
     reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
     _remember_folder(stack, folder)
     sia = v3.StackInAtlas(stack, reg, dict(app.previews), set(app.frame_previews), _colorizer(app),
                           on_select=lambda frame: app.msgs.put(("call", lambda: _picked(app, frame))))
     app.atlas.update(sia=sia, folder=folder)
-    sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
+    sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved), restore=app.atlas.get("restore", False))
     sia.on_load_transforms = lambda: app.msgs.put(("call", lambda: stack is app.stack and load_other_transforms(
         app.root, lambda fn: app.msgs.put(("call", fn)), lambda text, busy: app.var_status.set(text and f"Step 6: {text}"),
         sia, stack)))
@@ -674,11 +716,12 @@ class StandaloneAtlasView:
         import transform_chooser
         folders = self.found[0]
         self.set_phase("Choosing the atlas transforms...", False)
-        folder = transform_chooser.choose_transform_folder(self.root, self.path, folders, _remembered_folder_of(self.path))
+        folder, self.restore_edits = _from_chooser(self.opened, transform_chooser.choose_transform_folder(
+            self.root, self.path, folders, _remembered_folder_of(self.path)))
         if folder is None:
             self.close()
             return
-        self.var_search.set(f"Atlas transforms: {folder.name}")
+        self.var_search.set("Atlas transforms: none (started from scratch)" if is_scratch(folder) else f"Atlas transforms: {folder.name}")
         self.with_folder(self.opened, folder, len(folders))
 
     def transforms_status(self, text, busy):
@@ -699,7 +742,7 @@ class StandaloneAtlasView:
         if self.closed:
             return
         if read is None:           # (read off the Tk thread, then back here)
-            self.set_phase(f"Reading the atlas transforms in {folder.name}...", False)
+            self.set_phase("Starting from scratch..." if is_scratch(folder) else f"Reading the atlas transforms in {folder.name}...", False)
             read_in_background(folder, stack, lambda i, n: self.put("progress", (i, n)),
                                lambda reg, geometry, error: self.put("call", lambda: self.with_folder(
                                    stack, folder, n_found, (reg, geometry, error))))
@@ -715,12 +758,16 @@ class StandaloneAtlasView:
                 self.close()
                 return
             dz = -abs(dz)
+        if reg is None:                                     # (Start from scratch)
+            reg = scratch_registration(stack, px, z0, dz)
         reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
         _remember_folder(stack, folder)
         self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
-        self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved))
+        self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved),
+                               restore=getattr(self, "restore_edits", False))
         self.sia.on_load_transforms = lambda: self.put("call", lambda: not self.closed and load_other_transforms(
             self.root, lambda fn: self.put("call", fn), self.transforms_status, self.sia, stack))
+        self.sia.on_close_request = lambda: self.put("call", self.close_from_page)
         if self.boxes:                  # (cell detection searches the JPX's own frames: only here, where they are what is shown)
             import detect_session
             self.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
@@ -799,6 +846,26 @@ class StandaloneAtlasView:
             if choice is None or (choice == "save" and not save_as_from_window(self.root, editor)):
                 return
         self.close()
+
+    def close_from_page(self):
+        """The page's Close button: as the window's X. If it asks about unsaved edits, the window comes up in front to ask
+        (it is minimized while the page is open) and goes back down if the answer is Cancel."""
+        if self.closed:
+            return
+        try:
+            was_down = self.root.state() == "iconic"
+        except Exception:
+            was_down = False
+        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
+        if editor is not None and editor.dirty:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)            # (over the browser, which has the focus)
+            self.root.after(300, lambda: not self.closed and self.root.attributes("-topmost", False))
+            self.root.focus_force()
+        self.ask_close()
+        if not self.closed and was_down:
+            self.root.iconify()
 
     def close(self):
         if self.closed:

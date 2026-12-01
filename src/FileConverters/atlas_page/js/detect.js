@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 import { $, state } from './state.js';
 import { scene, sections, draw } from './scene3d.js';
-import { pictureTransform, drawCut, cut } from './view2d.js';
+import { displayTransform, drawCut, cut } from './view2d.js';
 import { drawTileLayer, drawFrameTiles, showLoading } from './tiles.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
@@ -246,7 +246,7 @@ function showSignalKey() {
 }
 
 export function drawDetectLayer(ctx, s, v) {
-  const id = state.selected, T = pictureTransform(s), pv = dstate && dstate.preview;
+  const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = $('dDetail').checked || $('dSignal').checked;
   if (pvActive && pv && detail && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
   else if (pvActive && pv && detail && id !== null && !pv.error) {

@@ -4,11 +4,17 @@
     choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False)
 
 folders are atlas_view3d.find_transform_folders' (folder, number of section files, date of its newest section file).
-Returns the folder (a Path), or None when cancelled. With no folder found, the folder is browsed for; with exactly one
-(and nothing else remembered), that one is used without asking. Otherwise a list: newest first by default (a heading
+Returns the folder (a Path), SCRATCH ("Start from scratch": no transforms; Step 6 makes a plain registration to align
+with anchors, atlas_alignment.scratch_registration), or None when cancelled. With no folder found, the list says so and offers
+Another folder... and Start from scratch; with exactly one (and nothing else remembered), that one is used without asking. Otherwise a list: newest first by default (a heading
 sorts by that column; clicked again, the other way), the folder used last time selected, Enter or a double-click uses it.
 always_ask (the Step 6 page's Load transforms): the list even for a single folder. The list comes to the front (it may be asked
 for from the browser, with this program's window behind it).
+
+Unsaved edits made from scratch (never saved, so in no folder) are a row of their own, "From scratch (unsaved edits)": choosing it
+returns the never-made '<stack> (from scratch)' folder they are kept under (Step 6 restores them), where the Start from scratch
+button returns SCRATCH (a fresh start; the old edits are still offered back on the page). Step 6 restores a chosen folder's
+unsaved edits by itself.
 
 Cell detections: NeuroInfo's cell detection named X writes X_points.csv and the X_transforms folder it used side by side,
 so a folder <X>_transforms with an <X>_points.csv beside it holds that detection's transforms. Its cells are counted per
@@ -31,6 +37,14 @@ COLUMNS = [  # (key, heading, width, anchor)
 TRANSFORMS_SUFFIX, POINTS_SUFFIX = "_transforms", "_points.csv"
 _COUNTS_FILE = "points_counts.json"       # (in atlas_view3d's cache folder) {path|size|mtime: {marker: cells}}
 _counts_lock = threading.Lock()
+
+
+class _Scratch:
+    def __repr__(self):
+        return "SCRATCH"
+
+
+SCRATCH = _Scratch()        # (what choose_transform_folder returns for "Start from scratch")
 
 
 def points_file_of(folder):
@@ -118,16 +132,40 @@ def _browse(parent, jpx_path):
     return Path(folder) if folder else None
 
 
+SCRATCH_ROW = "From scratch (unsaved edits)"
+SCRATCH_SUFFIX = " (from scratch)"        # (as atlas_step5's: the name a registration started from scratch is kept under)
+
+
+def _unsaved(jpx_path):
+    """atlas_edit.unsaved_edits for this JPX ({} if they can't be read)."""
+    try:
+        import atlas_edit
+        import atlas_view3d as v3
+        return atlas_edit.unsaved_edits(jpx_path, v3.CACHE_DIR)
+    except Exception:
+        return {}
+
+
+def _scratch_work(unsaved):
+    """(scratch folder, "YYYY-MM-DD HH:MM") of unsaved edits made from scratch, or None. Such work has no folder to list (it
+    was never saved), so the list shows it as a row of its own; choosing it returns that (never made) folder, whose edits
+    Step 6 then restores."""
+    for folder, when in unsaved.values():
+        p = Path(folder)
+        if p.name.endswith(SCRATCH_SUFFIX) and not p.is_dir():
+            return p, when
+    return None
+
+
 def choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False):
     folders = _with_remembered(folders, remembered)
-    if not folders:
-        return _browse(parent, jpx_path)
-    if len(folders) == 1 and not always_ask:
+    unsaved = _unsaved(jpx_path)
+    if len(folders) == 1 and not always_ask and _scratch_work(unsaved) is None:
         return Path(folders[0][0])
-    return _ask(parent, jpx_path, folders, remembered)
+    return _ask(parent, jpx_path, folders, remembered, unsaved)
 
 
-def _ask(parent, jpx_path, folders, remembered):
+def _ask(parent, jpx_path, folders, remembered, unsaved):
     base = Path(jpx_path).parent
     dlg = tk.Toplevel(parent)
     dlg.withdraw()
@@ -135,15 +173,20 @@ def _ask(parent, jpx_path, folders, remembered):
     dlg.transient(parent)
     f = ttk.Frame(dlg, padding=12)
     f.pack(fill=tk.BOTH, expand=True)
-    ttk.Label(f, text=(f"{len(folders)} folders hold" if len(folders) > 1 else "One folder holds")
-              + f" atlas transforms of {Path(jpx_path).name}. Which one should be shown?",
-              wraplength=760, justify="left").pack(anchor="w")
+    if folders:
+        heading = ((f"{len(folders)} folders hold" if len(folders) > 1 else "One folder holds")
+                   + f" atlas transforms of {Path(jpx_path).name}. Which one should be shown?")
+    else:
+        heading = (f"No atlas transforms of {Path(jpx_path).name} were found beside it. Choose the folder they are in "
+                   "(Another folder...), or Start from scratch.")
+    ttk.Label(f, text=heading, wraplength=760, justify="left").pack(anchor="w")
     ttk.Label(f, foreground="gray30", wraplength=760, justify="left",
               text="Newest first (by the date of the newest section file inside). Click a heading to sort by it, again for the "
                    "other way. Double-click a folder, or select it and click Use.\nCell detections: the cells in NeuroInfo's "
                    "<name>_points.csv beside a <name>_transforms folder (the detection those transforms were made "
                    "with), per marker.\n\"Unsaved edits\": atlas edits made on that folder and not saved, kept on this computer; "
-                   "Restore them on the page after choosing it.").pack(anchor="w", pady=(2, 8))
+                   f"choosing it brings them back (Undo on the page takes them back out). \"{SCRATCH_ROW}\": edits made from "
+                   "scratch and not saved.").pack(anchor="w", pady=(2, 8))
 
     holder = ttk.Frame(f)
     holder.pack(fill=tk.BOTH, expand=True)
@@ -158,12 +201,22 @@ def _ask(parent, jpx_path, folders, remembered):
     cell_totals = {}    # item id -> cells in its detection (-1: none; for sorting)
     to_count = []       # (item id, points file)
     remembered_id = None
-    try:                # (unsaved atlas edits kept on this computer, by the folder they were made on: offered back there)
-        import atlas_edit
-        import atlas_view3d as v3
-        unsaved = atlas_edit.unsaved_edits(jpx_path, v3.CACHE_DIR)
-    except Exception:
-        unsaved = {}
+    same = lambda a, b: os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    # (unsaved atlas edits kept on this computer, by the folder they were made on: restored when it is chosen)
+    scratch = _scratch_work(unsaved)
+    if scratch is not None:                         # (work from scratch, never saved: a row of its own)
+        folder, when = scratch
+        try:
+            stamp = time.mktime(time.strptime(when, "%Y-%m-%d %H:%M"))
+        except (ValueError, OverflowError):
+            stamp = 0
+        name = SCRATCH_ROW + ("   (used last time)" if remembered is not None and same(remembered, folder) else "")
+        values = {"name": name, "kind": "from scratch", "sections": "", "cells": "", "when": when, "where": "(not saved)"}
+        rows["scratch"] = (folder, values, stamp)
+        cell_totals["scratch"] = -1
+        tree.insert("", "end", iid="scratch", values=[values[k] for k in keys])
+        if remembered is not None and same(remembered, folder):
+            remembered_id = "scratch"
     for i, (folder, n, mtime) in enumerate(folders):
         folder = Path(folder)
         try:
@@ -210,10 +263,11 @@ def _ask(parent, jpx_path, folders, remembered):
         tree.heading(key, text=heading, command=lambda k=key: sort_by(k))
         tree.column(key, width=width, anchor=anchor, stretch=key in ("name", "where"))
     resort()
-    first = remembered_id if remembered_id is not None else tree.get_children()[0]
-    tree.selection_set(first)
-    tree.focus(first)
-    tree.see(first)
+    first = remembered_id if remembered_id is not None else next(iter(tree.get_children()), None)
+    if first is not None:
+        tree.selection_set(first)
+        tree.focus(first)
+        tree.see(first)
 
     # the cell counts, read in the background (one file at a time) and shown as each comes
     counted = queue.Queue()
@@ -262,11 +316,26 @@ def _ask(parent, jpx_path, folders, remembered):
             result["folder"] = folder
             dlg.destroy()
 
+    def scratch():
+        result["folder"] = SCRATCH
+        dlg.destroy()
+
     buttons = ttk.Frame(f)
     buttons.pack(fill=tk.X, pady=(10, 0))
     ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
-    ttk.Button(buttons, text="Use", command=use, default="active").pack(side=tk.RIGHT, padx=(0, 6))
+    ttk.Button(buttons, text="Use", command=use, default="active", state="normal" if rows else "disabled").pack(
+        side=tk.RIGHT, padx=(0, 6))
     ttk.Button(buttons, text="Another folder...", command=browse).pack(side=tk.LEFT)
+    start = ttk.Button(buttons, text="Start from scratch", command=scratch)
+    start.pack(side=tk.LEFT, padx=(6, 0))
+    try:
+        from tooltip import Tooltip
+        start._tip = Tooltip(start, "No transforms: every section square to the atlas (no tilt, 100% scale), centred on it and "
+                                   "spread along anterior-posterior at the stack's spacing. Then place anchors, and set the "
+                                   "cutting angle and scale. Saved as NeuroInfo's files, like any edits. A fresh start: "
+                                   f"to carry on with unsaved work from scratch, choose \"{SCRATCH_ROW}\" in the list instead.")
+    except Exception:
+        pass
     tree.bind("<Double-1>", lambda e: use() if tree.identify_row(e.y) else None)
     dlg.bind("<Return>", use)
     dlg.bind("<Escape>", lambda e: dlg.destroy())

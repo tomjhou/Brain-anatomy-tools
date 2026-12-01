@@ -513,6 +513,7 @@ class StandaloneAtlasView:
         ttk.Button(row, text="Close (ends the session)", command=self.ask_close).pack(side=tk.RIGHT)
         self.show_button = ttk.Button(row, text="Show in the browser again", command=self.show, state="disabled")
         self.show_button.pack(side=tk.RIGHT, padx=(0, 6))
+        ttk.Button(row, text="Settings…", command=self.open_settings).pack(side=tk.LEFT)   # (the atlas: the open page follows a change)
         self.root.protocol("WM_DELETE_WINDOW", self.ask_close)
         try:
             import screen_area
@@ -783,6 +784,11 @@ class StandaloneAtlasView:
     def show(self):
         if self.sia is not None:
             self.sia.view.start(open_browser=True)
+
+    def open_settings(self):
+        """The Settings button: the assembler's Settings (the start window's too): a new atlas is shown by the open page at once."""
+        import assembler_settings
+        assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def ask_close(self):
         """The Close button and the window's X: with atlas edits not saved yet, asks first (they are kept either way)."""

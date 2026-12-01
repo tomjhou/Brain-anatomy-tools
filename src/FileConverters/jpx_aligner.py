@@ -743,6 +743,7 @@ class Aligner:
         om.add_checkbutton(label="Edits also move subsequent sections", variable=self.var_follow)
         om.add_checkbutton(label="Advanced mode", variable=self.var_advanced, command=self.advanced_option_changed)
         fm.add_cascade(label="Options", menu=om)
+        fm.add_command(label="Settings...", command=self.open_settings)
         fm.add_separator()
         fm.add_command(label="Exit", command=self.quit)
         menu.add_cascade(label="File", menu=fm)
@@ -3191,6 +3192,11 @@ class Aligner:
         self.redraw()
 
     # ---------------------------------------------------------------- run
+
+    def open_settings(self):
+        """File > Settings...: the assembler's Settings (the start window's too): the atlas Step 6 draws, and the logs."""
+        import assembler_settings
+        assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def open_log_folder(self):
         """Tools > Open the log folder: an Explorer window on the folder the program keeps its logs, settings and picture cache in (the export

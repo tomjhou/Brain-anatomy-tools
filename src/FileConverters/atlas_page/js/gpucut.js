@@ -9,7 +9,7 @@
 import * as THREE from 'three';
 import { $, state } from './state.js';
 import { borders, sections, applyVisibility } from './scene3d.js';
-import { aligned, pictureTransform, drawCut, forgetServerCut } from './view2d.js';
+import { aligned, pictureTransform, drawCut, forgetServerCut, refreshCut } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
 // Fill: the brain tinted in one shade, but the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS) left empty
@@ -98,22 +98,44 @@ function setCutLook(mat) {
 const cutGL = $('cutGL');
 let r2 = null, scene2 = null, cam2 = null, quad2 = null, mat2 = null, mat3 = null;
 
+function useVolume(mat, data, nx, ny, nz, header, codeTex) {    // (a cut material's volume, replacing the one it had)
+  mat.uniforms.labels.value?.dispose(); mat.uniforms.codes.value?.dispose();
+  mat.uniforms.labels.value = integerTexture3D(data, nx, ny, nz);
+  mat.uniforms.codes.value = codeTex();
+  mat.uniforms.origin.value.set(...header.origin);
+}
+
+function serverBorders() {                       // (the 3D borders back to the server's pictures of the cut)
+  if (borders.material === mat3) {
+    borders.material = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, opacity: +$('cutOp').value / 100 });
+    borders.onBeforeRender = () => {};
+  }
+}
+
+// The atlas volume, drawn here from then on. Called again when another atlas is chosen in Settings (the server's "atlas"
+// event): the same renderer and materials get the new volume.
+let gpuSeq = 0;
 export async function loadGpu() {
+  const seq = ++gpuSeq, again = !!r2;
   try {
     if (new URLSearchParams(location.search).has('nogpu'))
       throw Object.assign(new Error('turned off by ?nogpu in the address'), { webgl: true });
-    const reply = await fetch('labels.json');
+    const reply = await fetch('labels.json', { cache: 'no-store' });
     if (!reply.ok) throw new Error(await reply.text());          // (no atlas volume: the server's cuts say so too)
     const header = await reply.json();
     if (!header.dims) throw new Error('no atlas volume');
-    const buf = await (await fetch('labels.bin')).arrayBuffer();
+    const buf = await (await fetch('labels.bin', { cache: 'no-store' })).arrayBuffer();
+    if (seq !== gpuSeq) return;                  // (another atlas chosen meanwhile: its load does the rest)
     const [nx, ny, nz] = header.dims;
     const labels = new Uint16Array(buf);
     if (labels.length !== nx * ny * nz) throw new Error('the atlas volume is not the size its header says');
-    try { r2 = new THREE.WebGLRenderer({ canvas: cutGL, alpha: true, antialias: false, premultipliedAlpha: true }); }
-    catch (err) { throw Object.assign(err, { webgl: true }); }
-    if (!r2.capabilities.isWebGL2) throw Object.assign(new Error('this browser has WebGL 1 only, not WebGL2'), { webgl: true });
-    r2.setClearColor(0x000000, 0);
+    if (!r2) {
+      try { r2 = new THREE.WebGLRenderer({ canvas: cutGL, alpha: true, antialias: false, premultipliedAlpha: true }); }
+      catch (err) { throw Object.assign(err, { webgl: true }); }
+      if (!r2.capabilities.isWebGL2) throw Object.assign(new Error('this browser has WebGL 1 only, not WebGL2'), { webgl: true });
+      r2.setClearColor(0x000000, 0);
+    }
     const n = header.labels, codes = new Uint16Array(n * 4);
     header.codes.forEach((row, lv) => row.forEach((c, i) => { codes[lv * n + i] = c; }));
     for (const [i, nm] of Object.entries(header.names))         // (row 3: 1 = brain tissue: tinted / filled; ventricles left empty)
@@ -121,31 +143,41 @@ export async function loadGpu() {
     const codeTex = () => { const t = new THREE.DataTexture(codes, n, 4, THREE.RedIntegerFormat, THREE.UnsignedShortType);
       t.internalFormat = 'R16UI'; t.minFilter = t.magFilter = THREE.NearestFilter; t.unpackAlignment = 1; t.needsUpdate = true; return t; };
     // 2D: the full volume
-    mat2 = cutMaterial();
-    Object.assign(mat2.uniforms, { labels: { value: integerTexture3D(labels, nx, ny, nz) }, codes: { value: codeTex() } });
-    mat2.uniforms.dims.value.set(nx, ny, nz); mat2.uniforms.origin.value.set(...header.origin);
-    mat2.depthTest = false; mat2.polygonOffset = false;
-    scene2 = new THREE.Scene(); cam2 = new THREE.Camera();
-    quad2 = new THREE.Mesh(new THREE.BufferGeometry(), mat2); quad2.frustumCulled = false; scene2.add(quad2);
-    quad2.geometry.setIndex([0, 1, 2, 0, 2, 3]);
-    quad2.geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(12), 3));
+    if (!mat2) {
+      mat2 = cutMaterial();
+      mat2.depthTest = false; mat2.polygonOffset = false;
+      scene2 = new THREE.Scene(); cam2 = new THREE.Camera();
+      quad2 = new THREE.Mesh(new THREE.BufferGeometry(), mat2); quad2.frustumCulled = false; scene2.add(quad2);
+      quad2.geometry.setIndex([0, 1, 2, 0, 2, 3]);
+      quad2.geometry.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(12), 3));
+    }
+    useVolume(mat2, labels, nx, ny, nz, header, codeTex);
+    mat2.uniforms.dims.value.set(nx, ny, nz);
     // 3D: every other voxel each way (an eighth of the memory; the 3D view's sections are small on the screen)
     const hx = Math.ceil(nx / 2), hy = Math.ceil(ny / 2), hz = Math.ceil(nz / 2), half = new Uint16Array(hx * hy * hz);
     for (let z = 0, o = 0; z < hz; z++) for (let y = 0; y < hy; y++) {
       const row = ((2 * z) * ny + 2 * y) * nx;
       for (let x = 0; x < hx; x++) half[o++] = labels[row + 2 * x];
     }
-    mat3 = cutMaterial();
-    Object.assign(mat3.uniforms, { labels: { value: integerTexture3D(half, hx, hy, hz) }, codes: { value: codeTex() } });
-    mat3.uniforms.dims.value.set(nx, ny, nz); mat3.uniforms.origin.value.set(...header.origin); mat3.uniforms.stepv.value = 2;
-    borders.material.map?.dispose(); borders.material.dispose();
-    borders.material = mat3;
-    borders.onBeforeRender = () => { mat3.uniforms.toAtlas.value.copy(borders.matrixWorld); };
+    if (!mat3) { mat3 = cutMaterial(); mat3.uniforms.stepv.value = 2; }
+    useVolume(mat3, half, hx, hy, hz, header, codeTex);
+    mat3.uniforms.dims.value.set(nx, ny, nz);
+    if (borders.material !== mat3) {
+      borders.material.map?.dispose(); borders.material.dispose();
+      borders.material = mat3;
+      borders.onBeforeRender = () => { mat3.uniforms.toAtlas.value.copy(borders.matrixWorld); };
+    }
     Object.assign(gpu, { ready: true, header, labels, dims: [nx, ny, nz], origin: header.origin });
     forgetServerCut();
     if (state.selected !== null) placeGpuBorders();
     applyVisibility(); drawCut();
   } catch (e) {
+    if (seq !== gpuSeq) return;
+    if (again && !e.webgl) {                     // (another atlas that can't be read: the server's cuts say why)
+      console.warn('The atlas could not be loaded:', e);
+      gpu.ready = false; serverBorders(); forgetServerCut(); clearGpuCut(); applyVisibility(); refreshCut(); drawCut();
+      return;
+    }
     console.warn('The atlas is drawn by the server instead:', e);
     if (e.webgl) {                               // (the cuts still come, from the server: slower, and only when stepping stops)
       const w = $('gpuWarn');

@@ -136,6 +136,14 @@ export function addSections(infos) {
   if (state.waiting !== null && infos.some(info => info.id === state.waiting)) select(state.waiting, true);   // (stepped to before it came)
 }
 
+// another atlas chosen in Settings: its brain (and the atlas-aligned view's window, which follows the brain); the sections stay
+export async function reloadShell() {
+  const data = await (await fetch('scene.json', { cache: 'no-store' })).json();
+  await loadShell(data.shell);
+  state.planeFrame = data.frame;
+  applyVisibility(); draw();
+}
+
 export async function loadScene() {
   const seq = ++loadSeq, late = lateAdds = new Map();
   const data = await (await fetch('scene.json', { cache: 'no-store' })).json();

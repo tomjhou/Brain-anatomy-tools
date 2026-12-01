@@ -15,9 +15,9 @@
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
-         setView, draw, resize, loadScene, updateSectionBar } from './scene3d.js';
+         setView, draw, resize, loadScene, reloadShell, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
-import { aligned, drawCut, refreshCut, unfitViews } from './view2d.js';
+import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut } from './view2d.js';
 import { askState, undo, startTransforms, onTransforms } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
@@ -104,7 +104,16 @@ events.onmessage = e => {
     draw();
   } else if (msg.kind === 'select') select(msg.id, false);
   else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells(); }
+  else if (msg.kind === 'atlas') onAtlasChanged(msg);
 };
+// another atlas chosen in the Section Assembler's Settings: its brain, and its regions for the cuts and names (the sections stay)
+function onAtlasChanged(msg) {
+  $('status').textContent = msg.error ? `The atlas chosen in Settings couldn't be read: ${msg.error}`
+                                      : 'The atlas chosen in Settings is shown.';
+  reloadShell();
+  forgetServerCut(); refreshCut();                 // (the server's cuts, if they are what is shown)
+  if (gpu.ready || !msg.error) loadGpu();
+}
 // The whole scene is fetched each time the news connects (at the start, and again after a lost connection reconnects): news
 // sent before that, or while it was away, would otherwise be missed for good (a section that never comes). The server
 // listens before it says it is connected, so nothing falls between the two.

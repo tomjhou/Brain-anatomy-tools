@@ -1,6 +1,7 @@
-"""The section assembler's Settings dialog (the start window's Settings button): the atlas Step 6 draws, automatic updates
-(running from the source folder only), and the logs. Everything is saved as soon as it changes; a new atlas is used the next
-time Step 6 opens."""
+"""The section assembler's Settings dialog: the atlas Step 6 draws, automatic updates (running from the source folder only), and
+the logs. One dialog for every window: the start window's Settings button, the loader's (Steps 1-3) Settings button, the
+alignment tool's File > Settings..., and the Step 6 window's Settings button. Everything is saved as soon as it changes; a new
+atlas is shown at once by a Step 6 page that is open (atlas_view3d.set_atlas_choice tells it)."""
 import os
 import subprocess
 import sys
@@ -102,6 +103,8 @@ def atlas_settings(parent):
     ttk.Button(box, text="Choose…", command=lambda: choose_custom()).grid(row=4, column=2, sticky="e", padx=(6, 0), pady=(6, 0))
     ttk.Label(box, text="A 25 µm annotation volume (.nii, .nii.gz or .nrrd) in the CCF's frame. Region names come from an Allen-style\n"
                         "ontology*.csv beside it, if there is one.", **note).grid(row=5, column=0, columnspan=3, sticky="w", padx=(22, 0))
+    ttk.Label(box, text="A change applies at once, also to a Step 6 page that is open (its outlines, names and brain are redrawn).",
+              **note).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
     status = ttk.Label(box, text="", foreground="#a33", justify=tk.LEFT)
     status.grid(row=7, column=0, columnspan=3, sticky="w", pady=(4, 0))
     box.columnconfigure(1, weight=1)

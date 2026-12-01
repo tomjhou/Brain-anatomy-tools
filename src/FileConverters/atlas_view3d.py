@@ -15,7 +15,8 @@ shows comes from here:
                           same square as its picture; ?level=division|structure|substructure&fill=0|1
   GET  /region?id=&s=&t=  the atlas position and region names at texture point (s, t) of a section
   GET  /labels.json, /labels.bin   the annotation volume for the page to draw cuts itself (atlas_slice.gpu_payload)
-  GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...}
+  GET  /events            server-sent events: {"kind": "matrices", ...} when sections move, {"kind": "select", ...},
+                          {"kind": "atlas", "error": ...} when another atlas was chosen in Settings (atlas_changed)
   POST /select            the page's click on a section ({"id": ...}), passed to on_select
   POST /edit              an edit of the atlas registration ({"op": ..., "id": ...}; atlas_edit), answered with the new state
   (routes)                more requests that other modules add to view.routes (cell detection: detect_session)
@@ -159,6 +160,44 @@ def set_atlas_choice(source, path=None, ontology=None, name=""):
     slice_module = sys.modules.get("atlas_slice")
     if slice_module is not None:
         slice_module.forget()
+    atlas_changed()
+
+
+_open_views = []                 # (the AtlasView3D pages being served: told when the atlas changes)
+_change_seq = [0]
+
+
+def atlas_changed():
+    """Another atlas was chosen: every open Step 6 page gets its brain shell made again and is told to fetch the atlas anew
+    ({"kind": "atlas"}; its sections stay as they are). In the background: reading an atlas takes a few seconds."""
+    views = [v for v in _open_views if v._server is not None]
+    if not views:
+        return
+    _change_seq[0] += 1
+    seq = _change_seq[0]
+
+    def work():
+        error = None
+        try:
+            v, f = brain_shell()
+        except Exception as e:
+            v = f = None
+            error = str(e)
+        if seq != _change_seq[0]:            # (chosen again meanwhile: that one's work tells the pages)
+            return
+        if error is None:
+            try:
+                import atlas_slice
+                atlas_slice.atlas()          # (read now, so the pages' requests find it ready, and a bad file is said at once)
+            except Exception as e:
+                error = str(e)
+        if seq != _change_seq[0]:
+            return
+        for view in views:
+            if v is not None:
+                view.set_shell(v, f, announce=False)
+            view._broadcast({"kind": "atlas", "error": error})
+    threading.Thread(target=work, daemon=True, name="atlas-change").start()
 
 
 def atlas_files():
@@ -419,14 +458,16 @@ class AtlasView3D:
         self.url = ""
 
     # -- data
-    def set_shell(self, verts, tris):
+    def set_shell(self, verts, tris, announce=True):
+        """The brain shell; announce: the page loads the whole scene again (False: the caller tells it, see atlas_changed)."""
         with self._lock:
             v = np.ascontiguousarray(verts, "<f4")
             self._shell = v.tobytes() + np.ascontiguousarray(tris, "<u4").tobytes()
             self._scene["shell"] = {"vertices": int(len(v)), "triangles": int(len(tris))}
             self._shell_vertices = v
             self._update_frame_box()
-        self._broadcast({"kind": "reload"})
+        if announce:
+            self._broadcast({"kind": "reload"})
 
     def set_frame(self, P):
         """The atlas-aligned 2D view's plane frame (atlas_slice.plane_frame); its window is the brain's extent in it."""
@@ -666,6 +707,8 @@ class AtlasView3D:
             self._server = _Server(("127.0.0.1", 0), Handler)
             threading.Thread(target=self._server.serve_forever, daemon=True, name="atlas-view3d").start()
             self.url = f"http://127.0.0.1:{self._server.server_address[1]}/"
+            if self not in _open_views:
+                _open_views.append(self)
         if open_browser:
             webbrowser.open(self.url)
         return self.url
@@ -682,6 +725,8 @@ class AtlasView3D:
             self._server.shutdown()
             self._server.server_close()
             self._server = None
+        if self in _open_views:
+            _open_views.remove(self)
 
 
 # ---- the aligner's stack in the atlas ------------------------------------------------------------------------------

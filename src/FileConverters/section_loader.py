@@ -195,6 +195,7 @@ class SectionLoader:
         foot = ttk.Frame(self.root, padding=8)
         foot.pack(fill=tk.X)
         self.var_status = tk.StringVar(self.root, "")
+        ttk.Button(foot, text="Settings…", command=self.open_settings).pack(side=tk.LEFT, padx=(0, 10))   # (as the start window's)
         ttk.Label(foot, textvariable=self.var_status, foreground="gray30").pack(side=tk.LEFT)
         self.btn_next = ttk.Button(foot, text="Next", command=self.go_next)
         self.btn_next.pack(side=tk.RIGHT)
@@ -234,6 +235,11 @@ class SectionLoader:
         if self.jpx_pool is not None:
             self.jpx_pool.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
+
+    def open_settings(self):
+        """The footer's Settings...: the assembler's Settings (the start window's too): the atlas Step 6 draws, and the logs."""
+        import assembler_settings
+        assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def quit(self):
         if self.project.slides and not messagebox.askyesno("Quit", "Close without handing the sections to the alignment tool?\n"

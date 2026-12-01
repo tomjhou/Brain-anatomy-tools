@@ -292,6 +292,13 @@ def outline_mask(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0
 
 
 # ---- the server ----------------------------------------------------------------------------------------------------
+class _Server(ThreadingHTTPServer):
+    # Python's default backlog is 5 waiting connections: the page opening asks for its modules, the atlas and a dozen pictures at
+    # once, and a connection refused beyond that left a section's picture missing for good (a white square in 3D)
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class AtlasView3D:
     """The 3D page's server. Thread-safe: set_scene / set_matrices / select may be called from any thread."""
 
@@ -530,14 +537,16 @@ class AtlasView3D:
                     self._send(json.dumps(info).encode(), "application/json")
 
                 def _events(self):
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
+                    # (listening before the page hears that it is connected: the page then fetches the whole scene, and
+                    # nothing sent after that fetch may be missed)
                     q = queue.Queue()
                     with view._lock:
                         view._clients.append(q)
                     try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
                         while True:
                             try:
                                 msg = q.get(timeout=15)
@@ -554,8 +563,7 @@ class AtlasView3D:
                             if q in view._clients:
                                 view._clients.remove(q)
 
-            self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            self._server.daemon_threads = True
+            self._server = _Server(("127.0.0.1", 0), Handler)
             threading.Thread(target=self._server.serve_forever, daemon=True, name="atlas-view3d").start()
             self.url = f"http://127.0.0.1:{self._server.server_address[1]}/"
         if open_browser:
@@ -721,7 +729,10 @@ class StackInAtlas:
             if n not in self.reg.sections:
                 continue
             if len(sec.case_points):
-                cx, cy = sec.center                       # (its outline's centre, in stack um)
+                # (the centre of what its outline covers where it is now, in stack um: not sec.center, the aligner's edit pivot,
+                # an area centroid that an outline drawn as a figure eight throws far off the section)
+                import neuroinfo_stack as ns
+                cx, cy = ns.filled_centroid(sec.stack_points)
             else:
                 cx, cy = self.stack.canvas_w * self.stack.pixel_um / 2, -self.stack.canvas_h * self.stack.pixel_um / 2
             pivots[n] = np.array([cx, cy, self.reg.section_z(n)])

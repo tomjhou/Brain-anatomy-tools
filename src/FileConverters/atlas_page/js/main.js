@@ -105,10 +105,19 @@ events.onmessage = e => {
   } else if (msg.kind === 'select') select(msg.id, false);
   else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells(); }
 };
-events.onerror = () => { $('status').textContent = 'Not connected to the Section Assembler (closed?).'; };
-events.onopen = () => { $('status').textContent =
-  'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.'; };
-loadScene();
+// The whole scene is fetched each time the news connects (at the start, and again after a lost connection reconnects): news
+// sent before that, or while it was away, would otherwise be missed for good (a section that never comes). The server
+// listens before it says it is connected, so nothing falls between the two.
+let everConnected = false;
+events.onerror = () => {
+  $('status').textContent = 'Not connected to the Section Assembler (closed?).';
+  if (!everConnected) { everConnected = true; loadScene(); }       // (no news at all: what there is, once)
+};
+events.onopen = () => {
+  everConnected = true;
+  $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.';
+  loadScene();
+};
 loadGpu();
 askState();
 startTransforms();

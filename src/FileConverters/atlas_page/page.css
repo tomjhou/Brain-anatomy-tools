@@ -66,7 +66,9 @@ button:hover { background: #38405a; }
 #sectionBar { position: fixed; left: 12px; right: 12px; bottom: 34px; display: flex; align-items: center; gap: 10px;
               padding: 5px 10px; background: var(--panel); border-radius: 6px; }
 body.split #sectionBar { right: calc(var(--twod) + 12px); }
-#loadStatus { color: var(--muted); white-space: nowrap; }
+/* (the texts beside the slider keep one width whatever they say: when "(not loaded yet)" widened the label, the slider shrank under
+   the pointer, which then pointed at another section, e.g. 157 between 145 and 146) */
+#loadStatus { color: var(--muted); white-space: nowrap; flex: none; width: 9em; overflow: hidden; text-overflow: ellipsis; }
 #secSlider { flex: 1; min-width: 60px; }
 /* The section slider marks a position, not a percent done: one blue track on both sides of the thumb
    (the browser's own slider fills the left side), and a blue thumb. */
@@ -78,7 +80,8 @@ body.split #sectionBar { right: calc(var(--twod) + 12px); }
   margin-top: -5px; border-radius: 50%; background: #5b9bff; border: 2px solid #dde3ee; }
 #secSlider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: #5b9bff;
   border: 2px solid #dde3ee; }
-#secSliderLabel { color: var(--accent); white-space: nowrap; min-width: 6em; text-align: right; }
+#secSliderLabel { color: var(--accent); white-space: nowrap; flex: none; width: 11.5em; text-align: right; overflow: hidden;
+                  text-overflow: ellipsis; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
         font-size: 15px; pointer-events: none; }

@@ -92,10 +92,16 @@ export function addSection(info, order) {
     const xs = o.filter((_, i) => i % 2 === 0), ys = o.filter((_, i) => i % 2 === 1);
     entry.box = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
   }
-  loader.load('tex/' + info.id + '.png?' + Date.now(), t => { t.colorSpace = THREE.SRGBColorSpace;
+  // (a picture that fails to come is asked for again a few times: once missing, the section stayed a white square for good)
+  let tries = 0;
+  const loadTexture = () => loader.load('tex/' + info.id + '.png?' + Date.now(), t => { t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
-    entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); });
+    entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); }, undefined, () => {
+    if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
+    else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);
+  });
+  loadTexture();
   const mesh = new THREE.Mesh(quad, material);
   mesh.matrixAutoUpdate = false;
   setMatrix(mesh, info.m);
@@ -196,13 +202,14 @@ function sliderSteps() { return slots.length ? slots.map(s => s.id) : inOrder();
 const shortLabel = label => String(label).split(':')[0];
 export function updateSectionBar() {
   const n = sections.size, total = Math.max(expected, n);
-  $('loadStatus').textContent = n < total ? `Loading sections: ${n} of ${total}` : `${n} section${n === 1 ? '' : 's'} in this project`;
+  $('loadStatus').textContent = n < total ? `Loading: ${n} of ${total}` : `${n} section${n === 1 ? '' : 's'}`;
+  $('loadStatus').title = n < total ? `${n} of the ${total} sections are in so far` : `${n} section${n === 1 ? '' : 's'} in this project`;
   const list = sliderSteps(), slider = $('secSlider');
   if (+slider.max !== Math.max(0, list.length - 1)) slider.max = Math.max(0, list.length - 1);
   slider.disabled = list.length < 2 || n === 0;
   const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);
   if (i >= 0 && document.activeElement !== slider) slider.value = i;
-  if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not loaded yet)`;
+  if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not in yet)`;
   else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
 }

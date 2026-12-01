@@ -411,6 +411,28 @@ def simple_polygon(P, max_vertices=2000):
     return Q
 
 
+def filled_centroid(P, size=512):
+    """The centre of what the closed outline P covers, from the outline filled on a grid `size` cells across its longer side. Unlike
+    polygon_area_centroid it cannot be thrown off by an outline that goes round two parts in opposite directions (a figure eight touching
+    at a point, as NeuroInfo can draw a section in two halves): there the signed areas cancel and the formula's centre lands far outside
+    the section (25 mm off on G4's section 19)."""
+    import cv2
+    P = np.asarray(P, float).reshape(-1, 2)
+    if len(P) < 3:
+        return P.mean(0) if len(P) else np.zeros(2)
+    lo, span = P.min(0), np.ptp(P, axis=0)
+    if span.max() <= 0:
+        return P.mean(0)
+    k = (size - 1) / span.max()
+    h, w = int(np.ceil(span[1] * k)) + 2, int(np.ceil(span[0] * k)) + 2
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m, [np.round((P - lo) * k * 16).astype(np.int32)], 1, shift=4)
+    ys, xs = np.nonzero(m)
+    if not len(xs):
+        return P.mean(0)
+    return lo + np.array([xs.mean(), ys.mean()]) / k
+
+
 def polygon_area_centroid(P):
     """The centroid of the area a closed outline encloses (the mean of the vertices if the area is nil). Differs from the mean of the
     vertices where they are unevenly spaced: up to 1350 px on real sections."""

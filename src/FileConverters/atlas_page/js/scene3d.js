@@ -342,7 +342,8 @@ export function setView(kind) {
   const v = new THREE.Vector3(...dirs[kind]).normalize().multiplyScalar(d);
   camera.position.copy(center).add(v);
   controls.target.copy(center);
-  controls.maxDistance = d;                      // (a zoom out stops at the starting distance)
+  // (a zoom out stops at twice the starting distance: room to bring the brain out from behind the panels and the chart)
+  controls.maxDistance = 2 * d;
   controls.update(); draw();
 }
 

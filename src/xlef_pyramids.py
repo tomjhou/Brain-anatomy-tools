@@ -10,8 +10,8 @@ The experiment's own files are left alone. Beside <name>.xlef it writes
                                         back at the originals (the pixels are not copied), each image that gets a pyramid also naming it
     <name>_pyramid/Pyramid/             the levels' TIFFs (8-bit, uncompressed, so that rows can be read straight from them)
     <name>_pyramid/Pyramid/Metadata/    and their .xlif files
-The levels are encoded the way LAS X's are: level = 255 * (original / max) ** (1 / gamma), gamma 1.8 for a 12-bit image and 2.48 for a
-16-bit one (see gamma_for)."""
+The levels are encoded as level = 255 * (original / max) ** (1 / gamma), as LAS X's are: gamma 1.8 for a 12-bit image and 2.48 for a
+16-bit one (see gamma_for). An 8-bit image's levels made here use 1.8 too (LAS X's own use none): those made before that was known."""
 
 import concurrent.futures
 import os
@@ -27,12 +27,50 @@ GAMMA = 1.8             # LAS X's 8-bit pyramid levels of a 12-bit image (or one
 GAMMA_16 = 2.48         # ... and of a 16-bit one (e.g. Lightning's output)
 
 
-def gamma_for(max_value):
-    """LAS X's gamma for the pyramid levels of an image whose values go up to max_value: level = 255 * (original / max) ** (1 / gamma).
-    Measured 2026-11-24 against block means of the full resolution, LAS X 1.9: 12-bit (max 4095) 1.807 in each of 4 channels (median
-    error 1-4 of 4095); 16-bit (max 65535, Lightning SVCC and LVCC) 2.483-2.486 in each of 8 channels (median error 7-22 of 65535; with
-    1.8, 1100-3700: the low-resolution view was 2-4x too bright). Images of 13 to 15 bits: not measured (taken as 16-bit)."""
-    return GAMMA_16 if max_value > 4095 else GAMMA
+MEASURED = {}           # max_value -> LAS X's gamma for that bit depth as measured on this computer, where it differs from the assumed
+                        # one (see default_gamma): the viewer checks each bit depth once (see xlef_viewer.measure_pyramid_gamma)
+
+
+def gamma_for(max_value, made_here=False):
+    """The gamma the pyramid levels of an image whose values go up to max_value are decoded with: one measured on this computer
+    (MEASURED), else the assumed one (default_gamma). made_here: levels made by Make pyramids, which are encoded with default_gamma."""
+    if not made_here and max_value in MEASURED:
+        return MEASURED[max_value]
+    return default_gamma(max_value, made_here)
+
+
+def fit_gamma(level, means, max_value):
+    """The gamma that best takes 8-bit pyramid values `level` back to `means`, the full resolution's means over the blocks they stand
+    for (same shape): (gamma, median error as a fraction of max_value, blocks used). None if these blocks can't tell: too few that are
+    neither black nor saturated, or too narrow a range of brightness for the curve's shape to show."""
+    level = np.asarray(level, np.float64).ravel()
+    means = np.asarray(means, np.float64).ravel()
+    ok = (level >= 3) & (level <= 252) & (means > 0.002 * max_value) & (means < 0.98 * max_value)
+    if ok.sum() < 300:
+        return None
+    L, M = level[ok] / 255, means[ok] / max_value
+    if np.percentile(level[ok], 95) - np.percentile(level[ok], 5) < 20:
+        return None
+    if len(L) > 20000:                          # (plenty to fit to; quicker)
+        pick = np.random.default_rng(0).choice(len(L), 20000, replace=False)
+        L, M = L[pick], M[pick]
+    gammas = np.arange(0.5, 4.0001, 0.01)
+    errors = np.array([np.median(np.abs(L ** g - M)) for g in gammas])
+    k = int(np.argmin(errors))
+    return float(gammas[k]), float(errors[k]), int(ok.sum())
+
+
+def default_gamma(max_value, made_here=False):
+    """The gamma of the pyramid levels of an image whose values go up to max_value: level = 255 * (original / max) ** (1 / gamma).
+    LAS X's, measured 2026-11-24 against block means of the full resolution, LAS X 1.9: 12-bit (max 4095) 1.807 in each of 4 channels
+    (median error 1-4 of 4095); 16-bit (max 65535, Lightning SVCC and LVCC) 2.483-2.486 in each of 8 channels (median error 7-22 of 65535;
+    with 1.8, 1100-3700: the low-resolution view was 2-4x too bright). Images of 13 to 15 bits: not measured (taken as 16-bit). 8-bit
+    (max 255), measured 2026-11-30: 1.01-1.02 in each of 3 channels (median error 0.3 of 255; with 1.8, 22-49: the zoomed-out view was
+    far too dark): LAS X's levels of an 8-bit image are plain averages. made_here: levels made by Make pyramids (see Maker), which has
+    always used 1.8 for an 8-bit image."""
+    if max_value <= 255 and not made_here:
+        return 1.0
+    return GAMMA_16 if max_value > 4095 else GAMMA     # (see also MEASURED: gamma_for)
 SMALLEST = 512          # levels are made until the longest side of the next would be under this
 MIN_IMAGE = 1024        # an image whose longest side is less than this gets no pyramid: its own overview is small already
 SUFFIX = "_pyramid"
@@ -115,7 +153,7 @@ def _write_text(path, text, bom=True):
 
 def _gamma_table(top):
     """8-bit pyramid value for each value 0..top of the image."""
-    return np.rint(255 * (np.arange(top + 1, dtype=np.float64) / top) ** (1 / gamma_for(top))).astype(np.uint8)
+    return np.rint(255 * (np.arange(top + 1, dtype=np.float64) / top) ** (1 / gamma_for(top, made_here=True))).astype(np.uint8)
 
 
 def first_level(plane, size, table):

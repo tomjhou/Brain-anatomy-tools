@@ -2581,7 +2581,7 @@ class OpenImage:
             small = small[0]
         if small.dtype != np.uint8:
             return None
-        return pyramid_to_original(small, self.entry.channels[c].max_value)
+        return pyramid_to_original(small, self.entry.channels[c].max_value, self.entry)
 
     def has_all(self, z):
         """All channels' overviews for plane z are in (at whatever step)."""
@@ -2636,7 +2636,8 @@ class OpenImage:
         if self.level_layout(level, z, c) is None or len(self.files_of(z, c, level.files)) != len(self.layers(z)):
             return None
         readers = [_LevelRowReader(level.files[(k, c)], *self.level_layout(level, k, c)[:2], level.width, step,
-                                   self.entry.channels[c].max_value, self.level_layout(level, k, c)[2]) for k in self.layers(z)]
+                                   self.entry.channels[c].max_value, self.level_layout(level, k, c)[2], self.entry)
+                   for k in self.layers(z)]
         return self._combined_reader(z, readers)
 
     def close(self):
@@ -2952,9 +2953,9 @@ class _LevelRowReader(_RowReader):
     _RowReader does, and given as the image's own values (see pyramid_to_original): a sharp view read from the level instead of the
     image's files (on slow storage, see XlefViewer._read_plan)."""
 
-    def __init__(self, path, offset, dtype, width, level_step, max_value, stride=1):
+    def __init__(self, path, offset, dtype, width, level_step, max_value, stride=1, entry=None):
         super().__init__(path, offset, dtype, width, stride)
-        self.level_step, self.lut = level_step, pyramid_lut(max_value)
+        self.level_step, self.lut = level_step, pyramid_lut(max_value, entry)     # (entry: the image, see pyramid_lut)
         self.out_dtype = self.lut.dtype
 
     def row(self, r, x0, n, step):
@@ -3744,6 +3745,11 @@ def _thumb_cache_path(entry, size):
     h = hashlib.sha1(f"{size}|channels-1".encode())     # (the second part changes whenever thumbnails are saved differently)
     if any(c.max_value > 4095 for c in entry.channels):  # (an image of more than 12 bits: those saved before 2026-11-24 used the
         h.update(b"|gamma-by-depth")                     # 12-bit gamma for its pyramid, too bright; see xlef_pyramids.gamma_for)
+    if all(c.max_value <= 255 for c in entry.channels):  # (an 8-bit image: those saved before 2026-11-30 undid a gamma LAS X's levels
+        h.update(b"|8-bit-linear")                       # of it don't have, too dark)
+    measured = sorted({xlef_pyramids.MEASURED[c.max_value] for c in entry.channels if c.max_value in xlef_pyramids.MEASURED})
+    if measured and not pyramid_made_here(entry):        # (its pyramid decoded with a gamma measured here: see measure_pyramid_gamma)
+        h.update(("|measured-gamma" + ",".join(f"{g:.3f}" for g in measured)).encode())
     for f in entry.all_files():
         try:
             st = os.stat(f)
@@ -3762,14 +3768,28 @@ PYRAMID_GAMMA = xlef_pyramids.GAMMA     # LAS X's 8-bit pyramid levels of a 12-b
                          # image's levels have a gamma of their own (2.48): see xlef_pyramids.gamma_for, which says which.
 
 
-def pyramid_lut(max_value):
-    """The image's own value (0..max_value) for each of a pyramid level's 256 values, undoing LAS X's gamma for that bit depth."""
-    return np.round(max_value * (np.arange(256) / 255) ** xlef_pyramids.gamma_for(max_value)).astype(np.uint16)
+def pyramid_made_here(entry):
+    """True if `entry`'s pyramid was made by Make pyramids (in <name>_pyramid/Pyramid/Metadata beside the experiment), not by LAS X: the
+    two encode an 8-bit image's levels differently (see xlef_pyramids.gamma_for). From its path alone (nothing is read)."""
+    path = getattr(entry, "pyramid", None) if entry is not None else None
+    if not path:
+        return False
+    meta = os.path.dirname(path)
+    pyr = os.path.dirname(meta)
+    return (os.path.basename(meta).lower() == "metadata" and os.path.basename(pyr).lower() == "pyramid"
+            and os.path.basename(os.path.dirname(pyr)).lower().endswith(xlef_pyramids.SUFFIX.lower()))
 
 
-def pyramid_to_original(small, max_value):
-    """A pyramid level's 8-bit values as the image's own values (0..max_value), undoing LAS X's gamma."""
-    return pyramid_lut(max_value)[small]
+def pyramid_lut(max_value, entry=None):
+    """The image's own value (0..max_value) for each of a pyramid level's 256 values, undoing the levels' gamma for that bit depth (and
+    for who made them: `entry`, the image, see pyramid_made_here)."""
+    gamma = xlef_pyramids.gamma_for(max_value, pyramid_made_here(entry))
+    return np.round(max_value * (np.arange(256) / 255) ** gamma).astype(np.uint16)
+
+
+def pyramid_to_original(small, max_value, entry=None):
+    """A pyramid level's 8-bit values as the image's own values (0..max_value), undoing the levels' gamma (see pyramid_lut)."""
+    return pyramid_lut(max_value, entry)[small]
 
 
 _PYRAMID_LEVELS = {}      # normcase(.xlif path) -> its ImageEntry (None: no such file)
@@ -3782,6 +3802,91 @@ def _pyramid_entry(path):
     if key not in _PYRAMID_LEVELS:
         _PYRAMID_LEVELS[key] = load_entry(path) if os.path.isfile(path) else None
     return _PYRAMID_LEVELS[key]
+
+
+def measure_pyramid_gamma(img, side=768):
+    """LAS X's pyramid gamma for this image's bit depth, measured: a patch of its largest pyramid level that is on this computer
+    against the full-resolution pixels under it (side x side of them, about 1 MB a channel; more for a smaller level, for enough of its
+    pixels; where the picture has the widest range of brightness, as the smallest level shows it), fitted by xlef_pyramids.fit_gamma. Twice the gamma was assumed for a bit depth it had not been measured for, and
+    was wrong (16-bit: 2-4x too bright zoomed out; 8-bit: up to 14x too dark), hence this check (see XlefViewer._check_pyramid_gamma).
+    Reads only files that are on this computer (nothing is downloaded), and only plain TIFFs (row by row). Returns {"gamma", "error",
+    "blocks", "channel"}, or None if this image can't tell (no LAS X pyramid, files online-only or compressed, too little signal)."""
+    e = img.entry
+    if not e.pyramid or pyramid_made_here(e) or e.vsi or e.lif_block:
+        return None
+    here, path = [], e.pyramid          # (the levels whose files are all on this computer, largest first)
+    for _ in range(12):
+        if not path or not os.path.isfile(path) or is_online_only(path):
+            break
+        lv = _pyramid_entry(path)
+        if not isinstance(lv, ImageEntry) or lv.problem or len(lv.channels) != len(e.channels) or not lv.width:
+            break
+        if all(lv.files.get((0, c)) and os.path.isfile(lv.files[(0, c)]) and not is_online_only(lv.files[(0, c)])
+               for c in range(len(e.channels))):
+            here.append(lv)
+        path = lv.pyramid
+    if not here or here[0].width * 32 < e.width:        # (to 1/32: smaller, a patch would need too much of the image read)
+        return None
+    level = here[0]
+    small = here[-1]                    # (the smallest: where in the picture to measure)
+    s = round(e.width / level.width)
+    if s < 2 or abs(level.width * s - e.width) > s or abs(level.height * s - e.height) > s:
+        return None
+    side = min(max(side, 96 * s), e.width, e.height) // s * s
+    top = max(c.max_value for c in e.channels)
+    best = None
+    for c in range(len(e.channels)):
+        full, lev = e.files.get((0, c)), level.files.get((0, c))
+        if not full or not lev or not os.path.isfile(full) or not os.path.isfile(lev) or is_online_only(full) or is_online_only(lev):
+            continue
+        if raw_layout(full, e.pages.get((0, c)), (e.height, e.width)) is None:
+            continue
+        if raw_layout(lev, level.pages.get((0, c)), (level.height, level.width)) is None:
+            continue
+        # where: the tile of the smallest level with the widest spread of brightness, neither black nor saturated
+        x0 = y0 = 0
+        score = 0.0
+        if True:
+            try:
+                a = read_whole(small.files[(0, c)], small.pages.get((0, c)) or 0)
+                while a.ndim > 2:
+                    a = a[0]
+                f = a.shape[1] / e.width
+                t = max(4, int(side * f))
+                for ty in range(0, a.shape[0] - t + 1, t // 2):
+                    for tx in range(0, a.shape[1] - t + 1, t // 2):
+                        tile = a[ty:ty + t, tx:tx + t].astype(np.float32)
+                        mid = ((tile >= 3) & (tile <= 252)).mean()
+                        sc = float(tile.std()) * mid
+                        if sc > score:
+                            score, x0, y0 = sc, int(tx / f), int(ty / f)
+            except Exception:
+                pass
+        if best is None or score > best[0]:
+            best = (score, c, x0, y0)
+    if best is None:
+        return None
+    _, c, x0, y0 = best
+    x0 = min(max(0, x0 // s * s), (e.width - side) // s * s)
+    y0 = min(max(0, y0 // s * s), (e.height - side) // s * s)
+    full_reader = _RowReader(e.files[(0, c)], *raw_layout(e.files[(0, c)], e.pages.get((0, c)), (e.height, e.width))[:2], e.width,
+                             raw_layout(e.files[(0, c)], e.pages.get((0, c)), (e.height, e.width))[2])
+    lay = raw_layout(level.files[(0, c)], level.pages.get((0, c)), (level.height, level.width))
+    level_reader = _RowReader(level.files[(0, c)], lay[0], lay[1], level.width, lay[2])
+    try:
+        rows = np.stack([full_reader.row(y0 + r, x0, side, 1) for r in range(side)]).astype(np.float64)
+        n = side // s
+        means = rows.reshape(n, s, n, s).mean(axis=(1, 3))
+        small_rows = np.stack([level_reader.row(y0 // s + r, x0 // s, n, 1) for r in range(n)])
+    finally:
+        full_reader.close()
+        level_reader.close()
+    if small_rows.dtype != np.uint8:
+        return None
+    got = xlef_pyramids.fit_gamma(small_rows, means, top)
+    if got is None:
+        return None
+    return {"gamma": got[0], "error": got[1], "blocks": got[2], "channel": c}
 
 
 def pyramid_level(entry, size):
@@ -3880,7 +3985,7 @@ def thumb_arrays(entry, size=THUMB_SIZE, preview=None):
             small = np.ascontiguousarray(a[::step, ::step])
             del a
         if source is not entry and small.dtype == np.uint8:      # a pyramid level: back to the image's own values
-            small = pyramid_to_original(small, entry.channels[len(arrays)].max_value)
+            small = pyramid_to_original(small, entry.channels[len(arrays)].max_value, entry)
         arrays.append(small)
     shape = next((a.shape for a in arrays if a is not None), None)
     if shape is None or len(arrays) != n:
@@ -4445,6 +4550,14 @@ class XlefViewer:
         self.root.title("XLEF viewer")
         watch_pointer(self.root)                            # (tips placed by the pointer between mouse events: see tooltip.pointer_xy)
         self.settings = self._load_settings()
+        for depth, rec in (self.settings.get("pyramid_gamma") or {}).items():    # (LAS X's pyramid gamma measured here, where it
+            try:                                                                 # differs from the assumed one: see _check_pyramid_gamma)
+                if rec.get("used"):
+                    xlef_pyramids.MEASURED[int(depth)] = float(rec["gamma"])
+            except (TypeError, ValueError, KeyError, AttributeError):
+                pass
+        self.gamma_checking = False  # (a check of the pyramid gamma is running: see _check_pyramid_gamma)
+        self.gamma_tries = {}        # bit depth (its max value) -> how many images this session couldn't tell it from
         self.settings.pop("drive_choices", None)          # (kept by an earlier version: the answers are for one session now)
         self.drive_choices = {}      # this session's answers about slow drives: location -> "optimize" or "normal" (see _ask_about_slow_drives)
         if "recent_files" not in self.settings:       # (settings written before there was a recent list)
@@ -6578,7 +6691,7 @@ class XlefViewer:
                         a = read_rows(f, 1 if level is not None else step, lambda: wait(entry), progress, page=pages.get((0, c)))
                         if not isinstance(a, np.ndarray):
                             break                       # ("stop" or "skip")
-                        arrays.append(pyramid_to_original(a, entry.channels[c].max_value) if level is not None and a.dtype == np.uint8
+                        arrays.append(pyramid_to_original(a, entry.channels[c].max_value, entry) if level is not None and a.dtype == np.uint8
                                       else a)
                     if len(arrays) == n:
                         self.results.put(("preloaded", gen, (item, entry, img, arrays, step)))
@@ -6709,6 +6822,73 @@ class XlefViewer:
         old, self.open_progress = self.open_progress, progress
         for item in {p[0] for p in (old, progress) if p is not None}:
             self._label_item(item)
+
+    def _check_pyramid_gamma(self):
+        """Once per bit depth on this computer: LAS X's pyramid gamma for the image just loaded, measured in the background (see
+        measure_pyramid_gamma), so that a bit depth whose gamma was assumed wrongly is found out and corrected (see _gamma_checked)
+        rather than showing a zoomed-out view brighter or darker than the image. An image that can't tell (files online-only, too
+        little signal) leaves it for the next of that bit depth, up to 3 a session."""
+        img = self.img
+        if img is None or not img.entry.pyramid or pyramid_made_here(img.entry) or img.entry.vsi or img.entry.lif_block:
+            return
+        top = max(c.max_value for c in img.entry.channels)
+        if str(top) in (self.settings.get("pyramid_gamma") or {}) or self.gamma_checking or self.gamma_tries.get(top, 0) >= 3:
+            return
+        self.gamma_checking = True
+        self.gamma_tries[top] = self.gamma_tries.get(top, 0) + 1
+        entry = img.entry
+
+        def work():
+            try:
+                got = measure_pyramid_gamma(img)
+            except Exception as err:
+                print(f"Pyramid gamma check of {entry.name}: {err}", flush=True)
+                got = None
+            self.results.put(("gamma_checked", None, (entry, top, got)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _gamma_checked(self, entry, top, got):
+        """A pyramid gamma check is done (see _check_pyramid_gamma): noted in the settings for that bit depth. If LAS X's gamma isn't
+        the one assumed (more than 10% off), the measured one is used from now on: the image on screen is read again, and the
+        thumbnails of that bit depth made again."""
+        self.gamma_checking = False
+        if got is None or got["error"] > 0.02:           # (couldn't tell, or the level doesn't match the image well enough to say)
+            return
+        assumed = xlef_pyramids.default_gamma(top)
+        before = xlef_pyramids.gamma_for(top)
+        got["gamma"] = round(got["gamma"], 3)          # (as kept in the settings, and used again from them)
+        off = abs(got["gamma"] - assumed) > 0.1 * assumed
+        bits = int(np.ceil(np.log2(top + 1)))
+        record = {"gamma": round(got["gamma"], 3), "assumed": assumed, "error": round(got["error"], 4), "blocks": got["blocks"],
+                  "image": entry.name, "date": time.strftime("%Y-%m-%d")}
+        if off:
+            record["used"] = True
+        self.settings.setdefault("pyramid_gamma", {})[str(top)] = record
+        self._save_settings()
+        print(f"Pyramid gamma of {bits}-bit images, measured on {entry.name}: {got['gamma']:.2f} (assumed {assumed}; median error "
+              f"{got['error']:.4f} of the range over {got['blocks']} blocks)" + (": using the measured one" if off else ""), flush=True)
+        if not off:
+            return
+        xlef_pyramids.MEASURED[top] = got["gamma"]
+        if abs(before - got["gamma"]) < 1e-9:
+            return
+        same = [i for i, e in self.entries.items() if isinstance(e, ImageEntry) and any(c.max_value == top for c in e.channels)
+                and not pyramid_made_here(e)]
+        if self.img is not None and any(c.max_value == top for c in self.img.entry.channels):
+            shown = self.img.entry
+            self._close_image()
+            self.forget_kept_images()
+            self.show_entry(shown)
+        else:
+            self.forget_kept_images()
+        self._refresh_thumbnails(same)
+        note = (f"The zoomed-out view of {bits}-bit images was {'darker' if got['gamma'] < assumed else 'brighter'} than the image "
+                f"itself, and is now corrected.\n\nLAS X's reduced copies of {bits}-bit images (its pyramid) have a brightness curve "
+                f"(gamma) of {got['gamma']:.2f}, not {assumed} as the viewer assumed. Measured on {entry.name}; from now on the measured "
+                f"one is used on this computer.")
+        self.status.config(text=note.split("\n")[0])
+        messagebox.showinfo("Zoomed-out brightness corrected", note, parent=self.root)     # (once per bit depth, ever: worth a box)
 
     def _close_image(self):
         self.generation += 1
@@ -8991,7 +9171,8 @@ class XlefViewer:
                     layout = img.level_layout(level, z, c)
                     if layout is None:
                         return None          # (not a plain file: this layer is left out)
-                    reader = _LevelRowReader(level.files[(z, c)], layout[0], layout[1], level.width, step, e.channels[c].max_value, layout[2])
+                    reader = _LevelRowReader(level.files[(z, c)], layout[0], layout[1], level.width, step, e.channels[c].max_value, layout[2],
+                                             e)
                 else:
                     reader = img.row_reader(z, c)
                 if reader is not None:
@@ -11226,12 +11407,15 @@ class XlefViewer:
                     self.redraw(preview_only=True)
                 elif kind == "open_progress" and gen == self.generation:
                     self._set_open_progress(data)
+                elif kind == "gamma_checked":
+                    self._gamma_checked(*data)
                 elif kind == "loaded" and gen == self.generation:
                     self._set_open_progress(None)
                     self.loading = False
                     self.redraw()
                     self._update_cursor()
                     self._start_overview_prefetch()
+                    self._check_pyramid_gamma()
                     if self._smooth_zoom():
                         self._backdrop()        # (for the first zoom out: made in the background)
                 elif kind == "detail_band" and gen == self.generation and not self.drag:

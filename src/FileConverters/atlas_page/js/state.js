@@ -9,3 +9,12 @@ export const state = {
                         // (u, v, w); box: [u0, v0, u1, v1], the brain's extent in it}
   editOK: true,         // false once the Section Assembler says editing is not available here (POST /edit: 503)
 };
+
+// The atlas overlay's Opacity slider. Up to KNEE (its starting value) it scales the overlay's own see-through colours (the
+// fill is faint, the borders nearly solid); from there to 100% everything goes on to fully opaque. An overlay pixel of alpha
+// a shows with  mix(a * scale, 1, boost).
+export const OPACITY_KNEE = 0.85;
+export function overlayOpacity() {
+  const s = Math.max(0, Math.min(1, +$('cutOp').value / 100));
+  return { scale: Math.min(s, OPACITY_KNEE), boost: s <= OPACITY_KNEE ? 0 : (s - OPACITY_KNEE) / (1 - OPACITY_KNEE) };
+}

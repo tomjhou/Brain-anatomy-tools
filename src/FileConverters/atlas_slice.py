@@ -209,9 +209,10 @@ class Atlas:
         out[inside] = self.labels[i[:, 0], i[:, 1], i[:, 2]]
         return out
 
-    def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX):
+    def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX, scale=1.0, boost=0.0):
         """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width. Fill: the brain
-        tinted in one shade, all but the ventricles; level "off": nothing."""
+        tinted in one shade, all but the ventricles; level "off": nothing. boost > 0 (the page's Opacity slider past its
+        starting value): every drawn pixel's alpha a becomes mix(a * scale, 255, boost), as the page's own drawing does."""
         import cv2
         w, h = (max_px, max(1, round(max_px * aspect))) if aspect <= 1 else (max(1, round(max_px / aspect)), max_px)
         lab = self.sample(matrix, w, h)
@@ -234,6 +235,12 @@ class Atlas:
         rgba[edge] = BORDER_RGBA
         rim = cv2.dilate(rim.astype(np.uint8), np.ones((2, 2), np.uint8)) > 0
         rgba[rim] = OUTSIDE_RGBA
+        boost = min(max(boost, 0.0), 1.0)
+        if boost > 0:
+            a = rgba[..., 3].astype(np.float32)
+            drawn = a > 0
+            a[drawn] = a[drawn] * min(max(scale, 0.0), 1.0) * (1 - boost) + 255 * boost
+            rgba[..., 3] = np.round(a).astype(np.uint8)
         ok, data = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA))
         return data.tobytes()
 

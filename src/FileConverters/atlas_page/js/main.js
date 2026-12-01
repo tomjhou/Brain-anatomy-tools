@@ -17,7 +17,7 @@ import { $, state } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
          setView, draw, resize, loadScene, reloadShell, updateSectionBar } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
-import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut } from './view2d.js';
+import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, startTransforms, onTransforms } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
@@ -76,7 +76,7 @@ try { const saved = parseFloat(localStorage.getItem(DIVIDER_KEY)); if (Number.is
   divider.addEventListener('pointercancel', end);
 }
 resize();
-borders.material.opacity = +$('cutOp').value / 100;
+borders.material.opacity = cutAlpha();
 
 // the Section Assembler's news
 const events = new EventSource('events');

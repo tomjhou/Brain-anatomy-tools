@@ -7,9 +7,9 @@
 //
 // Three r160 GLSL3: declare `out` / `in` and the fragment output yourself (no gl_FragColor, no varying).
 import * as THREE from 'three';
-import { $, state } from './state.js';
+import { $, state, overlayOpacity } from './state.js';
 import { borders, sections, applyVisibility } from './scene3d.js';
-import { aligned, pictureTransform, drawCut, forgetServerCut, refreshCut } from './view2d.js';
+import { aligned, pictureTransform, drawCut, forgetServerCut, refreshCut, cutAlpha } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
 // Fill: the brain tinted in one shade, but the ventricles (these divisions; as atlas_slice.VENTRICLE_DIVISIONS) left empty
@@ -23,7 +23,7 @@ const CUT_FRAGMENT = `
   precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
   uniform usampler3D labels; uniform usampler2D codes;
   uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
-  uniform int level; uniform int fill; uniform float opacity;
+  uniform int level; uniform int fill; uniform float opacity; uniform float boost;
   in vec3 vAtlas;
   out highp vec4 fragColor;
   uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
@@ -67,7 +67,7 @@ const CUT_FRAGMENT = `
     if (fill == 1 && tissue) col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
     if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
     if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
-    col.a *= opacity;
+    if (col.a > 0.0) col.a = mix(col.a * opacity, 1.0, boost);   // (state.js overlayOpacity)
     if (col.a <= 0.003) discard;
     fragColor = vec4(col.rgb * col.a, col.a);                  // (premultiplied)
   }`;
@@ -76,7 +76,7 @@ function cutMaterial() {
     glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
     uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
                 origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
-                fill: { value: 0 }, opacity: { value: 0.85 }, toAtlas: { value: new THREE.Matrix4() } },
+                fill: { value: 0 }, opacity: { value: 0.85 }, boost: { value: 0 }, toAtlas: { value: new THREE.Matrix4() } },
     transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
@@ -91,7 +91,9 @@ function setCutLook(mat) {
   const lv = $('level').value;                   // (off: nothing drawn)
   u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
-  u.opacity.value = lv === 'off' ? 0 : +$('cutOp').value / 100;
+  const o = overlayOpacity();
+  u.opacity.value = lv === 'off' ? 0 : o.scale;
+  u.boost.value = lv === 'off' ? 0 : o.boost;
 }
 
 // the 2D panel's layer: its own WebGL canvas over the picture's canvas, drawing one quad in the panel's view coordinates
@@ -108,7 +110,7 @@ function useVolume(mat, data, nx, ny, nz, header, codeTex) {    // (a cut materi
 function serverBorders() {                       // (the 3D borders back to the server's pictures of the cut)
   if (borders.material === mat3) {
     borders.material = new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide,
-      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, opacity: +$('cutOp').value / 100 });
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2, opacity: cutAlpha() });
     borders.onBeforeRender = () => {};
   }
 }
@@ -198,7 +200,7 @@ export function placeGpuBorders() {             // (the 3D borders lie on the se
 }
 
 export function restyleBorders() {               // (the 2D bar's level / fill / opacity changed: the 3D borders follow)
-  if (gpu.ready) setCutLook(mat3); else borders.material.opacity = +$('cutOp').value / 100;
+  if (gpu.ready) setCutLook(mat3); else borders.material.opacity = cutAlpha();
 }
 
 export function clearGpuCut() { if (r2 && !gpu.ready) r2.clear(); }

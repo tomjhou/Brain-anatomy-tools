@@ -12,7 +12,7 @@
 // The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: drag moves the
 // section, Shift-drag turns it; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
-import { $, state } from './state.js';
+import { $, state, overlayOpacity } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
@@ -35,8 +35,11 @@ export function pictureTransform(s) {
 }
 
 // the server's cut (without the GPU cut): a picture of the borders, asked for at most every 60 ms
-let cutImage = null, cutMode = null, cutBusy = false, cutAgain = false, cutTimer = null;
-export function forgetServerCut() { cutImage = null; $('cutMsg').textContent = ''; }
+let cutImage = null, cutMode = null, cutBusy = false, cutAgain = false, cutTimer = null, cutBoost = 0;
+export function forgetServerCut() { cutImage = null; cutBoost = 0; $('cutMsg').textContent = ''; }
+// how see-through the server's cut is drawn: above the Opacity slider's knee the server makes it more opaque itself (its
+// picture is then drawn as it is), below it the picture's own colours are scaled (state.js overlayOpacity)
+export function cutAlpha() { return cutBoost > 0 ? 1 : overlayOpacity().scale; }
 export function refreshCut() {   // (at most every 60 ms, even while edits keep coming; one request at a time, a change meanwhile asks again)
   if (gpu.ready) { if (state.selected !== null) placeGpuBorders(); applyVisibility(); drawCut(); return; }
   if (cutTimer) return;
@@ -46,9 +49,10 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
     if (cutBusy) { cutAgain = true; return; }
     if ($('level').value === 'off') { forgetServerCut(); applyVisibility(); drawCut(); return; }   // (no overlay to ask for)
     cutBusy = true;
-    const id = state.selected, mode = aligned() ? 'atlas' : 'jpx';
+    const id = state.selected, mode = aligned() ? 'atlas' : 'jpx', op = overlayOpacity();
     const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` +
-                (mode === 'atlas' ? '&frame=atlas' : '') + `&_=${Date.now()}`;
+                (mode === 'atlas' ? '&frame=atlas' : '') +
+                (op.boost > 0 ? `&scale=${op.scale.toFixed(3)}&boost=${op.boost.toFixed(3)}` : '') + `&_=${Date.now()}`;
     let placed = null;
     fetch(url).then(async r => {
       if (!r.ok) throw new Error(await r.text());
@@ -59,9 +63,10 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
       return img;
     }).then(img => {
       if (id !== state.selected || mode !== (aligned() ? 'atlas' : 'jpx')) return;
-      cutImage = img; cutMode = mode; $('cutMsg').textContent = '';
+      cutImage = img; cutMode = mode; cutBoost = op.boost; $('cutMsg').textContent = '';
       const tex = new THREE.Texture(img); tex.colorSpace = THREE.SRGBColorSpace; tex.needsUpdate = true;
       borders.material.map?.dispose(); borders.material.map = tex; borders.material.needsUpdate = true;
+      borders.material.opacity = cutAlpha();
       if (placed && placed.length === 16) setMatrix(borders, placed);     // (where the server made this cut)
       applyVisibility(); drawCut();
     }).catch(e => { $('cutMsg').textContent = 'No atlas cut: ' + e.message; drawCut(); })
@@ -134,7 +139,7 @@ function paintCut() {
   }
   if (gpu.ready) { drawGpuCut(s, v, w, h, dpr); return; }
   if (cutImage && cutMode === (aligned() ? 'atlas' : 'jpx') && $('level').value !== 'off') {
-    ctx.globalAlpha = +$('cutOp').value / 100;
+    ctx.globalAlpha = cutAlpha();
     if (aligned()) {
       const [u0, v0, u1, v1] = state.planeFrame.box;
       ctx.imageSmoothingEnabled = v.k * (u1 - u0) > cutImage.width;      // (sharp borders when zoomed in)
@@ -217,5 +222,8 @@ $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); dr
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('showPrev').addEventListener('change', drawCut);
 $('aligned').addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
-$('cutOp').addEventListener('input', () => { restyleBorders(); drawCut(); draw(); });
+$('cutOp').addEventListener('input', () => {   // (the server's cut: asked for again above the knee, where it makes the opacity itself)
+  if (!gpu.ready && (overlayOpacity().boost > 0 || cutBoost > 0)) refreshCut();
+  restyleBorders(); drawCut(); draw();
+});
 $('show2d').addEventListener('change', () => { layout(); if (state.selected !== null) refreshCut(); });

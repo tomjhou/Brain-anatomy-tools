@@ -230,6 +230,9 @@ def _update_buttons(root, header, app_update):
     root.after(500, wait)
 
 
+MONITOR_NAME = "assembler"     # (screen_area's memory of the monitor: the start window, the loader and the aligner share it)
+
+
 def choose():
     """The start window. Returns "detect", "align", "atlas" or None (closed)."""
     root = tk.Tk()
@@ -272,6 +275,13 @@ def choose():
     ttk.Separator(outer).pack(fill=tk.X, pady=(14, 8))
     ttk.Style(root).configure("Exit.TButton", font=("Segoe UI", 13))
     ttk.Button(outer, text="Exit", width=24, style="Exit.TButton", command=root.destroy).pack(side=tk.BOTTOM, ipady=6, pady=(0, 4))   # (centered)
+    try:        # (on the monitor the assembler's windows were last on: see main; and which one that is, when it is moved)
+        import screen_area
+        screen_area.center_on_home(root, vertical=1 / 3)
+        screen_area.track(root)
+        screen_area.remember_monitor(root, MONITOR_NAME)
+    except Exception:
+        pass
     root.mainloop()
     return choice[0] if choice else None
 
@@ -347,6 +357,11 @@ def warn_if_h5py_missing():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    try:        # (the monitor its windows were last on, if it is still there as it was: they open there)
+        import screen_area
+        screen_area.restore_monitor(MONITOR_NAME)
+    except Exception:
+        pass
     if not warn_if_h5py_missing():
         return
     if argv:                                  # a file named: straight to the alignment tool

@@ -21,7 +21,7 @@ for package in ("imagecodecs", "rasterio", "czifile", "h5py"):
 
 a = Analysis(
     [os.path.join(SPECPATH, "entry.py")],
-    pathex=[source],
+    pathex=[source, root],        # (root: screen_area.py, shared with the atlas browser; FileConverters' modules come first)
     datas=datas,
     binaries=binaries,
     hiddenimports=hiddenimports,

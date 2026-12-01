@@ -143,7 +143,11 @@ class SectionLoader:
         self.on_done = on_done
         self.root = tk.Tk()
         self.root.title("Load/detect/order sections")
-        self.root.geometry("1450x900")
+        try:        # (on the monitor the assembler's windows were last on, and remembered as that when moved)
+            import screen_area
+            screen_area.open_on_home(self.root, 1450, 900, "assembler")
+        except Exception:
+            self.root.geometry("1450x900")
         self.project = project or sp.Project()
         self.infos = {}                 # slide path -> sp.SlideInfo
         self.ov = {}                    # slide path -> (overview gray image, (x0, y0, k)), once loaded

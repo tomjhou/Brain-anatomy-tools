@@ -639,7 +639,11 @@ class Aligner:
         gc.disable()
         self.gc_ticks = 0
         self.root.title("JPX aligner")
-        self.root.geometry("1500x950")
+        try:        # (on the monitor the assembler's windows were last on, and remembered as that when moved)
+            import screen_area
+            screen_area.open_on_home(self.root, 1500, 950, "assembler")
+        except Exception:
+            self.root.geometry("1500x950")
         self.stack = None
         self.previews = {}          # section index -> (img, kx, ky)
         self.thumbs = {}            # .czi path -> (picture as a PIL image, (x0, y0, k)): the slide scan's thumbnail, for the picture above the list

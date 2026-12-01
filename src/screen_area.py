@@ -332,6 +332,18 @@ def remember_monitor(window, name, path=None, screens=None):
         pass
 
 
+def open_on_home(window, width, height, name=None):
+    """Gives a main window its size (kept inside the monitor) and puts it in the middle of the monitor the user is working on (see
+    home_point), then follows it (track) and, with a name, writes down which monitor it is on whenever it is moved (remember_monitor)."""
+    left, top, right, bottom = home_area(window)
+    w, h = min(int(width), right - left - 16), min(int(height), bottom - top - 50)     # (the size is inside the frame and title bar)
+    x, y = left + (right - left - w - 16) // 2, top + max(0, (bottom - top - h - 50) // 2)
+    window.geometry(f"{w}x{h}+{x}+{y}")
+    track(window)
+    if name:
+        remember_monitor(window, name)
+
+
 def center_on_home(window, vertical=0.5):
     """Puts `window` in the middle of the monitor the user is working on (vertical: 0.5 in the middle, 1/3 a little above it, as dialogs are),
     kept inside it."""

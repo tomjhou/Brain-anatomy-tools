@@ -907,8 +907,10 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
 
     root.protocol("WM_DELETE_WINDOW", exit_app)
     root.update_idletasks()
+    screen_area.restore_monitor("launcher")         # (the monitor it was last on, if that one is still there as it was)
     screen_area.center_on_home(root, vertical=1 / 3)
     screen_area.track(root)                         # (where it is moved to is where the windows that open next go)
+    screen_area.remember_monitor(root, "launcher")  # (and which monitor that is, for the next start)
     bring_to_front(root)
     root.after(50, helpers.get("launch_screen_shown", lambda: None))           # (the window is up: the start-up time is logged)
     root.mainloop()

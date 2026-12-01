@@ -12,6 +12,8 @@ main one: track(window) on the launcher and on the project browser remembers whe
 (else the monitor the pointer is on), center_on_home(window) puts a window in the middle of that monitor, and center_over(dialog, owner) puts a dialog
 over its owner, kept on the owner's monitor (a position clamped to x >= 0 threw it onto the main monitor from one to its left).
 """
+import json
+import os
 import sys
 
 
@@ -216,6 +218,118 @@ def home_area(widget):
     """work_area_at for the monitor the user is working on (see home_point)."""
     point = home_point(widget)
     return work_area_at(widget, *point) if point else (0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight())
+
+
+def monitors():
+    """Every monitor as (left, top, right, bottom of the whole monitor, left, top, right, bottom of its work area), in the coordinates the windows are
+    placed in. Empty where Windows cannot be asked (elsewhere)."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+        found = []
+        proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+
+        def each(hmon, hdc, rect, lparam):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if ctypes.windll.user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(info)):
+                m, w = info.rcMonitor, info.rcWork
+                found.append((m.left, m.top, m.right, m.bottom, w.left, w.top, w.right, w.bottom))
+            return True
+        user32 = ctypes.windll.user32
+        user32.EnumDisplayMonitors.argtypes = [ctypes.c_void_p, ctypes.c_void_p, proc_type, wintypes.LPARAM]
+        user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+        callback = proc_type(each)                   # (kept referenced while Windows calls it)
+        user32.EnumDisplayMonitors(None, None, callback, 0)
+        return found
+    except Exception:
+        return []
+
+
+def monitor_containing(x, y, screens=None):
+    """The entry of monitors() with the point x, y on it, or None."""
+    for m in (monitors() if screens is None else screens):
+        if m[0] <= x < m[2] and m[1] <= y < m[3]:
+            return m
+    return None
+
+
+# which monitor each program's windows were last on: beside the code when run from the source (cache_local, not in git), in the user's
+# own folder for a packaged program (whose folder may not be writable)
+WINDOW_MONITORS_FILE = (os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "JhouLab", "window_monitors.json")
+                        if getattr(sys, "frozen", False) else
+                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache_local", "window_monitors.json"))
+
+
+def _read_monitors_file(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def restore_monitor(name, path=None, screens=None):
+    """Makes the monitor window `name` was last on the home monitor (where center_on_home puts a window, and where the windows that open next go),
+    if a monitor with the same place and size as that one is still there (else nothing changes: the monitor the pointer is on, or the main one).
+    True when it did. `path`/`screens` are for tests."""
+    saved = _read_monitors_file(path or WINDOW_MONITORS_FILE).get(name)
+    try:
+        saved = tuple(int(v) for v in saved)
+    except Exception:
+        return False
+    if len(saved) != 4:
+        return False
+    for m in (monitors() if screens is None else screens):
+        if tuple(m[:4]) == saved:
+            _home["point"] = ((m[4] + m[6]) // 2, (m[5] + m[7]) // 2)
+            return True
+    return False
+
+
+def remember_monitor(window, name, path=None, screens=None):
+    """Writes down which monitor `window` is on whenever it has been moved there (a moment after it stops, so dragging does not write at every step),
+    for restore_monitor(name) the next time. Never raises: a monitor that is not asked for or a file that cannot be written just means no memory."""
+    state = {"timer": None, "last": None}
+    target = path or WINDOW_MONITORS_FILE
+
+    def save():
+        state["timer"] = None
+        try:
+            if not window.winfo_viewable():          # (a hidden window, e.g. in a test or while minimized, says nothing about where the user is)
+                return
+            m = monitor_containing(window.winfo_rootx() + window.winfo_width() // 2, window.winfo_rooty() + window.winfo_height() // 2, screens)
+            if m is None or list(m[:4]) == state["last"]:
+                return
+            data = _read_monitors_file(target)
+            data[name] = list(m[:4])
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            state["last"] = list(m[:4])
+        except Exception:
+            pass
+
+    def moved(event=None):
+        if event is not None and event.widget is not window:
+            return
+        try:
+            if state["timer"] is not None:
+                window.after_cancel(state["timer"])
+            state["timer"] = window.after(600, save)
+        except Exception:
+            pass
+    try:
+        window.bind("<Configure>", moved, add="+")
+        window.after(600, save)                      # (also where it first appeared)
+    except Exception:
+        pass
 
 
 def center_on_home(window, vertical=0.5):

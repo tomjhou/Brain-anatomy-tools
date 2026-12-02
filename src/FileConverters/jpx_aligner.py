@@ -3283,6 +3283,12 @@ class Aligner:
                 return
             exp, note = ns.fitted_copy(st, margin)
             print(note, flush=True)
+        # (how the fitting moved the sections and the canvas's centre, stack um: Step 6's work made before the export is moved by
+        # it afterwards, export_finished; zero when the canvas is kept)
+        moved = next(((e.t - s.t) for e, s in zip(exp.sections, st.sections) if not s.placeholder), np.zeros(2)) \
+            if exp is not st else np.zeros(2)
+        self.export_shift = (np.asarray(moved, float),
+                             np.array([(exp.canvas_w - st.canvas_w) / 2 * st.pixel_um, -(exp.canvas_h - st.canvas_h) / 2 * st.pixel_um]))
         rerender_all = self.var_rerender.get() or not st.jpx_path   # (a stack made from slide scans has no frames to copy)
         todo = [s for s in st.sections if s.renderable and (rerender_all or s.dirty)]   # (others: frames copied as they are)
         if not st.changed:   # (also when "re-render unchanged sections too" would still write every image)
@@ -3443,7 +3449,23 @@ class Aligner:
             return
         self.progress.config(value=self.progress["maximum"])
         add_recent(out)   # the exported file joins the File > Open recent list (an existing entry just moves to the top)
+        # (Step 6, if open, was showing the stack as it was before: closed now, its edits kept, before they are renamed or moved)
+        atlas_step5.close_atlas_view(self)
+        planned = atlas_step5.planned_jpx_of(self)
         self.after_export_rename(out)
+        d, dc = getattr(self, "export_shift", (np.zeros(2), np.zeros(2)))
+        self.export_shift = (np.zeros(2), np.zeros(2))
+        if np.any(np.abs(d) > 1e-6):
+            # (the canvas was fitted to the sections, which moved them on it: Step 6's work made before, moved to fit; under the
+            # old name too when it was not renamed)
+            done = atlas_step5.shift_step6_work(out, d, dc)
+            if planned and os.path.normcase(os.path.abspath(planned)) != os.path.normcase(os.path.abspath(out)):
+                done += atlas_step5.shift_step6_work(planned, d, dc)
+            if done:
+                messagebox.showinfo(
+                    "Step 6's work moved to fit", "The export fitted the canvas to the sections, which moved them on it by "
+                    f"{d[0]:+.0f} µm across and {-d[1]:+.0f} µm down. What Step 6 made before the export was moved to "
+                    "match, so the sections stay where they were in the atlas:\n\n- " + "\n- ".join(done), parent=self.root)
         self.var_status.set(f"Exported {os.path.basename(out)} in {seconds:.0f} s. The window now shows the exported file; "
                             "later exports build on it, and your original is unchanged.")
         # Continue from the exported file, so later exports only re-render later changes

@@ -322,6 +322,42 @@ def step6_work_of(jpx_path):
     return folders, saves
 
 
+def shift_step6_work(jpx_path, d_um, dc_um=(0.0, 0.0)):
+    """The export fitted the canvas to the sections: every section moved by d_um (stack um, x right, y up) on the new canvas, and
+    the canvas's centre by dc_um. Step 6's work for the stack (step6_work_of) was made on the old canvas, so it is moved back
+    to fit: in each section's transform the experiment point e is now e + d, so its shift t becomes t - Rz d (exactly the same
+    place in the atlas). Unsaved edits made from scratch sit on a scratch registration centred on the canvas's centre, which moved
+    too: t - Rz (d - dc) for those. Returns [what was done, ...]."""
+    import json
+    d = np.array([float(d_um[0]), float(d_um[1]), 0.0])
+    dc = np.array([float(dc_um[0]), float(dc_um[1]), 0.0])
+    if not np.any(np.abs(d) > 1e-9):
+        return []
+    folders, saves = step6_work_of(jpx_path)
+    done = []
+    for f in folders:
+        try:
+            reg = aa.read_transforms(f)
+            for s in reg.sections.values():
+                s.shift = np.asarray(s.shift, float) - s.in_plane_matrix @ d
+            aa.write_transforms(reg, f)
+            done.append(f"{f.name}: moved to fit the exported canvas")
+        except (OSError, ValueError) as e:
+            done.append(f"{f.name}: not moved ({e})")
+    for p in saves:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            g = d - dc if is_scratch(doc.get("base", "")) else d
+            for sd in doc.get("sections", {}).values():
+                Rz = aa.versor_matrix(0.0, 0.0, float(sd["versor"][2]))
+                sd["shift"] = (np.asarray(sd["shift"], float) - Rz @ g).tolist()
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            done.append("unsaved Step 6 edits: moved to fit the exported canvas")
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            done.append(f"unsaved Step 6 edits: not moved ({e})")
+    return done
+
+
 def rename_step6_work(old_jpx, new_jpx):
     """Rename what Step 6 made for `old_jpx` (step6_work_of) to go with `new_jpx`: each folder named '<old stem>...' becomes
     '<new stem>...' beside the new JPX (if it is free), its files '<old stem>s00000001.txt'... '<new stem>s00000001.txt'..., its

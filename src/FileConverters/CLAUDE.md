@@ -244,6 +244,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   AP). The selected anchor's row is highlighted (scene3d.select dispatches 'sectionselected'). The strip charts hide
   when B closes and come back when it opens. The section slider sits over a canvas of ticks (#secTicks, scene3d
   drawSliderTicks: one per step at the thumb-centre positions, blue; anchors orange and longer; not loaded, dim).
+  Export with "Fit the canvas" (in-memory stacks) moves every section by d (ns.fitted_copy) and the canvas centre by dc.
+  Step 6 work made before the export (planned JPX) is then off by d in the atlas, so export_finished closes Step 6, renames,
+  and calls atlas_step5.shift_step6_work(out, d, dc): each transform's shift t -> t - Rz d (exact: e' = e + d), scratch-
+  based autosaves t - Rz (d - dc) (their scratch centre moves with the canvas). d of an earlier export can be recovered:
+  JPX base t - old canvas centre (the scratch transforms' centre) + R pivot_src, the same for every section.
   Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
   --dock (66px, or above the chart when shown: level.js updateDock). Each row's x = its slider step's thumb centre
   (scene3d.sliderSteps), so chart and slider line up. Shift-click selects rows; Interpolate = monotone cubic (PCHIP over

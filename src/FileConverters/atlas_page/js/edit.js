@@ -134,35 +134,86 @@ function showEditState(st, forId) {
 // ---- C: Choose anchors (atlas_edit: moving an anchor carries the sections up to the next anchors along; once there are
 // anchors, they own the stack's AP: their places are typed here, and D's AP settings step aside) -------------------------
 const fmtUm = v => (v >= 0 ? '' : '−') + Math.abs(v).toFixed(0);
+// Each anchor's row: its number (click: go to it), its AP typed, ✕, and a slider for its AP. The slider stays between the
+// neighbouring anchors' places (anchors can't pass each other; at least AP_MIN_GAP um per section between them) and, at the
+// ends, within the atlas (0 .. AP_MAX: twice atlas_alignment.ATLAS_CENTRE_UM's AP). A whole slide is one Undo step. The rows are
+// made again only when the anchors change; otherwise updated in place, so that a slider being dragged is not replaced under it.
+const AP_MAX = 2 * 6587.5, AP_MIN_GAP = 10;
+let anchorRowsKey = '', anchorSliding = null;     // (the anchors the rows are for; the anchor whose slider is being dragged)
+function apLimits(list, ap, i) {
+  const at = j => ap[String(list[j][0])];
+  const bounds = [0, AP_MAX];
+  for (const j of [i - 1, i + 1]) {
+    if (j < 0 || j >= list.length || at(j) === undefined || at(i) === undefined) continue;
+    const gap = AP_MIN_GAP * Math.abs(list[j][0] - list[i][0]);
+    if (at(j) < at(i)) bounds[0] = Math.max(bounds[0], at(j) + gap); else bounds[1] = Math.min(bounds[1], at(j) - gap);
+  }
+  return bounds;
+}
+function markAnchorHere() {                       // (the selected section's row, if it is an anchor, highlighted)
+  for (const row of $('anchorTable').querySelectorAll('.anchorRow'))
+    row.classList.toggle('here', row.dataset.id === String(state.selected));
+}
+window.addEventListener('sectionselected', markAnchorHere);
 function showAnchors(st) {
   const list = st.anchor_ids || [], table = $('anchorTable'), ap = st.anchor_ap || {};
   const gaps = new Map((st.anchor_gaps || []).map(([a, , um]) => [a, um]));
-  table.textContent = '';
-  if (!list.length) table.innerHTML = '<div class="astatus">No anchors yet.</div>';
-  for (const [i, [n, id]] of list.entries()) {
-    if (i > 0 && gaps.has(list[i - 1][0])) {
-      const g = document.createElement('div');
-      g.className = 'gap'; g.textContent = `${gaps.get(list[i - 1][0]).toFixed(1)} µm apart each`;
-      g.title = `Sections ${list[i - 1][0]} to ${n}: spaced evenly, this far apart along AP`;
-      table.appendChild(g);
+  const key = list.map(([n]) => n).join(',');
+  if (key !== anchorRowsKey || !list.length) {
+    anchorRowsKey = key; anchorSliding = null;
+    table.textContent = '';
+    if (!list.length) table.innerHTML = '<div class="astatus">No anchors yet.</div>';
+    for (const [i, [n, id]] of list.entries()) {
+      if (i > 0) {
+        const g = document.createElement('div');
+        g.className = 'gap'; g.dataset.after = list[i - 1][0];
+        g.title = `Sections ${list[i - 1][0]} to ${n}: spaced evenly, this far apart along AP`;
+        table.appendChild(g);
+      }
+      const box = document.createElement('div'); box.className = 'anchorRow'; box.dataset.id = String(id); box.dataset.n = n;
+      const row = document.createElement('div'); row.className = 'arow2';
+      const a = document.createElement('a');
+      a.textContent = n; a.title = 'Go to section ' + n;
+      a.addEventListener('click', () => select(String(id), true));
+      const input = document.createElement('input');
+      input.type = 'number'; input.step = '10'; input.title = `Section ${n}'s centre along anterior-posterior: µm from the atlas's front. ` +
+        'Type a new place: the sections up to the next anchors are spaced evenly again.';
+      input.addEventListener('change', () => { if (input.value !== '') sendEdit({ op: 'anchor_ap', number: n, value: +input.value, id: state.selected }); });
+      const unit = document.createElement('span'); unit.className = 'dim'; unit.textContent = 'µm AP';
+      const rm = document.createElement('button');
+      rm.textContent = '✕'; rm.title = `Section ${n} no longer an anchor (the sections around it are spaced evenly again between the anchors left)`;
+      rm.addEventListener('click', () => sendEdit({ op: 'anchor', number: n, on: false, id: state.selected }));
+      row.append(a, input, unit, rm);
+      const range = document.createElement('input');
+      range.type = 'range'; range.step = '1'; range.className = 'apSlider';
+      range.title = `Slide section ${n} along anterior-posterior (left: toward the front). It stays between the anchors either side ` +
+                    'of it; the sections up to them are spaced evenly again as it goes. One Undo step for the whole slide.';
+      let gesture = null;
+      range.addEventListener('pointerdown', () => { gesture = 'a' + (++gestureId); anchorSliding = n; });
+      range.addEventListener('input', () => {
+        input.value = (+range.value).toFixed(0);
+        sendEdit({ op: 'anchor_ap', number: n, value: +range.value, gesture, id: state.selected },
+                 (last, op) => last.op === 'anchor_ap' && last.number === op.number && last.gesture === op.gesture ? (last.value = op.value, true) : false);
+      });
+      range.addEventListener('change', () => { gesture = null; anchorSliding = null; });
+      box.append(row, range);
+      table.appendChild(box);
     }
-    const row = document.createElement('div'); row.className = 'arow2';
-    const a = document.createElement('a');
-    a.textContent = n; a.title = 'Go to section ' + n;
-    if (String(id) === String(state.selected)) a.className = 'here';
-    a.addEventListener('click', () => select(String(id), true));
-    const input = document.createElement('input');
-    input.type = 'number'; input.step = '10'; input.title = `Section ${n}'s centre along anterior-posterior: µm from the atlas's front. ` +
-      'Type a new place: the sections up to the next anchors are spaced evenly again.';
-    input.value = ap[String(n)] !== undefined ? ap[String(n)].toFixed(0) : '';
-    input.addEventListener('change', () => { if (input.value !== '') sendEdit({ op: 'anchor_ap', number: n, value: +input.value, id: state.selected }); });
-    const unit = document.createElement('span'); unit.className = 'dim'; unit.textContent = 'µm AP';
-    const rm = document.createElement('button');
-    rm.textContent = '✕'; rm.title = `Section ${n} no longer an anchor (the sections around it are spaced evenly again between the anchors left)`;
-    rm.addEventListener('click', () => sendEdit({ op: 'anchor', number: n, on: false, id: state.selected }));
-    row.append(a, input, unit, rm);
-    table.appendChild(row);
   }
+  // (the values: typed boxes not being typed in, sliders not being dragged)
+  for (const [i, [n]] of list.entries()) {
+    const box = table.querySelector(`.anchorRow[data-n="${n}"]`);
+    if (!box) continue;
+    const v = ap[String(n)], input = box.querySelector('input[type=number]'), range = box.querySelector('.apSlider');
+    if (document.activeElement !== input) input.value = v !== undefined ? v.toFixed(0) : '';
+    if (anchorSliding !== n && v !== undefined) {
+      const [lo, hi] = apLimits(list, ap, i);
+      range.min = Math.floor(Math.min(lo, v)); range.max = Math.ceil(Math.max(hi, v)); range.value = v;
+    }
+    const g = table.querySelector(`.gap[data-after="${list[i - 1]?.[0]}"]`);
+    if (i > 0 && g) g.textContent = gaps.has(list[i - 1][0]) ? `${gaps.get(list[i - 1][0]).toFixed(1)} µm apart each` : '';
+  }
+  markAnchorHere();
   const b = st.beyond_spacing;
   $('anchorBeyond').textContent = !b ? '' :
     [b.front !== null && b.first > b.sections[0] ? `Before ${b.first}: ${b.front.toFixed(1)} µm apart` : '',

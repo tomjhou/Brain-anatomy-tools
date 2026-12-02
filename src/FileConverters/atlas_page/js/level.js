@@ -153,7 +153,12 @@ for (const id of ANCHOR_STAGES)
 $('levelBox').addEventListener('toggle', () => {
   if ($('levelBox').open) for (const id of ANCHOR_STAGES) if ($(id).open) $(id).open = false;
 });
-$('levelBox').addEventListener('toggle', () => { drawCut(); if ($('levelBox').open) { blankIfNone(); if (result) { $('levelChart').hidden = false; drawCharts(); } } });
+// (the strip charts go with B: shown again, as they were, when it is opened; the estimate is kept meanwhile)
+$('levelBox').addEventListener('toggle', () => {
+  drawCut();
+  if ($('levelBox').open) { blankIfNone(); if (result) { $('levelChart').hidden = false; drawCharts(); } }
+  else $('levelChart').hidden = true;
+});
 // Estimate all three (B's button), or one (each chart's own): the others stay as they are in the chart.
 // Anchors are levelled like any other section here (B adjusts each section on its own: nothing is carried along).
 $('lvEstimate').addEventListener('click', () => startEstimate(ALL));

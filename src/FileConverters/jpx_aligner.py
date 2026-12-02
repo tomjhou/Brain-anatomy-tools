@@ -363,6 +363,11 @@ def install_crash_log():
     sys.excepthook, threading.excepthook = hook, thread_hook
 
 
+UNDO_TIP = ("Undoes the last change: an alignment edit (rotation, shift, flip, leveling), a change to a section's outline (drawing, "
+            "moving or deleting vertices) or a change of the order (Move up / down, a drag in the list, Thumbnails...), the most "
+            "recent first. Delete is not undone. Shortcut: Ctrl+Z. (The Undo buttons under the list and in Current section are the same.)")
+
+
 def left_button_down():
     """Whether the left mouse button is down now, as the system has it (not as a queued event says it was); True where this
     can't be asked (not Windows)."""
@@ -509,6 +514,11 @@ class OrderDialog:
         self.editor.reset_button(top).pack(side=tk.RIGHT, padx=8)
         self.editor.undo_button(top).pack(side=tk.RIGHT)
         self.editor.size_buttons(top).pack(side=tk.RIGHT, padx=8)
+        # (off, as in step 3: every section at one scale, the one at which the biggest just fits, so that sizes compare)
+        self.var_fit = tk.BooleanVar(dlg, False)
+        ttk.Checkbutton(top, text="Scale sections to fit thumbnails", variable=self.var_fit,
+                        command=self.order_size_changed).pack(side=tk.RIGHT, padx=8)
+        self.common_scale = None                               # (tw, th, um per thumbnail pixel shared by all), see scale_for
         ttk.Label(top, textvariable=self.text, foreground="gray30").pack(side=tk.LEFT)
         bottom = ttk.Frame(dlg, padding=10)
         bottom.pack(side=tk.BOTTOM, fill=tk.X)
@@ -562,7 +572,8 @@ class OrderDialog:
         return ("Puts the sections back in the order of their frames in the opened file. Any order made by dragging is lost, and so are the "
                 "placeholders inserted here; deleted sections come back. (Cancel leaves everything as it was before this window.)")
 
-    def order_size_changed(self, scale):
+    def order_size_changed(self, scale=None):
+        self.common_scale = None
         self.grid.thumbs.clear()
         self.skip.clear()
         self.grid.draw()
@@ -582,8 +593,7 @@ class OrderDialog:
         px = stack.pixel_um
         X, Y = P[:, 0] / px, -P[:, 1] / px
         lo, hi = np.array([X.min(), Y.min()]), np.array([X.max(), Y.max()])
-        pad = 0.08 * float((hi - lo).max()) + 4
-        sc = min(tw / (hi[0] - lo[0] + 2 * pad), th / (hi[1] - lo[1] + 2 * pad))
+        sc = self.fit_scale(lo, hi, tw, th) if self.var_fit.get() else self.shared_scale(tw, th)
         ox, oy = tw / 2 - (lo[0] + hi[0]) / 2 * sc, th / 2 - (lo[1] + hi[1]) / 2 * sc
         saved, app.view = app.view, (sc, ox, oy)
         try:
@@ -595,6 +605,25 @@ class OrderDialog:
         rgb = (np.clip(app.colorize(img), 0, 1) * 255).astype(np.uint8)
         cv2.polylines(rgb, [np.column_stack([ox + X * sc, oy + Y * sc]).astype(np.int32)], True, (255, 212, 0), 1, cv2.LINE_AA)
         return ImageTk.PhotoImage(Image.fromarray(rgb), master=app.root)
+
+    @staticmethod
+    def fit_scale(lo, hi, tw, th):
+        """The scale (thumbnail pixels per canvas pixel) at which an outline spanning lo..hi fits a thumbnail, with a margin."""
+        pad = 0.08 * float((hi - lo).max()) + 4
+        return min(tw / (hi[0] - lo[0] + 2 * pad), th / (hi[1] - lo[1] + 2 * pad))
+
+    def shared_scale(self, tw, th):
+        """"Scale sections to fit thumbnails" off: one scale for every section, the one at which the biggest just fits."""
+        if self.common_scale is None or self.common_scale[:2] != (tw, th):
+            px = self.stack.pixel_um
+            scales = []
+            for sec in self.by_frame.values():
+                P = sec.stack_points if not sec.placeholder else ()
+                if len(P):
+                    X, Y = P[:, 0] / px, -P[:, 1] / px
+                    scales.append(self.fit_scale(np.array([X.min(), Y.min()]), np.array([X.max(), Y.max()]), tw, th))
+            self.common_scale = (tw, th, min(scales) if scales else 1.0)
+        return self.common_scale[2]
 
     def fill(self):
         """The thumbnails are made a few at a time as the sections' pictures are loaded (they may still be coming in)."""
@@ -826,19 +855,23 @@ class Aligner:
         self.thumb_canvas.bind("<Button-1>", self.on_thumb_click)
         self.thumb_canvas.bind("<Motion>", self.on_thumb_motion)
         Tooltip(self.thumb_canvas, "The slide scan. Click a section's outline to select that section.")
-        order = ttk.Frame(left)   # under the list (packed before it, so the list takes what is left)
+        # under the list (packed before it, so the list takes what is left): two rows, the second packed first (it is lowest)
+        order2 = ttk.Frame(left)
+        order2.pack(side=tk.BOTTOM, fill=tk.X, pady=(2, 0))
+        order = ttk.Frame(left)
         order.pack(side=tk.BOTTOM, fill=tk.X, pady=(4, 0))
-        for text, command, tip in (
-                ("Move up", lambda: self.move_section(-1), "Move selected section earlier in the sequence order"),
-                ("Move down", lambda: self.move_section(1), "Move selected section later in the sequence order"),
-                ("Delete", self.delete_section, "Remove section from sequence"),
-                ("Thumbnails...", self.order_dialog, "Put the sections in order by dragging their pictures about in a window; delete sections; insert placeholders"),
-                ("Level...", lambda: step4_level.open_level_window(self),
+        for row, text, command, tip in (
+                (order, "Move up", lambda: self.move_section(-1), "Move selected section earlier in the sequence order"),
+                (order, "Move down", lambda: self.move_section(1), "Move selected section later in the sequence order"),
+                (order, "Delete", self.delete_section, "Remove section from sequence"),
+                (order, "Thumbnails...", self.order_dialog, "Put the sections in order by dragging their pictures about in a window; delete sections; insert placeholders"),
+                (order2, "Level the sections...", lambda: step4_level.open_level_window(self),
                  "Level the sections: estimate how much to turn each section so that it is upright (mirror-symmetric), how far to "
                  "move it to centre it on the canvas's middle line, and how to even out up-down between neighbours, as Step 6's "
                  "\"Level the sections\" does. A window shows the estimate as charts; the sections are shown as it would place "
-                 "them, and Apply places them so (one Undo step).")):
-            button = ttk.Button(order, text=text, command=command)
+                 "them, and Apply places them so (one Undo step)."),
+                (order2, "Undo", self.do_undo, UNDO_TIP)):
+            button = ttk.Button(row, text=text, command=command)
             button.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
             Tooltip(button, tip)
         list_frame = ttk.Frame(left)
@@ -959,9 +992,7 @@ class Aligner:
         ttk.Button(ab, text="Apply", command=self.apply_entries).pack(fill=tk.BOTH, expand=True)
         undo = ttk.Button(ab, text="Undo", command=self.do_undo)
         undo.pack(fill=tk.BOTH, expand=True)
-        Tooltip(undo, "Undoes the last change: an alignment edit (rotation, shift, flip, leveling), a change to a section's outline (drawing, "
-                      "moving or deleting vertices) or a change of the order (Move up / down, a drag in the list, Thumbnails...), the most "
-                      "recent first. Delete is not undone. Shortcut: Ctrl+Z.")
+        Tooltip(undo, UNDO_TIP)
         bf = ttk.Frame(f)
         bf.grid(row=5, column=0, columnspan=4, pady=(6, 0))
         for text, deg in (("-1°", -1), ("-0.1°", -0.1), ("+0.1°", 0.1), ("+1°", 1)):   # (+ is clockwise)
@@ -2474,7 +2505,7 @@ class Aligner:
             s, ox, oy = d["view"]
             self.view = self.clamp_view((s, ox + event.x - d["x"], oy + event.y - d["y"]))
             self.fitted = False
-            self.redraw()
+            self.request_redraw()
             return
         sec = self.stack.sections[self.cur]
         e0 = d["edit"]
@@ -2488,6 +2519,17 @@ class Aligner:
             a = math.atan2(-(event.y - cy), event.x - cx)
             self.set_edit(sec, ns.Edit(e0.rotation_deg + math.degrees(a - d["a0"]), e0.dx_um, e0.dy_um, e0.flip), d["start"])
         self.update_controls()
+        self.request_redraw()
+
+    def request_redraw(self):
+        """A redraw once the events waiting now are handled: while dragging, panning or zooming the mouse sends events faster
+        than the view can be drawn, and drawing each would fall further and further behind; the latest is drawn instead."""
+        if not getattr(self, "redraw_pending", False):
+            self.redraw_pending = True
+            self.root.after_idle(self.pending_redraw)
+
+    def pending_redraw(self):
+        self.redraw_pending = False
         self.redraw()
 
     def release(self, _event):
@@ -2511,7 +2553,7 @@ class Aligner:
         s2 = min(max(s * f, 0.005), 8.0)
         self.view = self.clamp_view((s2, event.x - u * s2, event.y - v * s2))
         self.fitted = False
-        self.redraw()
+        self.request_redraw()
 
     def key(self, event):
         if isinstance(event.widget, (tk.Entry, ttk.Entry)) or not self.stack:
@@ -2630,12 +2672,12 @@ class Aligner:
                 self.view = self.clamp_view((s * ratio, w / 2 - u * s * ratio, h / 2 - v * s * ratio), w, h)
         self.redraw(fit_if_needed=True)
 
-    def warp_section(self, sec, vw, vh):
-        """(image vh x vw x C float32 in raw units, coverage mask) of a section in the view."""
+    def preview_to_view(self, sec):
+        """The 2x3 inverse map (view pixel -> preview pixel) of a section's preview in the view, or None (no preview)."""
         pv = self.previews.get(sec.frame)
         if pv is None:
-            return None, None
-        img, kx, ky = pv
+            return None
+        _img, kx, ky = pv
         s, ox, oy = self.view
         A = np.array([[1 / s, 0, -ox / s], [0, 1 / s, -oy / s], [0, 0, 1]])        # view -> canvas px
         if sec.frame in self.frame_previews:   # the JPX's own frame: already on the canvas, so canvas px = frame px
@@ -2645,7 +2687,69 @@ class Aligner:
             M = np.vstack([ns.canvas_to_source_matrix(R, t, self.stack.pixel_um), [0, 0, 1]])  # -> source px
             M[:2, 2] += ns.section_source_offset(sec, self.stack)   # (a .czi's preview is of its scene, not of the slide)
         P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])  # -> preview px
-        T = (P @ M @ A)[:2]
+        return (P @ M @ A)[:2]
+
+    # The view is drawn from each section's preview coloured once (at the brightness set) into 8-bit RGB, plus its luminance for
+    # the overlay mode, kept until the brightness changes: a redraw then only warps and blends 8-bit pictures (colouring the
+    # view's raw values at every redraw took ~100 ms a section, which made zooming and dragging lag).
+    DISPLAY_CACHE = 8                      # (sections whose coloured preview is kept: the current one, its neighbours, ...)
+
+    def display_key(self):
+        return tuple((bool(vis.get()), float(vlo.get()), float(max(vhi.get(), vlo.get() + 1)), tuple(self.stack.channel_info[c].color))
+                     for c, (vis, vlo, vhi) in enumerate(self.chan_vars) if c < len(self.stack.channel_info))
+
+    def display_layer(self, sec, kind):
+        """The section's preview coloured ("rgb": HxWx3 uint8) or as luminance ("lum": HxW uint8), at the brightness set; cached."""
+        pv = self.previews.get(sec.frame)
+        if pv is None:
+            return None
+        img = pv[0]
+        key = (id(img), img.shape, kind, self.display_key())
+        cache = self.__dict__.setdefault("display_cache", {})
+        hit = cache.get(sec.frame)
+        if hit is not None and hit[0] == key:
+            cache[sec.frame] = cache.pop(sec.frame)                   # (most recently used: last to go)
+            return hit[1]
+        settings = key[3]
+        if img.dtype == np.uint16:
+            # (lookup tables over every 16-bit value: one indexing per channel instead of float arithmetic on every pixel)
+            v = np.arange(65536, dtype=np.float32)
+            if kind == "rgb":
+                acc = np.zeros(img.shape[:2] + (3,), np.uint16)
+                for c, (vis, lo, hi, color) in enumerate(settings):
+                    if vis and c < img.shape[2]:
+                        lut = np.round(np.clip((v - lo) / (hi - lo), 0, 1)[:, None] * np.array(color, np.float32)).astype(np.uint16)
+                        acc += lut[img[..., c]]
+                out = np.minimum(acc, 255).astype(np.uint8)
+            else:
+                out = np.zeros(img.shape[:2], np.uint8)
+                for c, (vis, lo, hi, _color) in enumerate(settings):
+                    if vis and c < img.shape[2]:
+                        lut = np.round(np.clip((v - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+                        np.maximum(out, lut[img[..., c]], out=out)
+        else:                                                         # (any other kind of picture: as before, once)
+            f = img.astype(np.float32)
+            out = (np.clip(self.colorize(f) if kind == "rgb" else self.luminance(f), 0, 1) * 255).astype(np.uint8)
+        out = np.ascontiguousarray(out)
+        if len(cache) >= self.DISPLAY_CACHE and sec.frame not in cache:
+            cache.pop(next(iter(cache)))
+        cache[sec.frame] = (key, out)
+        return out
+
+    def warp_display(self, sec, kind, vw, vh):
+        """The section's display layer (display_layer) in the view, outside it black; or None."""
+        layer = self.display_layer(sec, kind)
+        T = self.preview_to_view(sec) if layer is not None else None
+        if T is None:
+            return None
+        return cv2.warpAffine(layer, T, (vw, vh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
+
+    def warp_section(self, sec, vw, vh):
+        """(image vh x vw x C float32 in raw units, coverage mask) of a section in the view."""
+        T = self.preview_to_view(sec)
+        if T is None:
+            return None, None
+        img = self.previews[sec.frame][0]
         flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
         out = np.stack([cv2.warpAffine(img[..., c], T, (vw, vh), flags=flags, borderValue=0)
                         for c in range(img.shape[2])], -1).astype(np.float32)
@@ -2692,30 +2796,37 @@ class Aligner:
         elif self.var_ref.get() == "next" and self.cur < len(secs) - 1:
             ref = secs[self.cur + 1]
 
-        cur_img, cur_m = self.warp_section(cur, vw, vh)
-        ref_img, ref_m = self.warp_section(ref, vw, vh) if ref else (None, None)
         alpha = self.effective_opacity()
         self.image_selected = self.sel_outline
         if self.var_mode.get() == "overlay":
-            out = np.zeros((vh, vw, 3), np.float32)
-            if ref_img is not None:
-                out += self.luminance(ref_img)[..., None] * np.array(OVERLAY_OTHER_COLOR, np.float32) * (1 - alpha) * 2
-            if cur_img is not None:
-                out += self.luminance(cur_img)[..., None] * np.array(OVERLAY_THIS_COLOR, np.float32) * alpha * 2
+            cur_l = self.warp_display(cur, "lum", vw, vh)
+            ref_l = self.warp_display(ref, "lum", vw, vh) if ref else None
+            chans = []
+            for k in range(3):                     # (this section in its colour, the other in its own, each weighted, summed)
+                a = OVERLAY_THIS_COLOR[k] * alpha * 2
+                b = OVERLAY_OTHER_COLOR[k] * (1 - alpha) * 2
+                if cur_l is not None and ref_l is not None:
+                    chans.append(cv2.addWeighted(cur_l, a, ref_l, b, 0))
+                elif cur_l is not None or ref_l is not None:
+                    chans.append(cv2.convertScaleAbs(cur_l if cur_l is not None else ref_l, alpha=a if cur_l is not None else b))
+                else:
+                    chans.append(np.zeros((vh, vw), np.uint8))
+            rgb = np.dstack(chans)
         else:
-            out = np.zeros((vh, vw, 3), np.float32)
-            rc = self.colorize(ref_img) if ref_img is not None else None
-            cc = self.colorize(cur_img) if cur_img is not None else None
+            cc = self.warp_display(cur, "rgb", vw, vh)
+            rc = self.warp_display(ref, "rgb", vw, vh) if ref else None
+            # A true cross-fade in which the empty space outside a section counts as black (the warp leaves it black): where this
+            # section is absent the other one is only (1 - opacity) strong, so at 90% a larger neighbouring section is mostly
+            # hidden, not shown at full strength around this one.
             if rc is not None and cc is not None:
-                # A true cross-fade in which the empty space outside a section counts as black: where this section is absent the
-                # other one is only (1 - opacity) strong, so at 90% a larger neighbouring section is mostly hidden, not shown
-                # at full strength around this one.
-                out = (np.where(ref_m[..., None], rc, 0.0) * (1 - alpha) + np.where(cur_m[..., None], cc, 0.0) * alpha)
+                rgb = cv2.addWeighted(cc, alpha, rc, 1 - alpha, 0)
             elif cc is not None:
-                out = cc
+                rgb = cc
             elif rc is not None:
-                out = rc * (1 - alpha)
-        rgb = (np.clip(out, 0, 1) * 255).astype(np.uint8)
+                rgb = cv2.convertScaleAbs(rc, alpha=1 - alpha)
+            else:
+                rgb = np.zeros((vh, vw, 3), np.uint8)
+        rgb = np.ascontiguousarray(rgb)
         if self.var_crosshair.get():
             self.draw_crosshair(rgb)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)

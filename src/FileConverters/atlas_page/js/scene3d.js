@@ -183,6 +183,7 @@ window.addEventListener('editstate', e => {
   if (ids.size === anchorIds.size && [...ids].every(i => anchorIds.has(i))) return;
   anchorIds = ids;
   placeAnchorArrows();
+  drawSliderTicks();                             // (the section slider's orange ticks)
   drawCut();                                     // (the 2D bar's mode badge: an anchor carries its neighbours)
 });
 
@@ -287,7 +288,40 @@ export function updateSectionBar() {
   if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not in yet)`;
   else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
+  drawSliderTicks();
 }
+// Ticks under the slider's track at each step's thumb centre (as level.js's chart lines up with them): blue for a section,
+// orange for an anchor (drawn last, longer, so that one shows among dense blue ones); a section not in yet, dimmer.
+const TICK_THUMB = 7;                            // (half the thumb: its centre's first and last places)
+let ticksKey = '';
+export function drawSliderTicks() {
+  const c = $('secTicks'), list = sliderSteps();
+  const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const key = [r.width, r.height, dpr, list.length, [...anchorIds].join(','), sections.size].join('|');
+  if (key === ticksKey) return;                  // (nothing changed: e.g. only the selection moved)
+  ticksKey = key;
+  c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
+  const g = c.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, r.width, r.height);
+  if (list.length < 2) return;
+  const x0 = TICK_THUMB, x1 = r.width - TICK_THUMB, mid = r.height / 2;
+  const x = i => Math.round((x0 + (x1 - x0) * i / (list.length - 1)) * dpr) / dpr + 0.5 / dpr;
+  g.lineWidth = 1;
+  g.strokeStyle = '#4f8cff';
+  g.beginPath();
+  list.forEach((id, i) => { if (sections.has(id) && !anchorIds.has(String(id))) { g.moveTo(x(i), mid + 3); g.lineTo(x(i), mid + 7); } });
+  g.stroke();
+  g.strokeStyle = 'rgba(79, 140, 255, 0.35)';    // (not in yet)
+  g.beginPath();
+  list.forEach((id, i) => { if (!sections.has(id)) { g.moveTo(x(i), mid + 3); g.lineTo(x(i), mid + 6); } });
+  g.stroke();
+  g.strokeStyle = '#ff9a2e'; g.lineWidth = 2;
+  g.beginPath();
+  list.forEach((id, i) => { if (anchorIds.has(String(id))) { g.moveTo(x(i), mid - 7); g.lineTo(x(i), mid + 8); } });
+  g.stroke();
+}
+window.addEventListener('resize', drawSliderTicks);
 $('secSlider').addEventListener('input', () => {
   const list = sliderSteps(), id = list[+$('secSlider').value];
   if (id === undefined || id === (state.waiting ?? state.selected)) return;
@@ -321,8 +355,24 @@ export function select(id, tell) {
   if (state.editOK) askState();
   onSectionSelected();
   updateSectionBar();
-  if (tell && state.selected !== null)
+  window.dispatchEvent(new Event('sectionselected'));      // (edit.js: C's row of that anchor highlighted)
+  if (tell && state.selected !== null) {
+    told.push([state.selected, performance.now()]);
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });
+  }
+}
+// The Section Assembler's aligner follows a section chosen here, and says which section it now shows ('select' events): for
+// one chosen here a moment ago that is only the echo. While the slider is dragged fast, the echoes of the sections passed over
+// come back after it has moved on, and followed they would pull the view back to them (it jumped back and forth). So an echo of a
+// section told in the last ECHO_MS that is not the latest one told is ignored; a section chosen in the aligner itself is followed.
+const ECHO_MS = 2000;
+let told = [];                                   // [[id, time told]], the newest last
+export function selectFromServer(id) {
+  const now = performance.now();
+  told = told.filter(([, t]) => now - t < ECHO_MS);
+  if (id !== null && told.length && told.some(([i]) => i === id) && id !== told[told.length - 1][0]) return;   // (a stale echo)
+  if (id === state.selected) return;             // (the echo of the latest: already shown)
+  select(id, false);
 }
 
 export function neighbour(id, delta) {           // the section `delta` steps from `id` in the stack, or null (also if not loaded)

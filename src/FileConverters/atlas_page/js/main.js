@@ -16,7 +16,7 @@
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
-         setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows } from './scene3d.js';
+         setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows, selectFromServer } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
@@ -112,7 +112,7 @@ events.onmessage = e => {
     }
     window.movesReceived = (window.movesReceived || 0) + 1;
     draw();
-  } else if (msg.kind === 'select') select(msg.id, false);
+  } else if (msg.kind === 'select') selectFromServer(msg.id);
   else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells(); }
   else if (msg.kind === 'atlas') onAtlasChanged(msg);
 };

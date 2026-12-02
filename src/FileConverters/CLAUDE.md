@@ -219,7 +219,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   top of any edits made since exactly as the preview shows (the estimate is NOT dropped by edits; only Apply, a new
   estimate or other transforms end it). Undo of the Apply restores it (_level["applied"] vs editor.undo_count). The
   waiting estimate (with hand adjustments) is kept in <autosave stem>_level.json and reloaded by start_editing.
-  Step 4 has the same leveling (`step4_level.py`, the aligner's "Level..." beside Thumbnails..., a Tk Toplevel
+  Step 4 has the same leveling (`step4_level.py`, the aligner's "Level the sections..." (second row under the list, beside a second Undo), a Tk Toplevel
   with three Canvas strip charts, no Interpolate, no hand tweaks): frame = the stack canvas (u = x um, v = -y um),
   midline = canvas_w/2; st_to_uv from the aligner's warp_section chain (canvas px <- source px <- preview px).
   Corrections go into the section's Edit (rotation -= deg, dx += du, dy -= dv: a turn about centre+shift composes
@@ -231,6 +231,19 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   placeholders). Delete stays permanent: it strips its section from every step. show_again (back from step 3) drops the
   order steps. The list's drag starts only if left_button_down() (GetAsyncKeyState) still holds: motions queued while
   a click's redraw kept Tk busy are not a drag.
+  Aligner drawing: redraw warps each section's display_layer (its preview coloured once into uint8 RGB, or luminance
+  for overlay mode, by 16-bit lookup tables; cached per frame, keyed by the brightness settings, DISPLAY_CACHE
+  sections) and blends with cv2.addWeighted: ~4 ms for two sections instead of ~300 ms. Drag, pan and wheel call
+  request_redraw (after_idle, coalesced). warp_section (raw float values) is kept for the Thumbnails dialog.
+  Step 6 page <-> aligner selection: the page POSTs /select, the aligner selects it and broadcasts 'select' back.
+  main.js routes those through scene3d.selectFromServer, which ignores echoes of sections the page told in the last
+  2 s other than the latest (a fast slider drag otherwise jumped back to the sections passed over).
+  C's anchor table (edit.js showAnchors): rows rebuilt only when the anchor list changes, else updated in place (a
+  slider being dragged is not replaced). Each row has an AP slider (op anchor_ap with a gesture: one Undo step),
+  limited to between the neighbouring anchors (AP_MIN_GAP um per section between) and 0..AP_MAX (2 x ATLAS_CENTRE
+  AP). The selected anchor's row is highlighted (scene3d.select dispatches 'sectionselected'). The strip charts hide
+  when B closes and come back when it opens. The section slider sits over a canvas of ticks (#secTicks, scene3d
+  drawSliderTicks: one per step at the thumb-centre positions, blue; anchors orange and longer; not loaded, dim).
   Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
   --dock (66px, or above the chart when shown: level.js updateDock). Each row's x = its slider step's thumb centre
   (scene3d.sliderSteps), so chart and slider line up. Shift-click selects rows; Interpolate = monotone cubic (PCHIP over

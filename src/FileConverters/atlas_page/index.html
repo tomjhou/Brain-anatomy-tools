@@ -167,7 +167,8 @@
 <div id="divider" title="Drag to share the width between the 3D and 2D views"></div>
 <div id="twod">
   <div id="twodBar">
-    <div class="title" id="twodTitle"></div>
+    <!-- the section's name, and what a drag in the view moves (view2d.js showMode) -->
+    <div class="title" id="twodTitle"><span id="twodName"></span><span id="modeBadge" hidden></span></div>
     <button id="close2d" title="Close the 2D panel">✕</button>
     <div class="group"><button id="prev" title="Previous section (←)">◄</button><button id="next" title="Next section (→)">►</button></div>
     <!-- the atlas overlay's controls, in one outlined box -->

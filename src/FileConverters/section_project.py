@@ -624,6 +624,8 @@ class Project:
     numbering: str = "rows"                        # how outlines are numbered: NUMBERINGS (new projects: across, then down)
     jpx_order: list = field(default_factory=list)  # a JPX project: the frames of its JPX in section order (empty: the JPX's own order)
     jpx_sections: int = 0                          # a JPX project: how many sections its JPX has (for the list of recent projects)
+    planned_jpx: str = ""                          # where its JPX will be exported (named when step 6 is opened before the export: step 6
+                                                   # files its transforms and unsaved edits by it, so they pair with the JPX made later)
 
     @property
     def is_jpx(self):
@@ -665,7 +667,8 @@ class Project:
                           for s in self.slides],
                "order": [list(o) for o in self.order], "z_spacing_um": self.z_spacing_um,
                "shared": self.shared, "numbering": self.numbering, "alignment": alignment, "alignment_key": self.alignment_key,
-               "jpx_order": self.jpx_order, "jpx_sections": self.jpx_sections}
+               "jpx_order": self.jpx_order, "jpx_sections": self.jpx_sections,
+               "planned_jpx": _relative(self.planned_jpx, folder) if self.planned_jpx else ""}
         tmp = path + ".partial"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(doc, f, separators=(",", ":"))
@@ -710,6 +713,10 @@ class Project:
         proj.shared = doc.get("shared")
         proj.jpx_order = [int(v) for v in doc.get("jpx_order", [])]
         proj.jpx_sections = int(doc.get("jpx_sections", 0) or 0)
+        planned = doc.get("planned_jpx") or ""
+        if planned and not os.path.isabs(planned):
+            planned = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), planned))
+        proj.planned_jpx = planned
         # (a project saved before the choice existed was numbered by scene)
         proj.numbering = doc.get("numbering", "scene") if doc.get("numbering") in NUMBERINGS else "scene"
         return proj
@@ -727,8 +734,8 @@ class Project:
 
     def default_path(self):
         first = self.slides[0].path
-        if is_leica(first):              # (beside the .xlef, named after the brain's folder: one project per brain)
-            return os.path.join(leica_images.project_root(first), leica_images.brain_name(first) + PROJECT_SUFFIX)
+        if is_leica(first):              # (beside the .xlef, named after it and the brain's folder: one project per brain)
+            return os.path.join(leica_images.project_root(first), leica_images.stack_name(first) + PROJECT_SUFFIX)
         return os.path.join(os.path.dirname(os.path.abspath(first)), os.path.splitext(os.path.basename(first))[0] + PROJECT_SUFFIX)
 
 

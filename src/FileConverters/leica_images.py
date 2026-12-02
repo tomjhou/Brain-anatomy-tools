@@ -109,6 +109,27 @@ def brain_name(xlif):
     return os.path.basename(d)
 
 
+def xlef_name(xlif):
+    """The name (no suffix) of the .xlef the image belongs to; "" if none is found. With several .xlef in that folder: the one whose
+    name is a folder on the image's path, else the first by name."""
+    root = project_root(xlif)
+    try:
+        stems = sorted(os.path.splitext(f)[0] for f in os.listdir(root) if f.lower().endswith(PROJECT_SUFFIXES))
+    except OSError:
+        return ""
+    if len(stems) > 1:
+        parts = {p.lower() for p in os.path.relpath(os.path.abspath(xlif), root).split(os.sep)}
+        stems = [s for s in stems if s.lower() in parts] or stems
+    return stems[0] if stems else ""
+
+
+def stack_name(xlif):
+    """The name a brain's project (and its JPX) is given: "<.xlef name>_<brain folder>" ("<brain folder>" alone if they are the
+    same or there is no .xlef)."""
+    brain, xlef = brain_name(xlif), xlef_name(xlif)
+    return brain if not xlef or xlef.lower() == brain.lower() else f"{xlef}_{brain}"
+
+
 def display_name(xlif):
     """How the assembler names a Leica image: "<brain folder> / <image name>"."""
     return f"{brain_name(xlif)} / {os.path.splitext(os.path.basename(xlif))[0]}"

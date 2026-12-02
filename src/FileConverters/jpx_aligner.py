@@ -13,7 +13,7 @@ this tool exported. Sections are re-rendered from their original section JP2
 files, so edits never stack up resampling or compression losses.
 
 Mouse (in the image):
-  drag                move the current section
+  drag                move the current section (outside its outline: rotate it)
   Shift+drag, or right-drag   rotate it about its center
   Ctrl+drag, or middle-drag   pan the view;  wheel: zoom
 Keys:
@@ -50,6 +50,7 @@ import atlas_step5
 import neuroinfo_dialogs
 from section_order import OrderGrid, THUMB_W, THUMB_H
 from tooltip import Tooltip
+import step4_level
 from order_editor import OrderEditor, SIZES, placeholder_image
 
 ns.ensure_packages({"PIL": "pillow"})
@@ -362,6 +363,20 @@ def install_crash_log():
     sys.excepthook, threading.excepthook = hook, thread_hook
 
 
+def left_button_down():
+    """Whether the left mouse button is down now, as the system has it (not as a queued event says it was); True where this
+    can't be asked (not Windows)."""
+    if sys.platform != "win32":
+        return True
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        vk = 0x02 if u.GetSystemMetrics(23) else 0x01      # (it reads the physical buttons: swapped (SM_SWAPBUTTON), the right one)
+        return bool(u.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return True
+
+
 def polygon_contains(points, x, y):
     """Whether the point (x, y) is inside the polygon whose corners are the rows of `points` (the even-odd rule)."""
     px, py = points[:, 0], points[:, 1]
@@ -624,6 +639,7 @@ class OrderDialog:
             if go_to is not None:
                 app.select(self.by_frame[go_to].index)
             return
+        app.push_order_undo()                    # (Undo in the main window puts the order, and what this took out, back)
         stack.deleted += sum(1 for sec in self.secs if sec.frame not in named)
         stack.sections[:] = new
         for sec in new:
@@ -674,11 +690,14 @@ class Aligner:
         self.var_draw_info = tk.StringVar(self.root, "")
         self.var_draw_sel = tk.StringVar(self.root, "")   # second, indented line: how many vertices are selected
         self.hover = None           # ('vertex', i) or ('edge', i) under the pointer, for the current outline
+        self.outside = False        # the pointer is outside the current section's outline: a plain drag there rotates it
         self.mod_shift = self.mod_ctrl = False   # Shift / Ctrl are held (for the cursor)
         self.pointer_in_canvas = False           # the pointer is over the image (for the hint in the status bar)
         self.canvas_cursor_now = None
         self.opening = False        # a stack is being opened
         self.loading_previews = False   # section images are still being loaded in the background
+        self.level_window = None    # "Level the sections..." (step4_level.LevelWindow), while open
+        self.level_preview = None   # {frame: its correction row}: sections drawn as the leveling's Apply would place them
         self.levels = []            # per channel [lo, hi] (display only)
         self.max_level = 65535.0    # the top of the brightness range (set from the stack's bit depth when it is shown)
         self.levels_set = False
@@ -713,6 +732,7 @@ class Aligner:
         self.var_fit = tk.BooleanVar(self.root, True)          # fit the canvas to the sections when exporting a stack made in memory
         self.var_margin = tk.StringVar(self.root, "10")       # (the margin around them, %)
         self.var_spacing = tk.StringVar(self.root, "")        # distance between adjacent sections (um), written into the JPX
+        self.var_spacing.trace_add("write", lambda *a: self.on_spacing())
         # (off unless chosen: only the sections that were edited are rendered again on export, and the rest are copied as they are,
         # which is far quicker; the choice is kept in the settings)
         self.var_rerender = tk.BooleanVar(self.root, bool(load_settings().get("rerender_unchanged", False)))
@@ -812,7 +832,12 @@ class Aligner:
                 ("Move up", lambda: self.move_section(-1), "Move selected section earlier in the sequence order"),
                 ("Move down", lambda: self.move_section(1), "Move selected section later in the sequence order"),
                 ("Delete", self.delete_section, "Remove section from sequence"),
-                ("Thumbnails...", self.order_dialog, "Put the sections in order by dragging their pictures about in a window; delete sections; insert placeholders")):
+                ("Thumbnails...", self.order_dialog, "Put the sections in order by dragging their pictures about in a window; delete sections; insert placeholders"),
+                ("Level...", lambda: step4_level.open_level_window(self),
+                 "Level the sections: estimate how much to turn each section so that it is upright (mirror-symmetric), how far to "
+                 "move it to centre it on the canvas's middle line, and how to even out up-down between neighbours, as Step 6's "
+                 "\"Level the sections\" does. A window shows the estimate as charts; the sections are shown as it would place "
+                 "them, and Apply places them so (one Undo step).")):
             button = ttk.Button(order, text=text, command=command)
             button.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
             Tooltip(button, tip)
@@ -934,8 +959,9 @@ class Aligner:
         ttk.Button(ab, text="Apply", command=self.apply_entries).pack(fill=tk.BOTH, expand=True)
         undo = ttk.Button(ab, text="Undo", command=self.do_undo)
         undo.pack(fill=tk.BOTH, expand=True)
-        Tooltip(undo, "Undoes the last change: an alignment edit (rotation, shift, flip) or a change to a section's outline (drawing, moving or "
-                      "deleting vertices), the most recent first. Shortcut: Ctrl+Z.")
+        Tooltip(undo, "Undoes the last change: an alignment edit (rotation, shift, flip, leveling), a change to a section's outline (drawing, "
+                      "moving or deleting vertices) or a change of the order (Move up / down, a drag in the list, Thumbnails...), the most "
+                      "recent first. Delete is not undone. Shortcut: Ctrl+Z.")
         bf = ttk.Frame(f)
         bf.grid(row=5, column=0, columnspan=4, pady=(6, 0))
         for text, deg in (("-1°", -1), ("-0.1°", -0.1), ("+0.1°", 0.1), ("+1°", 1)):   # (+ is clockwise)
@@ -972,7 +998,6 @@ class Aligner:
         ttk.Scale(f, from_=0, to=1, variable=self.var_opacity,
                   command=lambda v: self.redraw()).pack(fill=tk.X)
 
-
         f = self.export_frame = ttk.LabelFrame(right, text="Export settings", padding=6)
         f.pack(fill=tk.X, pady=(0, 6))
         # (the quality choice is for advanced mode only; the default is the sensible one. Whether unchanged sections are rendered again
@@ -993,7 +1018,7 @@ class Aligner:
 
         self.apply_advanced_mode()   # (all the widgets it shows or hides exist now)
 
-        help_text = ("drag: move   Shift/right-drag: rotate\n"
+        help_text = ("drag: move (outside the outline: rotate)\nShift/right-drag: rotate\n"
                      "Ctrl/middle-drag: pan   wheel: zoom\n"
                      "arrows: nudge (image focused)  [ ]: rotate  F: flip\n"
                      "PgUp/PgDn: section   Home: fit view")
@@ -1113,6 +1138,8 @@ class Aligner:
             return CURSOR_ADD if self.hover[0] == "edge" else CURSOR_GRAB
         if self.sel_outline:
             return CURSOR_SELECT
+        if self.outside:                # (a plain drag outside the outline rotates: fewer trips to the Shift key)
+            return CURSOR_ROTATE
         return CURSOR_MOVE
 
     def refresh_canvas_cursor(self):
@@ -1141,6 +1168,8 @@ class Aligner:
                     "Click to select the outline; double-click on line to add point")
         if self.sel_outline:
             return "Drag to select several points; click elsewhere to deselect"
+        if self.outside:
+            return "Drag to rotate the section (outside its outline)"
         return ""
 
     def update_hint(self):
@@ -1181,6 +1210,16 @@ class Aligner:
             (s.frame, s.czi_assumed, s.czi_origin, s.name, s.source_path, tuple(asdict(s.edit).values()), len(s.case_points), round(float(s.case_points.sum()), 3),
              round(float(s.pivot_src.sum()), 3), round(float(s.t.sum()), 3)) for s in st.sections))
 
+    def on_spacing(self):
+        """The distance between sections typed here is the stack's at once (and so the project's, at the next autosave), not only
+        the JPX's at export: step 3 may have left it blank for this. A blank or bad entry changes nothing."""
+        try:
+            spacing = float(self.var_spacing.get())
+        except ValueError:
+            return
+        if spacing > 0 and getattr(self, "stack", None) is not None:
+            self.stack.z_spacing_um = spacing
+
     def save_project_state(self, force=False):
         """Write the stack's alignment into the project file it came from (nothing if it did not come from one). True if the file
         holds the current state afterwards."""
@@ -1201,8 +1240,11 @@ class Aligner:
                 if new_order is not None and [tuple(e) for e in new_order] != [tuple(e) for e in (proj.order or proj.default_order())]:
                     proj.order = new_order
                     changed = True
+                    self.root.after_idle(self.warn_order_vs_step6)
                 if changed and self.reuse_info is not None:
                     self.reuse_info = sp.reuse_info(proj, self.stack)
+            if self.stack.z_spacing_um > 0:
+                proj.z_spacing_um = self.stack.z_spacing_um          # (entered here, or in step 3)
             proj.alignment = ns.stack_json(self.stack, self.project_path)
             proj.alignment_key = proj.fingerprint()
             proj.save(self.project_path)
@@ -1442,6 +1484,7 @@ class Aligner:
         """Make `stack` the one being edited. `path` is the file it came from: a JPX, or a section project (the stack is then in
         memory only, and its first export writes a new JPX). With no path the stack is in memory with nothing behind it."""
         self.stack = stack
+        self.level_preview = None            # (the leveling window was for the stack before: it closes itself)
         self.previews = {}
         self.frame_previews = set()
         self.locating_done = False
@@ -2232,6 +2275,9 @@ class Aligner:
         if not self.stack or self.busy or not self.undo:
             return
         step = self.undo.pop()
+        if isinstance(step, tuple) and step[0] == "order":   # a change of the order: the sections as they were
+            self.undo_order_step(step)
+            return
         if isinstance(step, tuple):                         # an outline edit: the section's outline as it was
             self.undo_outline_step(step)
             return
@@ -2248,6 +2294,38 @@ class Aligner:
             self.select(done[0].index)
         self.changed(done[0])
 
+    def push_order_undo(self):
+        """Remember the order as it is, before a change to it (Move up / down, a drag in the list, Thumbnails... Apply), as a step
+        of the one Undo history: ("order", the sections, the current one's frame, how many were deleted then)."""
+        st = self.stack
+        cur = st.sections[self.cur].frame if st.sections else None
+        self.undo.append(("order", list(st.sections), cur, st.deleted))
+        if len(self.undo) > 500:
+            self.undo.pop(0)
+
+    def undo_order_step(self, step):
+        """Undo of an order change: the sections back in the order they had (sections Thumbnails... took out come back,
+        placeholders it inserted go; sections deleted with Delete since stay deleted: Delete takes them out of these steps)."""
+        _tag, secs, cur, _deleted = step
+        st = self.stack
+        now = {id(s) for s in st.sections}
+        back = sum(1 for s in secs if id(s) not in now and not s.placeholder)
+        was = {id(s) for s in secs}
+        lost = [s for s in st.sections if id(s) not in was and not s.placeholder]   # (never expected: kept, at the end)
+        st.sections[:] = list(secs) + lost
+        st.deleted = max(0, st.deleted - back)
+        for sec in st.sections:
+            if sec.placeholder and sec.frame not in self.previews:
+                self.previews[sec.frame] = blank_frame_preview(st)
+        self.renumber()
+        self.update_sections_title()
+        keep = self.by_frame(cur) if cur is not None else None
+        self.cur = keep.index if keep is not None else min(self.cur, len(st.sections) - 1)
+        self.refresh_list()
+        self.select(self.cur)
+        self.var_status.set("Undid the change of order" + (f" ({back} section{'s' if back > 1 else ''} back)" if back else "")
+                            + ". Export to save it.")
+
     def move_section(self, delta):
         """Move the current section up (-1) or down (+1) in the stack."""
         if not self.stack or self.busy or self.refuse_read_only("change the order"):
@@ -2260,6 +2338,7 @@ class Aligner:
     def move_to(self, i, j):
         """Take section i out of the order and put it back at position j (the others shift), and show it selected."""
         secs = self.stack.sections
+        self.push_order_undo()
         secs.insert(j, secs.pop(i))
         self.renumber()
         self.select(j)
@@ -2282,6 +2361,11 @@ class Aligner:
             return "break"
         if not d["moved"]:
             if abs(event.y - d["y0"]) < 5:
+                return "break"
+            if not left_button_down():
+                # (a late motion: the click's redraw kept the window busy, and the button was let go meanwhile; the motions
+                # queued up then must not be taken for a drag, as they were, moving the section after a plain click)
+                self.list_drag = None
                 return "break"
             d["moved"] = True
             self.listbox.config(cursor="sb_v_double_arrow")
@@ -2335,7 +2419,9 @@ class Aligner:
         self.frame_previews.discard(s.frame)
         kept = []
         for step in self.undo:
-            if isinstance(step, tuple):                     # (an outline step: ("outline", frame, points))
+            if isinstance(step, tuple) and step[0] == "order":     # (an order step: without it, so that Undo can't bring it back)
+                kept.append((step[0], [x for x in step[1] if x is not s], step[2], step[3]))
+            elif isinstance(step, tuple):                   # (an outline step: ("outline", frame, points))
                 if step[1] != s.frame:
                     kept.append(step)
             else:
@@ -2555,7 +2641,7 @@ class Aligner:
         if sec.frame in self.frame_previews:   # the JPX's own frame: already on the canvas, so canvas px = frame px
             M = np.eye(3)
         else:
-            R, t = sec.effective()
+            R, t = self.shown(sec).effective()
             M = np.vstack([ns.canvas_to_source_matrix(R, t, self.stack.pixel_um), [0, 0, 1]])  # -> source px
             M[:2, 2] += ns.section_source_offset(sec, self.stack)   # (a .czi's preview is of its scene, not of the slide)
         P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])  # -> preview px
@@ -2678,7 +2764,8 @@ class Aligner:
         if ref is not None:
             self.draw_outline(ref, shade("#00e5ff", 1 - alpha), dash=(5, 3))
         self.draw_outline(cur, cur_color)
-        px, py = self.um_to_view(cur.center + [cur.edit.dx_um, cur.edit.dy_um])
+        shown = self.shown(cur)
+        px, py = self.um_to_view(cur.center + [shown.edit.dx_um, shown.edit.dy_um])
         c.create_line(px - 8, py, px + 8, py, fill=cur_color, tags="overlay")
         c.create_line(px, py - 8, px, py + 8, fill=cur_color, tags="overlay")
         self.draw_vertex_marks()
@@ -2806,13 +2893,23 @@ class Aligner:
         sec = self.stack.sections[self.cur]
         hit = self.hit_test(event.x, event.y) if len(sec.case_points) else None
         hover = None if hit is None else (hit[0], hit[1])
+        self.outside = self.outside_outline(event.x, event.y)
         if hover != self.hover:
             self.hover = hover
             self.draw_vertex_marks()
         self.refresh_canvas_cursor()
 
+    def outside_outline(self, x, y):
+        """Whether canvas pixel (x, y) is outside the current section's outline (False when it has none: the whole picture is it)."""
+        sec = self.stack.sections[self.cur] if self.stack else None
+        if sec is None or len(sec.case_points) < 3 or not self.view:
+            return False
+        V = self.outline_view_points(sec).astype(np.float32)
+        return cv2.pointPolygonTest(V.reshape(-1, 1, 2), (float(x), float(y)), False) < 0
+
     def on_leave_canvas(self, _event=None):
         self.pointer_in_canvas = False
+        self.outside = False
         if self.hover is not None:
             self.hover = None
             if self.stack and self.view:
@@ -2830,7 +2927,8 @@ class Aligner:
             return self.press(event, mode)
         hit = self.hit_test(event.x, event.y)
         if not self.sel_outline and hit is None:
-            return self.press(event, mode)
+            # (outside the outline a plain drag rotates the section, as Shift-drag does; inside it moves it)
+            return self.press(event, "rotate" if self.outside_outline(event.x, event.y) else mode)
         self.canvas.focus_set()
         ctx = {"x0": event.x, "y0": event.y, "moved": False, "kind": "none"}
         if hit is not None and hit[0] == "vertex":
@@ -2982,8 +3080,18 @@ class Aligner:
             on_x = (np.arange(w) // dash) % 2 == 0
             rgb[cy, on_x] = (rgb[cy, on_x] // 2 + 128).astype(np.uint8)
 
+    def shown(self, sec):
+        """The section as drawn: itself, or, while the leveling's preview is on, a copy placed as its Apply would place it (only
+        the picture, its outline and its pivot cross; editing works on the section as it is)."""
+        row = self.level_preview.get(sec.frame) if self.level_preview else None
+        if row is None:
+            return sec
+        s = copy.copy(sec)
+        s.edit = step4_level.corrected_edit(sec, row)
+        return s
+
     def draw_outline(self, sec, color, dash=None):
-        pts = sec.stack_points
+        pts = self.shown(sec).stack_points
         if len(pts) < 2:
             return
         coords = []
@@ -3104,9 +3212,10 @@ class Aligner:
                 f"{len(online)} section image(s) ({human_gb(sum(os.path.getsize(s.source_path) for s in online))}) "
                 "are online-only and will be downloaded to re-render them. Continue?", parent=self.root):
             return
+        planned = "" if st.jpx_path else atlas_step5.planned_jpx_of(self)     # (named in Step 6 before this export)
         out = filedialog.asksaveasfilename(
-            parent=self.root, title="Export JPX", initialdir=st.folder,
-            initialfile=os.path.basename(st.jpx_path) or ns.next_free_name(st.folder),
+            parent=self.root, title="Export JPX", initialdir=os.path.dirname(planned) if planned else st.folder,
+            initialfile=os.path.basename(st.jpx_path) or os.path.basename(planned) or ns.next_free_name(st.folder),
             defaultextension=".jpx",   # (the dialog asks before overwriting)
             filetypes=[("JPX stacks", "*.jpx")])
         if not out:
@@ -3155,6 +3264,48 @@ class Aligner:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def warn_order_vs_step6(self):
+        """The order of the sections changed (moved, deleted, a placeholder added): atlas transforms saved by Step 6 are numbered by
+        the sections' places in the stack, so they no longer fit the sections they were made for. Said once per session."""
+        if getattr(self, "warned_order_step6", False) or self.stack is None:
+            return
+        jpx = self.stack.jpx_path or atlas_step5.planned_jpx_of(self)
+        if not jpx:
+            return
+        folders, _saves = atlas_step5.step6_work_of(jpx)
+        if not folders:
+            return
+        self.warned_order_step6 = True
+        messagebox.showwarning(
+            "The order changed after Step 6",
+            "Step 6 saved atlas transforms for this stack (" + ", ".join(d.name for d in folders[:4]) + "). They are numbered by "
+            "each section's place in the stack, so with the sections moved, added or deleted, those transforms now belong to the "
+            "wrong sections.\n\nUndo the change to keep them fitting, or redo the atlas alignment in Step 6 afterwards.",
+            parent=self.root)
+
+    def after_export_rename(self, out):
+        """Exported to another name than the one Step 6 was given before the export (planned_jpx): offer to rename what Step 6
+        made under that name (its transforms folders, files and unsaved edits) to go with the JPX made now. The project's planned
+        JPX is the exported one from now on."""
+        planned = atlas_step5.planned_jpx_of(self)
+        if not planned:
+            return
+        out = os.path.normpath(out)
+        same = os.path.normcase(os.path.abspath(planned)) == os.path.normcase(os.path.abspath(out))
+        if not same:
+            folders, saves = atlas_step5.step6_work_of(planned)
+            if folders or saves:
+                what = [f"the transforms folder {d.name}" for d in folders] + (["unsaved Step 6 edits"] if saves else [])
+                if messagebox.askyesno(
+                        "Step 6's work under another name",
+                        f"Step 6 was used before this export, with the stack named {os.path.basename(planned)}; it was exported as "
+                        f"{os.path.basename(out)}. NeuroInfo pairs transforms with a JPX by its name, so what Step 6 made under the "
+                        f"old name won't go with this JPX:\n\n- " + "\n- ".join(what) +
+                        f"\n\nRename them to go with {os.path.basename(out)}?", parent=self.root):
+                    done = atlas_step5.rename_step6_work(planned, out)
+                    messagebox.showinfo("Step 6's work renamed", "\n".join(done) or "Nothing needed renaming.", parent=self.root)
+        atlas_step5.set_planned_jpx(self, out)
+
     def export_finished(self, out, error, seconds):
         if getattr(self, "export_progress", None) is not None:
             self.export_progress.close()
@@ -3181,6 +3332,7 @@ class Aligner:
             return
         self.progress.config(value=self.progress["maximum"])
         add_recent(out)   # the exported file joins the File > Open recent list (an existing entry just moves to the top)
+        self.after_export_rename(out)
         self.var_status.set(f"Exported {os.path.basename(out)} in {seconds:.0f} s. The window now shows the exported file; "
                             "later exports build on it, and your original is unchanged.")
         # Continue from the exported file, so later exports only re-render later changes
@@ -4363,6 +4515,8 @@ class Aligner:
         named = {id(s) for s in sections}
         self.stack.deleted += sum(1 for s in self.stack.sections if id(s) not in named and not ns.is_new_placeholder(s))   # (deleted in step 3)
         self.stack.sections[:] = list(sections)
+        # (the order is step 3's now: an Undo of an order made here before would undo step 3's work too)
+        self.undo = [u for u in self.undo if not (isinstance(u, tuple) and u[0] == "order")]
         self.renumber()
         if spacing > 0:
             self.stack.z_spacing_um = spacing
@@ -4392,6 +4546,11 @@ class Aligner:
         self.root.destroy()
 
     def quit(self):
+        lw = self.level_window                 # (an estimate not applied yet: asked about first, as its own Close does)
+        if lw is not None and not lw.closed:
+            lw.close()
+            if not lw.closed:
+                return
         self.save_project_state()
         if self.busy:
             if not messagebox.askyesno("Export in progress", "An export is running. Cancel it and quit?",

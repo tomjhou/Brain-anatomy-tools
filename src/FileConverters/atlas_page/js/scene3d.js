@@ -141,6 +141,7 @@ camera.add(arrowLight, arrowLight.target);
 scene.add(camera);
 const arrows = new Map();                        // section id -> its arrow (a Group)
 let anchorIds = new Set();
+export const isAnchorId = id => id !== null && id !== undefined && anchorIds.has(String(id));   // (view2d.js: the mode badge)
 function makeArrow() {                           // (pointing along +y, its tip at the origin; the group is turned to point down)
   const g = new THREE.Group();
   const shaft = new THREE.Mesh(shaftGeom, arrowMaterial), head = new THREE.Mesh(headGeom, arrowMaterial);
@@ -182,6 +183,7 @@ window.addEventListener('editstate', e => {
   if (ids.size === anchorIds.size && [...ids].every(i => anchorIds.has(i))) return;
   anchorIds = ids;
   placeAnchorArrows();
+  drawCut();                                     // (the 2D bar's mode badge: an anchor carries its neighbours)
 });
 
 // sections sent (the server's "add") while loadScene waits for scene.json and the brain: newer than its list, so added
@@ -302,7 +304,7 @@ function goTo(id) {
   if (sections.has(id)) { select(id, true); return; }
   select(null, false);
   state.waiting = id;
-  $('twodTitle').textContent = `Section ${slotName(id)}`;
+  $('twodName').textContent = `Section ${slotName(id)}`;
   $('cutMsg').textContent = `Section ${slotName(id)} isn't loaded yet: it is shown here when it comes.`;
   layout(); drawCut();                           // (the 2D panel stays open, empty)
   updateSectionBar();

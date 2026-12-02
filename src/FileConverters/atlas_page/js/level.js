@@ -145,6 +145,14 @@ function blankIfNone() {
   if (!result && !running && !loading && $('levelBox').open && state.editOK !== false) post('level/blank');
 }
 // (drawCut: with B open, the 2D view shows a cross hair instead of the atlas: view2d.js)
+// B and the anchor-moving stages (C, D) are open one at a time: which is open says what a drag in the 2D view does (only this
+// section, in B; an anchor carrying the sections up to the next anchors, otherwise). The 2D bar's badge says it too (view2d.js).
+const ANCHOR_STAGES = ['anchorFold', 'alignBox'];
+for (const id of ANCHOR_STAGES)
+  $(id).addEventListener('toggle', () => { if ($(id).open && $('levelBox').open) $('levelBox').open = false; drawCut(); });
+$('levelBox').addEventListener('toggle', () => {
+  if ($('levelBox').open) for (const id of ANCHOR_STAGES) if ($(id).open) $(id).open = false;
+});
 $('levelBox').addEventListener('toggle', () => { drawCut(); if ($('levelBox').open) { blankIfNone(); if (result) { $('levelChart').hidden = false; drawCharts(); } } });
 // Estimate all three (B's button), or one (each chart's own): the others stay as they are in the chart.
 // Anchors are levelled like any other section here (B adjusts each section on its own: nothing is carried along).

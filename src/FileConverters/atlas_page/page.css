@@ -107,6 +107,13 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
            background: transparent; font-size: 15px; color: var(--muted); }
 #close2d:hover { background: #c42b1c; color: #fff; }
 
+/* what a drag moves: green, this section only (B, Level); orange, an anchor carrying the sections up to the next anchors */
+/* (the name gives way first: the badge is never cut) */
+#twodTitle { display: flex; align-items: center; min-width: 0; }
+#twodName { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#modeBadge { flex: none; margin-left: 10px; padding: 1px 7px; border-radius: 9px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+#modeBadge.alone { background: #1f4d2b; color: #9be3ad; border: 1px solid #3f8f55; }
+#modeBadge.carries { background: #4d3210; color: #ffc27a; border: 1px solid #c7862f; }
 #twodBar .title { color: var(--accent); font-weight: 600; flex: 1 1 100%; padding-right: 36px; box-sizing: border-box; overflow: hidden; text-overflow: ellipsis;
                   white-space: nowrap; }
 #twodBar .group { display: flex; align-items: center; gap: 6px; }

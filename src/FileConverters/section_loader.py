@@ -38,7 +38,8 @@ STAGES = ("Load slides", "Detect outlines", "Order sections", "Edit outlines and
 ACCENT = "#1f5fa8"
 SELECT_COLOR, OUTLINE_COLOR, DRAW_COLOR = "#ff3030", "#ffd400", "#00e5ff"
 TINT = np.array([0, 190, 255], np.float32)
-GRID_LABEL = 22          # the height of the line of text under each picture of the grid of all the images
+CLICK_SLOP_PX = 6         # a click this close outside an outline (screen pixels) still selects it
+GRID_LABEL = 22         # the height of the line of text under each picture of the grid of all the images
 
 
 def human_size(n):
@@ -2103,13 +2104,17 @@ class SectionLoader:
             self.update_edit_help()
             self.redraw()
         elif self.mode == "edit":
+            # (inside an outline, or on it / just outside it, within CLICK_SLOP_PX on the screen: the smallest outline the click
+            # is inside, else the nearest one it is near)
             hit = None
             best = None
+            slop = CLICK_SLOP_PX / self.view[0]
             for i, p in enumerate(self.polys.get(self.cur, [])):
-                if cv2.pointPolygonTest(p.astype(np.float32).reshape(-1, 1, 2), (float(x), float(y)), False) >= 0:
-                    area = abs(sp.signed_area(p))
-                    if best is None or area < best:
-                        hit, best = i, area
+                d = cv2.pointPolygonTest(p.astype(np.float32).reshape(-1, 1, 2), (float(x), float(y)), True)
+                if d >= -slop:
+                    rank = (0, abs(sp.signed_area(p))) if d >= 0 else (1, -d)
+                    if best is None or rank < best:
+                        hit, best = i, rank
             if hit is None:
                 if not shift:
                     self.selected = set()
@@ -2145,10 +2150,10 @@ class SectionLoader:
         self.editor.reverse_button(top).pack(side=tk.RIGHT)
         self.var_spacing = tk.StringVar(f, "")
         ttk.Entry(top, textvariable=self.var_spacing, width=7).pack(side=tk.RIGHT, padx=(4, 18))
-        ttk.Label(top, text="Distance between adjacent sections (\u00b5m):").pack(side=tk.RIGHT)
+        ttk.Label(top, text="Distance between adjacent sections (\u00b5m; or blank, to enter in step 4):").pack(side=tk.RIGHT)
         self.editor.reset_button(top).pack(side=tk.RIGHT, padx=8)
         self.editor.undo_button(top).pack(side=tk.RIGHT)
-        self.var_fit_thumbs = tk.BooleanVar(f, True)
+        self.var_fit_thumbs = tk.BooleanVar(f, False)         # (off: the sections at one scale, their sizes comparable)
         ttk.Checkbutton(top, text="Scale sections to fit thumbnails", variable=self.var_fit_thumbs,
                         command=self.on_fit_thumbs).pack(side=tk.RIGHT, padx=8)
         # brightness of a JPX's thumbnails, as the alignment tool's buttons: Auto stretches each picture on its own, Full scale shows the
@@ -2618,7 +2623,8 @@ class SectionLoader:
 
         def work():
             sp.apply_jpx_order(stack, proj.jpx_order)
-            stack.z_spacing_um = spacing
+            if spacing > 0:                 # (blank: the JPX's own, if it has one)
+                stack.z_spacing_um = spacing
             return stack
 
         def done(res):
@@ -2646,10 +2652,12 @@ class SectionLoader:
             spacing = float(self.var_spacing.get())
         except ValueError:
             spacing = 0.0
-        if spacing <= 0:
+        if not spacing >= 0 or (spacing == 0 and self.var_spacing.get().strip() not in ("", "0")):
             messagebox.showinfo("Distance between sections", "Enter the distance between adjacent sections, in \u00b5m (the same number "
-                                "NeuroInfo asks for when it makes a reconstruction).", parent=self.root)
+                                "NeuroInfo asks for when it makes a reconstruction), or leave it blank to enter it in step 4.",
+                                parent=self.root)
             return
+        spacing = max(spacing, 0.0)                 # (blank: 0, entered in step 4 instead)
         if proj.is_jpx:
             self.finish_jpx(spacing)
             return

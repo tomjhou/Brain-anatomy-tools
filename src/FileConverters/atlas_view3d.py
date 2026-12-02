@@ -755,6 +755,12 @@ def _subfolders(folder):
         return []
 
 
+def stack_jpx(stack):
+    """The JPX that Step 6 files the stack's transforms by: its own, or (a stack not exported yet) the one it is to be exported to,
+    named when Step 6 was first opened (stack.planned_jpx, from the section project: atlas_step5.ask_planned_jpx). "" if neither."""
+    return getattr(stack, "jpx_path", "") or getattr(stack, "planned_jpx", "") or ""
+
+
 def find_transform_folders(jpx_path, progress=None):
     """NeuroInfo's '<name>_transforms' folders beside a JPX (and one level down) holding transforms of this stack,
     newest first, as (folder, number of section files, date of its newest section file). `progress(text)` hears how far it got. Folder listings only
@@ -801,7 +807,7 @@ class StackInAtlas:
     def __init__(self, stack, registration, previews, frame_previews, colorize, view=None, on_select=None):
         self.stack, self.reg = stack, registration
         self.previews, self.frame_previews, self.colorize = previews, frame_previews, colorize
-        self.view = view or AtlasView3D(title=f"{Path(stack.jpx_path).name} in the atlas" if stack.jpx_path else
+        self.view = view or AtlasView3D(title=f"{Path(stack_jpx(stack)).name} in the atlas" if stack_jpx(stack) else
                                         "Sections in the atlas", on_select=self._picked)
         self.on_select = on_select
         self._sent = {}       # section id -> matrix last sent
@@ -914,7 +920,7 @@ class StackInAtlas:
                 cx, cy = self.stack.canvas_w * self.stack.pixel_um / 2, -self.stack.canvas_h * self.stack.pixel_um / 2
             pivots[n] = np.array([cx, cy, self.reg.section_z(n)])
         frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
-        self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, self.stack.jpx_path or "", base_folder,
+        self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, stack_jpx(self.stack), base_folder,
                                                     CACHE_DIR, on_saved=on_saved)
         if restore and self.editor.pending_restore:
             when = self.editor.pending_restore

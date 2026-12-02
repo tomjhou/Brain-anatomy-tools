@@ -13,7 +13,7 @@
 // section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
 import { $, state, overlayOpacity } from './state.js';
-import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour } from './scene3d.js';
+import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
@@ -131,11 +131,12 @@ function paintCut() {
   const [w, h, dpr] = sizeCut();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = '#0d0f14'; ctx.fillRect(0, 0, w, h);
-  const s = sections.get(state.selected); if (!s) return;
+  const s = sections.get(state.selected); if (!s) { showMode(); return; }
   const v = viewNow();
   if (!v.fitted) fit();
   else if (v.k < fitView().k * 0.9999) fit();      // (never farther out than the start: e.g. after the panel was widened)
-  $('twodTitle').textContent = 'Section ' + s.label + (previewTransform(state.selected) ? '   (preview: as Level would place it)' : '');
+  $('twodName').textContent = 'Section ' + s.label + (previewTransform(state.selected) ? '   (preview: as Level would place it)' : '');
+  showMode();
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
   ctx.imageSmoothingEnabled = true;
   if (s.image) {
@@ -172,6 +173,23 @@ window.addEventListener('editstate', e => {
   const any = !!(e.detail && e.detail.anchors && e.detail.anchors.length);
   if (any !== anchorsChosen) { anchorsChosen = any; drawCut(); refreshCut(); }
 });
+// The 2D bar's badge: what a drag in the view moves. With B (Level the sections) open, only this section, whatever it is (green);
+// otherwise an anchor carries the sections between it and the next anchors (orange). Any other section moves on its own, as
+// always, and has no badge.
+function showMode() {
+  const b = $('modeBadge');
+  const editing = state.editOK !== false && aligned() && state.selected !== null;
+  if (editing && levelling()) {
+    b.textContent = 'Level: this section only'; b.className = 'alone'; b.hidden = false;
+    b.title = 'B (Level the sections) is open: a drag turns or moves only this section, anchors too (nothing is carried along).';
+  } else if (editing && isAnchorId(state.selected)) {
+    b.textContent = 'Anchor: carries neighbours'; b.className = 'carries'; b.hidden = false;
+    b.title = 'This section is an anchor: moving or turning it carries the sections between it and the next anchors along. ' +
+              'To fix just this section, open B (Level the sections).';
+  } else {
+    b.hidden = true;
+  }
+}
 // B: Level the sections open: a cross hair (and, before anchors are chosen, no atlas: leveling only straightens each
 // section's turn and centres it left-right): up-down, the atlas's midline (the line Level centres sections on) at this
 // section's depth; across, the middle of the view's frame (the middle of the 2D view as fitted). It moves with zoom and pan.

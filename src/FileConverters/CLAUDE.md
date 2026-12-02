@@ -219,6 +219,18 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   top of any edits made since exactly as the preview shows (the estimate is NOT dropped by edits; only Apply, a new
   estimate or other transforms end it). Undo of the Apply restores it (_level["applied"] vs editor.undo_count). The
   waiting estimate (with hand adjustments) is kept in <autosave stem>_level.json and reloaded by start_editing.
+  Step 4 has the same leveling (`step4_level.py`, the aligner's "Level..." beside Thumbnails..., a Tk Toplevel
+  with three Canvas strip charts, no Interpolate, no hand tweaks): frame = the stack canvas (u = x um, v = -y um),
+  midline = canvas_w/2; st_to_uv from the aligner's warp_section chain (canvas px <- source px <- preview px).
+  Corrections go into the section's Edit (rotation -= deg, dx += du, dy -= dv: a turn about centre+shift composes
+  exactly), Apply = one undo step. Sections with frame previews / not renderable are passed as `fixed`. The preview is
+  Aligner.level_preview {frame: row}, drawn through Aligner.shown(sec) (picture, outline, pivot cross only). Closing
+  the window (or quitting the aligner) with an estimate not applied asks: Apply / close without / stay.
+  Aligner undo steps: [(frame, Edit), ...] (placement), ("outline", frame, points), ("order", [sections], cur frame,
+  deleted count) pushed by move_to and OrderDialog.apply (undo brings back what Thumbnails took out, drops its new
+  placeholders). Delete stays permanent: it strips its section from every step. show_again (back from step 3) drops the
+  order steps. The list's drag starts only if left_button_down() (GetAsyncKeyState) still holds: motions queued while
+  a click's redraw kept Tk busy are not a drag.
   Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
   --dock (66px, or above the chart when shown: level.js updateDock). Each row's x = its slider step's thumb centre
   (scene3d.sliderSteps), so chart and slider line up. Shift-click selects rows; Interpolate = monotone cubic (PCHIP over
@@ -241,7 +253,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   B adjusts each section on its own, anchors too: the estimate holds nothing fixed, level_tweak and Apply include anchors,
   atlas_edit._level never propagates, and with B open the page sends move/rotate/set_section/reset_section with
   "alone": true (apply() then skips _propagate). Positions are what is kept, the anchors' baseline is derived, so the
-  sections between keep their places. Outside B, moving an anchor still carries its neighbours. The chart only marks
+  sections between keep their places. Outside B, moving an anchor still carries its neighbours. B and the anchor stages (C, D) open one
+  at a time (level.js ANCHOR_STAGES), and the 2D bar's #modeBadge says what a drag moves (view2d showMode: green "Level: this section
+  only" with B open; orange "Anchor: carries neighbours" for an anchor otherwise). The chart only marks
   where the anchors are (isAnchorNow = current anchors).
   3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
@@ -254,7 +268,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   autosave at once (editor.auto_restored/_undo; the page's #restoredNote until the next edit). _remember_folder records
   scratch too, so "(used last time)" is honest; _remembered_folder accepts is_scratch paths.
   Page Close (#closeBtn, top right; shown when GET /transforms says can_close): POST /close -> sia.on_close_request,
-  set only by StandaloneAtlasView -> close_from_page on the Tk thread = ask_close (the X's own unsaved-edits question),
+  set by the aligner's _with_folder -> _close_from_page (unsaved-edits question in the aligner's window, then
+  close_atlas_view; the aligner stays) and by StandaloneAtlasView -> close_from_page on the Tk thread = ask_close (the X's own unsaved-edits question),
   the window raised to ask and iconified again on Cancel. The page's banner then says "Closed" (state.closingOnPurpose).
   Opening B with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
   by hand and applied without estimating (also again after an Apply while B is open). Estimate {"keep": true} keeps the

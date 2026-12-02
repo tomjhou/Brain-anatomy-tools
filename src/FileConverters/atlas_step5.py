@@ -25,7 +25,8 @@ REBUILD_CHECK_MS = 3000     # how often to look for section pictures that arrive
 
 
 def _settings_key(stack):
-    return os.path.normcase(os.path.abspath(stack.jpx_path)) if stack.jpx_path else ""
+    jpx = v3.stack_jpx(stack)
+    return os.path.normcase(os.path.abspath(jpx)) if jpx else ""
 
 
 def _remembered_folder(stack):
@@ -48,7 +49,7 @@ def scratch_folder(stack):
     """What a registration started from scratch is known by (the transforms chooser's "Start from scratch"): a folder name that
     is never made ('<stack> (from scratch)' beside the JPX); unsaved edits on it are kept and offered back by it, as for a real
     one. Saving writes a real folder, as always."""
-    p = Path(stack.jpx_path) if stack.jpx_path else Path(stack.folder) / "stack"
+    p = Path(v3.stack_jpx(stack)) if v3.stack_jpx(stack) else Path(stack.folder) / "stack"
     return p.parent / (p.stem + SCRATCH_SUFFIX)
 
 
@@ -68,7 +69,7 @@ def _from_chooser(stack, folder):
 
 def scratch_registration(stack, px, z0, dz):
     """A plain registration of every section of the stack (atlas_alignment.scratch_registration)."""
-    name = Path(stack.jpx_path).stem if stack.jpx_path else "stack"
+    name = Path(v3.stack_jpx(stack)).stem if v3.stack_jpx(stack) else "stack"
     return aa.scratch_registration([sec.index + 1 for sec in stack.sections], name, px, z0, dz,
                                    stack.canvas_w * stack.pixel_um / px if px else stack.canvas_w,
                                    stack.canvas_h * stack.pixel_um / px if px else stack.canvas_h)
@@ -146,7 +147,7 @@ def load_other_transforms(root, call, status, sia, stack):
 
     def find():
         try:
-            folders = v3.find_transform_folders(stack.jpx_path) if stack.jpx_path else []
+            folders = v3.find_transform_folders(v3.stack_jpx(stack)) if v3.stack_jpx(stack) else []
         except OSError:
             folders = []
         call(lambda: choose(folders))
@@ -155,7 +156,7 @@ def load_other_transforms(root, call, status, sia, stack):
         import transform_chooser
         status("Choose the atlas transforms (in the Section Assembler's window)...", False)
         folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(
-            root, stack.jpx_path or stack.folder, folders, sia.transforms_folder, always_ask=True))
+            root, v3.stack_jpx(stack) or stack.folder, folders, sia.transforms_folder, always_ask=True))
         if folder is None:
             finish("")
             return
@@ -203,9 +204,201 @@ def colorizer(levels, channel_info):
     return colorize
 
 
+# ---- a stack not exported yet: Step 6 files its work by the JPX it is to be exported to ----------------------------------------
+# The JPX export takes long, so Step 6 can be used before it: the stack is given the name and place of its JPX-to-be (asked once,
+# kept in the section project as planned_jpx), and Step 6 treats that path as the stack's JPX (atlas_view3d.stack_jpx): its
+# transforms are saved beside it, named as NeuroInfo names them for that JPX, and its unsaved edits are filed by it. The export
+# suggests that name; exported under another, rename_step6_work renames what Step 6 made to go with the JPX (asked first).
+
+def _project_of(app):
+    import section_project as sp
+    proj = getattr(app, "project_obj", None)
+    if proj is None and getattr(app, "project_path", ""):
+        try:
+            proj = sp.Project.load(app.project_path)
+        except (OSError, ValueError):
+            proj = None
+    return proj
+
+
+def planned_jpx_of(app):
+    """The JPX the open stack is to be exported to, if it was named ("" if not)."""
+    proj = _project_of(app)
+    return (proj.planned_jpx if proj is not None else "") or getattr(app.stack, "planned_jpx", "") or ""
+
+
+def set_planned_jpx(app, path):
+    """Note `path` as the stack's JPX-to-be: on the stack (for Step 6) and in its section project (kept for next time)."""
+    app.stack.planned_jpx = path
+    proj = _project_of(app)
+    if proj is not None and getattr(app, "project_path", ""):
+        proj.planned_jpx = path
+        try:
+            proj.save(app.project_path)
+            app.project_obj = proj
+        except OSError:
+            pass
+
+
+def suggested_jpx_name(app):
+    """The name offered for the JPX-to-be: a Leica project's .xlef and brain folder, else the section project's name, else
+    reconstructionN."""
+    import section_project as sp
+    proj = _project_of(app)
+    folder = proj.folder() if proj is not None and proj.slides else app.stack.folder
+    if proj is not None and proj.slides and sp.is_leica(proj.slides[0].path):
+        import leica_images
+        return folder, leica_images.stack_name(proj.slides[0].path) + ".jpx"
+    if proj is not None and proj.path and proj.path.endswith(sp.PROJECT_SUFFIX):
+        return folder, os.path.basename(proj.path)[:-len(sp.PROJECT_SUFFIX)] + ".jpx"
+    return folder, ns_next_free_name(folder)
+
+
+def ns_next_free_name(folder):
+    import neuroinfo_stack as ns
+    return ns.next_free_name(folder)
+
+
+def ask_planned_jpx(app):
+    """(Tk thread) A stack not exported yet, opened in Step 6: its JPX-to-be, asked for once (then kept in the project). None if
+    the user cancelled."""
+    known = planned_jpx_of(app)
+    if known:
+        app.stack.planned_jpx = known
+        return known
+    from tkinter import filedialog
+    folder, name = suggested_jpx_name(app)
+    messagebox.showinfo(
+        "Step 6: name the stack",
+        "This stack hasn't been exported to a JPX yet. Step 6 can be used before the export: it needs only the name the JPX will "
+        "have, so that the atlas transforms it saves (beside the JPX, named as NeuroInfo names them) and its unsaved edits go "
+        "with that JPX once it is made.\n\nChoose the JPX's name and folder in the next dialog (nothing is written now). The "
+        "export (step 5) will suggest the same name.", parent=app.root)
+    while True:
+        chosen = filedialog.asksaveasfilename(parent=app.root, title="Step 6: the name of this stack's JPX (to be exported)",
+                                              initialdir=folder, initialfile=name, defaultextension=".jpx",
+                                              confirmoverwrite=False, filetypes=[("JPX stacks", "*.jpx")])
+        if not chosen:
+            return None
+        chosen = os.path.normpath(chosen)
+        if not chosen.lower().endswith(".jpx"):
+            chosen += ".jpx"
+        if os.path.exists(chosen):
+            messagebox.showinfo("Step 6: name the stack", f"A JPX of this name exists already:\n\n{chosen}\n\nChoose another name "
+                                "(the export would replace that file, and its NeuroInfo transforms are not this stack's).",
+                                parent=app.root)
+            folder, name = os.path.dirname(chosen), os.path.basename(chosen)
+            continue
+        set_planned_jpx(app, chosen)
+        return chosen
+
+
+def step6_work_of(jpx_path):
+    """What Step 6 made for a stack filed by `jpx_path`: (transforms folders it saved beside it, its unsaved-edit files in the
+    cache). Only folders Step 6 saved (its anchors file, or noted as saved: atlas_edit.is_ours), never NeuroInfo's."""
+    import atlas_edit as ae
+    import json
+    jpx = Path(jpx_path)
+    stem = jpx.stem
+    folders = []
+    try:
+        for d in sorted(jpx.parent.iterdir()):
+            if not d.is_dir() or not d.name.endswith(ae.SUFFIX):
+                continue
+            mine = (d / ae.ANCHOR_FILE).is_file() or ae.is_ours(d)
+            if mine and any(f.name.startswith(stem + "s") and f.suffix == ".txt" for f in d.iterdir()):
+                folders.append(d)
+    except OSError:
+        pass
+    key = os.path.normcase(os.path.abspath(str(jpx_path)))
+    saves = []
+    for p in ae._autosave_files(v3.CACHE_DIR):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if os.path.normcase(os.path.abspath(doc.get("jpx", ""))) == key:
+                saves.append(p)
+        except (OSError, ValueError, TypeError):
+            continue
+    return folders, saves
+
+
+def rename_step6_work(old_jpx, new_jpx):
+    """Rename what Step 6 made for `old_jpx` (step6_work_of) to go with `new_jpx`: each folder named '<old stem>...' becomes
+    '<new stem>...' beside the new JPX (if it is free), its files '<old stem>s00000001.txt'... '<new stem>s00000001.txt'..., its
+    anchors file names the new stack; unsaved edits are filed by the new JPX (and the transforms folder renamed), and the folder
+    remembered as used last for the old JPX is remembered for the new one. Returns [what was done or skipped, ...]."""
+    import atlas_edit as ae
+    import json
+    import shutil
+    old, new = Path(old_jpx), Path(new_jpx)
+    folders, saves = step6_work_of(old_jpx)
+    done, moved = [], {}
+    for d in folders:
+        name = new.stem + d.name[len(old.stem):] if d.name.startswith(old.stem) else d.name
+        target = new.parent / name
+        if os.path.normcase(str(target)) != os.path.normcase(str(d)) and target.exists():
+            done.append(f"{d.name}: not renamed ({name} exists already)")
+            continue
+        try:
+            for f in list(d.iterdir()):
+                if f.name.startswith(old.stem + "s") and f.suffix == ".txt":
+                    f.rename(d / (new.stem + f.name[len(old.stem):]))
+            anchors = d / ae.ANCHOR_FILE
+            if anchors.is_file():
+                doc = json.loads(anchors.read_text(encoding="utf-8"))
+                doc["stack"] = new.stem
+                anchors.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+            if os.path.normcase(str(target)) != os.path.normcase(str(d)):
+                shutil.move(str(d), str(target))
+            moved[os.path.normcase(str(d))] = target
+            done.append(f"{d.name} → {target.name}")
+        except (OSError, ValueError) as e:
+            done.append(f"{d.name}: not renamed ({e})")
+    scratch_old = old.parent / (old.stem + SCRATCH_SUFFIX)
+    for p in saves:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            base = doc.get("base", "")
+            nb = moved.get(os.path.normcase(os.path.abspath(base)))
+            if nb is None and os.path.normcase(os.path.abspath(base)) == os.path.normcase(str(scratch_old)):
+                nb = new.parent / (new.stem + SCRATCH_SUFFIX)
+            new_base = str(nb) if nb is not None else base
+            old_key = p.stem.replace("atlas_edits_", "").split("_")[0]
+            new_key = ae.autosave_key(str(new), new_base)
+            doc["jpx"], doc["base"] = str(new), new_base
+            q = p.with_name(p.name.replace(old_key, new_key, 1))
+            q.write_text(json.dumps(doc), encoding="utf-8")
+            if q != p:
+                p.unlink()
+            level = p.with_name(f"atlas_edits_{old_key}_level.json")     # (the Level estimate kept with them: atlas_view3d)
+            if level.is_file() and old_key != new_key:
+                level.replace(level.with_name(f"atlas_edits_{new_key}_level.json"))
+            done.append("unsaved Step 6 edits: filed by the new JPX")
+        except (OSError, ValueError, TypeError) as e:
+            done.append(f"unsaved Step 6 edits: not moved ({e})")
+    try:                                     # (the transforms used last for the old name: for the new one now)
+        import jpx_aligner as ja
+        known = ja.load_settings().get("atlas_transforms", {})
+        known = known if isinstance(known, dict) else {}
+        k_old = os.path.normcase(os.path.abspath(str(old)))
+        if k_old in known:
+            was = known.pop(k_old)
+            nb = moved.get(os.path.normcase(os.path.abspath(was)))
+            if nb is None and os.path.normcase(os.path.abspath(was)) == os.path.normcase(str(scratch_old)):
+                nb = new.parent / (new.stem + SCRATCH_SUFFIX)
+            known[os.path.normcase(os.path.abspath(str(new)))] = str(nb) if nb is not None else was
+            ja.save_settings(atlas_transforms=known)
+    except Exception:
+        pass
+    return done
+
+
 def open_atlas_view(app):
     if app.stack is None:
         messagebox.showinfo("Step 6", "Open a stack first.", parent=app.root)
+        return
+    if not app.stack.jpx_path and not ask_planned_jpx(app):      # (not exported yet: the JPX it is to be, asked once)
+        app.var_status.set("Step 6: not opened (the stack needs a name first).")
         return
     state = getattr(app, "atlas", None)
     if state is not None and state.get("sia") is not None:
@@ -223,8 +416,8 @@ def open_atlas_view(app):
     def find():
         try:
             folders = v3.find_transform_folders(
-                stack.jpx_path, progress=lambda text: app.msgs.put(("status", f"Step 6: atlas transforms: {text}..."))) \
-                if stack.jpx_path else []
+                v3.stack_jpx(stack), progress=lambda text: app.msgs.put(("status", f"Step 6: atlas transforms: {text}..."))) \
+                if v3.stack_jpx(stack) else []
         except OSError:
             folders = []
         app.msgs.put(("call", lambda: _chosen(app, stack, folders, remembered)))
@@ -237,7 +430,7 @@ def _chosen(app, stack, folders, remembered):
     if stack is not app.stack:
         app.atlas = None
         return
-    folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(app.root, stack.jpx_path or stack.folder,
+    folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(app.root, v3.stack_jpx(stack) or stack.folder,
                                                                                      folders, remembered))
     if folder is None:
         app.atlas = None
@@ -268,6 +461,8 @@ def _with_folder(app, stack, folder, n_found, read=None):
         if not dz:
             app.atlas = None
             return
+        if hasattr(app, "var_spacing"):         # (the aligner's field, and so the stack's and the project's: asked once)
+            app.var_spacing.set(f"{dz:g}")
         dz = -abs(dz)
     if reg is None:                                         # (Start from scratch)
         reg = scratch_registration(stack, px, z0, dz)
@@ -280,6 +475,7 @@ def _with_folder(app, stack, folder, n_found, read=None):
     sia.on_load_transforms = lambda: app.msgs.put(("call", lambda: stack is app.stack and load_other_transforms(
         app.root, lambda fn: app.msgs.put(("call", fn)), lambda text, busy: app.var_status.set(text and f"Step 6: {text}"),
         sia, stack)))
+    sia.on_close_request = lambda: app.msgs.put(("call", lambda: _close_from_page(app, sia)))
     problems = sia.mismatch()
     if abs(px - stack.pixel_um) > 1e-6:
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
@@ -457,6 +653,31 @@ def close_atlas_view(app):
         flush_edits(state["sia"])
         state["sia"].view.stop()
     app.atlas = None
+
+
+def _close_from_page(app, sia):
+    """(Tk thread) The page's Close button, the 3D view opened from the aligner: with atlas edits not saved, the aligner's
+    window comes up in front to ask first (as Step 6's own window does); then the view is closed and the aligner stays."""
+    state = getattr(app, "atlas", None)
+    if not state or state.get("sia") is not sia:
+        return                                              # (closed already, or another view since)
+    editor = getattr(sia, "editor", None)
+    if editor is not None and editor.dirty:
+        root = app.root
+        try:
+            if root.state() == "iconic":
+                root.deiconify()
+            root.lift()
+            root.attributes("-topmost", True)               # (over the browser, which has the focus)
+            root.after(300, lambda: root.attributes("-topmost", False))
+            root.focus_force()
+        except Exception:
+            pass
+        choice = ask_unsaved_on_close(root, editor)
+        if choice is None or (choice == "save" and not save_as_from_window(root, editor)):
+            return
+    close_atlas_view(app)
+    app.var_status.set("Step 6: the 3D view is closed.")
 
 
 # ---- step 6 on its own, from the start window: a JPX as it is ------------------------------------------------------

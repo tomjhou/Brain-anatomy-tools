@@ -133,6 +133,13 @@ def _autosave_files(cache_dir):
     return sorted(Path(cache_dir).glob("atlas_edits_*.json"))
 
 
+def autosave_key(jpx_path, base_folder):
+    """The autosave files' key for edits of a JPX made on a transforms folder: the same however the paths are written ("G:/x" or
+    "G:\\x", either case). (For the usual absolute backslash paths it is the key used before it was normalized.)"""
+    norm = lambda p: os.path.normcase(os.path.abspath(str(p))) if p else ""
+    return hashlib.sha1(f"{norm(jpx_path)}|{norm(base_folder)}".encode()).hexdigest()[:16]
+
+
 def unsaved_edits(jpx_path, cache_dir):
     """{normalized transforms folder: (folder, "YYYY-MM-DD HH:MM")}: the unsaved atlas edits kept on this computer for this
     JPX, by the transforms folder they were made on (the newest, where there are two)."""
@@ -189,7 +196,7 @@ class RegistrationEditor:
         self.dirty = False
         self.version = 0               # (counts changes: an estimate made on one state is not applied to another)
         self.saved_to = ""
-        key = hashlib.sha1(f"{self.jpx_path.lower()}|{self.base_folder.lower()}".encode()).hexdigest()[:16]
+        key = autosave_key(self.jpx_path, self.base_folder)
         self.autosave_path = Path(cache_dir) / f"atlas_edits_{key}.json"
         self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
         self._autosave_timer = None

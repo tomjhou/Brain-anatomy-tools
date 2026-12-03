@@ -332,8 +332,8 @@ class RegistrationEditor:
                 elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
                     self._bake_depths()
                     self._set_anchors(default_anchors(self.reg.sections))
-                elif kind == "clear_anchors":
-                    self._bake_depths()
+                elif kind == "clear_anchors":            # (even spacing again; the in-plane places stay)
+                    self._clear_to_uniform()
                 elif kind == "anchors_ap_shift":
                     by = float(op.get("by", 0))
                     for a in self.anchors:
@@ -454,6 +454,18 @@ class RegistrationEditor:
             k = self._ap_gain(n)
             self.tz0[n] = (float(s.shift[2]) - (self.ap_shift / k if abs(k) > 1e-9 else 0.0)
                            - sign * (self.spacing - self.spacing0) * (n - self.middle))
+        self.anchors, self.anchor_depth = [], {}
+        self._set_depths()
+
+    def _clear_to_uniform(self):
+        """Clear the anchors (the page's Clear anchors), the stack going back to even spacing along AP at the spacing setting,
+        about the middle section, which stays where it is (the AP places the anchors gave are dropped; in-plane, nothing moves)."""
+        sign = 1.0 if self.reg.z_spacing_um > 0 else -1.0
+        m = self.middle
+        mid = self._base_place(m) + self._depth(m)                    # (the middle section's place along the stack now)
+        for n in self.reg.sections:
+            place = mid + sign * self.spacing * (n - m)
+            self.tz0[n] = place - self.reg.section_z(n) - sign * (self.spacing - self.spacing0) * (n - m)
         self.anchors, self.anchor_depth = [], {}
         self._set_depths()
 

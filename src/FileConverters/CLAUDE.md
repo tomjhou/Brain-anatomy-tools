@@ -209,7 +209,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   sub-heading; C Cell detection; leveling is not a stage: the top bar's Level sections…, see below): no anchors until
   B's "Choose automatically" (default_anchors: 1/6, 1/2, 5/6; under 8 sections 1/4, 3/4; symmetric rounding), the 2D
   bar's ☆ Anchor, or a saved anchor file. The anchors own AP once there are any (table of anchor AP fields, Move all anchors,
-  Clear = _bake_depths: drop anchors, nothing moves); beyond the end anchors the end pair's spacing continues (one anchor:
+  Clear = _clear_to_uniform: drop anchors, AP back to even spacing at the spacing setting about the middle section,
+  in-plane nothing moves; Choose automatically still uses _bake_depths first: replacing anchors moves nothing); beyond the end anchors the end pair's spacing continues (one anchor:
   the spacing setting). The shared settings hide Move all along AP with anchors, and spacing with 2+. Hold keeps
   anchors' AP too. Start from
   scratch (the transforms chooser's button, also when none are found; the page's Load transforms… too): transform_chooser.SCRATCH

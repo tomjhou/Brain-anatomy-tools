@@ -242,7 +242,7 @@ $('anchAuto').addEventListener('click', () => {
 });
 $('anchClear').addEventListener('click', () => {
   const a = (editState && editState.anchors) || [];
-  if (!a.length || !confirm(`Clear the anchors (${a.join(', ')})?\n\nEvery section stays exactly where it is (Undo brings them back).`)) return;
+  if (!a.length || !confirm(`Clear the anchors (${a.join(', ')})?\n\nThe sections go back to even spacing along AP, at the Section spacing setting, about the middle section; nothing moves left-right or up-down (Undo brings the anchors and their spacing back).`)) return;
   sendEdit({ op: 'clear_anchors', id: state.selected });
 });
 const shiftAnchors = sign => { const by = +$('anchShift').value; if (by) sendEdit({ op: 'anchors_ap_shift', by: sign * Math.abs(by), id: state.selected }); };

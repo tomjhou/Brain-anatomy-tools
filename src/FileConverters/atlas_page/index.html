@@ -43,11 +43,10 @@
   <details class="fold" id="alignBox">
     <summary title="Anchors pin the stack; the cutting angle and scale apply to every section">B: Anchors &amp; atlas alignment</summary>
     <div class="foldBody" id="anchorBox">
-      <div class="astatus">Anchors pin the stack. Moving or turning one carries the sections up to the next anchors along (each keeps
-        its own adjustment), and along AP the sections between two anchors are spaced evenly. Make the selected section one with
-        ☆ Anchor in the 2D bar (Adjust alone, beside it, moves just that anchor), or:</div>
-      <div class="row"><button id="anchAuto" title="Anchors at 1/6, 1/2 and 5/6 of the stack (fewer than 8 sections: 1/4 and 3/4), so that no section is more than about a sixth of the stack from one. Nothing moves.">Choose automatically</button>
-        <button id="anchClear" disabled title="No anchors: every section stays exactly where it is (the AP spacing the anchors made too)">Clear anchors</button></div>
+      <div class="astatus">Choose at least 1 anchor section (but 2 or 3 is recommended). Moving an anchor carries nearby sections in a smooth linearly-interpolated manner. Choose them automatically
+        or by clicking ☆ Anchor in the 2D bar.</div>
+      <div class="row"><button id="anchAuto" title="Automatically chooses anchors at evenly spaced intervals.">Choose automatically</button>
+        <button id="anchClear" disabled title="Deletes all anchors (this reverts AP spacing to uniform spacing)">Clear anchors</button></div>
       <div id="anchorTable"></div>
       <div id="anchorBeyond" class="astatus"></div>
       <div id="anchorShiftRow" hidden title="All the anchors, and so every section, moved together along anterior-posterior (+: toward the back)">

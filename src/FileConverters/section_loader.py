@@ -95,7 +95,7 @@ def jpx_crop(stack, path, frame, section, target_px=256):
     st = os.stat(path)
     P = section.stack_points
     outline_hash = hashlib.sha1(np.round(P, 1).tobytes()).hexdigest()[:12]
-    key = f"jpxcrop2|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{frame}|{outline_hash}|{target_px}"
+    key = f"jpxcrop3|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{frame}|{outline_hash}|{target_px}"
     cache = os.path.join(sp.CACHE_DIR, "jt_" + hashlib.sha1(key.encode()).hexdigest() + ".npz")
     if os.path.isfile(cache):
         try:
@@ -122,6 +122,7 @@ def jpx_crop(stack, path, frame, section, target_px=256):
             if k == 0:
                 raise
     s = 2 ** k
+    img = ns.reduced_as_blocks(img, k)               # (as decoded it sat (2**k - 1) / 2 px right and down)
     if img.ndim == 2:
         img = img[..., None]
     x0, y0 = int(a[0] // s), int(a[1] // s)

@@ -152,6 +152,8 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
 .astatus { margin-top: 6px; color: var(--muted); }
 #secAnchor.on { background: var(--accent); color: #000; }
+/* Adjust alone (an anchor moved on its own) and Level sections… while on: green, as the 2D bar's "this section only" badge */
+#secAlone.on, #levelBtn.on { background: #1f4d2b; color: #9be3ad; border-color: #3f8f55; }
 /* C: the anchors, one row each (section, AP, remove), with the spacing between them */
 #anchorTable { margin-top: 8px; }
 #anchorTable .arow2 { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
@@ -170,9 +172,13 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .astatus.bad { color: #ff8a8a; }
 #restoreBar { margin-top: 6px; padding: 6px; border: 1px solid var(--accent); border-radius: 4px; }
 button:disabled { opacity: 0.45; cursor: default; }
-/* Level the sections: its controls in the panel, its chart over the bottom of the 3D view */
-#lvProg { width: 100%; margin-top: 6px; }
-#levelChart { position: fixed; left: 12px; right: 12px; bottom: 66px; z-index: 6; padding: 6px 10px 6px; background: var(--panel);
+/* Level the sections (the top bar's Level sections…): its controls and chart over the bottom of the 3D view */
+#lvProg { width: 120px; }
+#levelChart #lvStatus, #levelChart #lvLoading { margin-top: 2px; }
+#levelChart #lvStatus:empty { display: none; }
+/* (the left panel's B: the shared settings under the anchors, with a heading of their own) */
+.subhead { margin-top: 10px; padding-top: 6px; border-top: 1px dashed var(--line); font-weight: 600; }
+#levelChart { position: fixed; left: 12px; right: 12px; bottom: 66px; z-index: 6; padding: 6px 10px 6px; background: rgb(28, 31, 40);   /* (opaque: the left panel may reach down behind it) */
               border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); z-index: 4; }
 /* (beside the panel when the 3D view is wide; over it, from the left edge, when that would leave the chart under ~600 px) */
 #levelChart .lcHead { display: flex; align-items: center; gap: 10px; }
@@ -190,8 +196,8 @@ button:disabled { opacity: 0.45; cursor: default; }
 #levelChart .lcBtns button { padding: 1px 6px; font-size: 12px; }
 #levelChart button:disabled { opacity: 0.45; cursor: default; }
 #levelChart #lcSelInfo { white-space: nowrap; }
-/* while the sections are loading: B and its chart greyed out, out of reach (level.js) */
-#levelBox.busy .foldBody > :not(#lvLoading), #levelChart.busy { opacity: 0.4; pointer-events: none; }
+/* while the sections are loading: leveling greyed out, out of reach but for its ✕ (level.js) */
+#levelChart.busy > :not(#lvLoading):not(.lcHead), #levelChart.busy .lcHead > :not(#lcClose) { opacity: 0.4; pointer-events: none; }
 #levelChart .lcKey { font-size: 11px; margin-top: 4px; }
 #noWebGL { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); padding: 8px 14px; border-radius: 6px;
            background: #3a1517; border: 1px solid #e5484d; z-index: 10; }

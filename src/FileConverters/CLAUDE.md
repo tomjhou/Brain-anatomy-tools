@@ -167,6 +167,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `StandaloneAtlasView` (`run_standalone`) is the start window's "Step 6" card: a JPX as it is (no aligner, no source images,
   no slide locating); its own frames decoded at ~600 px, 4 at a time, coarse to fine (every 16th first), cached as *_small.npz.
   Sections without an outline (read-only JPX) show where the picture is brighter than NO_OUTLINE_THRESHOLD.
+  Its open dialog's recent list is the aligner's, so section projects (.json) are in it: one chosen opens the project's
+  JPX (project_jpx: planned_jpx, relative to the project), or says it has none yet. poll() reports an error in a "call"
+  (status line + traceback to the crash log) instead of swallowing it, and calls queued from an except block bind their
+  text first: `lambda: self.fail(f"...{e}")` ran after Python had deleted `e` (NameError, swallowed: a window stuck for good).
   Which transforms (both entry points): `find_transform_folders` lists every `*_transforms` folder beside the JPX (and one
   level down) holding this stack's section files, with their newest file's date; `transform_chooser.py` asks when there
   are 2+ (newest first, sortable headings, the folder used last time preselected and listed even if not found; Step 6's own
@@ -198,15 +202,16 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   section's (rotation, pivot shift q); moving an anchor carries the sections up to the next anchors along (offsets kept,
   never stored: file minus baseline); "anchors hold" re-places the anchors in the 2D frame after an angle or scale change;
   saved as `step6_anchors.json` beside the ITK files (NeuroInfo ignores it), read back by read_anchor_file. Per-anchor AP
-  (stage C's table, um from the atlas front; op anchor_ap {number, value}): `_depth` gives each section's t_z offset from
+  (stage B's anchor table, um from the atlas front; op anchor_ap {number, value}): `_depth` gives each section's t_z offset from
   places along the stack (section z + t_z): anchors' own, a straight line between (even spacing), the end pair's spacing on
   beyond; no anchors: spacing about the middle. Depths are relative to tz0 (the loaded files; all 0 on reload). Page
-  stages A-E in the left panel (A View, B Level, C Choose anchors, D Atlas alignment, E Cell detection): no anchors until
-  C's "Choose automatically" (default_anchors: 1/6, 1/2, 5/6; under 8 sections 1/4, 3/4; symmetric rounding), the 2D
-  bar's ☆ Anchor, or a saved anchor file. C owns AP once there are anchors (table of anchor AP fields, Move all anchors,
+  stages A-C in the left panel (A View, B Anchors & atlas alignment: the anchors, then the shared settings under a
+  sub-heading; C Cell detection; leveling is not a stage: the top bar's Level sections…, see below): no anchors until
+  B's "Choose automatically" (default_anchors: 1/6, 1/2, 5/6; under 8 sections 1/4, 3/4; symmetric rounding), the 2D
+  bar's ☆ Anchor, or a saved anchor file. The anchors own AP once there are any (table of anchor AP fields, Move all anchors,
   Clear = _bake_depths: drop anchors, nothing moves); beyond the end anchors the end pair's spacing continues (one anchor:
-  D's spacing). D hides Move all along AP with anchors, and spacing with 2+. Hold keeps anchors' AP too. Level warns
-  when anchors exist (clear them / keep them held). Start from
+  the spacing setting). The shared settings hide Move all along AP with anchors, and spacing with 2+. Hold keeps
+  anchors' AP too. Start from
   scratch (the transforms chooser's button, also when none are found; the page's Load transforms… too): transform_chooser.SCRATCH
   -> atlas_step5.scratch_folder ('<stack> (from scratch)' beside the JPX, never made: the autosave key) and
   aa.scratch_registration (NeuroInfo's form: F = diag(1,-1,-1), c = stack centre, t = 0, f = ATLAS_CENTRE_UM - F c; no tilt,
@@ -238,23 +243,36 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Step 6 page <-> aligner selection: the page POSTs /select, the aligner selects it and broadcasts 'select' back.
   main.js routes those through scene3d.selectFromServer, which ignores echoes of sections the page told in the last
   2 s other than the latest (a fast slider drag otherwise jumped back to the sections passed over).
-  C's anchor table (edit.js showAnchors): rows rebuilt only when the anchor list changes, else updated in place (a
+  B's anchor table (edit.js showAnchors): rows rebuilt only when the anchor list changes, else updated in place (a
   slider being dragged is not replaced). Each row has an AP slider (op anchor_ap with a gesture: one Undo step),
   limited to between the neighbouring anchors (AP_MIN_GAP um per section between) and 0..AP_MAX (2 x ATLAS_CENTRE
-  AP). The selected anchor's row is highlighted (scene3d.select dispatches 'sectionselected'). The strip charts hide
-  when B closes and come back when it opens. The section slider sits over a canvas of ticks (#secTicks, scene3d
+  AP). The selected anchor's row is highlighted (scene3d.select dispatches 'sectionselected'). The strip charts are
+  leveling itself: closing them (✕, or Level sections… again) ends leveling; the estimate is kept and shown on reopening. The section slider sits over a canvas of ticks (#secTicks, scene3d
   drawSliderTicks: one per step at the thumb-centre positions, blue; anchors orange and longer; not loaded, dim).
   Export with "Fit the canvas" (in-memory stacks) moves every section by d (ns.fitted_copy) and the canvas centre by dc.
   Step 6 work made before the export (planned JPX) is then off by d in the atlas, so export_finished closes Step 6, renames,
   and calls atlas_step5.shift_step6_work(out, d, dc): each transform's shift t -> t - Rz d (exact: e' = e + d), scratch-
   based autosaves t - Rz (d - dc) (their scratch centre moves with the canvas). d of an earlier export can be recovered:
   JPX base t - old canvas centre (the scratch transforms' centre) + R pivot_src, the same for every section.
+  Export quality: ns.encode_frame encodes at effective_quality_db = quality + 20 log10(65535 / frame peak) (capped 100):
+  the dB are of the frame's own range. Plain 60 dB of 65535 flattened 12-bit-valued Leica frames (peak ~3500) into blocks
+  (RMS error ~62 counts, files of a few MB); full-range frames are unchanged. Exports made before this need exporting again.
+  Reduced JPEG 2000 decodes (skipres=k): reduced pixel j IS full pixel 2**k j (index convention), and the width is
+  ceil(W / 2**k). Everything that then takes kx = W / width (corner convention: decode_frame_reduced -> load_frame_preview,
+  load_small_frame; frame_tiles' quarter frames; section_loader.jpx_crop) must pass it through ns.reduced_as_blocks, or the
+  picture sits (2**k - 1) / 2 px right/down (15.5 px = 9 um at 1/32 for sox-98H: "sections moved after export" in
+  standalone Step 6). Code that maps reduced j -> 2**k j itself (cell_detect, reduced_mean/CZI locating, section_project's
+  jp2 overview geo (0, 0, 2**r)) is already right: don't add it there. Cache keys were bumped (frame2, atlas3d2, jpxcrop3).
+  The aligner remembers each stack's brightness/channels in settings "display_levels" (normcase JPX or planned JPX path;
+  save_display, 1.5 s after the last change); standalone Step 6 uses them (atlas_step5.remembered_levels), else auto.
+  tiles.js: frame tiles are read whenever the screen is finer than the section's picture (the starting view too: a 512 px
+  picture of a 21504 px canvas looked pixelated), clipped to the section's outline (the canvas background's noise showed).
   Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
   --dock (66px, or above the chart when shown: level.js updateDock). Each row's x = its slider step's thumb centre
   (scene3d.sliderSteps), so chart and slider line up. Shift-click selects rows; Interpolate = monotone cubic (PCHIP over
   slider step) of deg/du/dv between the first and last selected, anchors skipped, marked tweaked, one Undo entry
   ({rows: [...], after}); level_tweak takes rows: [...] in one request. While sections load (scene3d 'sectionsloading'
-  event) B and the chart are greyed (.busy), preview/hand-levelling off, no blank estimate. With B open (and aligned)
+  event) the chart is greyed but for its ✕ (.busy), preview/hand-levelling off, no blank estimate. With leveling open (and aligned)
   view2d.paintCut draws the cross hair, and the atlas cut only once anchors are chosen (else hideGpuCut clears
   the GPU cut canvas, which sits over the 2D one); the cross hair: vertical at the atlas midline (ATLAS_CENTRE ML at the picture's
   depth, through planeFrame.m), horizontal at the frame box's middle.
@@ -268,12 +286,17 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   whole leveling session was silently lost). Restart the program (or the test harness) to see page changes.
   level_tweak answers {ok: taken, sent}; level.js tweaksLost() on any shortfall: red status, an alert, Apply blocked
   until the chart is the server's again (showResult). Apply first waits for queued tweaks (drainTweaks).
-  B adjusts each section on its own, anchors too: the estimate holds nothing fixed, level_tweak and Apply include anchors,
-  atlas_edit._level never propagates, and with B open the page sends move/rotate/set_section/reset_section with
-  "alone": true (apply() then skips _propagate). Positions are what is kept, the anchors' baseline is derived, so the
-  sections between keep their places. Outside B, moving an anchor still carries its neighbours. B and the anchor stages (C, D) open one
-  at a time (level.js ANCHOR_STAGES), and the 2D bar's #modeBadge says what a drag moves (view2d showMode: green "Level: this section
-  only" with B open; orange "Anchor: carries neighbours" for an anchor otherwise). The chart only marks
+  Leveling (the top bar's Level sections… toggles #levelChart; state.js levelOpen = chart shown; any time, any stage open:
+  the user levels mostly in step 4 and touches up here, usually after the anchors) adjusts each section on its own, anchors
+  too: the estimate holds nothing fixed, level_tweak and Apply include anchors, atlas_edit._level never propagates. The
+  page sends move/rotate/set_section/reset_section with "alone": true (apply() then skips _propagate) whenever
+  state.js movesAlone(): leveling open, or the 2D bar's Adjust alone (#secAlone, shown for an anchor only; state.alone = its
+  id; off by itself when another section is selected or it stops being an anchor). Positions are what is kept, the
+  anchors' baseline is derived, so the sections between keep their places (and toggling ★ off/on would NOT do the same:
+  it drops the anchor's AP, the sections between re-spaced). Otherwise moving an anchor carries its neighbours. The 2D
+  bar's #modeBadge says what a drag moves (view2d showMode: green "Level: this section only" with leveling open, green
+  "Anchor: adjusted alone", orange "Anchor: carries neighbours" otherwise). Preview and drag-adjusting the estimate only
+  while leveling is open (previewOn). The chart only marks
   where the anchors are (isAnchorNow = current anchors).
   3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
@@ -289,8 +312,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   set by the aligner's _with_folder -> _close_from_page (unsaved-edits question in the aligner's window, then
   close_atlas_view; the aligner stays) and by StandaloneAtlasView -> close_from_page on the Tk thread = ask_close (the X's own unsaved-edits question),
   the window raised to ask and iconified again on Cancel. The page's banner then says "Closed" (state.closingOnPurpose).
-  Opening B with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
-  by hand and applied without estimating (also again after an Apply while B is open). Estimate {"keep": true} keeps the
+  Opening leveling with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
+  by hand and applied without estimating (also again after an Apply while it is open). Estimate {"keep": true} keeps the
   tweaked rows as they are; a stopped/failed estimate puts back what there was. Page lost (SSE error > 1.5 s): main.js
   greys everything out under #disconnected and swallows input until the news reconnects. G4: 16 s, re-estimate after Apply ~0. Preview (on by
   default): view2d.displayTransform = level.previewTransform (turn about the result's frame pivot, du) composed with

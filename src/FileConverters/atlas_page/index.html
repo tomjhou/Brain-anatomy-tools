@@ -38,30 +38,14 @@
   <div id="picked"></div>
   </div>
   </details>
-  <!-- B: Level the sections (section_symmetry, level.js): before anchors -->
-  <details class="fold" id="levelBox">
-    <summary title="Turn each section, and centre it left-right, so that it is mirror-symmetric about the atlas's midline">B: Level the sections</summary>
-    <div class="foldBody">
-      <div id="lvLoading" class="astatus changed" hidden>Waiting for every section to load…</div>
-      <div class="astatus">Turns each section, and centres it left-right, so that its two halves mirror each other about the atlas's
-        midline. Each section is adjusted on its own here, anchors too: nothing is carried along, so you can come back
-        to fix one after choosing anchors (C). The 2D view shows a cross hair; once anchors are chosen, the atlas too
-        (a help with up-down).</div>
-      <div class="row"><button id="lvEstimate" title="Estimate all three corrections: turn and left-right by each section's symmetry, up-down by its neighbours (about 10–20 s; nothing changes until Apply). The chart has an Estimate for each alone.">Estimate all</button>
-        <button id="lvStop" hidden>Stop</button><button id="lvShow" hidden title="Show the chart of the estimate again">Show chart</button></div>
-      <progress id="lvProg" max="1" value="0" hidden></progress>
-      <div id="lvStatus" class="astatus"></div>
-      <div class="row"><button id="lvApply" disabled title="Turn and move every section as the chart's line shows (one Undo step)">Apply</button></div>
-      <div class="check" title="Checked: the 2D view shows each section as Apply would place it (the picture only: nothing is changed until Apply)"><input id="lvPreview" type="checkbox" checked><label for="lvPreview">Preview in the 2D view</label></div>
-    </div>
-  </details>
-  <!-- C: Choose anchors (atlas_edit; edit.js): sections that pin the stack; once there are any, they own its AP -->
-  <details class="fold" id="anchorFold">
-    <summary title="Sections that pin the stack: the others follow them">C: Choose anchors</summary>
+  <!-- B: Anchors and the atlas alignment (atlas_edit; edit.js): anchors pin the stack (once there are any, they own its AP), and
+       the shared settings (cutting angle, scale; spacing and AP shift while there are too few anchors to decide them) -->
+  <details class="fold" id="alignBox">
+    <summary title="Anchors pin the stack; the cutting angle and scale apply to every section">B: Anchors &amp; atlas alignment</summary>
     <div class="foldBody" id="anchorBox">
       <div class="astatus">Anchors pin the stack. Moving or turning one carries the sections up to the next anchors along (each keeps
         its own adjustment), and along AP the sections between two anchors are spaced evenly. Make the selected section one with
-        ☆ Anchor in the 2D bar, or:</div>
+        ☆ Anchor in the 2D bar (Adjust alone, beside it, moves just that anchor), or:</div>
       <div class="row"><button id="anchAuto" title="Anchors at 1/6, 1/2 and 5/6 of the stack (fewer than 8 sections: 1/4 and 3/4), so that no section is more than about a sixth of the stack from one. Nothing moves.">Choose automatically</button>
         <button id="anchClear" disabled title="No anchors: every section stays exactly where it is (the AP spacing the anchors made too)">Clear anchors</button></div>
       <div id="anchorTable"></div>
@@ -70,17 +54,14 @@
         <label for="anchShift">Move all anchors along AP (µm)</label>
         <div class="pair"><input id="anchShift" type="number" step="10" value="50"><button id="anchShiftBack">Back</button><button id="anchShiftFront">Front</button></div></div>
       <div class="row"><button id="interpBtn" disabled title="Every section between the first and last anchor is placed exactly on the straight line between the anchors either side of it: their own adjustments are dropped (Undo brings them back)">Interpolate between anchors…</button></div>
-    </div>
-  </details>
-  <details class="fold" id="alignBox">
-    <summary title="Show or hide the atlas alignment settings">D: Atlas alignment (all sections)</summary>
-    <div class="foldBody"><div id="alignRows"></div>
-      <div id="apNote" class="astatus" hidden>Along AP, the anchors decide: their places are set in C.</div>
+      <div class="subhead">Atlas alignment (all sections)</div>
+      <div id="alignRows"></div>
+      <div id="apNote" class="astatus" hidden>Along AP, the anchors decide: their places are set above.</div>
       <div class="check" title="Changing the cutting angle or the scale turns and stretches the whole stack about its middle, so sections far from it move most. Checked: each anchor is put back where it was (in the 2D view and along AP), and the sections between them follow."><input id="anchorsHold" type="checkbox" checked><label for="anchorsHold">Anchors hold when the cutting angle or scale changes</label></div>
     </div>
   </details>
   <details class="fold" id="detectBox">
-    <summary title="Show or hide cell detection">E: Cell detection</summary>
+    <summary title="Show or hide cell detection">C: Cell detection</summary>
     <div class="foldBody">
     <div id="detectOff" class="astatus" hidden>Finding cells works on a JPX opened from the start window's Step 6 card.</div>
     <div id="detectOn" hidden>
@@ -119,7 +100,7 @@
 </div>
 <!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
 <div id="editBar">
-  <div class="row"><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a folder beside the JPX whose name you choose (for NeuroInfo's transform import); NeuroInfo's own folders are never changed">Save transforms as…</button><button id="closeBtn" hidden title="Close the Section Assembler's Step 6 window, as its own Close button does: with edits not saved yet, it asks first (in its window)">Close</button></div>
+  <div class="row"><button id="levelBtn" class="toggle" title="Level the sections: turn each one, and centre it left-right, so that it is mirror-symmetric about the atlas's midline (an estimate along the stack, strip charts, Apply). While it is open, a drag in the 2D view moves only that section, anchors too. Any time: before the anchors, or to touch up after them.">Level sections…</button><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a folder beside the JPX whose name you choose (for NeuroInfo's transform import); NeuroInfo's own folders are never changed">Save transforms as…</button><button id="closeBtn" hidden title="Close the Section Assembler's Step 6 window, as its own Close button does: with edits not saved yet, it asks first (in its window)">Close</button></div>
   <div id="tfFolder" class="astatus muted"></div>
   <div id="alignStatus" class="astatus"></div>
   <div id="restoredNote" class="astatus changed" hidden></div>
@@ -127,15 +108,21 @@
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
   <div id="elsewhere" class="astatus changed" hidden></div>
 </div>
-<!-- Level the sections: the estimate along the stack, over the bottom of the 3D view (level.js) -->
+<!-- Level the sections (Level sections… in the top bar): the estimate along the stack, over the bottom of the 3D view (level.js).
+     Open: leveling is on (a drag in the 2D view moves only that section; a cross hair there) -->
 <div id="levelChart" hidden>
-  <div class="lcHead"><span class="lcTitle">Level the sections</span><span id="lcInfo" class="dim"></span>
+  <div class="lcHead"><span class="lcTitle" title="Turn each section, and centre it left-right, so that its two halves mirror each other about the atlas's midline. Each section is adjusted on its own here, anchors too: nothing is carried along.">Level the sections</span>
+    <button id="lvEstimate" title="Estimate all three corrections: turn and left-right by each section's symmetry, up-down by its neighbours (about 10–20 s; nothing changes until Apply). Each chart has an Estimate for its own.">Estimate all</button>
+    <button id="lvStop" hidden>Stop</button><progress id="lvProg" max="1" value="0" hidden></progress>
+    <span id="lcInfo" class="dim"></span>
     <span id="lcSelInfo" class="dim"></span>
     <button id="lcInterp" disabled title="Every section between the first and last selected one follows a smooth curve through the selected sections (turn, left-right and up-down together; one Undo step). Shift-click points to select them.">Interpolate all</button>
     <button id="lcClearSel" disabled title="Unselect every point">Unselect</button>
     <span class="check" title="Checked: the 2D view shows each section as Apply would place it (the picture only: nothing is changed until Apply)"><input id="lcPreview" type="checkbox" checked><label for="lcPreview">Preview</label></span>
     <button id="lcApply" title="Turn and move every section as the lines show (one Undo step)">Apply</button>
-    <button id="lcClose" title="Hide the chart (Show chart brings it back)">✕</button></div>
+    <button id="lcClose" title="Close leveling (Level sections… opens it again, the estimate as it was)">✕</button></div>
+  <div id="lvLoading" class="astatus changed" hidden>Waiting for every section to load…</div>
+  <div id="lvStatus" class="astatus"></div>
   <!-- each correction: its chart, and on the right its own Estimate and Interpolate (level.js) -->
   <div class="lcLabel">Turn (°)</div>
   <div class="lcRow"><canvas id="lcDeg"></canvas><div class="lcBtns">
@@ -191,6 +178,7 @@
       <button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div>
     <div class="group" id="anchorGroup" hidden>
       <button id="secAnchor" class="toggle" title="Make this section an anchor, or stop it being one: moving or turning an anchor carries the sections between it and the next anchors along">☆ Anchor</button>
+      <button id="secAlone" class="toggle" hidden title="On: a drag (or Rotation, Shift, Reset) moves only this anchor, as if it were not one; the sections around it stay where they are, and so does its place along AP. Goes off by itself when another section is selected.">Adjust alone</button>
       <span id="secOffset" class="dim"></span></div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button></div>
   </div>

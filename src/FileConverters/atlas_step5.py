@@ -732,12 +732,24 @@ def coarse_to_fine(n):
     return order
 
 
+def project_jpx(project_path):
+    """The JPX a section project exports to (its planned_jpx, relative to the project's folder), or "" if it names none."""
+    import json
+    try:
+        planned = json.loads(Path(project_path).read_text(encoding="utf-8")).get("planned_jpx") or ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+    if planned and not os.path.isabs(planned):
+        planned = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(project_path)), planned))
+    return planned
+
+
 def load_small_frame(jpx_path, frame_box, index):
     """A JPX frame at about STANDALONE_FRAME_PX, as (img HxWxC, kx, ky) like the aligner's previews; cached on disk."""
     import hashlib
     import jpx_aligner as ja
     st = os.stat(jpx_path)
-    key = f"atlas3d|{os.path.abspath(jpx_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{index}|{STANDALONE_FRAME_PX}"
+    key = f"atlas3d2|{os.path.abspath(jpx_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{index}|{STANDALONE_FRAME_PX}"
     path = Path(ja.CACHE_DIR) / (hashlib.sha1(key.encode()).hexdigest() + "_small.npz")
     if path.is_file():
         try:
@@ -754,6 +766,19 @@ def load_small_frame(jpx_path, frame_box, index):
     np.savez(tmp, img=img, kx=kx, ky=ky)
     os.replace(tmp, path)
     return img, kx, ky
+
+
+def remembered_levels(jpx_path, channels):
+    """The brightness and channels shown that the aligner last had for this JPX (jpx_aligner.save_display), or None."""
+    import jpx_aligner as ja
+    known = ja.load_settings().get("display_levels", {})
+    levels = known.get(os.path.normcase(os.path.abspath(jpx_path))) if isinstance(known, dict) else None
+    try:
+        if levels and len(levels) == channels:
+            return [(bool(v), float(lo), float(hi)) for v, lo, hi in levels]
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def auto_levels(img, max_level):
@@ -836,7 +861,14 @@ class StandaloneAtlasView:
             while True:
                 kind, payload = self.msgs.get_nowait()
                 if kind == "call":
-                    payload()
+                    try:
+                        payload()
+                    except Exception as e:     # (said, and logged: swallowed, it left the window waiting for good, saying nothing)
+                        import traceback
+                        traceback.print_exc()
+                        self.phase = None
+                        self.progress.stop()
+                        self.var_status.set(f"Something went wrong: {type(e).__name__}: {e}. Close this window and try again.")
                 elif kind == "status":
                     self.phase = None
                     self.var_status.set(payload)
@@ -882,6 +914,15 @@ class StandaloneAtlasView:
             if not self.path:
                 self.close()
                 return
+        if self.path.lower().endswith(".json"):        # (a section project, from the shared recent list: the JPX it exports)
+            jpx = project_jpx(self.path)
+            if not jpx or not os.path.isfile(jpx):
+                self.fail(f"{Path(self.path).name} is a section project, not a JPX.\n\n" +
+                          (f"Its JPX ({Path(jpx).name}) has not been exported yet: open the project in the Section Assembler "
+                           "and use Step 6 from the aligner, or export it first." if jpx else
+                           "It names no JPX yet: open the project in the Section Assembler and use Step 6 from the aligner."))
+                return
+            self.path = jpx
         ja.add_recent(self.path)        # (the aligner's list of recent stacks: shared by both)
         self.var_file.set(self.path)
         path = self.path
@@ -899,7 +940,8 @@ class StandaloneAtlasView:
                 except Exception:      # (no alignment data that can be read here: its frames are all that is needed)
                     stack = ns.open_stack(path, read_only=True)
             except Exception as e:
-                self.put("call", lambda: self.fail(f"Couldn't open the JPX:\n{e}"))
+                text = f"Couldn't open the JPX:\n{e}"         # (now: `e` is gone once the except block ends, before the call runs)
+                self.put("call", lambda: self.fail(text))
                 return
             self.put("call", lambda: self.joined(opened=stack))
 
@@ -1060,7 +1102,8 @@ class StandaloneAtlasView:
         try:
             boxes = [b for b in (self.boxes or ns.read_boxes(stack.jpx_path)) if b.kind == b"jp2c"]
         except OSError as e:
-            self.put("call", lambda: self.fail(f"Couldn't read the JPX:\n{e}"))
+            text = f"Couldn't read the JPX:\n{e}"
+            self.put("call", lambda: self.fail(text))
             return
         order = [secs[i] for i in coarse_to_fine(len(secs))]
         done = 0
@@ -1072,7 +1115,9 @@ class StandaloneAtlasView:
                         pool.shutdown(wait=False, cancel_futures=True)
                         return
                     if sia.colorize is None:
-                        sia.colorize = colorizer(auto_levels(pv[0], 2 ** stack.bit_depth - 1), stack.channel_info)
+                        # (as the aligner last showed this JPX, if it did; else automatic, from this first frame)
+                        sia.colorize = colorizer(remembered_levels(stack.jpx_path, pv[0].shape[2])
+                                                 or auto_levels(pv[0], 2 ** stack.bit_depth - 1), stack.channel_info)
                     sia.previews[sec.frame] = pv
                     sia.frame_previews.add(sec.frame)
                     sia.add([sec])

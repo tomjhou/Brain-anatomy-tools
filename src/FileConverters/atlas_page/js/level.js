@@ -1,9 +1,10 @@
 // "Level the sections" (section_symmetry, through atlas_view3d's /level routes): the Section Assembler estimates, in the
 // background, how much to turn each section and move it left-right so that it is mirror-symmetric about the atlas's midline;
-// this shows the estimate along the stack (#levelChart, over the bottom of the 3D view), previews it in the 2D view (Preview,
+// this shows the estimate along the stack (#levelChart, over the bottom of the 3D view: the top bar's Level sections… opens
+// it, and leveling is on while it is open, see state.js levelOpen), previews it in the 2D view (Preview,
 // on by default: the picture drawn where Apply would put it) and applies it (POST /edit {"op": "level"}: one Undo step).
 // Progress and the result come as {"kind": "level"} events (main.js passes them here).
-import { $, state } from './state.js';
+import { $, state, levelOpen } from './state.js';
 import { select, sliderSteps } from './scene3d.js';
 import { sendOp, askState, forgetRedo } from './edit.js';
 import { aligned, drawCut } from './view2d.js';
@@ -13,7 +14,7 @@ let result = null, hover = -1, shownSel = null, byId = new Map();
 // ---- the preview: the 2D view shows each picture as Apply would place it (view2d.js asks previewTransform) ---------------
 // (only the picture moves: the atlas cut and the region names stay with the sections as they really are, so the picture is
 // seen moving against the still atlas, which is what Apply would do)
-const previewOn = () => $('lvPreview').checked;
+const previewOn = () => levelOpen() && $('lcPreview').checked;   // (only while leveling is open)
 export function previewTransform(id) {          // 2D affine [a, b, c, d, e, f] in the frame (u, v), or null
   if (!result || loading || !previewOn() || !aligned()) return null;
   const r = byId.get(String(id));
@@ -107,12 +108,7 @@ function tweaksLost(n) {
   }
 }
 const drainTweaks = async () => { while (tweakBusy || tweakWaiting.size) await new Promise(q => setTimeout(q, 30)); };
-function setPreview(on) {
-  $('lvPreview').checked = $('lcPreview').checked = on;
-  drawCut();
-}
-$('lvPreview').addEventListener('change', () => setPreview($('lvPreview').checked));
-$('lcPreview').addEventListener('change', () => setPreview($('lcPreview').checked));
+$('lcPreview').addEventListener('change', () => drawCut());
 // (edits made since the estimate do not void it: the preview, and Apply, put each correction on top of the section as it
 // is now. Only Apply, a new estimate or other transforms end it; Undo of the Apply brings it back.)
 let undoCount = 0;                              // (the sections' undo steps, from atlas_edit: orders Undo with the adjustments)
@@ -138,29 +134,25 @@ async function estimate() {
   const r = await post('level/estimate', { keep: keepTweaks, params: estParams });
   if (r.error) { $('lvStatus').textContent = r.error; $('lvStatus').className = 'astatus bad'; }
 }
-// No estimate needed: opening B gives every section a correction of zero (the chart flat), so sections can be levelled by
+// No estimate needed: opening leveling gives every section a correction of zero (the chart flat), so sections can be levelled by
 // hand in the 2D view (Preview) and applied straight away, when the stack is close already.
 let running = false, blankAfterApply = false;
 function blankIfNone() {
-  if (!result && !running && !loading && $('levelBox').open && state.editOK !== false) post('level/blank');
+  if (!result && !running && !loading && levelOpen() && state.editOK !== false) post('level/blank');
 }
-// (drawCut: with B open, the 2D view shows a cross hair instead of the atlas: view2d.js)
-// B and the anchor-moving stages (C, D) are open one at a time: which is open says what a drag in the 2D view does (only this
-// section, in B; an anchor carrying the sections up to the next anchors, otherwise). The 2D bar's badge says it too (view2d.js).
-const ANCHOR_STAGES = ['anchorFold', 'alignBox'];
-for (const id of ANCHOR_STAGES)
-  $(id).addEventListener('toggle', () => { if ($(id).open && $('levelBox').open) $('levelBox').open = false; drawCut(); });
-$('levelBox').addEventListener('toggle', () => {
-  if ($('levelBox').open) for (const id of ANCHOR_STAGES) if ($(id).open) $(id).open = false;
-});
-// (the strip charts go with B: shown again, as they were, when it is opened; the estimate is kept meanwhile)
-$('levelBox').addEventListener('toggle', () => {
+// Level sections… (the top bar) opens the chart, ✕ closes it: leveling is on while it is open (state.js levelOpen). It may
+// be opened at any time, before the anchors or after them; the estimate is kept while it is closed, and shown again with it.
+// (drawCut: while it is open, the 2D view shows a cross hair, and the 2D bar's badge says a drag moves only that section)
+$('levelBtn').addEventListener('click', () => { $('levelChart').hidden = !$('levelChart').hidden; });
+$('lcClose').addEventListener('click', () => { $('levelChart').hidden = true; });
+new MutationObserver(() => {
+  const open = levelOpen();
+  $('levelBtn').classList.toggle('on', open);
+  if (open) { blankIfNone(); drawCharts(); }
   drawCut();
-  if ($('levelBox').open) { blankIfNone(); if (result) { $('levelChart').hidden = false; drawCharts(); } }
-  else $('levelChart').hidden = true;
-});
-// Estimate all three (B's button), or one (each chart's own): the others stay as they are in the chart.
-// Anchors are levelled like any other section here (B adjusts each section on its own: nothing is carried along).
+}).observe($('levelChart'), { attributes: true, attributeFilter: ['hidden'] });
+// Estimate all three (the header's button), or one (each chart's own): the others stay as they are in the chart.
+// Anchors are levelled like any other section here (each section on its own: nothing is carried along).
 $('lvEstimate').addEventListener('click', () => startEstimate(ALL));
 for (const b of document.querySelectorAll('#levelChart [data-est]')) b.addEventListener('click', () => startEstimate([b.dataset.est]));
 function startEstimate(params) {
@@ -175,20 +167,17 @@ function startEstimate(params) {
   estimate();
 }
 $('lvStop').addEventListener('click', () => post('level/cancel'));
-$('lvShow').addEventListener('click', () => { $('levelChart').hidden = false; drawCharts(); });
-$('lcClose').addEventListener('click', () => { $('levelChart').hidden = true; });
 async function apply() {
   if (!result) return;
-  $('lvApply').disabled = $('lcApply').disabled = true;
+  $('lcApply').disabled = true;
   await drainTweaks();                            // (every adjustment there first: else Apply would go without the last)
   if (tweakLost || !result) { updateApply(); return; }
   sendOp({ op: 'level', id: state.selected });
   result = null; showResult();
-  blankAfterApply = true;                         // (B still open: a flat chart again, once the Apply is done: editstate)
+  blankAfterApply = true;                         // (leveling still open: a flat chart again, once the Apply is done: editstate)
   $('lvStatus').textContent = 'Applied (Undo takes it back, and brings the estimate back with your adjustments).';
   $('lvStatus').className = 'astatus changed';
 }
-$('lvApply').addEventListener('click', apply);
 $('lcApply').addEventListener('click', apply);
 
 export function onLevelEvent(msg) {
@@ -207,7 +196,7 @@ export function onLevelEvent(msg) {
     $('lvStatus').className = 'astatus';
     return;
   }
-  if ('result' in msg) { result = msg.result; showResult(); if (result) $('levelChart').hidden = false; }
+  if ('result' in msg) { result = msg.result; showResult(); }
   if (msg.error) { $('lvStatus').textContent = (msg.error === 'stopped' ? 'Stopped.' : 'Could not estimate: ' + msg.error) +
                      (result ? ' (what there was before is kept)' : '');
                    $('lvStatus').className = msg.error === 'stopped' ? 'astatus' : 'astatus bad'; }
@@ -217,12 +206,11 @@ export async function startLevel() {          // (an estimate made before the pa
   try {
     const r = await (await fetch('level')).json();
     onLevelEvent(r);
-    if (r.result && !$('levelBox').open) $('levelChart').hidden = true;      // (kept, but not put over the view unasked)
   } catch (e) {}
 }
 
 function updateApply() {                       // (nothing to apply while every correction is zero, e.g. not estimated nor levelled)
-  $('lvApply').disabled = $('lcApply').disabled = tweakLost > 0 || !(result && result.some(r => r.deg || r.du || r.dv));
+  $('lcApply').disabled = tweakLost > 0 || !(result && result.some(r => r.deg || r.du || r.dv));
 }
 function showResult() {
   tweakUndo = []; tweakRedo = []; tweakStart = null; picked.clear(); showPicked();
@@ -231,8 +219,7 @@ function showResult() {
   byId = new Map((result || []).map(r => [String(r.id), r]));
   drawCut();
   updateApply();
-  $('lvShow').hidden = !has;
-  if (!has) { $('levelChart').hidden = true; return; }
+  if (!has) return;
   const flagged = result.filter(r => r.flag).length, measured = result.filter(r => r.own_deg !== null).length;
   const big = result.filter(r => Math.abs(r.deg) >= 1 || Math.abs(r.du) >= 50).length;
   const byHand = result.filter(r => r.tweaked).length;
@@ -394,17 +381,16 @@ function interpolate(keys) {
   $('lvStatus').className = 'astatus';
 }
 
-// ---- while the sections are loading, B and its chart are greyed out (the estimate and the preview need them all) -----
+// ---- while the sections are loading, leveling is greyed out (the estimate and the preview need them all) -----
 let loading = true;
 window.addEventListener('sectionsloading', e => {
   loading = !!e.detail;
-  $('levelBox').classList.toggle('busy', loading);
   $('levelChart').classList.toggle('busy', loading);
   $('lvLoading').hidden = !loading;
   drawCut();
   if (!loading) blankIfNone();
 });
-$('levelBox').classList.add('busy'); $('levelChart').classList.add('busy'); $('lvLoading').hidden = false;
+$('levelChart').classList.add('busy'); $('lvLoading').hidden = false;
 
 // ---- the bottom strip: the chart, when shown, sits above the section bar across the page, and the 2D panel ends above
 // both (page.css --dock) ---------------------------------------------------------------------------------------------------

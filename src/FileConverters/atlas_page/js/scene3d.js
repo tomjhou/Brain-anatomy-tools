@@ -355,7 +355,7 @@ export function select(id, tell) {
   if (state.editOK) askState();
   onSectionSelected();
   updateSectionBar();
-  window.dispatchEvent(new Event('sectionselected'));      // (edit.js: C's row of that anchor highlighted)
+  window.dispatchEvent(new Event('sectionselected'));      // (edit.js: B's row of that anchor highlighted)
   if (tell && state.selected !== null) {
     told.push([state.selected, performance.now()]);
     fetch('select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: state.selected }) });

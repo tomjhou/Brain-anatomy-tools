@@ -47,6 +47,7 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import math
 import os
 import re
 import struct
@@ -309,6 +310,28 @@ def add_com_markers(codestream, comments):
     coms = b"".join(struct.pack(">HHH", 0xFF64, 4 + len(c), 1) + c.encode("latin-1")
                     for c in comments)
     return codestream[:pos] + coms + codestream[pos:]
+
+
+def reduced_as_blocks(img, skip, w=None, h=None):
+    """A picture decoded at 1/2**skip (skipres) resampled so that its pixel j covers full-size pixels [j W/n, (j+1) W/n) (W = w, n
+    its width; the same down), which is how the pictures are placed everywhere (kx = w / its width). As decoded it is not: JPEG
+    2000's reduced pixel j is the full picture at pixel 2**skip j (its wavelet's low-pass is centred there), so it showed (2**skip
+    - 1) / 2 full pixels right and down of its place (15.5 at 1/32), and its width is ceil(W / 2**skip), not W / 2**skip, so
+    kx = w / width was short by up to a pixel's worth too. w, h default to exactly 2**skip per pixel (no scale change)."""
+    import cv2
+    if not skip:
+        return img
+    n_h, n_w = img.shape[:2]
+    s = 2.0 ** skip
+    w = n_w * s if w is None else w
+    h = n_h * s if h is None else h
+    ax, ay = w / n_w / s, h / n_h / s
+    M = np.array([[ax, 0, (0.5 * w / n_w - 0.5) / s], [0, ay, (0.5 * h / n_h - 0.5) / s]])
+    flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+    if img.ndim == 2:
+        return cv2.warpAffine(img, M, (n_w, n_h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+    return np.stack([cv2.warpAffine(np.ascontiguousarray(img[..., c]), M, (n_w, n_h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+                     for c in range(img.shape[2])], -1)
 
 
 def codestream_size(f, box):
@@ -2434,8 +2457,23 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
     return out
 
 
+QUALITY_MAX_DB = 100.0          # (the encoder's PSNR target, at most: beyond ~96 dB a 16-bit frame does not change)
+
+
+def effective_quality_db(image, quality_db):
+    """The encoder's PSNR target for `quality_db` taken relative to the frame's own brightest value, not to the type's top (65535):
+    a 12-bit camera's frame (Leica: values up to ~4000) held in 16 bits at 60 dB of 65535 kept an error of ~65 counts, as large as
+    the tissue's own variation, and came out in flat blocks (sox-98H: a 2048 px crop 31000x smaller, RMS error 62); at 60 dB of its
+    own peak, RMS 3.5. A frame that uses the whole range is encoded as before."""
+    top = 65535.0 if image.dtype == np.uint16 else 255.0 if image.dtype == np.uint8 else 0.0
+    peak = float(image.max()) if top and image.size else 0.0
+    if not 0 < peak < top:
+        return quality_db
+    return min(quality_db + 20 * math.log10(top / max(peak, top / 256)), QUALITY_MAX_DB)
+
+
 def encode_frame(image, quality_db=DEFAULT_QUALITY_DB, threads=None):
-    cs = imagecodecs.jpeg2k_encode(image, quality_db, codecformat="j2k", mct=False,
+    cs = imagecodecs.jpeg2k_encode(image, effective_quality_db(image, quality_db), codecformat="j2k", mct=False,
                                    resolutions=7, numthreads=threads or os.cpu_count() or 1)
     return add_com_markers(cs, ["MBF Bioscience"])
 

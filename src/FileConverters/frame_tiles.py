@@ -98,9 +98,10 @@ class FrameTiles:
             return cd.decode(stream, 0)
         f = ns._Frame(source=(self.jpx, box))                   # (only what the reduced picture needs)
         try:
-            return imagecodecs.jpeg2k_decode(f._stream(skip=skip), skipres=skip, numthreads=0)
+            img = imagecodecs.jpeg2k_decode(f._stream(skip=skip), skipres=skip, numthreads=0)
         except Exception:
-            return imagecodecs.jpeg2k_decode(f._stream(skip=skip, truncate=False), skipres=skip, numthreads=0)
+            img = imagecodecs.jpeg2k_decode(f._stream(skip=skip, truncate=False), skipres=skip, numthreads=0)
+        return ns.reduced_as_blocks(img, skip)                  # (as decoded it sat (2**skip - 1) / 2 px right and down)
 
     # ---- tiles -----------------------------------------------------------------------------------------------------
     def tile(self, query, data):

@@ -5,7 +5,7 @@
 // The left panel's "Atlas alignment (all sections)" (the shared settings, and the anchors), the 2D bar's Undo and ☆ Anchor, the top right's #editBar
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
-import { $, state } from './state.js';
+import { $, state, movesAlone } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
 import { select } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
@@ -38,8 +38,9 @@ const NOT_EDITS = new Set(['state', 'undo', 'redo', 'save', 'save_check', 'disca
 const ONE_SECTION = new Set(['move', 'rotate', 'set_section', 'reset_section']);
 function sendEdit(op, merge) {
   if (!NOT_EDITS.has(op.op)) forgetRedo();          // (a new edit: what Undo took back can't be redone any more)
-  // (with B, Level the sections, open, a section is adjusted on its own: an anchor does not carry the sections around it)
-  if (ONE_SECTION.has(op.op) && $('levelBox').open) op.alone = true;
+  // (leveling open, or the anchor's Adjust alone on: the section is adjusted on its own, an anchor not carrying the sections
+  // around it)
+  if (ONE_SECTION.has(op.op) && movesAlone()) op.alone = true;
   if (merge) {
     const last = editQueue[editQueue.length - 1];
     if (last && merge(last, op)) { kickEdits(); return; }
@@ -52,7 +53,7 @@ function kickEdits() {
   fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
     .then(r => r.json().then(j => [r.status, j]))
     .then(([status, st]) => {
-      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'anchorFold', 'editBar', 'secEdit', 'anchorGroup', 'undoGroup']) $(id).hidden = true; return; }
+      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit', 'anchorGroup', 'undoGroup']) $(id).hidden = true; return; }
       if (st.error) { $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad'; return; }
       showEditState(st, op.id);
     })
@@ -125,14 +126,16 @@ function showEditState(st, forId) {
     $('secReset').disabled = !s.changed;
     $('secAnchor').classList.toggle('on', !!s.anchor);
     $('secAnchor').textContent = s.anchor ? '★ Anchor' : '☆ Anchor';
+    if (!s.anchor && String(state.alone) === String(state.selected)) setAlone(false);    // (no longer an anchor: nothing to hold)
+    $('secAlone').hidden = !s.anchor;
     const o = s.offset;                                // (a section that is not an anchor: its own adjustment on top of the anchors')
     $('secOffset').textContent = o ? `off the anchors' line by ${o[0].toFixed(2)}°, ${Math.hypot(o[1], o[2]).toFixed(0)} µm` : '';
   }
   showAnchors(st);
 }
 
-// ---- C: Choose anchors (atlas_edit: moving an anchor carries the sections up to the next anchors along; once there are
-// anchors, they own the stack's AP: their places are typed here, and D's AP settings step aside) -------------------------
+// ---- B: Anchors (atlas_edit: moving an anchor carries the sections up to the next anchors along; once there are
+// anchors, they own the stack's AP: their places are typed here, and the AP settings below them step aside) -------------------------
 const fmtUm = v => (v >= 0 ? '' : '−') + Math.abs(v).toFixed(0);
 // Each anchor's row: its number (click: go to it), its AP typed, ✕, and a slider for its AP. The slider stays between the
 // neighbouring anchors' places (anchors can't pass each other; at least AP_MIN_GAP um per section between them) and, at the
@@ -218,11 +221,11 @@ function showAnchors(st) {
   $('anchorBeyond').textContent = !b ? '' :
     [b.front !== null && b.first > b.sections[0] ? `Before ${b.first}: ${b.front.toFixed(1)} µm apart` : '',
      b.back !== null && b.last < b.sections[1] ? `after ${b.last}: ${b.back.toFixed(1)} µm apart` : ''].filter(Boolean).join('; ') +
-    (list.length === 1 ? ' (one anchor: at the section spacing in D)' : list.length ? ' (the spacing of the nearest two anchors, continued)' : '');
+    (list.length === 1 ? ' (one anchor: at the section spacing below)' : list.length ? ' (the spacing of the nearest two anchors, continued)' : '');
   $('anchClear').disabled = !list.length;
   $('anchorShiftRow').hidden = !list.length;
   $('interpBtn').disabled = list.length < 2;
-  // D: along AP the anchors decide once there are any (Move all along AP gives way to C's Move all anchors; the spacing, to
+  // along AP the anchors decide once there are any (Move all along AP gives way to Move all anchors; the spacing, to
   // the anchors' own, once there are two)
   const row = key => $('g_' + key).closest('.arow');
   row('ap_shift').hidden = list.length > 0;
@@ -248,6 +251,15 @@ $('anchShiftFront').addEventListener('click', () => shiftAnchors(-1));$('secAnch
   const on = !(editState && editState.section && editState.section.anchor);
   sendEdit({ op: 'anchor', on, id: state.selected });
 });
+// Adjust alone (the 2D bar, beside ★ Anchor): the selected anchor moved on its own, as any section, until another section is
+// selected (or it is clicked off). The 2D bar's badge says so (view2d.js showMode).
+function setAlone(on) {
+  state.alone = on && state.selected !== null ? String(state.selected) : null;
+  $('secAlone').classList.toggle('on', state.alone !== null);
+  drawCut();
+}
+$('secAlone').addEventListener('click', () => setAlone(state.alone === null || String(state.alone) !== String(state.selected)));
+window.addEventListener('sectionselected', () => { if (state.alone !== null && String(state.alone) !== String(state.selected)) setAlone(false); });
 $('anchorsHold').addEventListener('change', () => sendEdit({ op: 'anchors_hold', on: $('anchorsHold').checked, id: state.selected }));
 $('interpBtn').addEventListener('click', () => {
   const a = (editState && editState.anchors) || [];

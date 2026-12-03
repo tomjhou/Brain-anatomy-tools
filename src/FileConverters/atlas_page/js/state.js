@@ -8,7 +8,15 @@ export const state = {
   planeFrame: null,     // the atlas-aligned 2D view's frame (scene.json 'frame'): {m: 16 numbers, row by row, atlas ->
                         // (u, v, w); box: [u0, v0, u1, v1], the brain's extent in it}
   editOK: true,         // false once the Section Assembler says editing is not available here (POST /edit: 503)
+  alone: null,          // the anchor being adjusted on its own (the 2D bar's Adjust alone), or null: off again when another
+                        // section is selected (edit.js)
 };
+
+// Leveling is on while its chart is open (the top bar's Level sections…, level.js): a drag in the 2D view then moves only
+// that section, anchors too, and the 2D view shows a cross hair.
+export const levelOpen = () => !$('levelChart').hidden;
+// A drag, Rotation, Shift or Reset of the selected section moves it alone (an anchor does not carry its neighbours)
+export const movesAlone = () => levelOpen() || (state.alone !== null && String(state.alone) === String(state.selected));
 
 // The atlas overlay's Opacity slider. Up to KNEE (its starting value) it scales the overlay's own see-through colours (the
 // fill is faint, the borders nearly solid); from there to 100% everything goes on to fully opaque. An overlay pixel of alpha

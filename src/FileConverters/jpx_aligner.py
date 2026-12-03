@@ -222,7 +222,7 @@ def decode_frame_reduced(jpx_path, frame_box, max_px):
                 img = imagecodecs.jpeg2k_decode(frame._stream(skip=skip), skipres=skip)
             except Exception:                              # (the decoder did not take the short stream: the whole layout)
                 img = imagecodecs.jpeg2k_decode(frame._stream(skip=skip, truncate=False), skipres=skip)
-            return img, w, h
+            return ns.reduced_as_blocks(img, skip, w, h), w, h      # (as decoded it sat (2**skip - 1) / 2 px right and down)
         except Exception:
             if skip == 0:
                 raise
@@ -240,7 +240,7 @@ def load_frame_preview(jpx_path, frame_box, index):
     """Downsampled copy of one frame of the JPX itself (the same kind of tuple as load_preview), cached on disk. Used for
     sections whose source image this tool cannot read: the frame is already on the stack canvas, so it is shown as it is."""
     st = os.stat(jpx_path)
-    key = f"frame|{os.path.abspath(jpx_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{index}|{PREVIEW_MAX_PX}"
+    key = f"frame2|{os.path.abspath(jpx_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{index}|{PREVIEW_MAX_PX}"
     path = os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".npz")
     if os.path.isfile(path):
         try:
@@ -2736,6 +2736,36 @@ class Aligner:
         cache[sec.frame] = (key, out)
         return out
 
+    def note_display(self):
+        """The brightness and the channels shown, as set now, are remembered for this stack (a moment after the last change), so
+        that Step 6 opened on its own from the start window shows the JPX as it was seen here (it has no settings of its own)."""
+        if not self.stack or not self.chan_vars:
+            return
+        key = (self.stack.jpx_path, self.display_key())
+        if key == getattr(self, "display_noted", None):
+            return
+        self.display_noted = key
+        old = self.timer_ids.get("display_save")
+        if old is not None:
+            try:
+                self.root.after_cancel(old)
+            except tk.TclError:
+                pass
+        self.timer("display_save", 1500, self.save_display)
+
+    def save_display(self):
+        jpx = self.stack.jpx_path or atlas_step5.planned_jpx_of(self) if self.stack else ""
+        if not jpx:
+            return
+        known = load_settings().get("display_levels", {})
+        known = known if isinstance(known, dict) else {}
+        k = os.path.normcase(os.path.abspath(jpx))
+        known.pop(k, None)
+        known[k] = [[bool(vis.get()), float(lo.get()), float(max(hi.get(), lo.get() + 1))] for vis, lo, hi in self.chan_vars]
+        while len(known) > 200:                                   # (the oldest go)
+            known.pop(next(iter(known)))
+        save_settings(display_levels=known)
+
     def warp_display(self, sec, kind, vw, vh):
         """The section's display layer (display_layer) in the view, outside it black; or None."""
         layer = self.display_layer(sec, kind)
@@ -2831,6 +2861,7 @@ class Aligner:
             self.draw_crosshair(rgb)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)
         c.create_image(0, 0, image=self.photo, anchor="nw")
+        self.note_display()
 
         self.last_ref, self.last_alpha = ref, alpha
         self.draw_overlay()

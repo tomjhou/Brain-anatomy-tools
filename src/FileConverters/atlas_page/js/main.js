@@ -8,7 +8,7 @@
 //   view2d.js   the 2D panel: picture, cut, zoom / pan, region names, its bar
 //   edit.js     editing the registration (left panel's alignment box, the section's fields, drag / Shift-drag)
 //   detect.js   cell detection (left panel's Cell detection, cells in 2D and 3D, loading _points.csv files)
-//   level.js    Level the sections (left panel's fold, the strip charts over the 3D view, Apply)
+//   level.js    Level the sections (the top bar's Level sections…: the strip charts over the 3D view, Apply)
 //   tiles.js    the 2D panel's sharper pictures as tiles (detection's channel; the normal view's colour picture)
 //   main.js     this: the left panel, the keyboard, the server's events, starting up
 //

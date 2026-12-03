@@ -12,7 +12,7 @@
 // The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: a drag on the
 // section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
-import { $, state, overlayOpacity } from './state.js';
+import { $, state, overlayOpacity, levelOpen, movesAlone } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
@@ -149,7 +149,7 @@ function paintCut() {
     ctx.transform(...displayTransform(prev, prevId));
     ctx.drawImage(prev.image, 0, 0, 1, 1); ctx.restore();
   }
-  // B open: the cross hair; the atlas too once anchors are chosen (it helps with up-down), else none at all (the GPU's cut
+  // leveling open: the cross hair; the atlas too once anchors are chosen (it helps with up-down), else none at all (the GPU's cut
   // is on its own canvas over this one: cleared, not left as it was)
   const cross = levelling();
   if (cross && !anchorsChosen) { hideGpuCut(); drawCrosshair(s, v, w, h, dpr); return; }
@@ -168,33 +168,37 @@ function paintCut() {
   }
   if (cross) drawCrosshair(s, v, w, h, dpr);
 }
-let anchorsChosen = false;                       // (from edit.js's newest state: B shows the atlas once there are anchors)
+let anchorsChosen = false;                       // (from edit.js's newest state: leveling shows the atlas once there are anchors)
 window.addEventListener('editstate', e => {
   const any = !!(e.detail && e.detail.anchors && e.detail.anchors.length);
   if (any !== anchorsChosen) { anchorsChosen = any; drawCut(); refreshCut(); }
 });
-// The 2D bar's badge: what a drag in the view moves. With B (Level the sections) open, only this section, whatever it is (green);
-// otherwise an anchor carries the sections between it and the next anchors (orange). Any other section moves on its own, as
-// always, and has no badge.
+// The 2D bar's badge: what a drag in the view moves. With leveling open (the top bar's Level sections…), only this section,
+// whatever it is (green); an anchor with Adjust alone on, only it (green); otherwise an anchor carries the sections between it
+// and the next anchors (orange). Any other section moves on its own, as always, and has no badge.
 function showMode() {
   const b = $('modeBadge');
   const editing = state.editOK !== false && aligned() && state.selected !== null;
   if (editing && levelling()) {
     b.textContent = 'Level: this section only'; b.className = 'alone'; b.hidden = false;
-    b.title = 'B (Level the sections) is open: a drag turns or moves only this section, anchors too (nothing is carried along).';
+    b.title = 'Leveling is open: a drag turns or moves only this section, anchors too (nothing is carried along).';
+  } else if (editing && isAnchorId(state.selected) && movesAlone()) {
+    b.textContent = 'Anchor: adjusted alone'; b.className = 'alone'; b.hidden = false;
+    b.title = 'Adjust alone is on: a drag turns or moves only this anchor; the sections around it stay where they are. ' +
+              'It goes off when another section is selected.';
   } else if (editing && isAnchorId(state.selected)) {
     b.textContent = 'Anchor: carries neighbours'; b.className = 'carries'; b.hidden = false;
     b.title = 'This section is an anchor: moving or turning it carries the sections between it and the next anchors along. ' +
-              'To fix just this section, open B (Level the sections).';
+              'To fix just this anchor, turn on Adjust alone (beside ★ Anchor).';
   } else {
     b.hidden = true;
   }
 }
-// B: Level the sections open: a cross hair (and, before anchors are chosen, no atlas: leveling only straightens each
+// Leveling open: a cross hair (and, before anchors are chosen, no atlas: leveling only straightens each
 // section's turn and centres it left-right): up-down, the atlas's midline (the line Level centres sections on) at this
 // section's depth; across, the middle of the view's frame (the middle of the 2D view as fitted). It moves with zoom and pan.
 const ATLAS_CENTRE = [5687.5, 3987.5];           // (um: as atlas_alignment.ATLAS_CENTRE_UM, ML and DV)
-const levelling = () => $('levelBox').open && aligned();
+const levelling = () => levelOpen() && aligned();
 function drawCrosshair(s, v, w, h, dpr) {
   const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m, box = state.planeFrame.box;
   const z = M[2][0] * 0.5 + M[2][1] * 0.5 + M[2][3];          // (the atlas depth of the picture's middle)

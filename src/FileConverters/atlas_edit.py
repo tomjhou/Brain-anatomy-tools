@@ -310,7 +310,7 @@ class RegistrationEditor:
                     self.redo.clear()
                 self.gesture = g
                 # (an anchor moved: the sections up to the next anchors follow it; see the module's text)
-                # (op "alone": the page's B, Level the sections: an anchor is adjusted on its own, as any section)
+                # (op "alone": leveling open, or Adjust alone on, in the page: an anchor is adjusted on its own, as any section)
                 carries = n in self.anchors and not op.get("alone") and kind in ("move", "rotate", "set_section",
                                                                                  "reset_section")
                 before = self._anchor_params() if carries else None

@@ -114,7 +114,7 @@ export function drawTileLayer(ctx, s, v, T, layer) {
   return { missing, bare };
 }
 
-// ---- the normal view's colour picture (frame_tiles.py): only zoomed in, where it is sharper than the section's picture ---
+// ---- the normal view's colour picture (frame_tiles.py): wherever it is sharper than the section's picture -----------------
 let frameInfo = null;                 // {w, h, tile} of the JPX frames, or null (no frame tiles here)
 export async function startFrameTiles() {
   try { const r = await fetch('frame/info'); if (r.ok) { const j = await r.json(); if (j.available) frameInfo = j; } } catch (e) {}
@@ -122,14 +122,27 @@ export async function startFrameTiles() {
 export function onFrameReady(msg) { forgetWaiting(`frame|${msg.id}|`); drawCut(); }
 export function drawFrameTiles(ctx, s, v, T, id) {
   if (!frameInfo || !s.image) { showLoading(''); return; }
-  // (nothing is read until you zoom in past the starting view: on a sharp screen the starting view could already use
-  // finer pixels than the section's picture, but a read on every section selected costs the network too much)
-  if (v.k <= fitView().k * 1.05) { showLoading(''); return; }
+  // (the starting view too: a big canvas, e.g. a fitted export 21504 px wide, comes as a picture of at most 512 px, drawn
+  // enlarged even there, which looked pixelated. Only what the screen can show finer than the picture is read: one level
+  // finer is a few tiles a section)
   const W = frameInfo.w, H = frameInfo.h;
   // (sharper than the section's own picture only below this level: until then, nothing is read)
   const pictureLevel = Math.floor(Math.log2(W / s.image.width));
   if (viewedPart(s, v, T, W, H).level >= pictureLevel) { showLoading(''); return; }
+  // (only inside the section's outline, as its picture is: the frame around it is the canvas's background, whose faint noise
+  // showed as blocks once brightened)
+  ctx.save();
+  const o = s.outline || [];
+  if (o.length >= 6) {
+    const m = ctx.getTransform();
+    ctx.transform(...T);
+    ctx.beginPath(); ctx.moveTo(o[0], o[1]);
+    for (let i = 2; i + 1 < o.length; i += 2) ctx.lineTo(o[i], o[i + 1]);
+    ctx.closePath(); ctx.clip();
+    ctx.setTransform(m);
+  }
   const got = drawTileLayer(ctx, s, v, T, { prefix: `frame|${id}|`, W, H, tile: frameInfo.tile, coarsest: pictureLevel - 1,
                                              url: (L, x, y) => `frame/tile?id=${id}&level=${L}&x=${x}&y=${y}` });
+  ctx.restore();
   showLoading(got.missing ? 'Loading sharper image…' : '');          // (the section's own picture stands in meanwhile)
 }

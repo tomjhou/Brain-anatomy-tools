@@ -198,7 +198,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   since it was opened showed other sections' pictures under the outlines after an export. Then a dialog reports the
   export's time (report_export_time).
 - Export's suggested file: the opened JPX's; else the JPX named in Step 6 (planned_jpx); else, for a stack made from a
-  project, atlas_step5.suggested_jpx_name (the project's folder; for Leica the .xlef's stack name). Not Stack.folder,
+  project, atlas_step5.suggested_jpx_name (the project's folder's OUTPUT_FOLDER "JhouSectionAssembler", so the JPX and
+  Step 6's transforms beside it stay apart from the scans; the project .json stays at the top; for Leica the name is the
+  .xlef's stack name). The folder is made only for the save dialog (make_folder_for_dialog) and removed again if the
+  dialog is canceled or the file is put elsewhere while it is still empty. Not Stack.folder,
   which for an in-memory stack is its first image's folder (Leica: .../<scan>/Metadata, beside the .xlif files).
 - The export's time-remaining estimate (ExportProgressDialog.estimate, every 0.5 s): work = each section's weight
   (export_weights: re-rendered 0.7 + 0.3 x outline area over the mean; copied 0.02; placeholder 0); work done = the

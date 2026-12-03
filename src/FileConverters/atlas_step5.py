@@ -240,18 +240,42 @@ def set_planned_jpx(app, path):
             pass
 
 
+OUTPUT_FOLDER = "JhouSectionAssembler"     # (below a project's folder: the JPX and what Step 6 saves beside it, apart from the scans)
+
+
 def suggested_jpx_name(app):
-    """The name offered for the JPX-to-be: a Leica project's .xlef and brain folder, else the section project's name, else
-    reconstructionN."""
+    """(folder, name) offered for the JPX-to-be: for a stack made from a section project, the project's folder's OUTPUT_FOLDER
+    (the project file itself stays beside the scans, the .xlef for Leica), named after the Leica project's .xlef and brain folder,
+    else after the section project; else the stack's folder and reconstructionN. The folder may not exist yet: see
+    make_folder_for_dialog."""
     import section_project as sp
     proj = _project_of(app)
-    folder = proj.folder() if proj is not None and proj.slides else app.stack.folder
+    folder = os.path.join(proj.folder(), OUTPUT_FOLDER) if proj is not None and proj.slides else app.stack.folder
     if proj is not None and proj.slides and sp.is_leica(proj.slides[0].path):
         import leica_images
         return folder, leica_images.stack_name(proj.slides[0].path) + ".jpx"
     if proj is not None and proj.path and proj.path.endswith(sp.PROJECT_SUFFIX):
         return folder, os.path.basename(proj.path)[:-len(sp.PROJECT_SUFFIX)] + ".jpx"
     return folder, ns_next_free_name(folder)
+
+
+def make_folder_for_dialog(folder):
+    """A save dialog starts in `folder` only if it exists: made if it is missing. Returns a function that removes it again if it
+    is still empty (call it after the dialog: a canceled one, or a file put elsewhere, leaves no empty folder behind)."""
+    if not folder or os.path.isdir(folder):
+        return lambda: None
+    try:
+        os.makedirs(folder)
+    except OSError:
+        return lambda: None
+
+    def tidy():
+        try:
+            if os.path.isdir(folder) and not os.listdir(folder):
+                os.rmdir(folder)
+        except OSError:
+            pass
+    return tidy
 
 
 def ns_next_free_name(folder):
@@ -274,11 +298,13 @@ def ask_planned_jpx(app):
         "have, so that the atlas transforms it saves (beside the JPX, named as NeuroInfo names them) and its unsaved edits go "
         "with that JPX once it is made.\n\nChoose the JPX's name and folder in the next dialog (nothing is written now). The "
         "export (step 5) will suggest the same name.", parent=app.root)
+    tidy = make_folder_for_dialog(folder)
     while True:
         chosen = filedialog.asksaveasfilename(parent=app.root, title="Step 6: the name of this stack's JPX (to be exported)",
                                               initialdir=folder, initialfile=name, defaultextension=".jpx",
                                               confirmoverwrite=False, filetypes=[("JPX stacks", "*.jpx")])
         if not chosen:
+            tidy()
             return None
         chosen = os.path.normpath(chosen)
         if not chosen.lower().endswith(".jpx"):
@@ -290,6 +316,8 @@ def ask_planned_jpx(app):
             folder, name = os.path.dirname(chosen), os.path.basename(chosen)
             continue
         set_planned_jpx(app, chosen)
+        if os.path.normcase(os.path.dirname(chosen)) != os.path.normcase(os.path.normpath(folder)):
+            tidy()          # (put elsewhere: the suggested folder goes if it was made for nothing; the chosen one stays, for Step 6's saves)
         return chosen
 
 

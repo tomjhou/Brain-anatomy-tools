@@ -3578,10 +3578,13 @@ class Aligner:
             # (a stack made from a project: the project's folder and name, as Step 6 suggests them. Not the stack's folder, which is
             # its first image's: for a Leica project, a Metadata folder deep inside the LAS X project, beside the .xlif files)
             folder, name = atlas_step5.suggested_jpx_name(self)
+        tidy = atlas_step5.make_folder_for_dialog(folder)       # (the project's JhouSectionAssembler folder, made only for the dialog)
         out = filedialog.asksaveasfilename(
             parent=self.root, title="Export JPX", initialdir=folder, initialfile=name,
             defaultextension=".jpx",   # (the dialog asks before overwriting)
             filetypes=[("JPX stacks", "*.jpx")])
+        if not out or os.path.normcase(os.path.dirname(os.path.abspath(out))) != os.path.normcase(os.path.abspath(folder)):
+            tidy()          # (canceled, or put elsewhere: the folder made for the dialog goes again if it is still empty)
         if not out:
             return
         self.check_stopped_for_export = False

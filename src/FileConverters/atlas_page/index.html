@@ -59,6 +59,8 @@
     <div class="foldBody">
     <div id="detectOff" class="astatus" hidden>Finding cells works on a JPX opened from the start window's Step 6 card.</div>
     <div id="detectOn" hidden>
+      <label for="dMarkSel" title="The kind of cell being found: Keep and Find cells in all sections fill this marker, and leave the others as they are. Each marker keeps its own settings below (channel, threshold, sizes). Name, colour and NeuroInfo symbol: in D">Marker</label>
+      <div class="row" id="dMarkRow"><select id="dMarkSel"></select><button id="dMarkAdd" title="A new marker, starting from the settings now shown (e.g. another channel, or another size range on the same channel)">+ New marker</button></div>
       <label for="dChanBtn">Channel</label>
       <div id="dChanPick"><button id="dChanBtn" type="button" aria-haspopup="listbox"><span class="sw"></span><span class="nm"></span><span class="caret">▾</span></button><div id="dChanList" role="listbox" hidden></div></div>
       <select id="dChannel" hidden></select>
@@ -99,9 +101,10 @@
     <div id="cellsOn" hidden>
       <div id="dKeptStatus" class="astatus"></div>
       <div id="dSecKept" class="astatus"></div>
+      <div id="dMarkers" title="Each marker: shown or not (2D and 3D), its colour (2D, 3D and NeuroInfo), its NeuroInfo symbol, its name (NeuroInfo's marker name, and the .csv's first column) and its kept cells"></div>
+      <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
-          <label for="dFile">Export as (saved beside the JPX)</label><input id="dFile" type="text" class="wide">
-          <label for="dMarker">Marker name (the file's first column)</label><input id="dMarker" type="text" class="wide" value="Marker 1">
+          <label for="dFile">Export as (saved beside the JPX; every marker with cells)</label><input id="dFile" type="text" class="wide">
           <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), name_transforms (the transforms now shown) and name_points.csv, beside the JPX">Export for NeuroInfo (.xml)</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>

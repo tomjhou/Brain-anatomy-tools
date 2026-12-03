@@ -12,14 +12,24 @@ is what is searched).
                             {"op": "cancel"}
                             {"op": "keep"}                          the preview's cells (its section, its settings) kept as a
                                                                     run's: exported, and not found again by a run with them
-                            {"op": "export", "file", "marker"}      the run's cells as NeuroInfo's _points.csv, beside the JPX
-                            {"op": "export_xml", "file", "marker"}  ... as a NeuroInfo data file: <name>.xml, <name>_transforms,
-                                                                    <name>_points.csv
+                            {"op": "export", "file"}                every marker's kept cells as NeuroInfo's _points.csv, beside
+                                                                    the JPX (the marker's name in the first column)
+                            {"op": "export_xml", "file"}            ... as a NeuroInfo data file: <name>.xml (a <marker> each:
+                                                                    its name, colour, symbol), <name>_transforms, <name>_points.csv
+                            {"op": "marker_add", "params"}          a new marker (with these settings), selected
+                            {"op": "marker_select", "id"}           the marker that preview, Keep and the run work for
+                            {"op": "marker_edit", "id", "name" | "color" | "symbol"}
+                            {"op": "marker_delete", "id"}           it and its kept cells (not the last one, nor while it runs)
   GET  /detect/tile         ?id&gen&channel&level&x&y: a TILE-pixel tile of the previewed section's channel at level L
                             (the decoded frame shrunk 2**L times): the detail the 2D panel shows over the picture
   GET  /detect/results.json every finished section's cells (for a page opened or reloaded during or after a run)
   events                    {"kind": "detect", "state": ...} on every change; {"kind": "detect_cells", "id", "cells",
-                            "preview"}: a section's cells, as [s, t, diameter um] (texture units) and atlas [x, y, z]
+                            "preview", "marker"}: a section's cells, as [s, t, diameter um] (texture units) and atlas
+                            [x, y, z]; {"kind": "detect_clear", "marker", "keep"}: a run starts (its marker's others go)
+
+Markers: the kept cells are a marker's (NeuroInfo's word: one kind of cell, e.g. one channel's, or later one size or shape
+on the same channel). Each has its own detection settings (the last previewed or run with it), a name, a colour (2D, 3D
+and the export) and a NeuroInfo symbol; one is selected (active), and Keep and the run fill it, leaving the others be.
 
 Preview: the section is read and decoded once per size (kept: about 1.1 GB at full size), its signal once per channel
 and surroundings, its peaks and their pixels (cell_detect.prepare_basins) once per smallest-cell size, for thresholds
@@ -63,6 +73,10 @@ MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is th
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
 # (both sizes read the whole frame: the read is the same; only decoding and finding are quicker at half size)
 DEFAULT_TIMES = {0: {"read": 7.0, "decode": 7.5, "find": 11.5}, 1: {"read": 7.0, "decode": 2.8, "find": 3.5}}
+# markers: the NeuroInfo symbols offered (the names its own data files use) and the colours new markers take in turn
+MARKER_SYMBOLS = ("Cross", "OpenCircle", "Dot", "Plus", "OpenUpTriangle", "OpenDownTriangle", "OpenSquare", "OpenStar",
+                  "FilledStar", "FilledSquare", "FilledDownTriangle", "Flower", "SnowFlake")
+MARKER_COLORS = ("#7CF29C", "#FF6B6B", "#4DABF7", "#FFA94D", "#DA77F2", "#FFD43B", "#66D9E8", "#F783AC")
 
 
 class DetectionSession:
@@ -74,7 +88,7 @@ class DetectionSession:
     def _new_registration(self, reg):
         """Other transforms were loaded: the cells found so far are placed in the atlas by them (the page asks for them again)."""
         with self.lock:
-            for sid, cells in self.results.items():
+            for sid, cells in ((sid, c) for res in self.results.values() for sid, c in res.items()):
                 n = self.sections[sid][1]
                 u, v = cells["u"] + 0.5, cells["v"] + 0.5
                 cells["atlas"] = reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
@@ -112,8 +126,12 @@ class DetectionSession:
         # run
         self.run = {"running": False, "done": 0, "total": 0, "cells": 0, "started": 0.0, "error": "", "params": None,
                     "finished": False, "eta": None}
-        self.results = {}                      # id -> dict of arrays (cell_detect) + "atlas" (n x 3)
-        self.result_params = {}                # id -> the settings its cells were found with (Params.as_dict)
+        # the markers, in order: {"id", "name", "color", "symbol", "params": its settings (None until it has some)}
+        self.markers = [{"id": "m1", "name": "Marker 1", "color": MARKER_COLORS[0], "symbol": MARKER_SYMBOLS[0], "params": None}]
+        self.active = "m1"
+        self.marker_count = 1
+        self.results = {"m1": {}}              # marker id -> section id -> dict of arrays (cell_detect) + "atlas" (n x 3)
+        self.result_params = {"m1": {}}        # marker id -> section id -> the settings its cells were found with
         self.frames = OrderedDict()            # (id, skip) -> a previewed section's pv fields, oldest first (FRAME_CACHE_*)
         self.cell_cache = OrderedDict()        # (id, settings key) -> cells, oldest first (CELL_CACHE_MAX)
         self.cancel_flag = threading.Event()
@@ -170,10 +188,13 @@ class DetectionSession:
                             "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
                             "sig_channel": pv["key_sig"][0] if pv["key_sig"] else None},
                 "run": run,
-                "results": {"sections": len(self.results), "cells": int(sum(len(r["u"]) for r in self.results.values())),
-                            "by_params": self._results_by_params()},
+                # the selected marker's kept cells (C's Keep and run); every marker's below
+                "results": self._marker_results(self.active),
+                "markers": [dict(m, **self._marker_results(m["id"])) for m in self.markers],
+                "active": self.active,
+                "symbols": list(MARKER_SYMBOLS),
                 "kept": bool(pv["id"] is not None and pv.get("cells_p") and pv["cells"] is not None
-                             and self.result_params.get(pv["id"]) == pv["cells_p"]),    # (the preview's cells are kept)
+                             and self.result_params[self.active].get(pv["id"]) == pv["cells_p"]),  # (the preview's are kept)
                 "cached_sections": [k[0] for k in self.frames if k[1] == pv["skip"]],
                 "saved_to": self.saved_to,
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
@@ -183,13 +204,75 @@ class DetectionSession:
                 "peak_seen": self.peak_seen,
             }
 
-    def _results_by_params(self):
-        """[{"params", "sections"}]: the settings the kept cells were found with (more than one: a mixed export)."""
+    def _marker_results(self, mid):
+        """(lock held) A marker's kept cells: {"sections", "cells", "by_params"}."""
+        res = self.results[mid]
+        return {"sections": len(res), "cells": int(sum(len(r["u"]) for r in res.values())),
+                "by_params": self._results_by_params(mid)}
+
+    def _results_by_params(self, mid):
+        """[{"params", "sections"}]: the settings a marker's kept cells were found with (more than one: mixed)."""
         groups = {}
-        for sid in self.results:
-            q = self.result_params.get(sid) or {}
+        for sid in self.results[mid]:
+            q = self.result_params[mid].get(sid) or {}
             groups.setdefault(_pkey(q), [q, 0])[1] += 1
         return [{"params": q, "sections": k} for q, k in groups.values()]
+
+    # ---- markers ----------------------------------------------------------------------------------------------------
+    def _marker(self, mid):
+        return next((m for m in self.markers if m["id"] == mid), None)
+
+    def marker_op(self, op, data):
+        """marker_add / _select / _edit / _delete. Returns an error text, or ""."""
+        with self.lock:
+            if op == "marker_add":
+                self.marker_count += 1
+                mid = f"m{self.marker_count}"
+                used = {m["name"] for m in self.markers}
+                k = len(self.markers) + 1
+                while f"Marker {k}" in used:
+                    k += 1
+                colors = [c for c in MARKER_COLORS if c not in {m["color"] for m in self.markers}] or list(MARKER_COLORS)
+                symbols = [x for x in MARKER_SYMBOLS if x not in {m["symbol"] for m in self.markers}] or list(MARKER_SYMBOLS)
+                params = data.get("params")
+                self.markers.append({"id": mid, "name": f"Marker {k}", "color": colors[0], "symbol": symbols[0],
+                                     "params": cd.Params.from_dict(params).as_dict() if params else None})
+                self.results[mid], self.result_params[mid] = {}, {}
+                self.active = mid
+                return ""
+            m = self._marker(str(data.get("id")))
+            if m is None:
+                return "No such marker."
+            if op == "marker_select":
+                self.active = m["id"]
+            elif op == "marker_edit":
+                if "name" in data:
+                    name = " ".join(str(data["name"]).split())
+                    if not name:
+                        return "A marker needs a name."
+                    if any(o["name"] == name for o in self.markers if o is not m):
+                        return f"Another marker is called {name} already."
+                    m["name"] = name
+                if "color" in data:
+                    c = str(data["color"]).strip()
+                    if not (len(c) == 7 and c[0] == "#" and all(ch in "0123456789abcdefABCDEF" for ch in c[1:])):
+                        return "A colour is #RRGGBB."
+                    m["color"] = c.upper()
+                if "symbol" in data:
+                    if data["symbol"] not in MARKER_SYMBOLS:
+                        return "Not a NeuroInfo symbol offered here."
+                    m["symbol"] = data["symbol"]
+            elif op == "marker_delete":
+                if len(self.markers) < 2:
+                    return "The last marker stays (its cells can be found again over them)."
+                if self.run["running"] and self.run.get("marker") == m["id"]:
+                    return "This marker's run is going: stop it first."
+                self.markers.remove(m)
+                del self.results[m["id"]], self.result_params[m["id"]]
+                if self.active == m["id"]:
+                    self.active = self.markers[0]["id"]
+            self.saved_to = ""
+        return ""
 
     def _tell(self):
         self.view._broadcast({"kind": "detect", "state": self.state()})
@@ -222,6 +305,7 @@ class DetectionSession:
                 return {"error": "this section has no frame in the JPX to search"}
             with self.lock:
                 self.pv_request = (sid, self.params_of(data, clamp=False))
+                self._marker(self.active)["params"] = self.pv_request[1].as_dict()    # (the marker's settings now)
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
             self.pv_event.set()
         elif op == "histogram":
@@ -234,11 +318,15 @@ class DetectionSession:
             err = self.keep()
             if err:
                 return dict(self.state(), error=err)
+        elif op.startswith("marker_"):
+            err = self.marker_op(op, data)
+            self._tell()
+            if err:
+                return dict(self.state(), error=err)
         elif op in ("export", "export_xml"):
             try:
                 f = self.export if op == "export" else self.export_neuroinfo
-                f(data.get("file") or self.state()["default_file"], data.get("marker") or "Marker 1",
-                  overwrite=bool(data.get("overwrite")))
+                f(data.get("file") or self.state()["default_file"], overwrite=bool(data.get("overwrite")))
             except FileExistsError as e:
                 return dict(self.state(), exists=str(e))
             except (OSError, ValueError) as e:
@@ -278,8 +366,9 @@ class DetectionSession:
         """Cells found before for this section with exactly these settings (kept, or an earlier preview's), or None."""
         q = p.as_dict()
         with self.lock:
-            if sid in self.results and self.result_params.get(sid) == q:
-                return self.results[sid]
+            for mid, res in self.results.items():
+                if sid in res and self.result_params[mid].get(sid) == q:
+                    return res[sid]
             got = self.cell_cache.get((sid, _pkey(q)))
             if got is not None:
                 self.cell_cache.move_to_end((sid, _pkey(q)))
@@ -540,8 +629,9 @@ class DetectionSession:
     def results_json(self, query, data):
         import json
         with self.lock:
-            items = list(self.results.items())
-        body = {"sections": {sid: self._cells_message(r, self.sections[sid][1]) for sid, r in items}}
+            items = {mid: list(res.items()) for mid, res in self.results.items()}
+        body = {"markers": {mid: {sid: self._cells_message(r, self.sections[sid][1]) for sid, r in its}
+                            for mid, its in items.items()}}
         return json.dumps(body).encode(), "application/json", 200
 
     # ---- keep: the preview's cells as a run's -------------------------------------------------------------------------
@@ -560,35 +650,41 @@ class DetectionSession:
         u, v = cells["u"] + 0.5, cells["v"] + 0.5
         cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         with self.lock:
-            self.results[sid] = cells
-            self.result_params[sid] = p.as_dict()
+            mid = self.active
+            self.results[mid][sid] = cells
+            self.result_params[mid][sid] = p.as_dict()
             self.saved_to = ""
-        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "cells": self._cells_message(cells, n)})
+        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
+                              "cells": self._cells_message(cells, n)})
         self._tell()
         return ""
 
     # ---- the run -----------------------------------------------------------------------------------------------------
     def start_run(self, p):
-        """Every section not yet found with exactly these settings (kept ones are, and stay); the others' cells go."""
+        """The selected marker's every section not yet found with exactly these settings (kept ones are, and stay); its
+        others' cells go (the other markers' stay as they are)."""
         q = p.as_dict()
         with self.lock:
             if self.run["running"]:
                 return
             self.cancel_flag.clear()
-            keep = [sid for sid in self.order if sid in self.results and self.result_params.get(sid) == q]
-            self.results = {sid: self.results[sid] for sid in keep}
-            self.result_params = {sid: q for sid in keep}
-            todo = [sid for sid in self.order if sid not in self.results]
+            mid = self.active
+            self._marker(mid)["params"] = q
+            res, rq = self.results[mid], self.result_params[mid]
+            keep = [sid for sid in self.order if sid in res and rq.get(sid) == q]
+            self.results[mid] = {sid: res[sid] for sid in keep}
+            self.result_params[mid] = {sid: q for sid in keep}
+            todo = [sid for sid in self.order if sid not in self.results[mid]]
             self.saved_to = ""
             self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
-                        "cells": int(sum(len(r["u"]) for r in self.results.values())), "started": time.time(),
-                        "error": "", "params": q, "finished": False, "eta": None}
+                        "cells": int(sum(len(r["u"]) for r in self.results[mid].values())), "started": time.time(),
+                        "error": "", "params": q, "finished": False, "eta": None, "marker": mid}
         self.clear_frames()                    # (the run needs the memory: a few frames at once)
-        self.view._broadcast({"kind": "detect_clear", "keep": keep})
-        threading.Thread(target=self._run, args=(p, todo), daemon=True, name="detect-run").start()
+        self.view._broadcast({"kind": "detect_clear", "marker": mid, "keep": keep})
+        threading.Thread(target=self._run, args=(p, todo, mid), daemon=True, name="detect-run").start()
         self._tell()
 
-    def _run(self, p, todo):
+    def _run(self, p, todo, mid):
         q_read, q_dec = queue.Queue(maxsize=1), queue.Queue(maxsize=1)
         stop = object()
         timing = {"read": [], "decode": [], "find": []}
@@ -647,9 +743,10 @@ class DetectionSession:
                         cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
                         timing["find"].append(time.time() - t)
                         with self.lock:
-                            self.results[sid] = cells
-                            self.result_params[sid] = p.as_dict()
-                        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False,
+                            if mid in self.results:               # (not if the marker was deleted meanwhile)
+                                self.results[mid][sid] = cells
+                                self.result_params[mid][sid] = p.as_dict()
+                        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                                               "cells": self._cells_message(cells, n)})
                     except MemoryError:
                         err = MemoryError("not enough memory")
@@ -660,7 +757,7 @@ class DetectionSession:
                     if err is not None:
                         errors.append(f"section {sec.label or n}: {err}")
                     self.run["done"] += 1
-                    self.run["cells"] = int(sum(len(r["u"]) for r in self.results.values()))
+                    self.run["cells"] = int(sum(len(r["u"]) for r in self.results.get(mid, {}).values()))
                     self.run["error"] = (f"{len(errors)} section(s) failed; first: {errors[0]}" if errors else "")
                 self._tell()
 
@@ -681,7 +778,17 @@ class DetectionSession:
         self._tell()
 
     # ---- export: NeuroInfo's _points.csv -------------------------------------------------------------------------------
-    def export(self, file_name, marker, overwrite=False):
+    def _export_groups(self):
+        """[(marker, [(section id, cells), ...])] for every marker with kept cells, in the markers' order."""
+        with self.lock:
+            groups = [(dict(m), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
+                      for m in self.markers]
+        groups = [g for g in groups if g[1]]
+        if not groups:
+            raise ValueError("no cells kept yet: keep a section's cells, or find them in all sections")
+        return groups
+
+    def export(self, file_name, overwrite=False):
         name = os.path.basename(str(file_name).strip())
         if not name:
             raise ValueError("no file name")
@@ -690,11 +797,7 @@ class DetectionSession:
         path = Path(self.export_folder) / name
         if path.exists() and not overwrite:
             raise FileExistsError(str(path))
-        with self.lock:
-            items = [(sid, self.results[sid]) for sid in self.order if sid in self.results]
-        if not items:
-            raise ValueError("no cells found yet: run the detection on all sections first")
-        text = points_csv(items, self.sections, self.reg, self.stack, marker)
+        text = points_csv(self._export_groups(), self.sections, self.reg, self.stack)
         tmp = path.with_name(path.name + ".partial")
         with open(tmp, "w", encoding="latin-1", errors="replace", newline="") as f:
             f.write(text)
@@ -702,9 +805,9 @@ class DetectionSession:
         with self.lock:
             self.saved_to = str(path)
 
-    def export_neuroinfo(self, file_name, marker, overwrite=False):
+    def export_neuroinfo(self, file_name, overwrite=False):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
-        '<name>.xml' (the JPX named in its images, one marker of points: experiment um, d = strength), '<name>_transforms'
+        '<name>.xml' (the JPX named in its images, a marker of points each: experiment um, d = strength), '<name>_transforms'
         (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv'.
         Returns the XML's path."""
         name = os.path.basename(str(file_name).strip())
@@ -725,14 +828,11 @@ class DetectionSession:
             there = [p for p in (xml_path, tf_folder, csv_path) if p.exists()]
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
-        with self.lock:
-            items = [(sid, self.results[sid]) for sid in self.order if sid in self.results]
-        if not items:
-            raise ValueError("no cells found yet: run the detection on all sections first")
+        groups = self._export_groups()
         reg = self.reg
         jpx = Path(self.jpx)
-        xml = neuroinfo_xml(items, self.sections, reg, self.stack, marker, jpx.name, len(self.boxes))
-        csv_text = points_csv(items, self.sections, reg, self.stack, marker)
+        xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
+        csv_text = points_csv(groups, self.sections, reg, self.stack)
         import atlas_alignment as aa
         import atlas_edit as ae
         aa.write_transforms(reg, tf_folder, stack_name=jpx.stem)
@@ -789,10 +889,11 @@ def _frame_bytes(pv):
     return total
 
 
-def neuroinfo_xml(items, sections, reg, stack, marker, jpx_name, slices, color="#800080"):
+def neuroinfo_xml(groups, sections, reg, stack, jpx_name, slices):
     """NeuroInfo's data file text, as its own cell detection writes it (G12's files: ISO-8859-1, CRLF, the header copied
-    as NeuroInfo writes it, an all-black thumbnail; points 'x y z d': experiment um, x = px u, y = -px v, z = the section's
-    depth, d = strength; NeuroInfo's own detections keep no section number either)."""
+    as NeuroInfo writes it, an all-black thumbnail; a <marker> per marker (its symbol, colour, name), points 'x y z d':
+    experiment um, x = px u, y = -px v, z = the section's depth, d = strength; NeuroInfo's own detections keep no section
+    number either). groups: [(marker {"name", "color", "symbol"}, [(section id, cells), ...])]."""
     esc = lambda s: (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
     px = float(stack.pixel_um)
     L = ['<?xml version="1.0" encoding="ISO-8859-1"?>',
@@ -828,17 +929,21 @@ def neuroinfo_xml(items, sections, reg, stack, marker, jpx_name, slices, color="
          '</images>',
          '<thumbnail cols="64" rows="64">']
     L += ['  <thumbnail-line>0x' + '0' * 384 + '</thumbnail-line>'] * 64
-    L += ['</thumbnail>', f'<marker type="Cross" color="{color}" name="{esc(marker)}" varicosity="false">']
-    for sid, r in items:
-        z = reg.section_z(sections[sid][1])
-        u, v, d = np.asarray(r["u"]) + 0.5, np.asarray(r["v"]) + 0.5, np.asarray(r["strength"], float)
-        L += [f'  <point x="{px * a:.2f}" y="{-px * b:.2f}" z="{z:.2f}" d="{s:.2f}"/>' for a, b, s in zip(u, v, d)]
-    L += ['</marker>', '</mbf>', '']
+    L += ['</thumbnail>']
+    for m, items in groups:
+        L += [f'<marker type="{esc(m["symbol"])}" color="{esc(m["color"].upper())}" name="{esc(m["name"])}" varicosity="false">']
+        for sid, r in items:
+            z = reg.section_z(sections[sid][1])
+            u, v, d = np.asarray(r["u"]) + 0.5, np.asarray(r["v"]) + 0.5, np.asarray(r["strength"], float)
+            L += [f'  <point x="{px * a:.2f}" y="{-px * b:.2f}" z="{z:.2f}" d="{s:.2f}"/>' for a, b, s in zip(u, v, d)]
+        L += ['</marker>']
+    L += ['</mbf>', '']
     return "\r\n".join(L)
 
 
-def points_csv(items, sections, reg, stack, marker):
-    """NeuroInfo's _points.csv text (two header rows; experiment um, strength, every channel's value, atlas um, region)."""
+def points_csv(groups, sections, reg, stack):
+    """NeuroInfo's _points.csv text (two header rows; then a row per cell: its marker's name, experiment um, strength,
+    every channel's value, atlas um, region). groups: [(marker {"name", ...}, [(section id, cells), ...])]."""
     import atlas_slice
     names = [c.name for c in stack.channel_info] or [f"{i + 1}" for i in range(stack.channels)]
     atlas = None
@@ -854,7 +959,7 @@ def points_csv(items, sections, reg, stack, marker):
     w.writerow(["", "x", "y", "z", "strength"] + [f"channel {c}" for c in names] + ["x", "y", "z", "name", "acronym", "id", "hemisphere"])
     g = lambda x: f"{x:.6g}"
     px = float(stack.pixel_um)
-    for sid, r in items:
+    for sid, r, marker in ((sid, r, m["name"]) for m, items in groups for sid, r in items):
         _sec, n = sections[sid]
         z = reg.section_z(n)
         A = r["atlas"]

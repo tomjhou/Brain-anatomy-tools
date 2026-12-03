@@ -261,3 +261,18 @@ button:disabled { opacity: 0.45; cursor: default; }
 #dDotStyle .dotRow > span:first-child { width: 64px; flex: none; }
 #dDotStyle .dotRow input[type=range] { flex: 1; min-width: 0; }
 #dDotStyle .dotRow > span:last-child { width: 34px; flex: none; text-align: right; }
+
+/* markers: C's picker; D's rows (shown, colour, symbol, name, cells, delete), one line each within the panel's width */
+#dMarkRow select { flex: 1; min-width: 0; }
+#dMarkers { margin: 6px 0 2px; }
+#dMarkers .mrow { display: flex; align-items: center; gap: 4px; margin: 3px 0; }
+#dMarkers .mrow > * { flex: none; }
+#dMarkers .mrow input[type=checkbox] { margin: 0; }
+#dMarkers .mrow input[type=color] { width: 22px; height: 20px; padding: 0; border: 1px solid var(--line); border-radius: 3px;
+  background: none; cursor: pointer; }
+#dMarkers .mrow select { width: 6.6em; padding: 1px 2px; }
+#dMarkers .mrow input.mname { flex: 1 1 auto; width: 0; min-width: 3em; background: #1b1f29; color: var(--text);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
+#dMarkers .mrow.active input.mname { border-color: #8a93a8; }
+#dMarkers .mrow .mcount { font-size: 11px; white-space: nowrap; }
+#dMarkers .mrow button { padding: 0 5px; }

@@ -19,7 +19,12 @@ let params = Object.assign({}, DEFAULTS);
 try { Object.assign(params, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) {}
 let dstate = null;                    // the session's state (null: none here)
 const pvCells = new Map();            // section id -> its preview cells {st, atlas}
-const runCells = new Map();           // section id -> its cells from the run
+// the kept cells (Keep, or a run), by marker: marker id -> Map(section id -> {st, atlas}); markers hidden in D (2D, 3D)
+const keptCells = new Map();
+const keptOf = mid => { if (!keptCells.has(mid)) keptCells.set(mid, new Map()); return keptCells.get(mid); };
+const hiddenMarkers = new Set();
+const markerList = () => (dstate && dstate.markers) || [];
+let shownActive = null;               // the marker whose settings C shows
 let pvActive = false;                 // the Preview toggle: on, every change of section or setting is previewed
 
 // ---- requests ------------------------------------------------------------------------------------------------------
@@ -117,6 +122,84 @@ function sameParams(a, b) {
   const thr = x => Math.max(minThreshold(), +x.threshold);
   return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : +a[k] === +b[k]);
 }
+// ---- markers: C's picker (each marker's own settings), D's rows (name, colour, symbol, shown, delete) ----------------
+async function markerOp(body) {
+  const st = await post(body);
+  if (!st) return null;
+  $('dMarkStatus').textContent = st.error || '';
+  if (st.error) markerRowsKey = '';                    // (refused: D's rows show the markers as they are again)
+  show(st);
+  return st;
+}
+$('dMarkSel').addEventListener('change', () => markerOp({ op: 'marker_select', id: $('dMarkSel').value }));
+$('dMarkAdd').addEventListener('click', () => markerOp({ op: 'marker_add', params }));
+// a marker newly selected (here, or a page opened again): C shows its settings, and previews them
+function adoptMarker(st) {
+  if (st.active === shownActive) return;
+  shownActive = st.active;
+  const m = st.markers.find(x => x.id === st.active);
+  if (m && m.params) {
+    params = Object.assign({}, DEFAULTS, m.params); saveParams(); fillControls();
+    $('dChannel').value = params.channel; fillChannelPicker(st.channels);
+    if (hist && hist.kind === 'signal') drawHist();
+    drawCut();
+  }
+  pvCells.clear(); rebuildPoints();
+  if (pvActive) preview();
+}
+const hex = c => parseInt(c.slice(1), 16);
+let markerRowsKey = '';
+function showMarkers(st) {
+  const ms = st.markers;
+  const sel = $('dMarkSel'), opts = ms.map(m => `${m.id}|${m.name}|${m.cells}`).join(',');
+  if (sel.dataset.key !== opts) {
+    sel.dataset.key = opts;
+    sel.innerHTML = ms.map(m => `<option value="${m.id}">${escHtml(m.name)}${m.cells ? ` (${fmtN(m.cells)} cells kept)` : ''}</option>`).join('');
+  }
+  sel.value = st.active;
+  // D's rows: built again only when a marker comes, goes or changes (not while one of its boxes is being typed in)
+  const key = ms.map(m => [m.id, m.name, m.color, m.symbol].join('|')).join(',') + '#' + st.active;
+  const rows = $('dMarkers');
+  if (key !== markerRowsKey && !rows.contains(document.activeElement)) {
+    markerRowsKey = key;
+    rows.innerHTML = '';
+    for (const m of ms) {
+      const r = document.createElement('div');
+      r.className = 'mrow' + (m.id === st.active ? ' active' : ''); r.dataset.id = m.id;
+      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D)"${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
+        `<input type="color" value="${m.color.toLowerCase()}" title="Its colour: the circles in 2D, the dots in 3D, and in NeuroInfo">` +
+        `<select title="Its symbol in NeuroInfo">${st.symbols.map(s => `<option${s === m.symbol ? ' selected' : ''}>${s}</option>`).join('')}</select>` +
+        `<input class="mname" type="text" value="${escHtml(m.name)}" title="Its name: NeuroInfo's marker name, and the .csv's first column">` +
+        `<span class="mcount dim"></span><button title="Delete this marker and its kept cells">✕</button>`;
+      const [chk, col, sym, name] = r.querySelectorAll('input, select');
+      chk.addEventListener('change', () => { if (chk.checked) hiddenMarkers.delete(m.id); else hiddenMarkers.add(m.id); rebuildPoints(); drawCut(); });
+      col.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, color: col.value }));
+      sym.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, symbol: sym.value }));
+      name.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, name: name.value }));
+      name.addEventListener('keydown', e => { if (e.key === 'Enter') name.blur(); });
+      r.querySelector('button').addEventListener('click', () => {
+        if (m.cells && !confirm(`Delete ${m.name} and its ${fmtN(m.cells)} kept cells?`)) return;
+        markerOp({ op: 'marker_delete', id: m.id });
+      });
+      rows.appendChild(r);
+    }
+  }
+  for (const m of ms) {
+    const r = rows.querySelector(`.mrow[data-id="${m.id}"]`);
+    if (!r) continue;
+    const el = r.querySelector('.mcount');
+    el.textContent = m.cells ? fmtN(m.cells) : 'none';
+    el.title = m.cells ? `${fmtN(m.cells)} cells kept in ${m.sections} of ${st.sections} sections` : 'No cells kept yet';
+  }
+  // the 3D dots: one cloud per marker, in its colour (a deleted marker's goes)
+  for (const [mid, p] of markerPoints) if (!ms.some(m => m.id === mid)) {
+    scene.remove(p); p.geometry.dispose(); p.material.dispose(); markerPoints.delete(mid); keptCells.delete(mid);
+  }
+  for (const m of ms) {
+    const p = pointsOf(m.id);
+    if (p.material.color.getHex() !== hex(m.color)) { p.material.color.setHex(hex(m.color)); draw(); }
+  }
+}
 $('dKeep').addEventListener('click', async () => {
   const st = await post({ op: 'keep' });
   if (!st) return;
@@ -131,15 +214,17 @@ $('dRun').addEventListener('click', () => {
   const todo = dstate.sections - same;
   const est = Math.round(size.estimate_s * todo / Math.max(1, dstate.sections));
   if (!todo) { alert('Every section\u2019s cells are kept already with these settings: there is nothing to find.'); return; }
-  if (!confirm(`Find cells in ${same ? `the other ${todo} of ` : 'all '}${dstate.sections} sections at ${size.label.toLowerCase()}, in ${dstate.channels[params.channel].name}?` +
+  const mname = (markerList().find(m => m.id === dstate.active) || {}).name || 'this marker';
+  if (!confirm(`Find ${mname}’s cells in ${same ? `the other ${todo} of ` : 'all '}${dstate.sections} sections at ${size.label.toLowerCase()}, in ${dstate.channels[params.channel].name}?` +
                (same ? `\n\n${same} section(s) already kept with these settings are used as they are.` : '') +
                (other ? `\n\n${other} section(s) kept with other settings are found again with these.` : '') +
+               '\n\nThe other markers\u2019 cells stay as they are.' +
                `\n\nThis takes about ${fmtDur(est)}. Keep the Step 6 window open while it runs.`)) return;
   post({ op: 'run', params }).then(st => st && show(st));
 });
 $('dCancel').addEventListener('click', () => post({ op: 'cancel' }));
 async function exportCells(op) {
-  const body = { op, file: $('dFile').value, marker: $('dMarker').value };
+  const body = { op, file: $('dFile').value };
   let st = await post(body);
   if (st && st.exists) {
     // (the NeuroInfo export writes three things; the server lists just those there already, one per line)
@@ -240,6 +325,8 @@ function show(st) {
     lastSeq = st.seq; lastBoot = st.boot;
   }
   dstate = st;
+  adoptMarker(st);
+  showMarkers(st);
   updateBanner(st);
   $('detectOn').hidden = false; $('detectOff').hidden = true; $('cellsOn').hidden = false;
   const sel = $('dChannel');
@@ -313,19 +400,20 @@ function show(st) {
   else rs.textContent = '';
   if (run.total && run.reused) rs.textContent += ` (${run.reused} kept from before)`;
   if (run.error) rs.textContent += ' ' + run.error;
-  const none = !st.results.sections;        // (greyed until a section's cells are kept: by Keep or a run)
+  const none = !st.markers.some(m => m.sections);    // (greyed until a section's cells are kept: by Keep or a run)
   $('dSave').disabled = $('dSaveXml').disabled = none;
   $('dSaveRow').title = none ? 'Nothing to export yet: keep at least one section\u2019s cells ("Keep this section\u2019s cells", ' +
     'or "Find cells in all sections"). The export has the sections kept so far.' : '';
-  // D: the kept cells, all and the selected section's (the page's own copy: runCells)
-  $('dKeptStatus').textContent = st.results.sections ?
-    `${fmtN(st.results.cells)} cells kept in ${st.results.sections} of ${st.sections} sections.` :
+  // D: the kept cells, all markers' and the selected section's (the page's own copy: keptCells)
+  const total = st.markers.reduce((n, m) => n + m.cells, 0), withCells = st.markers.filter(m => m.sections).length;
+  $('dKeptStatus').textContent = withCells ?
+    `${fmtN(total)} cells kept${st.markers.length > 1 ? ` in ${withCells} of ${st.markers.length} markers` : ''}.` :
     'No cells kept yet: find them in C (Keep this section\u2019s cells, or Find cells in all sections).';
   showSectionKept();
-  const groups = st.results.by_params || [];
-  $('dMixed').hidden = groups.length < 2;
-  $('dMixed').textContent = groups.length < 2 ? '' :
-    `Note: the ${st.results.sections} kept sections were found with ${groups.length} different settings.`;
+  const mixed = st.markers.filter(m => (m.by_params || []).length > 1);
+  $('dMixed').hidden = !mixed.length;
+  $('dMixed').textContent = mixed.map(m =>
+    `Note: ${m.name}\u2019s ${m.sections} kept sections were found with ${m.by_params.length} different settings.`).join(' ');
   // Keep: the preview's cells, once they are there, for the section shown (greyed while a run goes, or kept already)
   const pvReady = pvActive && st.preview.cells !== null && !st.preview.busy && st.preview.id === state.selected;
   $('dKeep').disabled = !pvReady || st.run.running || st.kept;
@@ -339,8 +427,10 @@ function show(st) {
 function showSectionKept() {
   const id = state.selected, el = $('dSecKept');
   if (id === null || !sections.has(id)) { el.textContent = ''; return; }
-  const label = (sections.get(id).label || id).split(':')[0], c = runCells.get(String(id));
-  el.textContent = c ? `Section ${label}: ${fmtN(c.st.length)} cells kept.` : `Section ${label}: none kept.`;
+  const label = (sections.get(id).label || id).split(':')[0], ms = markerList();
+  const parts = ms.map(m => { const c = keptOf(m.id).get(String(id)); return [m.name, c ? c.st.length : 0]; });
+  el.textContent = ms.length < 2 ? `Section ${label}: ${parts[0] && parts[0][1] ? `${fmtN(parts[0][1])} cells kept.` : 'none kept.'}` :
+    `Section ${label}: ` + parts.map(([n, k]) => `${n} ${k ? fmtN(k) : 'none'}`).join(' · ');
 }
 
 // a new section selected (scene3d.select): its preview, when the preview is on
@@ -358,13 +448,13 @@ export function onDetectEvent(msg) {
     const q = msg.params;                     // (an answer for settings the slider has already left: not drawn)
     if (msg.preview && q && (q.threshold !== params.threshold || q.channel !== params.channel ||
                              q.min_um !== params.min_um || q.max_um !== params.max_um)) return;
-    (msg.preview ? pvCells : runCells).set(String(msg.id), msg.cells);
+    (msg.preview ? pvCells : keptOf(msg.marker || 'm1')).set(String(msg.id), msg.cells);
     if (!msg.preview) showSectionKept();
     if (msg.preview) for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k);
     redrawSoon(String(msg.id) === state.selected);
   } else if (msg.kind === 'detect_clear') {            // (a run starts: the sections it reuses keep their cells)
-    const keep = new Set((msg.keep || []).map(String));
-    for (const k of [...runCells.keys()]) if (!keep.has(k)) runCells.delete(k);
+    const keep = new Set((msg.keep || []).map(String)), kc = keptOf(msg.marker || 'm1');
+    for (const k of [...kc.keys()]) if (!keep.has(k)) kc.delete(k);
     redrawSoon(true);
   }
 }
@@ -383,21 +473,22 @@ function redrawSoon(twod) {
 }
 
 export async function startDetect() {
-  scene.add(runPoints, pvPoints);
+  scene.add(pvPoints);
   fillControls();
   let st = null;
   try { st = await post({ op: 'state' }); } catch (e) {}
   if (!st || !st.available) { $('detectOff').hidden = false; $('detectOn').hidden = true; return; }
   show(st);
-  if (st.results.sections) await reloadRunCells();     // (a page opened or reloaded after a run: its cells)
+  if (st.markers.some(m => m.sections)) await reloadRunCells();     // (a page opened or reloaded after a run: its cells)
 }
 // the run's cells as the Section Assembler has them (also after other transforms were loaded: their atlas places changed)
 export async function reloadRunCells() {
   if (!dstate || !dstate.available) return;
   const r = await (await fetch('detect/results.json')).json();
-  runCells.clear();
-  for (const [id, cells] of Object.entries(r.sections)) runCells.set(id, cells);
-  rebuildPoints(); drawCut();
+  keptCells.clear();
+  for (const [mid, secs] of Object.entries(r.markers || {}))
+    for (const [id, cells] of Object.entries(secs)) keptOf(mid).set(id, cells);
+  rebuildPoints(); drawCut(); showSectionKept();
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----
@@ -581,7 +672,8 @@ function showSignalKey() {
     `Your threshold: ${fmtN(params.threshold)}.`;
 }
 
-const CELL_MIN_PX = 3;                           // the 2D cell circles' smallest radius on screen (CSS px)
+// the 2D cell circles' smallest radius on screen (CSS px): follows D's Dot size (1-5 px -> 2-6; the default 2 -> 3)
+const cellMinPx = () => dotStyle.size + 1;
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = channelOnly() || $('dSignal').checked;
@@ -597,14 +689,20 @@ export function drawDetectLayer(ctx, s, v) {
   // the cells: loaded .csv sets (in their colours, when shown), then the preview's or the kept ones on top
   const sets = [];
   if (id !== null) for (const l of loaded) if (l.show && l.bySection && l.bySection[id]) sets.push([l.bySection[id], l.css]);
-  const cells = pvCells.get(id) || runCells.get(id);
-  if (cells && cells.st.length) sets.push([cells.st, pvCells.has(id) ? '#ffe066' : '#7cf29c']);
+  // each shown marker's kept cells in its colour; the preview's (yellow) instead of the selected marker's
+  const pvc = id !== null && pvCells.get(id);
+  for (const m of markerList()) {
+    if (hiddenMarkers.has(m.id) || (pvc && m.id === dstate.active)) continue;
+    const c = keptOf(m.id).get(id);
+    if (c && c.st.length) sets.push([c.st, m.color]);
+  }
+  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066']);
   if (sets.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
     ctx.save(); ctx.transform(...T);
     ctx.lineWidth = 1.5 / (v.k * Math.sqrt(det));
-    // (true size, but never under CELL_MIN_PX on screen: zoomed out, a 10 um cell would be less than a pixel and vanish)
-    const minS = CELL_MIN_PX / (v.k * Math.hypot(T[0], T[1])), minT = CELL_MIN_PX / (v.k * Math.hypot(T[2], T[3]));
+    // (true size, but never under cellMinPx() on screen: zoomed out, a 10 um cell would be less than a pixel and vanish)
+    const minPx = cellMinPx(), minS = minPx / (v.k * Math.hypot(T[0], T[1])), minT = minPx / (v.k * Math.hypot(T[2], T[3]));
     for (const [st, color] of sets) {
       ctx.strokeStyle = color;
       ctx.beginPath();
@@ -691,13 +789,21 @@ const dotMaterial = (color, cloud) => new THREE.PointsMaterial({
 function dots(color, cloud = true) {
   const p = new THREE.Points(new THREE.BufferGeometry(), dotMaterial(color, cloud)); p.frustumCulled = false; p.renderOrder = 20; return p;
 }
-const runPoints = dots(0x7cf29c), pvPoints = dots(0xffe066, false);   // (added to the scene by startDetect)
-function applyDotStyle() {                            // (the run's cells and the loaded files')
-  for (const p of [runPoints, ...loaded.map(s => s.points)]) {
+const pvPoints = dots(0xffe066, false);              // (added to the scene by startDetect)
+const markerPoints = new Map();                       // marker id -> its kept cells' cloud, in its colour
+function pointsOf(mid) {
+  if (!markerPoints.has(mid)) {
+    const m = markerList().find(x => x.id === mid), p = dots(m ? hex(m.color) : 0x7cf29c);
+    scene.add(p); markerPoints.set(mid, p);
+  }
+  return markerPoints.get(mid);
+}
+function applyDotStyle() {                            // (the kept cells' and the loaded files')
+  for (const p of [...markerPoints.values(), ...loaded.map(s => s.points)]) {
     p.material.size = dotStyle.size; p.material.opacity = dotOpacity(dotStyle.bright);
   }
   $('dDotSizeN').textContent = `${dotStyle.size} px`;
-  draw();
+  draw(); drawCut();                                  // (the size is also the 2D circles' smallest: cellMinPx)
 }
 for (const [id, key] of [['dDotSize', 'size'], ['dDotBright', 'bright']]) {
   $(id).value = dotStyle[key];
@@ -714,8 +820,8 @@ function setPositions(points, lists) {
   points.geometry.dispose(); points.geometry = new THREE.BufferGeometry();
   points.geometry.setAttribute('position', new THREE.BufferAttribute(a, 3));
 }
-function rebuildPoints() {
-  setPositions(runPoints, [...runCells.values()].map(c => c.atlas));
+function rebuildPoints() {                            // (and showPoints: each marker shown or hidden)
+  for (const m of markerList()) setPositions(pointsOf(m.id), [...keptOf(m.id).values()].map(c => c.atlas));
   setPositions(pvPoints, [...pvCells.values()].map(c => c.atlas));
   showPoints();
 }
@@ -723,7 +829,8 @@ const loaded = [];                    // {name, marker, points, swatch}
 const PALETTE = [0xff6b6b, 0x4dabf7, 0xffa94d, 0xda77f2, 0x69db7c, 0xf783ac, 0x66d9e8, 0xffd43b];
 function showPoints() {
   const on = $('d3d').checked;
-  runPoints.visible = pvPoints.visible = on;
+  pvPoints.visible = on;
+  for (const [mid, p] of markerPoints) p.visible = on && !hiddenMarkers.has(mid);
   for (const s of loaded) s.points.visible = on && s.show;
   draw();
 }

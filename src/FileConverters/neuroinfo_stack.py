@@ -2673,20 +2673,48 @@ class FramePrefetcher:
         self.futures.clear()
 
 
-EXPORT_PARALLEL = 1   # sections rendered at once. Measured on 6 sections of a 17664 px canvas: 1 -> 12.8 s each, 2 -> 11.7 s,
-                      # 3 -> 20.8 s (the encoder already uses every processor, and memory bandwidth is the limit)
+EXPORT_PARALLEL = 2   # sections rendered at once. OpenJPEG keeps only ~8 of 20 processors busy on one canvas (measured
+                      # 2026-12-02 on a 21440 x 13616 x 3 canvas: one encode 6.6 s; two at once 5.6 s each, three 5.2 s), and
+                      # while one section encodes the other is read and placed. (An earlier measurement, 2 -> barely faster,
+                      # most likely ran one at a time: psutil was not installed, so the memory check assumed 8 GB and allowed 1.)
+EXPORT_CANVASES = 10  # a section's memory, in canvases (w x h x channels x 2 bytes): the render's ~3, and the encoder's own,
+                      # measured at 6.5 more (OpenJPEG's 32-bit planes and wavelet buffers)
+
+
+def available_memory():
+    """Bytes of memory free now (psutil if it is there, else the system's own call), or None if it cannot be told."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("page_total", ctypes.c_ulonglong), ("page_avail", ctypes.c_ulonglong),
+                            ("virt_total", ctypes.c_ulonglong), ("virt_avail", ctypes.c_ulonglong), ("ext", ctypes.c_ulonglong)]
+            st = Status()
+            st.length = ctypes.sizeof(Status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return int(st.avail)
+        elif hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names:
+            return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except Exception:
+        pass
+    return None
 
 
 def export_workers(stack, n_sections):
-    """How many sections to render at once: EXPORT_PARALLEL, fewer if memory is short (a section takes about three canvases of
-    the stack, plus the scene it is cut from)."""
-    need = stack.canvas_w * stack.canvas_h * stack.channels * 2 * 3 + 2e9
-    try:
-        import psutil
-        avail = psutil.virtual_memory().available
-    except Exception:
-        avail = 8e9
-    return int(max(1, min(EXPORT_PARALLEL, n_sections, avail * 0.6 // need)))
+    """How many sections to render at once: EXPORT_PARALLEL, fewer if memory is short (EXPORT_CANVASES canvases of the stack
+    each, plus the scene it is cut from); 1 if the free memory cannot be told."""
+    need = stack.canvas_w * stack.canvas_h * max(stack.channels, 1) * 2 * EXPORT_CANVASES + 2e9
+    avail = available_memory()
+    if avail is None:
+        return 1
+    return int(max(1, min(EXPORT_PARALLEL, n_sections, avail * 0.8 // need)))
 
 
 def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=False,
@@ -2719,6 +2747,10 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
 
     workers = export_workers(stack, len(todo))
     threads = max(2, (os.cpu_count() or 4) // workers)   # (each encode gets its share of the processors)
+    if todo:
+        avail = available_memory()
+        log(f"  {workers} section{'s' if workers > 1 else ''} at a time, {threads} encoder threads each"
+            + (f" ({avail / 1e9:.0f} GB of memory free)" if avail else " (free memory unknown: one at a time)"))
 
     def render(s):
         """Render and encode one section (in a worker thread: several sections go at once, and the single-threaded parts of one

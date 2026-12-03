@@ -1,6 +1,7 @@
 """A reusable "open a saved file" dialog for Tk programs: a toggle at the top picks one of two panels, and Open acts on the panel that is showing.
 
-  Recent <things>       a list of the recently used files (with optional extra columns, filled in by a background thread), double-click opens, a heading sorts
+  Recent <things>       a list of the recently used files (with optional extra columns, filled in by a background thread), double-click opens, a heading sorts,
+                        a right-click offers Open folder (the file's folder in Explorer / Finder, the file selected)
   Browse for a <thing>  a "Choose file" button (a file accepted in its system dialog is returned at once), a box for a typed or pasted path,
                         and an area a file can be dragged onto from Explorer
 
@@ -45,6 +46,26 @@ def place_on_parent_monitor(dlg, parent, dy=100, margin=8):
     dlg.geometry(f"+{int(x)}+{int(y)}")
 
 
+def open_enclosing_folder(path):
+    """The folder a file is in, in Windows Explorer with the file selected (Finder on macOS; the file manager elsewhere).
+    A file that is gone: its folder alone, if that is still there. Returns False if neither is."""
+    import subprocess
+    import sys
+    path = os.path.normpath(path)
+    folder = os.path.dirname(path)
+    there = os.path.exists(path)
+    if not there and not os.path.isdir(folder):
+        return False
+    if sys.platform == "win32":
+        # (explorer's exit status says failure even when it works: not checked)
+        subprocess.Popen(f'explorer /select,"{path}"' if there else ["explorer", folder])
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", path] if there else ["open", folder])
+    else:
+        subprocess.Popen(["xdg-open", folder])
+    return True
+
+
 def sort_key(text):
     """How the list sorts a cell: numbers by their value, the rest by its letters, ignoring case ("9 of 10" before "10 of 10", "2026-05-24
     20:42" by date and time, "Image 2" before "Image 10")."""
@@ -87,7 +108,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     columns       the list's columns: (key, heading, width, anchor, stretches). The keys "name" and "folder" are filled in from the path; any
                   other key is filled in from `details`
     details       details(path) -> {key: text}, called for each recent file in a background thread (reading a file can be slow, on a network
-                  drive) while the dialog is already up; an OSError makes the row's last detail column read "(missing)"
+                  drive) while the dialog is already up; an OSError makes the row's last detail column read "(missing)". It may
+                  also return "moved_to": the file is at that path now (found again after a rename): the row then names it, and
+                  choosing the row returns it
     on_remove     on_remove(path): the caller forgets that path; when given, the dialog has a "Remove from list" button (and it is called after a
                   file is deleted too)
     allow_delete  show a "Delete file" button: the file is deleted from the disk, after asking
@@ -232,6 +255,12 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             try:
                 while True:
                     i, values = found.get_nowait()
+                    moved = values.get("moved_to")
+                    if moved and tree.exists(str(i)):
+                        paths[i] = moved
+                        for k, text in zip(keys, row_values(moved, "")):
+                            if k in ("name", "folder"):
+                                tree.set(str(i), k, text)
                     if tree.exists(str(i)):
                         for k in detail_keys:
                             tree.set(str(i), k, values.get(k, ""))
@@ -251,8 +280,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     holder.configure(width=tree.winfo_reqwidth(), height=tree.winfo_reqheight())
     holder.pack_propagate(False)
     holder.pack(fill=tk.BOTH, expand=True)
-    ttk.Label(recent_panel, text=f"Double-click {a_noun}, or select it and click Open. Click a heading to sort by it (again: the other way; a third time: "
-                                    "the recent order).", foreground=hint, wraplength=760, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
+    ttk.Label(recent_panel, text=f"Double-click {a_noun}, or select it and click Open. Right-click it to open its folder. Click a heading to sort by "
+                                    "it (again: the other way; a third time: the recent order).", foreground=hint, wraplength=760, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
     if paths:
         tree.selection_set("0")
         tree.focus("0")
@@ -273,6 +302,31 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     entry.bind("<Return>", choose)
     tree.bind("<Double-1>", choose)
     tree.bind("<Return>", choose)
+
+    # a right-click on a row: that row selected, and a menu (Open folder: the file's folder in Explorer / Finder)
+    menu = tk.Menu(dlg, tearoff=False)
+
+    def open_folder():
+        sel = tree.selection()
+        if sel and not open_enclosing_folder(paths[int(sel[0])]):
+            messagebox.showerror("Can't open folder", f"This folder no longer exists:\n{os.path.dirname(paths[int(sel[0])])}",
+                                 parent=dlg)
+    menu.add_command(label="Open folder", command=open_folder)
+
+    def row_menu(event):
+        row = tree.identify_row(event.y)
+        if not row:
+            return
+        tree.selection_set(row)
+        tree.focus(row)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+    tree.bind("<Button-3>", row_menu)
+    if dlg.tk.call("tk", "windowingsystem") == "aqua":       # (macOS: the right button is Button-2 there, or Control-click)
+        tree.bind("<Button-2>", row_menu)
+        tree.bind("<Control-Button-1>", row_menu)
 
     def forget():
         sel = tree.selection()

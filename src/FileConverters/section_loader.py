@@ -931,7 +931,9 @@ class SectionLoader:
         """Open a project: the one picked in the list of the recently used ones, or a project file browsed for, typed or dragged in (the dialog
         itself is open_file_dialog's)."""
         def details(path):
-            return {"sections": sp.sections_text(path), "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))}
+            now = sp.resolve_recent_project(path)          # (renamed in its folder: found again, the list changed to it)
+            return {"sections": sp.sections_text(now), "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(now))),
+                    **({"moved_to": now} if now != path else {})}
         result = ask_open_file(
             self.root, sp.recent_projects(), title="Open saved project", noun="project",
             filetypes=[("Section projects", "*" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX), ("All files", "*.*")],

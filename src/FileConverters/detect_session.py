@@ -38,6 +38,7 @@ import cell_detect as cd
 
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
+HIST_BINS = 128             # the black / white sliders' histogram: bars
 # the lowest threshold allowed, for 16-bit pictures (scaled to the bit depth: 4 for 8 bits). Below it nearly all tissue
 # counts (G3 section 131 in EGFP: half the tissue is 474 above its surroundings; at 1000, 60 000 speckle "cells" and 19
 # M pixels to prepare; at 300, 83 M pixels, 40 s, 0.8 GB), while real cells take 3000 or more
@@ -173,6 +174,8 @@ class DetectionSession:
                 self.pv_request = (sid, self.params_of(data))
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
             self.pv_event.set()
+        elif op == "histogram":
+            return self.histogram(data)
         elif op == "run":
             self.start_run(self.params_of(data))
         elif op == "cancel":
@@ -321,7 +324,12 @@ class DetectionSession:
         if signal and (pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel
                        or str(pv["sig_gen"]) != query.get("sg")):
             return b"", "text/plain", 404
-        key = (gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ())
+        # lo, hi: the page's own black and white levels (the histogram's sliders); without them, the automatic ones
+        try:
+            own = (float(query["lo"]), float(query["hi"])) if "lo" in query and "hi" in query else None
+        except ValueError:
+            own = None
+        key = (gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ()) + (own or ())
         with self.lock:
             png = self.tile_cache.pop(key, None)
             if png is not None:
@@ -348,6 +356,8 @@ class DetectionSession:
                 shown = crop
                 lo, hi = self._display_levels(channel, img)
                 color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+            if own:
+                lo, hi = own
             g = np.clip((shown.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
             rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [np.where(crop > 0, 255, 0).astype(np.uint8)])
             ok, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
@@ -358,6 +368,37 @@ class DetectionSession:
                     while len(self.tile_cache) > TILE_CACHE:
                         self.tile_cache.pop(next(iter(self.tile_cache)))
         return png, "image/png", 200
+
+    def histogram(self, data):
+        """The previewed section's brightness histogram over its tissue, for the page's black / white sliders:
+        {"range": [x0, x1], "counts": [HIST_BINS], "auto": [black, white]} (auto: the levels used without the page's own).
+        show "signal": the brightness above the surroundings (as the preview has it for this channel) instead of the
+        channel itself. {"error"} if the section, frame or signal asked for is not the one held now."""
+        with self.lock:
+            pv = dict(self.pv)
+        try:
+            gen, channel = int(data.get("gen", -1)), int(data.get("channel", -1))
+        except (TypeError, ValueError):
+            return {"error": "bad request"}
+        if pv["img"] is None or pv["id"] != str(data.get("id")) or gen != pv["gen"]:
+            return {"error": "not this section"}
+        img = cd.channel_of(pv["img"], channel)
+        mask = img[::4, ::4] > 0
+        if data.get("show") == "signal":
+            if pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel:
+                return {"error": "not measured yet"}
+            vals = pv["sig"][::4, ::4][mask]
+            auto = [0.0, float((pv["levels"] or {}).get("signal_white", 65535.0))]
+        else:
+            vals = img[::4, ::4][mask]
+            auto = list(self._display_levels(channel, img))
+        if not vals.size:
+            return {"range": [0.0, 1.0], "counts": [0] * HIST_BINS, "auto": auto}
+        x0 = min(float(vals.min()), auto[0])
+        x1 = max(float(np.percentile(vals, 99.99)), auto[1]) * 1.25          # (room to set white above the automatic one)
+        x1 = max(x1, x0 + 1.0)
+        counts, _ = np.histogram(vals, bins=HIST_BINS, range=(x0, x1))
+        return {"range": [x0, x1], "counts": counts.tolist(), "auto": auto}
 
     def _display_levels(self, channel, img):
         """The channel's brightness range on screen (1st .. 99.9th percentile of the tissue), once per decoded frame."""

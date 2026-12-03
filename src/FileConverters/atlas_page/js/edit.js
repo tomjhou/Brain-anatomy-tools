@@ -170,7 +170,8 @@ function showAnchors(st) {
       if (i > 0) {
         const g = document.createElement('div');
         g.className = 'gap'; g.dataset.after = list[i - 1][0];
-        g.title = `Sections ${list[i - 1][0]} to ${n}: spaced evenly, this far apart along AP`;
+        g.title = `Sections ${list[i - 1][0]} to ${n}: spaced evenly, each this thick (measured square to the sections, as the cryostat cut them; ` +
+                  'not along AP, which differs a little when the cutting angle is not 0)';
         table.appendChild(g);
       }
       const box = document.createElement('div'); box.className = 'anchorRow'; box.dataset.id = String(id); box.dataset.n = n;
@@ -199,7 +200,22 @@ function showAnchors(st) {
                  (last, op) => last.op === 'anchor_ap' && last.number === op.number && last.gesture === op.gesture ? (last.value = op.value, true) : false);
       });
       range.addEventListener('change', () => { gesture = null; anchorSliding = null; });
-      box.append(row, range);
+      // (its size: left-right and dorsal-ventral, % of the Scale settings below; the sections up to the next anchors follow
+      // in a straight line, each resized about its own centre)
+      const size = document.createElement('div'); size.className = 'arow2 sizeRow';
+      const sl = document.createElement('span'); sl.className = 'dim'; sl.textContent = 'Size %';
+      sl.title = `Section ${n}'s size, as % of the Scale settings (100: as they say). The sections between it and the next anchors ` +
+                 'follow in a straight line (beyond an end anchor: as it), each resized about its own centre.';
+      size.appendChild(sl);
+      for (const [key, name] of [['scale_x', 'left-right'], ['scale_y', 'dorsal-ventral']]) {
+        const f = document.createElement('input');
+        f.type = 'number'; f.step = '0.5'; f.min = '50'; f.max = '200'; f.dataset.key = key;
+        f.title = `Section ${n}'s size ${name}, % of the Scale setting (Undo takes a change back)`;
+        f.addEventListener('change', () => { if (f.value !== '') sendEdit({ op: 'anchor_scale', number: n, key, value: +f.value, id: state.selected }); });
+        const u = document.createElement('span'); u.className = 'dim'; u.textContent = key === 'scale_x' ? 'LR' : 'DV';
+        size.append(f, u);
+      }
+      box.append(row, range, size);
       table.appendChild(box);
     }
   }
@@ -209,6 +225,9 @@ function showAnchors(st) {
     if (!box) continue;
     const v = ap[String(n)], input = box.querySelector('input[type=number]'), range = box.querySelector('.apSlider');
     if (document.activeElement !== input) input.value = v !== undefined ? v.toFixed(0) : '';
+    const sz = (st.anchor_scale || {})[String(n)] || [100, 100];
+    for (const f of box.querySelectorAll('.sizeRow input'))
+      if (document.activeElement !== f) f.value = (+sz[f.dataset.key === 'scale_x' ? 0 : 1]).toFixed(1);
     if (anchorSliding !== n && v !== undefined) {
       const [lo, hi] = apLimits(list, ap, i);
       range.min = Math.floor(Math.min(lo, v)); range.max = Math.ceil(Math.max(hi, v)); range.value = v;
@@ -217,15 +236,15 @@ function showAnchors(st) {
     if (i > 0 && g) g.textContent = gaps.has(list[i - 1][0]) ? `${gaps.get(list[i - 1][0]).toFixed(1)} µm apart each` : '';
   }
   markAnchorHere();
-  const b = st.beyond_spacing;
-  $('anchorBeyond').textContent = !b ? '' :
-    [b.front !== null && b.first > b.sections[0] ? `Before ${b.first}: ${b.front.toFixed(1)} µm apart` : '',
-     b.back !== null && b.last < b.sections[1] ? `after ${b.last}: ${b.back.toFixed(1)} µm apart` : ''].filter(Boolean).join('; ') +
-    (list.length === 1 ? ' (one anchor: at the section spacing below)' : list.length ? ' (the spacing of the nearest two anchors, continued)' : '');
   $('anchClear').disabled = !list.length;
-  $('anchorShiftRow').hidden = !list.length;
-  $('interpBtn').disabled = list.length < 2;
-  // along AP the anchors decide once there are any (Move all along AP gives way to Move all anchors; the spacing, to
+  // Same scale for all anchors: checked, the anchors' Size % rows are hidden; it shows unchecked by itself whenever an anchor's
+  // size is not 100% (e.g. a stack saved with sizes, or an Undo)
+  const sizes = st.anchor_scale || {};
+  const differ = list.some(([n]) => (sizes[String(n)] || [100, 100]).some(v => Math.abs(v - 100) > 1e-6));
+  if (differ) $('sameScale').checked = false;
+  $('sameScaleRow').hidden = !list.length;
+  table.classList.toggle('sameScale', $('sameScale').checked);
+  // along AP the anchors decide once there are any (Move all along AP gives way to their own places; the spacing, to
   // the anchors' own, once there are two)
   const row = key => $('g_' + key).closest('.arow');
   row('ap_shift').hidden = list.length > 0;
@@ -245,9 +264,17 @@ $('anchClear').addEventListener('click', () => {
   if (!a.length || !confirm(`Clear the anchors (${a.join(', ')})?\n\nThe sections go back to even spacing along AP, at the Section spacing setting, about the middle section; nothing moves left-right or up-down (Undo brings the anchors and their spacing back).`)) return;
   sendEdit({ op: 'clear_anchors', id: state.selected });
 });
-const shiftAnchors = sign => { const by = +$('anchShift').value; if (by) sendEdit({ op: 'anchors_ap_shift', by: sign * Math.abs(by), id: state.selected }); };
-$('anchShiftBack').addEventListener('click', () => shiftAnchors(1));      // (atlas AP grows toward the back)
-$('anchShiftFront').addEventListener('click', () => shiftAnchors(-1));$('secAnchor').addEventListener('click', () => {
+$('sameScale').addEventListener('change', () => {
+  const box = $('sameScale'), sizes = (editState && editState.anchor_scale) || {};
+  const differ = Object.values(sizes).some(v => v.some(x => Math.abs(x - 100) > 1e-6));
+  if (box.checked && differ) {
+    if (!confirm('Put every anchor back at the Scale settings (100%)?\n\nThe sections are resized about their own centres ' +
+                 '(Undo brings the sizes back).')) { box.checked = false; return; }
+    sendEdit({ op: 'anchors_same_scale', id: state.selected });
+  }
+  $('anchorTable').classList.toggle('sameScale', box.checked);
+});
+$('secAnchor').addEventListener('click', () => {
   const on = !(editState && editState.section && editState.section.anchor);
   sendEdit({ op: 'anchor', on, id: state.selected });
 });
@@ -261,13 +288,6 @@ function setAlone(on) {
 $('secAlone').addEventListener('click', () => setAlone(state.alone === null || String(state.alone) !== String(state.selected)));
 window.addEventListener('sectionselected', () => { if (state.alone !== null && String(state.alone) !== String(state.selected)) setAlone(false); });
 $('anchorsHold').addEventListener('change', () => sendEdit({ op: 'anchors_hold', on: $('anchorsHold').checked, id: state.selected }));
-$('interpBtn').addEventListener('click', () => {
-  const a = (editState && editState.anchors) || [];
-  if (a.length < 2) return;
-  if (!confirm(`Place every section between ${a[0]} and ${a[a.length - 1]} exactly on the line between the anchors either side of it?\n\n` +
-               'Their own adjustments are dropped (Undo brings them back).')) return;
-  sendEdit({ op: 'interpolate', id: state.selected });
-});
 $('undoBtn').addEventListener('click', undo);
 $('redoBtn').addEventListener('click', redo);
 

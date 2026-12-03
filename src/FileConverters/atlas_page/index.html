@@ -46,13 +46,9 @@
       <div class="astatus">Choose at least 1 anchor section (but 2 or 3 is recommended). Moving an anchor carries nearby sections in a smooth linearly-interpolated manner. Choose them automatically
         or by clicking ☆ Anchor in the 2D bar.</div>
       <div class="row"><button id="anchAuto" title="Automatically chooses anchors at evenly spaced intervals.">Choose automatically</button>
-        <button id="anchClear" disabled title="Deletes all anchors (this reverts AP spacing to uniform spacing)">Clear anchors</button></div>
+        <button id="anchClear" disabled title="Deletes all anchors (this reverts AP spacing to uniform spacing)">Clear all</button></div>
       <div id="anchorTable"></div>
-      <div id="anchorBeyond" class="astatus"></div>
-      <div id="anchorShiftRow" hidden title="All the anchors, and so every section, moved together along anterior-posterior (+: toward the back)">
-        <label for="anchShift">Move all anchors along AP (µm)</label>
-        <div class="pair"><input id="anchShift" type="number" step="10" value="50"><button id="anchShiftBack">Back</button><button id="anchShiftFront">Front</button></div></div>
-      <div class="row"><button id="interpBtn" disabled title="Every section between the first and last anchor is placed exactly on the straight line between the anchors either side of it: their own adjustments are dropped (Undo brings them back)">Interpolate between anchors…</button></div>
+      <div class="check" id="sameScaleRow" hidden title="Checked: every anchor at the Scale settings below (100%). Unchecked: each anchor has its own size (Size % in its row); the sections between follow in a straight line, each resized about its own centre."><input id="sameScale" type="checkbox" checked><label for="sameScale">Same scale for all anchors</label></div>
       <div class="subhead">Atlas alignment (all sections)</div>
       <div id="alignRows"></div>
       <div id="apNote" class="astatus" hidden>Along AP, the anchors decide: their places are set above.</div>
@@ -79,6 +75,12 @@
       <div class="check"><input id="dDetail" type="checkbox" checked><label for="dDetail">Show the channel in full detail</label></div>
       <div class="check" title="The 2D view shows, instead of the picture, how much brighter each pixel is than its surroundings (the rolling-ball background): what the threshold is compared with. Grey: black where the tissue is no brighter than its surroundings."><input id="dSignal" type="checkbox"><label for="dSignal">Show brightness above surroundings</label></div>
       <div id="dSignalKey" class="astatus" hidden></div>
+      <div id="dLevels" hidden title="The brightness of the section's tissue (bars: how many pixels, on a log scale), and the black and white levels of the 2D picture: at or below Black shows black, at or above White full brightness. Kept per channel, for every section, until Auto.">
+        <canvas id="dHist"></canvas>
+        <div class="levelRow"><span class="dim">Black</span><input id="dBlack" type="range" min="0" max="1000" step="1"><input id="dBlackN" type="number"></div>
+        <div class="levelRow"><span class="dim">White</span><input id="dWhite" type="range" min="0" max="1000" step="1"><input id="dWhiteN" type="number"></div>
+        <div class="row"><button id="dAuto" title="Back to each section's own levels (1st to 99.9th percentile of its tissue; above surroundings: 0 to its 99.5th percentile)">Auto</button><span id="dLevelsNote" class="dim"></span></div>
+      </div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
       <progress id="dProg" max="1" value="0" hidden></progress>

@@ -27,18 +27,25 @@ Every section is its baseline plus its own offset, which is never stored: it is 
   - "Anchors hold" (on by default): after a change of the cutting angle or the scale (which turn and stretch the stack about its
     centre, so sections far from it move most), each anchor is put back where it was in the 2D view's plane frame and along
     AP, and the sections between follow as above.
-  - Interpolating between anchors sets every section between the first and last anchor to its baseline (offsets dropped).
-  - Along AP (the page's stage C owns it once there are anchors): each anchor has its own place (its AP position, um from the
+  - Along AP (the page's stage B owns it once there are anchors): each anchor has its own place (its AP position, um from the
     atlas's front); the sections between two anchors are spaced evenly between them, and those beyond the first and last
     anchor go on at the spacing of the two nearest anchors (one anchor only: at the spacing setting, from it). Without
     anchors, the spacing is about the middle section. Positions are along the stack (section z + t_z), so this holds whatever
     the loaded files' t_z were. Making a section an anchor moves nothing; removing one respaces the sections around it.
-    Move all anchors along AP shifts them all (and so everything) together. (_depth)
+    (_depth)
   - Choose anchors automatically (default_anchors): the sections at 1/6, 1/2 and 5/6 of the stack (fewer than 8 sections:
     1/4 and 3/4), so that no section is more than about a sixth (a quarter) of the stack from one. Clear anchors drops them
-    all and keeps every section where it is (the AP spacing they made too: _bake_depths). There are no anchors until one of
+    all: the AP spacing goes back to even at the spacing setting about the middle section (_clear_to_uniform), in-plane
+    nothing moves. There are no anchors until one of
     these, or a section's own Anchor button, makes some (a stack saved with anchors has them when it is opened).
-  - Level the sections holds anchors still (the page asks first: clear them, or keep them held).
+  - Level the sections adjusts each section on its own, anchors too: nothing is carried along (_level; the page's moves
+    with "alone" while leveling is open, or with an anchor's Adjust alone on).
+  - Per-anchor scale: each anchor has its own size factor, left-right and dorsal-ventral (anchor_scale, 1 = the scale
+    setting). A section's scale is the scale setting times a factor taken in a straight line between the anchors either
+    side of it (beyond the first or last anchor: that anchor's). Changing an anchor's factor resizes the sections whose
+    factor changes about their own centres (each stays where it is in the 2D view). A new anchor takes the factor it has
+    there (nothing changes); without a removed one, the sections around it follow the anchors left; Clear anchors puts
+    every section back at the scale setting. Saved in ANCHOR_FILE ("scale") and with unsaved edits.
 What is saved is still NeuroInfo's files, each with its section's whole values, so NeuroInfo reads them as before; the anchors
 are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone).
 
@@ -106,6 +113,17 @@ def read_anchor_file(folder, stack_name=""):
         return sorted({int(n) for n in doc.get("anchors", [])}), bool(doc.get("anchors_hold", True))
     except (OSError, ValueError, TypeError, AttributeError):
         return [], True
+
+
+def read_anchor_scales(folder, stack_name=""):
+    """{anchor number: [x factor, y factor]} saved with a transforms folder (per-anchor scale), or {} if there are none."""
+    try:
+        doc = json.loads((Path(folder) / ANCHOR_FILE).read_text(encoding="utf-8"))
+        if stack_name and doc.get("stack") not in (None, "", stack_name):
+            return {}
+        return {int(n): [float(v[0]), float(v[1])] for n, v in (doc.get("scale") or {}).items()}
+    except (OSError, ValueError, TypeError, AttributeError, IndexError):
+        return {}
 
 
 AUTO_FRACTIONS = (1 / 6, 1 / 2, 5 / 6)       # (three anchors: no section is more than ~1/6 of the stack from one)
@@ -189,6 +207,11 @@ class RegistrationEditor:
         anchors, self.anchors_hold = read_anchor_file(base_folder, reg.stack_name)
         self.anchors = [n for n in anchors if n in reg.sections]
         self.anchor_depth = {a: 0.0 for a in self.anchors}     # (each anchor's t_z from the loaded files': see _depth)
+        known = read_anchor_scales(base_folder, reg.stack_name)
+        self.anchor_scale = {a: np.array(known.get(a, [1.0, 1.0]), float) for a in self.anchors}   # (per-anchor size factor)
+        mid = reg.sections[self.middle] if self.middle in reg.sections else None    # (the scale setting: the middle's, less its factor)
+        self.scale_global = (np.asarray(mid.scale[:2], float) / self._scale_factor(self.middle) if mid is not None
+                             else np.ones(2))
         self.original_anchors, self.original_hold = list(self.anchors), self.anchors_hold
         self.undo, self.gesture = [], None
         self.redo = []                 # (what Undo took back, newest last: Redo puts it back; any new edit forgets it)
@@ -225,7 +248,7 @@ class RegistrationEditor:
         s = self.reg.sections[self.middle]
         return {"altitude": -math.degrees(2 * math.asin(max(-1.0, min(1.0, s.versor[0])))),
                 "azimuth": -math.degrees(2 * math.asin(max(-1.0, min(1.0, s.versor[1])))),
-                "scale_x": 100 * float(s.scale[0]), "scale_y": 100 * float(s.scale[1]),
+                "scale_x": 100 * float(self.scale_global[0]), "scale_y": 100 * float(self.scale_global[1]),
                 "ap_shift": self.ap_shift, "spacing": self.spacing}
 
     def section_state(self, n):
@@ -242,7 +265,8 @@ class RegistrationEditor:
         with self.lock:
             return {"globals": self.globals(), "section": self.section_state(n) if n is not None else None,
                     "anchors": list(self.anchors), "anchors_hold": self.anchors_hold, "from_scratch": self.from_scratch,
-                    "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors}, "beyond_spacing": self.beyond_spacing(),
+                    "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors},
+                    "anchor_scale": {str(a): [100 * float(v) for v in self.anchor_scale.get(a, (1.0, 1.0))] for a in self.anchors},
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
                     "pending_restore": self.pending_restore, "elsewhere": self.elsewhere,
@@ -301,7 +325,7 @@ class RegistrationEditor:
                 self.restore_path, self.pending_restore = None, ""
                 return self.state(n)
             if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all", "anchor", "anchors_hold",
-                        "interpolate", "anchor_ap", "level", "auto_anchors", "clear_anchors", "anchors_ap_shift"):
+                        "anchor_ap", "anchor_scale", "level", "auto_anchors", "clear_anchors", "anchors_same_scale"):
                 g = op.get("gesture")
                 if g is None or g != self.gesture:            # (a whole drag is one undo step)
                     self.undo.append(self._snapshot())
@@ -318,8 +342,6 @@ class RegistrationEditor:
                     self._set_global(op.get("key"), float(op.get("value")))
                 elif kind == "anchors_hold":
                     self.anchors_hold = bool(op.get("on"))
-                elif kind == "interpolate":
-                    self._interpolate()
                 elif kind == "anchor":
                     a = int(op.get("number", n if n is not None else -1))       # (stage C's table names the anchor itself)
                     if a in self.reg.sections:
@@ -329,17 +351,22 @@ class RegistrationEditor:
                     a = int(op.get("number", n if n is not None else -1))       # (stage C's table names the anchor itself)
                     if a in self.anchors:
                         self._set_anchor_ap(a, float(op.get("value")))
+                elif kind == "anchor_scale":                    # ({number, key: scale_x | scale_y, value: % of the scale setting})
+                    a = int(op.get("number", n if n is not None else -1))
+                    if a in self.anchors:
+                        self._set_anchor_scale(a, 0 if op.get("key") == "scale_x" else 1, float(op.get("value")) / 100)
                 elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
+                    new = default_anchors(self.reg.sections)
+                    factors = {a: self._scale_factor(a) for a in new}      # (each takes the size it has there)
                     self._bake_depths()
-                    self._set_anchors(default_anchors(self.reg.sections))
+                    self._set_anchors(new)
+                    self.anchor_scale = factors
+                    self._set_scales()
                 elif kind == "clear_anchors":            # (even spacing again; the in-plane places stay)
                     self._clear_to_uniform()
-                elif kind == "anchors_ap_shift":
-                    by = float(op.get("by", 0))
-                    for a in self.anchors:
-                        k = self._ap_gain(a)
-                        if abs(k) > 1e-9:
-                            self.anchor_depth[a] += by / k
+                elif kind == "anchors_same_scale":       # (every anchor back at the Scale settings, each section about its centre)
+                    self.anchor_scale = {a: np.ones(2) for a in self.anchors}
+                    self._set_scales()
                     self._set_depths()
                 elif kind == "level":
                     self._level(op.get("corrections") or [])
@@ -414,7 +441,54 @@ class RegistrationEditor:
         anchors = sorted(set(anchors))
         new = {a: self._depth(a) for a in anchors if a not in self.anchor_depth}
         self.anchor_depth = {a: self.anchor_depth.get(a, new.get(a, 0.0)) for a in anchors}
+        sizes = {a: self._scale_factor(a) for a in anchors if a not in self.anchor_scale}   # (a new one: the size it has there)
+        self.anchor_scale = {a: self.anchor_scale[a] if a in self.anchor_scale else sizes[a] for a in anchors}
+        varies = any(not np.allclose(f, 1.0) for f in self.anchor_scale.values()) or any(
+            not np.allclose(s.scale[:2], self.scale_global) for s in self.reg.sections.values())
         self.anchors = anchors
+        if varies:                          # (uniform and staying so: the loaded scales are left exactly as they are)
+            self._set_scales()
+        self._set_depths()
+
+    def _scale_factor(self, n):
+        """Section n's size factor [x, y] (1 = the scale setting): in a straight line between the anchors either side,
+        beyond the first or last anchor that anchor's; no anchors (or none with a factor yet): 1."""
+        f = getattr(self, "anchor_scale", None) or {}
+        nums = sorted(a for a in f if a in self.anchors) if hasattr(self, "anchors") else sorted(f)
+        if not nums:
+            return np.ones(2)
+        if n <= nums[0]:
+            return np.asarray(f[nums[0]], float)
+        if n >= nums[-1]:
+            return np.asarray(f[nums[-1]], float)
+        i = int(np.searchsorted(nums, n))
+        a, b = nums[i - 1], nums[i]
+        w = (n - a) / (b - a)
+        return (1 - w) * np.asarray(f[a], float) + w * np.asarray(f[b], float)
+
+    def _set_scales(self, keep_centres=True):
+        """Every section's scale x, y: the scale setting times its factor (_scale_factor). keep_centres: a section whose
+        scale changes is resized about its own centre (it stays where it is in the 2D view); else about the transform's
+        centre, as the scale setting does (and "anchors hold" puts the anchors back)."""
+        held = {n: self._frame_point(n, self._pivot(n))[:2] for n in self.reg.sections} if keep_centres else {}
+        changed = []
+        for n, s in self.reg.sections.items():
+            new = self.scale_global * self._scale_factor(n)
+            if not np.allclose(s.scale[:2], new, atol=1e-12, rtol=0):
+                s.scale[:2] = new
+                changed.append(n)
+        for n in changed if keep_centres else ():
+            now = self._frame_point(n, self._pivot(n))
+            self._move(n, held[n][0] - now[0], held[n][1] - now[1])
+
+    def _set_anchor_scale(self, a, i, factor):
+        """Anchor a's size factor i (0: left-right, 1: dorsal-ventral) becomes `factor`. The sections whose factor changes
+        (between it and the next anchors, or beyond it at an end) are resized about their own centres: each stays where it
+        is in the 2D view, and along AP."""
+        factor = min(max(factor, 0.5), 2.0)
+        self.anchor_scale[a] = np.array(self.anchor_scale.get(a, np.ones(2)), float)
+        self.anchor_scale[a][i] = factor
+        self._set_scales()
         self._set_depths()
 
     def _base_place(self, n):
@@ -467,20 +541,11 @@ class RegistrationEditor:
             place = mid + sign * self.spacing * (n - m)
             self.tz0[n] = place - self.reg.section_z(n) - sign * (self.spacing - self.spacing0) * (n - m)
         self.anchors, self.anchor_depth = [], {}
+        varies = any(not np.allclose(f, 1.0) for f in self.anchor_scale.values())
+        self.anchor_scale = {}
+        if varies:                          # (every section back at the scale setting, each about its own centre)
+            self._set_scales()
         self._set_depths()
-
-    def beyond_spacing(self):
-        """How far apart (AP um) the sections beyond the end anchors are: {"front", "back"}, or None without anchors."""
-        if not self.anchors:
-            return None
-        nums = sorted(self.reg.sections)
-
-        def gap(a, b):
-            return abs(self.ap_position(b) - self.ap_position(a)) / abs(b - a) if a != b else None
-        first, last = self.anchors[0], self.anchors[-1]
-        front = gap(first, first - 1) if first - 1 in self.reg.sections else None
-        back = gap(last, last + 1) if last + 1 in self.reg.sections else None
-        return {"front": front, "back": back, "first": first, "last": last, "sections": [nums[0], nums[-1]]}
 
     def _ap_gain(self, n):
         """Atlas AP um per um of section n's t_z."""
@@ -501,11 +566,23 @@ class RegistrationEditor:
         self._set_depths()
 
     def anchor_gaps(self):
-        """[[anchor, next anchor, AP um per section between them]] for the anchor list."""
+        """[[anchor, next anchor, um per section between them]] for the anchor list: the section thickness, i.e. the distance
+        between neighbouring sections measured square to them (along their shared normal), which is what the cryostat was set
+        to. (The sections are parallel, so it is the same between any two. Not the AP distance between their centres, which is
+        thickness x cos of the cutting angle, plus however far apart the centres sit in their planes.)"""
         out = []
         for a, b in zip(self.anchors, self.anchors[1:]):
-            out.append([a, b, abs(self.ap_position(b) - self.ap_position(a)) / (b - a)])
+            out.append([a, b, self.section_thickness(a, b)])
         return out
+
+    def section_thickness(self, a, b):
+        """Sections a and b's distance apart measured square to section a's plane, per section between them (um)."""
+        lin = self.reg.matrix(a)[:3, :3]
+        normal = np.linalg.inv(lin).T @ np.array([0.0, 0.0, 1.0])
+        normal /= np.linalg.norm(normal)
+        pa = self.reg.experiment_to_atlas(a, self._pivot(a))[0]
+        pb = self.reg.experiment_to_atlas(b, self._pivot(b))[0]
+        return abs(float(normal @ (pb - pa))) / abs(b - a)
 
     def _pivot(self, n):
         return np.asarray(self.pivots.get(n, self.reg.sections[n].center), float)
@@ -558,15 +635,6 @@ class RegistrationEditor:
             if np.any(np.abs(delta) > 1e-12):
                 self.set_params(m, self.params(m) + delta)
 
-    def _interpolate(self):
-        """Every section between the first and last anchor: set to its baseline (its own offset dropped)."""
-        if len(self.anchors) < 2:
-            return
-        ap = self._anchor_params()
-        for m in self.reg.sections:
-            if self.anchors[0] < m < self.anchors[-1] and m not in ap:
-                self.set_params(m, self.baseline(ap, m))
-
     def offset(self, n):
         """Section n's own offset from the baseline (theta degrees, q_x, q_y um), or None with no anchors."""
         b = self.baseline(self._anchor_params(), n)
@@ -582,9 +650,8 @@ class RegistrationEditor:
             for s in self.reg.sections.values():
                 s.versor[i] = v
         elif key in ("scale_x", "scale_y"):
-            i = 0 if key == "scale_x" else 1
-            for s in self.reg.sections.values():
-                s.scale[i] = max(value, 1.0) / 100
+            self.scale_global[0 if key == "scale_x" else 1] = max(value, 1.0) / 100
+            self._set_scales(keep_centres=False)
         else:
             if key == "ap_shift":
                 self.ap_shift = value
@@ -623,11 +690,14 @@ class RegistrationEditor:
 
     def _snapshot(self):
         return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing, list(self.anchors),
-                self.anchors_hold, dict(self.anchor_depth), dict(self.tz0))
+                self.anchors_hold, dict(self.anchor_depth), dict(self.tz0),
+                {a: np.array(v, float) for a, v in self.anchor_scale.items()}, np.array(self.scale_global, float))
 
     def _restore_snapshot(self, snap):
-        sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0 = snap
+        sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0, scales, scale_global = snap
         self.anchors, self.anchor_depth, self.tz0 = list(anchors), dict(depth), dict(tz0)
+        self.anchor_scale = {a: np.array(v, float) for a, v in scales.items()}
+        self.scale_global = np.array(scale_global, float)
         for n, s in sections.items():
             self.reg.sections[n] = _copy(s)
 
@@ -671,6 +741,8 @@ class RegistrationEditor:
                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold,
                    "tz0": {str(n): v for n, v in self.tz0.items()},
                    "anchor_depth": {str(a): v for a, v in self.anchor_depth.items()},
+                   "anchor_scale": {str(a): [float(x) for x in v] for a, v in self.anchor_scale.items()},
+                   "scale_global": [float(x) for x in self.scale_global],
                    "sections": {str(n): {"versor": s.versor.tolist(), "shift": s.shift.tolist(), "scale": s.scale.tolist()}
                                 for n, s in self.reg.sections.items()}}
         try:
@@ -703,6 +775,12 @@ class RegistrationEditor:
             self.anchors_hold = bool(doc.get("anchors_hold", True))
             depth = {int(a): float(v) for a, v in (doc.get("anchor_depth") or {}).items()}
             self.anchor_depth = {a: depth.get(a, 0.0) for a in self.anchors}
+            sizes = {int(a): v for a, v in (doc.get("anchor_scale") or {}).items()}
+            self.anchor_scale = {a: np.array(sizes.get(a, [1.0, 1.0]), float) for a in self.anchors}
+        if "scale_global" in doc:
+            self.scale_global = np.array(doc["scale_global"], float)
+        else:                              # (edits kept before per-anchor scale: the middle's scale is the setting)
+            self.scale_global = np.asarray(self.reg.sections[self.middle].scale[:2], float) / self._scale_factor(self.middle)
         for key, v in (doc.get("tz0") or {}).items():          # (Clear anchors keeps places by moving this baseline: see _bake_depths)
             if int(key) in self.tz0:
                 self.tz0[int(key)] = float(v)
@@ -781,6 +859,7 @@ class RegistrationEditor:
             texts = [(folder / f"{name}s{n:08d}.txt", aa.transform_text(s)) for n, s in items]
             anchors, hold = list(self.anchors), self.anchors_hold
             anchor_doc = json.dumps({"stack": name, "anchors": anchors, "anchors_hold": hold,
+                                     "scale": {str(a): [float(x) for x in self.anchor_scale.get(a, (1.0, 1.0))] for a in anchors},
                                      "note": "Step 6 of the section assembler: which sections are anchors. NeuroInfo does not use this file."},
                                     indent=1)
         with ThreadPoolExecutor(8) as pool:

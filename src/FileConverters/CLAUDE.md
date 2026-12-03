@@ -154,7 +154,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `/page/<path>` the rest of `atlas_page/` (`page_file`: only inside that folder, known types). The page: `page.css`,
   `nowebgl.js`, and ES modules in `atlas_page/js/` (no build step): `state.js` (what modules share: selected section, plane
   frame, editOK; modules cannot assign each other's exports), `scene3d.js`, `gpucut.js`, `view2d.js`, `edit.js`, `main.js`
-  (startup, keyboard, events). The modules import each other in a circle: module top level only builds its own things and
+  (startup, keyboard, events). While any of A/B/C is open, the 3D picture is drawn shifted right by half the left panel's width
+  (scene3d shiftForPanel, on resize and each fold's toggle: camera.setViewOffset, at most a quarter of the view; all
+  folded: centred), so the brain sits clear of the open panel while the orbit
+  centre stays the brain's centre (turning still turns it in place; picking follows). The modules import each other in a circle: module top level only builds its own things and
   adds listeners; cross-module calls start from main.js. New features get their own module. Packaged: assembler.spec copies
   the folder (`datas`), and `--selftest` checks it is there. Three.js r160 is a local copy in `atlas_page/vendor/three`
   (three.module.js + addons/controls/OrbitControls.js from cdn.jsdelivr.net/npm/three@0.160.0, MIT LICENSE; `* -text` so git
@@ -167,8 +170,22 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `StandaloneAtlasView` (`run_standalone`) is the start window's "Step 6" card: a JPX as it is (no aligner, no source images,
   no slide locating); its own frames decoded at ~600 px, 4 at a time, coarse to fine (every 16th first), cached as *_small.npz.
   Sections without an outline (read-only JPX) show where the picture is brighter than NO_OUTLINE_THRESHOLD.
-  Its open dialog's recent list is the aligner's, so section projects (.json) are in it: one chosen opens the project's
-  JPX (project_jpx: planned_jpx, relative to the project), or says it has none yet. poll() reports an error in a "call"
+  Its open dialog's recent list is the aligner's, so section projects (.json) are in it: ask_jpx shows each as the JPX it
+  exports to (project_jpx: planned_jpx, relative to the project; left out until that exists), each stack once; Remove
+  from list forgets the stack and the projects shown as it. A .json path still given directly (start(path)) opens its
+  JPX the same way, or says it has none yet. A recent project renamed in its folder is found again
+  (section_project.resolve_recent_project, from the Assembler's, Step 4's and Step 6's dialogs): projects carry a `uid`
+  (made at first save; a copy saved under another name while the original exists gets a new one), and each listed
+  project's identity (uid + a key of its images and order) is kept in the settings ("project_ids", by path); a missing
+  one is matched among the unlisted project files of its folder (uid; for uid-less ones the images key, only if exactly
+  one matches), every recent list is changed to it, and the dialog's row follows (details may return "moved_to").
+- Project files and drives: Project.save drops each alignment section's `source_absolute` only when it has a
+  `source_relative` (a scan on another drive than the project has none, and would otherwise lose its path; then
+  match_alignment fell back to names, which it now strips). Step 4 treats any .json it was shown with as its project
+  (not only *_project.json): before, a project named otherwise was never autosaved, and only the close asked to
+  discard. A failed project save is written to the crash log with its traceback.
+  A project renamed before its identity was recorded cannot be found: Browse for it once. open_file_dialog's recent list (every program's open dialog): a right-click
+  on a row offers Open folder (open_enclosing_folder: Explorer with the file selected, Finder on macOS). poll() reports an error in a "call"
   (status line + traceback to the crash log) instead of swallowing it, and calls queued from an except block bind their
   text first: `lambda: self.fail(f"...{e}")` ran after Python had deleted `e` (NameError, swallowed: a window stuck for good).
   Which transforms (both entry points): `find_transform_folders` lists every `*_transforms` folder beside the JPX (and one
@@ -198,7 +215,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `atlas_saved_folders` (`atlas_edit.is_ours`: may be replaced, shown as "Step 6 (your edits)" in the chooser); others refused. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
   AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
   rotation about its outline centre, shift solved from a move in the 2D frame. Anchors (stage 1 of the anchor mode): sections
-  marked ★ Anchor (2D bar; list, "Anchors hold" and Interpolate in the alignment box) set a straight-line baseline of each
+  marked ★ Anchor (2D bar, or stage B; "Anchors hold" there too; "Interpolate between anchors" was removed: it
+  erased leveling and hand adjustments) set a straight-line baseline of each
   section's (rotation, pivot shift q); moving an anchor carries the sections up to the next anchors along (offsets kept,
   never stored: file minus baseline); "anchors hold" re-places the anchors in the 2D frame after an angle or scale change;
   saved as `step6_anchors.json` beside the ITK files (NeuroInfo ignores it), read back by read_anchor_file. Per-anchor AP
@@ -208,7 +226,20 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   stages A-C in the left panel (A View, B Anchors & atlas alignment: the anchors, then the shared settings under a
   sub-heading; C Cell detection; leveling is not a stage: the top bar's Level sections…, see below): no anchors until
   B's "Choose automatically" (default_anchors: 1/6, 1/2, 5/6; under 8 sections 1/4, 3/4; symmetric rounding), the 2D
-  bar's ☆ Anchor, or a saved anchor file. The anchors own AP once there are any (table of anchor AP fields, Move all anchors,
+  bar's ☆ Anchor, or a saved anchor file. The anchors own AP once there are any (table of anchor AP fields,
+  Per-anchor scale (only scale: tilt stays shared, varying it would make sections non-parallel and the 2D view's one
+  frame wrong): anchor_scale {a: [fx, fy]} factors on scale_global (the Scale sliders); a section's factor is linear
+  between anchors, the end anchor's beyond (_scale_factor); _set_scales() resizes changed sections about their own
+  pivots (_move back in the 2D frame), the sliders use keep_centres=False (as before: about the transform centre, hold
+  re-places anchors). New anchor = its current factor; Clear = all back to 1; op anchor_scale {number, key, value %};
+  saved in ANCHOR_FILE "scale" (read_anchor_scales), autosave anchor_scale + scale_global, undo snapshot. Page: each
+  anchor row's "Size %" LR / DV boxes (edit.js showAnchors, st.anchor_scale in %), hidden while "Same scale for all
+  anchors" is checked (the default; shown unchecked whenever a size is not 100%; checking it then asks, and op
+  anchors_same_scale puts them all at 1). "Move all anchors along AP" (op anchors_ap_shift) was removed.
+  The "µm apart each" between anchors (anchor_gaps -> section_thickness) is the section thickness, measured square to the
+  (parallel) sections, as the cryostat was set: not the AP gap between centres (= thickness x cos of the cutting angle,
+  plus in-plane centre offsets). The Section spacing setting is the same measure. The "Before / after ... (continued)"
+  line under the anchor list (beyond_spacing) was removed.
   Clear = _clear_to_uniform: drop anchors, AP back to even spacing at the spacing setting about the middle section,
   in-plane nothing moves; Choose automatically still uses _bake_depths first: replacing anchors moves nothing); beyond the end anchors the end pair's spacing continues (one anchor:
   the spacing setting). The shared settings hide Move all along AP with anchors, and spacing with 2+. Hold keeps
@@ -238,9 +269,16 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   order steps. The list's drag starts only if left_button_down() (GetAsyncKeyState) still holds: motions queued while
   a click's redraw kept Tk busy are not a drag.
   Aligner drawing: redraw warps each section's display_layer (its preview coloured once into uint8 RGB, or luminance
-  for overlay mode, by 16-bit lookup tables; cached per frame, keyed by the brightness settings, DISPLAY_CACHE
-  sections) and blends with cv2.addWeighted: ~4 ms for two sections instead of ~300 ms. Drag, pan and wheel call
+  for overlay mode, by 16-bit lookup tables; cached per frame and kind, keyed by the brightness settings, DISPLAY_CACHE
+  layers). Compare modes (var_mode): "color_grey" (the default: this section in true colours cross-faded with the
+  other's luminance in grey, as Blend does), "blend" (both in true colours), "overlay" (red and grey) and blends with cv2.addWeighted: ~4 ms for two sections instead of ~300 ms. Drag, pan and wheel call
   request_redraw (after_idle, coalesced). warp_section (raw float values) is kept for the Thumbnails dialog.
+  Up / Down in the section list and Page Up / Down (step_section) are paced, not coalesced: each moves one section and
+  puts it on the screen (update_idletasks) before the next key; key repeats whose event.time falls within the last
+  step's drawing time (if over KEY_STEP_SLOW_MS, + KEY_STEP_SLACK_MS) are dropped, so a held key shows every section at
+  the drawing's pace instead of piling up and jumping. Step 4's open dialog (open_dialog -> ask_stack, also File > Open)
+  is open_file_dialog's two-panel one over the File > Recent list (stacks and section projects). The aligner's window
+  opens maximized (state "zoomed"; -zoomed on X11) on the home monitor; un-maximized it is open_on_home's 1500x950.
   Step 6 page <-> aligner selection: the page POSTs /select, the aligner selects it and broadcasts 'select' back.
   main.js routes those through scene3d.selectFromServer, which ignores echoes of sections the page told in the last
   2 s other than the latest (a fast slider drag otherwise jumped back to the sections passed over).
@@ -353,7 +391,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
 - `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
-  the decoded frame; GET /detect/results.json), events detect / detect_cells / detect_clear. Preview keeps the decoded
+  the decoded frame; optional &lo&hi = the page's own black / white levels, else the section's automatic ones; GET
+  /detect/results.json; POST op histogram {id, gen, channel, show: picture | signal} -> {range, counts[HIST_BINS],
+  auto}: the tissue's brightness for the panel's black / white sliders (detect.js showLevels: shown with the detail
+  tiles only; levels kept per channel and per picture / signal in localStorage atlas3d.detectLevels, for every section,
+  until Auto; while new-level tiles come, the last complete layer is drawn under them: drawTileLayer ask:false)), events detect / detect_cells / detect_clear. Preview keeps the decoded
   frame, signal, peaks and their pixels (prepare_basins with floor = FLOOR_FRACTION x the threshold; a lower threshold
   prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bit depth, which the slider, the page and the
   session all enforce): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a

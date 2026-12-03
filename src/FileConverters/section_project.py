@@ -121,11 +121,142 @@ def add_recent_project(path):
     """Put a project file first in the recent list (once, whatever the letter case)."""
     key = os.path.normcase(os.path.abspath(path))
     _save_recent_projects([os.path.abspath(path)] + [p for p in recent_projects() if os.path.normcase(os.path.abspath(p)) != key])
+    remember_identity(path)              # (so that it can be found if it is renamed: find_renamed)
 
 
 def remove_recent_project(path):
     key = os.path.normcase(os.path.abspath(path))
     _save_recent_projects([p for p in recent_projects() if os.path.normcase(os.path.abspath(p)) != key])
+
+
+# ---- a recent project renamed (in Explorer, say): found again by who it is --------------------------------------------------
+# The recent lists (the Assembler's "recent_projects", the aligner's "recent", which Step 6 shares) hold paths only. So that a
+# project renamed in its folder can still be found, what each listed project is (project_identity: its uid, and a key of its
+# images and order for projects saved before uids) is kept in the same settings file ("project_ids", by path), and a
+# missing one is looked for among the project files in its folder that no list has (find_renamed).
+PROJECT_IDS_KEY = "project_ids"
+_ids_lock = __import__("threading").Lock()          # (the dialogs' detail threads and the window may both write)
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _read_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_settings(data):
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE), exist_ok=True)
+        tmp = SETTINGS_FILE + ".partial"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError:
+        pass
+
+
+def project_identity(path):
+    """{"uid", "images"} of a project file (uid: "" for one saved before uids; images: a key of its images and their
+    order), or None if it cannot be read as a project."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        slides = [os.path.basename(str(s["path"]).replace("\\", "/")).lower() for s in doc["slides"]]
+        text = json.dumps([slides, doc.get("order", []), doc.get("jpx_order", [])])
+        return {"uid": str(doc.get("uid") or ""), "images": hashlib.sha1(text.encode("utf-8")).hexdigest()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def remember_identity(path, identity=None):
+    """Keep what the project at `path` is (read from it, unless given), for find_renamed; the entries of paths that no recent
+    list holds any more are dropped."""
+    identity = identity or project_identity(path)
+    if not identity:
+        return
+    with _ids_lock:
+        data = _read_settings()
+        ids = data.get(PROJECT_IDS_KEY)
+        ids = ids if isinstance(ids, dict) else {}
+        if ids.get(_norm(path)) == identity:
+            return
+        ids[_norm(path)] = identity
+        listed = {_norm(p) for key in ("recent_projects", "recent") for p in (data.get(key) or []) if isinstance(p, str)}
+        data[PROJECT_IDS_KEY] = {k: v for k, v in ids.items() if k in listed or k == _norm(path)}
+        _write_settings(data)
+
+
+def find_renamed(path):
+    """A listed project that is missing: the project file in its folder that is the same project under another name (the same
+    uid; for projects saved before uids, the same images in the same order, when exactly one file has them), and that no recent
+    list has already; or None. Nothing is changed (see rename_recent)."""
+    if os.path.exists(path):
+        return None
+    data = _read_settings()
+    ids = data.get(PROJECT_IDS_KEY)
+    was = ids.get(_norm(path)) if isinstance(ids, dict) else None
+    folder = os.path.dirname(os.path.abspath(path))
+    if not isinstance(was, dict) or not os.path.isdir(folder):
+        return None
+    listed = {_norm(p) for key in ("recent_projects", "recent") for p in (data.get(key) or []) if isinstance(p, str)}
+    try:
+        names = [n for n in os.listdir(folder) if is_project_path(n)]
+    except OSError:
+        return None
+    same_images = []
+    for n in names:
+        p = os.path.join(folder, n)
+        if _norm(p) in listed:
+            continue
+        now = project_identity(p)
+        if not now:
+            continue
+        if was.get("uid") and now["uid"] == was["uid"]:
+            return p
+        if now["images"] == was.get("images") and (not was.get("uid") or not now["uid"]):
+            same_images.append(p)
+    return same_images[0] if len(same_images) == 1 else None
+
+
+def rename_recent(old, new):
+    """A recent project renamed: `new` in `old`'s place in every recent list (and its identity kept under the new name)."""
+    with _ids_lock:
+        data = _read_settings()
+        for key in ("recent_projects", "recent"):
+            items = data.get(key)
+            if isinstance(items, list):
+                out = []
+                for p in items:
+                    q = os.path.abspath(new) if isinstance(p, str) and _norm(p) == _norm(old) else p
+                    if not any(isinstance(x, str) and _norm(x) == _norm(q) for x in out if isinstance(q, str)):
+                        out.append(q)
+                data[key] = out
+        ids = data.get(PROJECT_IDS_KEY)
+        if isinstance(ids, dict) and _norm(old) in ids:
+            ids[_norm(new)] = ids.pop(_norm(old))
+        _write_settings(data)
+    remember_identity(new)
+
+
+def resolve_recent_project(path):
+    """For a recent-files dialog's details: the path a listed project is at now: itself if it is there, else where it was
+    renamed to (the recent lists then changed to it), else itself (missing). Also keeps the identity of one that is there."""
+    if os.path.exists(path):
+        if is_project_path(path):
+            remember_identity(path)
+        return path
+    new = find_renamed(path) if is_project_path(path) else None
+    if new:
+        rename_recent(path, new)
+        return new
+    return path
 
 
 def _relative(path, folder):
@@ -626,6 +757,8 @@ class Project:
     jpx_sections: int = 0                          # a JPX project: how many sections its JPX has (for the list of recent projects)
     planned_jpx: str = ""                          # where its JPX will be exported (named when step 6 is opened before the export: step 6
                                                    # files its transforms and unsaved edits by it, so they pair with the JPX made later)
+    uid: str = ""                                  # who it is, whatever its file is called (find_renamed): made at its first save; a
+                                                   # copy saved under another name while the original is still there gets its own
 
     @property
     def is_jpx(self):
@@ -657,9 +790,14 @@ class Project:
         if not path:
             raise ValueError("no project file name")
         folder = os.path.dirname(os.path.abspath(path))
+        if not self.uid or (self.path and _norm(path) != _norm(self.path) and os.path.exists(self.path)):
+            import uuid
+            self.uid = uuid.uuid4().hex
         alignment = self.alignment
-        if alignment:      # (paths in the project file are relative to its folder only: drives may be mapped differently elsewhere)
-            alignment = dict(alignment, origin="", sections=[{k: v for k, v in sec.items() if k != "source_absolute"}
+        if alignment:      # (paths in the project file are relative to its folder only: drives may be mapped differently elsewhere; but a
+                           # source on another drive than the project has no relative path, and keeps its absolute one, or it is lost)
+            alignment = dict(alignment, origin="", sections=[{k: v for k, v in sec.items()
+                                                              if k != "source_absolute" or not sec.get("source_relative")}
                                                              for sec in alignment["sections"]])
         doc = {"format": PROJECT_FORMAT, "version": PROJECT_VERSION,
                "slides": [{"path": _relative(s.path, folder), "threshold": s.threshold, "min_area": s.min_area,
@@ -668,7 +806,7 @@ class Project:
                "order": [list(o) for o in self.order], "z_spacing_um": self.z_spacing_um,
                "shared": self.shared, "numbering": self.numbering, "alignment": alignment, "alignment_key": self.alignment_key,
                "jpx_order": self.jpx_order, "jpx_sections": self.jpx_sections,
-               "planned_jpx": _relative(self.planned_jpx, folder) if self.planned_jpx else ""}
+               "planned_jpx": _relative(self.planned_jpx, folder) if self.planned_jpx else "", "uid": self.uid}
         tmp = path + ".partial"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(doc, f, separators=(",", ":"))
@@ -717,6 +855,7 @@ class Project:
         if planned and not os.path.isabs(planned):
             planned = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(path)), planned))
         proj.planned_jpx = planned
+        proj.uid = str(doc.get("uid") or "")
         # (a project saved before the choice existed was numbered by scene)
         proj.numbering = doc.get("numbering", "scene") if doc.get("numbering") in NUMBERINGS else "scene"
         return proj
@@ -854,7 +993,7 @@ def match_alignment(project):
     olds = []
     for o in old["sections"]:
         P = np.array(o["case_points"], float).reshape(-1, 2)
-        base = os.path.basename((o.get("source_relative") or o.get("source_absolute") or o.get("name", "")).replace("\\", "/")).lower()
+        base = os.path.basename((o.get("source_relative") or o.get("source_absolute") or o.get("name", "")).replace("\\", "/")).strip().lower()
         olds.append((base, np.column_stack([P[:, 0] / old_px, -P[:, 1] / old_px]) if len(P) else None))
     assign, taken = {}, set()
     groups = {}

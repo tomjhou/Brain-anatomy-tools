@@ -114,6 +114,9 @@ CURSOR_GRAB = "hand2"          # over a vertex (or the outline): click selects, 
 CURSOR_ADD = "plus"            # over a line of the outline: double-click adds a vertex
 NUDGE_UM, NUDGE_BIG_UM = 5.0, 50.0
 ROT_STEP, ROT_BIG_STEP = 0.1, 1.0
+# Up / Down in the section list (step_section): a step that took longer than KEY_STEP_SLOW_MS to draw drops the key repeats
+# that came in meanwhile (plus KEY_STEP_SLACK_MS: from the key to the start of the drawing); quicker ones drop none
+KEY_STEP_SLOW_MS, KEY_STEP_SLACK_MS = 25.0, 15.0
 
 
 ##################################################
@@ -697,6 +700,13 @@ class Aligner:
             screen_area.open_on_home(self.root, 1500, 950, "assembler")
         except Exception:
             self.root.geometry("1500x950")
+        try:        # (maximized on that monitor: room for fine adjustments; un-maximized, it is the size above)
+            if self.root.tk.call("tk", "windowingsystem") == "x11":
+                self.root.attributes("-zoomed", True)
+            else:
+                self.root.state("zoomed")
+        except tk.TclError:
+            pass
         self.stack = None
         self.previews = {}          # section index -> (img, kx, ky)
         self.thumbs = {}            # .czi path -> (picture as a PIL image, (x0, y0, k)): the slide scan's thumbnail, for the picture above the list
@@ -741,7 +751,7 @@ class Aligner:
         self.photo = None
 
         self.var_ref = tk.StringVar(self.root, "previous")
-        self.var_mode = tk.StringVar(self.root, "blend")
+        self.var_mode = tk.StringVar(self.root, "color_grey")
         self.var_opacity = tk.DoubleVar(self.root, 0.75)
         self.var_rot = tk.StringVar(self.root, "0")
         self.var_dx = tk.StringVar(self.root, "0")
@@ -883,6 +893,8 @@ class Aligner:
         self.list_scroll.config(command=self.listbox.yview)
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_list_select)
+        self.listbox.bind("<Up>", lambda e: self.step_section(-1, e))         # (paced: see step_section; instead of the list's own)
+        self.listbox.bind("<Down>", lambda e: self.step_section(1, e))
         # drag a section to a new place in the order
         self.list_drag = None
         self.listbox.bind("<ButtonPress-1>", self.list_press, add="+")
@@ -1017,8 +1029,10 @@ class Aligner:
         for text, val in (("Previous section", "previous"), ("Next section", "next"), ("Nothing", "none")):
             ttk.Radiobutton(f, text=text, value=val, variable=self.var_ref,
                             command=self.redraw).pack(anchor="w")
-        self.mode_frame = ttk.Frame(f)   # the blending modes: Blend (true colours) or Overlay (red and grey)
+        self.mode_frame = ttk.Frame(f)   # the blending modes: this in true colours over the other in grey, Blend, or Overlay (red and grey)
         ttk.Separator(self.mode_frame).pack(fill=tk.X, pady=4)
+        ttk.Radiobutton(self.mode_frame, text="Overlay (this = true color, other = grey)", value="color_grey", variable=self.var_mode,
+                        command=self.redraw).pack(anchor="w")
         ttk.Radiobutton(self.mode_frame, text="Blend (true colors)", value="blend", variable=self.var_mode,
                         command=self.redraw).pack(anchor="w")
         ttk.Radiobutton(self.mode_frame, text=f"Overlay (this = {OVERLAY_THIS_NAME}, other = {OVERLAY_OTHER_NAME})", value="overlay",
@@ -1284,6 +1298,13 @@ class Aligner:
             return True
         except Exception as e:
             self.var_status.set(f"Couldn't save the project file: {e}")
+            if _crash_file is not None:     # (caught, so not recorded by itself: kept, to tell later what went wrong)
+                try:
+                    import traceback
+                    _crash_file.write(f"--- {time.strftime('%H:%M:%S')} couldn't save the project file {self.project_path} ---\n"
+                                      + traceback.format_exc())
+                except Exception:
+                    pass
             return False
 
     def autosave_tick(self):
@@ -1369,13 +1390,43 @@ class Aligner:
     def open_dialog(self):
         if self.busy or self.opening or not self.confirm_discard():
             return
-        path = filedialog.askopenfilename(
-            parent=self.root, title=f"Open a reconstruction: a .jpx file from NeuroInfo or exported by this tool (or a section project, {sp.PROJECT_SUFFIX})",
-            filetypes=[("JPX stacks and section projects", "*.jpx *" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX), ("JPX stacks", "*.jpx"),
-                       ("Section projects (from the step that finds the sections)", "*" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX), ("All files", "*.*")],
-            initialdir=self.stack.folder if self.stack else None)
+        path = self.ask_stack()
         if path:
             self.open_path(path)
+
+    def ask_stack(self):
+        """The two-panel open dialog of the other steps (open_file_dialog): the recent stacks and section projects (the File >
+        Recent list), or one browsed for, typed or dragged in. Returns the path, or None."""
+        from open_file_dialog import ask_open_file
+        norm = lambda p: os.path.normcase(os.path.abspath(p))
+
+        def details(path):
+            now = sp.resolve_recent_project(path)          # (a project renamed in its folder: found again, the list changed to it)
+            return {"kind": "Section project" if sp.is_project_path(now) else "JPX stack",
+                    "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(now))),
+                    **({"moved_to": now} if now != path else {})}
+
+        def forget(path):
+            save_settings(recent=[p for p in load_recent() if norm(p) != norm(path)])
+
+        while True:
+            result = ask_open_file(
+                self.root, load_recent(), title="Open a reconstruction: a JPX stack or a section project", noun="stack",
+                filetypes=[("JPX stacks and section projects", "*.jpx *" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX), ("JPX stacks", "*.jpx"),
+                           ("Section projects (from the step that finds the sections)", "*" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX),
+                           ("All files", "*.*")],
+                columns=[("name", "Stack or project", 280, "w", True), ("kind", "Kind", 120, "w", False),
+                         ("folder", "Folder", 380, "w", True), ("when", "Modified", 150, "w", False)],
+                details=details, on_remove=forget, drop=getattr(self, "can_drop", False),
+                initial_dir=self.stack.folder if self.stack else None)
+            if not result:
+                return None
+            path, from_list = result
+            if os.path.exists(path):
+                return path
+            messagebox.showerror("Can't open", f"This {'no longer exists' if from_list else 'was not found'}:\n{path}", parent=self.root)
+            if from_list:
+                forget(path)
 
     def locate_file(self, kind, expected, folder, candidates, reason="missing", default=None, notes=None):
         """Ask which NeuroInfo file to use (see neuroinfo_dialogs.locate_file). Returns the path, or None if the user declines."""
@@ -1536,7 +1587,9 @@ class Aligner:
             self.fit_row.grid_remove()
         else:
             self.fit_row.grid()
-        self.project_path = os.path.abspath(path) if path and sp.is_project_path(path) else ""
+        # (a stack is shown with a .json only when it was made from a section project: its file, even when its name lacks the usual
+        # ending, as a renamed one may; without this, nothing done here was saved into it, with no word said until the window closed)
+        self.project_path = os.path.abspath(path) if path and (sp.is_project_path(path) or path.lower().endswith(".json")) else ""
         self.back_button.state(["!disabled"] if self.project_path else ["disabled"])   # (only a stack from the section loader can go back)
         self.project_obj = getattr(self, "pending_project", None) if self.project_path else None
         self.pending_project = None
@@ -2133,6 +2186,23 @@ class Aligner:
         if sel:
             self.listbox.selection_set(sel[0])
 
+    def step_section(self, delta, event):
+        """Up / Down in the section list (Page Up / Page Down on the picture): one section on, drawn and on the screen
+        before the next key is handled. Held down, the key repeats faster than a section can be drawn once its colours are
+        no longer cached: the repeats that came in while this one was drawn are dropped (event.time: when each came), so
+        the sections go by one at a time, each shown, as fast as they can be drawn, instead of the keys piling up and the
+        view freezing, then jumping several at once, and going on after the key is let go."""
+        t = getattr(event, "time", 0) or 0
+        last = getattr(self, "key_step", None)
+        if last is not None and 0 <= t - last[0] < last[1]:
+            return "break"
+        t0 = time.perf_counter()
+        self.select(self.cur + delta)
+        self.root.update_idletasks()                     # (drawn on the screen now: Tk would otherwise wait until it is idle)
+        took = (time.perf_counter() - t0) * 1000
+        self.key_step = (t, took + KEY_STEP_SLACK_MS if took > KEY_STEP_SLOW_MS else 0)
+        return "break"
+
     def on_list_select(self, _event=None):
         sel = self.listbox.curselection()
         if sel and self.stack:
@@ -2148,6 +2218,7 @@ class Aligner:
         self.listbox.selection_clear(0, tk.END)
         self.listbox.selection_set(i)
         self.listbox.see(i)
+        self.listbox.activate(i)                         # (the list's own keys, e.g. Page Up, go on from here)
         self.update_controls()
         self.redraw()
 
@@ -2596,9 +2667,9 @@ class Aligner:
         elif k in ("f", "F"):
             self.flip()
         elif k == "Prior":
-            self.select(self.cur - 1)
+            return self.step_section(-1, event)
         elif k == "Next":
-            self.select(self.cur + 1)
+            return self.step_section(1, event)
         elif k == "Home":
             self.view = None
             self.redraw(fit_if_needed=True)
@@ -2692,7 +2763,7 @@ class Aligner:
     # The view is drawn from each section's preview coloured once (at the brightness set) into 8-bit RGB, plus its luminance for
     # the overlay mode, kept until the brightness changes: a redraw then only warps and blends 8-bit pictures (colouring the
     # view's raw values at every redraw took ~100 ms a section, which made zooming and dragging lag).
-    DISPLAY_CACHE = 8                      # (sections whose coloured preview is kept: the current one, its neighbours, ...)
+    DISPLAY_CACHE = 12                     # (coloured or grey previews kept, one per section and kind: the current one, its neighbours, ...)
 
     def display_key(self):
         return tuple((bool(vis.get()), float(vlo.get()), float(max(vhi.get(), vlo.get() + 1)), tuple(self.stack.channel_info[c].color))
@@ -2706,9 +2777,10 @@ class Aligner:
         img = pv[0]
         key = (id(img), img.shape, kind, self.display_key())
         cache = self.__dict__.setdefault("display_cache", {})
-        hit = cache.get(sec.frame)
+        slot = (sec.frame, kind)                    # (colour and grey kept apart: a section is one when current, the other as the neighbour)
+        hit = cache.get(slot)
         if hit is not None and hit[0] == key:
-            cache[sec.frame] = cache.pop(sec.frame)                   # (most recently used: last to go)
+            cache[slot] = cache.pop(slot)                             # (most recently used: last to go)
             return hit[1]
         settings = key[3]
         if img.dtype == np.uint16:
@@ -2731,9 +2803,9 @@ class Aligner:
             f = img.astype(np.float32)
             out = (np.clip(self.colorize(f) if kind == "rgb" else self.luminance(f), 0, 1) * 255).astype(np.uint8)
         out = np.ascontiguousarray(out)
-        if len(cache) >= self.DISPLAY_CACHE and sec.frame not in cache:
+        if len(cache) >= self.DISPLAY_CACHE and slot not in cache:
             cache.pop(next(iter(cache)))
-        cache[sec.frame] = (key, out)
+        cache[slot] = (key, out)
         return out
 
     def note_display(self):
@@ -2844,7 +2916,11 @@ class Aligner:
             rgb = np.dstack(chans)
         else:
             cc = self.warp_display(cur, "rgb", vw, vh)
-            rc = self.warp_display(ref, "rgb", vw, vh) if ref else None
+            if self.var_mode.get() == "color_grey":        # (the other section in grey: its luminance, as Overlay has it)
+                rl = self.warp_display(ref, "lum", vw, vh) if ref else None
+                rc = cv2.cvtColor(rl, cv2.COLOR_GRAY2RGB) if rl is not None else None
+            else:
+                rc = self.warp_display(ref, "rgb", vw, vh) if ref else None
             # A true cross-fade in which the empty space outside a section counts as black (the warp leaves it black): where this
             # section is absent the other one is only (1 - opacity) strong, so at 90% a larger neighbouring section is mostly
             # hidden, not shown at full strength around this one.

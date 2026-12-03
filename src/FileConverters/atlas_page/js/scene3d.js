@@ -431,6 +431,18 @@ function updateScale() {                         // um per pixel where the camer
 controls.addEventListener('change', draw);
 export function resize() {
   const w = host.clientWidth, h = host.clientHeight; renderer.setSize(w, h); camera.aspect = w / h;
-  camera.updateProjectionMatrix(); draw();
+  shiftForPanel();
   if (document.body.classList.contains('split')) drawCut();
 }
+// while any of the panel's sections (A, B, C) is open, the picture is drawn shifted right by half the panel's width, so the
+// brain sits in the middle of what the panel leaves uncovered (all folded: centred as usual); the orbit centre stays the
+// brain's centre, so turning it still turns it in place
+function shiftForPanel() {
+  const w = host.clientWidth, h = host.clientHeight;
+  const open = [...document.querySelectorAll('#panel .fold')].some(f => f.open);
+  const p = $('panel').getBoundingClientRect(), left = host.getBoundingClientRect().left;
+  const shift = open ? Math.max(0, Math.min(w / 4, (p.right - left) / 2)) : 0;
+  if (w > 0 && h > 0) camera.setViewOffset(w, h, -shift, 0, w, h);
+  camera.updateProjectionMatrix(); draw();
+}
+document.querySelectorAll('#panel .fold').forEach(f => f.addEventListener('toggle', shiftForPanel));

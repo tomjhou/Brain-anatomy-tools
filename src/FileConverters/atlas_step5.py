@@ -982,13 +982,36 @@ class StandaloneAtlasView:
             return {"transforms": Path(folder).name if folder else "",
                     "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))}
 
+        norm = lambda p: os.path.normcase(os.path.abspath(p))
+
+        def stacks():
+            """The recent list (shared with the aligner, which keeps section projects in it too) as JPX stacks: a project shown
+            as the JPX it exports to (left out until it has one), each stack once, where it first comes (newest first).
+            Returns the paths and, for each, the recent entries it stands for (itself and/or its projects)."""
+            shown, stands_for = [], {}
+            import section_project as sp
+            for p in ja.load_recent():
+                jpx = p
+                if p.lower().endswith(".json"):
+                    p = sp.resolve_recent_project(p)        # (renamed in its folder: found again, the list changed to it)
+                    jpx = project_jpx(p)
+                    if not jpx or not os.path.isfile(jpx):
+                        continue
+                k = norm(jpx)
+                if k not in stands_for:
+                    stands_for[k] = []
+                    shown.append(jpx)
+                stands_for[k].append(norm(p))
+            return shown, stands_for
+
         def forget(path):
-            key = os.path.normcase(os.path.abspath(path))
-            ja.save_settings(recent=[p for p in ja.load_recent() if os.path.normcase(os.path.abspath(p)) != key])
+            gone = set(stands_for.get(norm(path), [norm(path)]))      # (the stack, and the projects shown as it)
+            ja.save_settings(recent=[p for p in ja.load_recent() if norm(p) not in gone])
 
         while True:
+            shown, stands_for = stacks()
             result = ask_open_file(
-                self.root, ja.load_recent(), title="Step 6: a JPX to show in the atlas", noun="stack",
+                self.root, shown, title="Step 6: a JPX to show in the atlas", noun="stack",
                 filetypes=[("JPX stacks", "*.jpx"), ("All files", "*.*")],
                 columns=[("name", "Stack", 240, "w", True), ("folder", "Folder", 380, "w", True),
                          ("transforms", "Atlas transforms (used last time)", 260, "w", True), ("when", "Modified", 150, "w", False)],

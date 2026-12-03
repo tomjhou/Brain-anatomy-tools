@@ -49,6 +49,7 @@ function setParam(key, value) {
   if (!Number.isFinite(value)) return;
   if (key === 'threshold') value = Math.max(minThreshold(), value);    // (lower would count nearly all tissue as cells)
   params[key] = value; saveParams(); fillControls();
+  if (key === 'threshold' && hist && hist.kind === 'signal') drawHist();     // (its line on the histogram)
   if (pvActive) preview();
 }
 let thrTimer = null;                  // (dragging the threshold: at most ten previews a second; the newest wins)
@@ -225,16 +226,118 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
 // "Show brightness above surroundings": the preview's signal instead (tiles of the same frame, show=signal), once it is
 // measured for this channel; until then the picture, with a note.
 const signalReady = pv => !!pv && !!pv.sig_gen && pv.sig_channel === params.channel;
+let lastDone = null;                  // the last layer whose tiles were all in: shown under a new one (new levels) while it comes
 function drawTiles(ctx, s, v, T, pv) {
   const [W, H] = pv.dims, sig = $('dSignal').checked && signalReady(pv);
-  const got = drawTileLayer(ctx, s, v, T, {
-    prefix: sig ? `det|sig|${pv.id}|${pv.gen}|${pv.sig_gen}|${params.channel}|` : `det|${pv.id}|${pv.gen}|${params.channel}|`,
+  const own = ownLevels(sig ? 'signal' : 'picture');
+  const lv = own ? `&lo=${own[0]}&hi=${own[1]}` : '';
+  const base = sig ? `det|sig|${pv.id}|${pv.gen}|${pv.sig_gen}|${params.channel}|` : `det|${pv.id}|${pv.gen}|${params.channel}|`;
+  const layer = {
+    prefix: base + (own ? `${own[0]}|${own[1]}|` : ''), base,
     W, H, tile: pv.tile || 512, top: true,
     url: (L, x, y) => `detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}` +
-                      (sig ? `&show=signal&sg=${pv.sig_gen}` : '') });
+                      (sig ? `&show=signal&sg=${pv.sig_gen}` : '') + lv };
+  if (lastDone && lastDone.base === base && lastDone.prefix !== layer.prefix)
+    drawTileLayer(ctx, s, v, T, Object.assign({}, lastDone, { ask: false }));
+  const got = drawTileLayer(ctx, s, v, T, layer);
+  if (!got.missing) lastDone = layer;
   if ($('dSignal').checked && !sig) showLoading('Measuring the brightness above the surroundings…');
   else showLoading(!got.missing ? '' : got.bare ? 'Loading…' : 'Loading sharper image…');
+  showLevels(pv, sig);
 }
+
+// ---- the 2D picture's black and white levels: the tissue's histogram with a slider for each ------------------------
+// Without the page's own levels each section has its own (detect_session: 1st..99.9th percentile of its tissue; above
+// surroundings: 0..its 99.5th percentile). Moved, they are kept per channel (and per picture / above surroundings), for
+// every section, in this browser, until Auto.
+const LEVELS_KEY = 'atlas3d.detectLevels';
+let levels = { picture: {}, signal: {} };
+try { Object.assign(levels, JSON.parse(localStorage.getItem(LEVELS_KEY) || '{}')); } catch (e) {}
+const saveLevels = () => { try { localStorage.setItem(LEVELS_KEY, JSON.stringify(levels)); } catch (e) {} };
+const ownLevels = kind => levels[kind][params.channel] || null;
+let hist = null, histKey = '', histAsked = '';      // the histogram shown, what it is of, and the one asked for
+function showLevels(pv, sig) {
+  const kind = sig ? 'signal' : 'picture';
+  const key = `${pv.id}|${pv.gen}|${params.channel}|${kind}|${sig ? pv.sig_gen : ''}`;
+  if ($('dLevels').hidden) { $('dLevels').hidden = false; if (histKey === key) fillLevels(); }   // (drawn while hidden: no size)
+  if (key !== histKey && key !== histAsked) {
+    histAsked = key;
+    post({ op: 'histogram', id: pv.id, gen: pv.gen, channel: params.channel, show: kind }).then(h => {
+      if (histAsked !== key) return;
+      histAsked = '';
+      if (!h || h.error) return;
+      hist = Object.assign(h, { kind }); histKey = key; fillLevels();
+    });
+  }
+}
+function hideLevels() { $('dLevels').hidden = true; }
+function levelsNow() { return hist ? ownLevels(hist.kind) || hist.auto : null; }
+const toSlider = x => Math.round(1000 * (x - hist.range[0]) / (hist.range[1] - hist.range[0]));
+const fromSlider = k => hist.range[0] + (hist.range[1] - hist.range[0]) * k / 1000;
+function fillLevels() {
+  if (!hist) return;
+  const [lo, hi] = levelsNow();
+  for (const [id, x] of [['dBlack', lo], ['dWhite', hi]]) {
+    if (document.activeElement !== $(id)) $(id).value = toSlider(x);
+    if (document.activeElement !== $(id + 'N')) $(id + 'N').value = Math.round(x);
+  }
+  $('dAuto').disabled = !ownLevels(hist.kind);
+  $('dLevelsNote').textContent = ownLevels(hist.kind) ? 'your levels, every section' : "this section's own";
+  drawHist();
+}
+function drawHist() {
+  const c = $('dHist'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (!hist || !w) return;
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  const g = c.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, h);
+  const n = hist.counts.length, top = Math.max(1, ...hist.counts.map(Math.log1p));
+  const X = x => w * (x - hist.range[0]) / (hist.range[1] - hist.range[0]);
+  const [lo, hi] = levelsNow();
+  // the ramp from black to white under the bars, then the bars (log of the count)
+  const ramp = g.createLinearGradient(X(lo), 0, X(hi), 0);
+  ramp.addColorStop(0, 'rgba(255,255,255,0)'); ramp.addColorStop(1, 'rgba(255,255,255,0.16)');
+  g.fillStyle = ramp; g.fillRect(Math.max(0, X(lo)), 0, w - Math.max(0, X(lo)), h);
+  for (let i = 0; i < n; i++) {                  // (bars outside black..white dimmed: they show all black or all white)
+    const bh = (h - 2) * Math.log1p(hist.counts[i]) / top, x0 = hist.range[0] + (hist.range[1] - hist.range[0]) * (i + 0.5) / n;
+    g.fillStyle = x0 < lo || x0 > hi ? '#4b566b' : '#8fa3c7';
+    g.fillRect(i * w / n, h - bh, Math.max(1, w / n - 0.5), bh);
+  }
+  const line = (x, color, dash, width) => {
+    const at = Math.round(X(x)) + 0.5;
+    g.setLineDash(dash || []);
+    if (!dash) { g.strokeStyle = 'rgba(0,0,0,0.8)'; g.lineWidth = (width || 1) + 2; g.beginPath(); g.moveTo(at, 0); g.lineTo(at, h); g.stroke(); }
+    g.strokeStyle = color; g.lineWidth = width || 1; g.beginPath(); g.moveTo(at, 0); g.lineTo(at, h); g.stroke();
+  };
+  if (ownLevels(hist.kind)) { line(hist.auto[0], 'rgba(255,255,255,0.4)', [2, 3]); line(hist.auto[1], 'rgba(255,255,255,0.4)', [2, 3]); }
+  if (hist.kind === 'signal') line(params.threshold, '#ffe066', [4, 3]);      // (the threshold: what counts as a cell)
+  line(lo, '#ffffff', null, 2); line(hi, '#ffffff', null, 2);
+  g.setLineDash([]); g.lineWidth = 1;
+}
+let levelsTimer = null;
+function setLevels(lo, hi, which, final) {
+  if (!hist) return;
+  if (!(hi > lo)) { if (which === 'black') lo = hi - 1; else hi = lo + 1; }
+  levels[hist.kind][params.channel] = [Math.round(lo), Math.round(hi)];
+  fillLevels();
+  if (final) { clearTimeout(levelsTimer); levelsTimer = null; saveLevels(); drawCut(); }
+  else if (!levelsTimer) levelsTimer = setTimeout(() => { levelsTimer = null; drawCut(); }, 120);   // (dragging: a few a second)
+}
+for (const [which, id] of [['black', 'dBlack'], ['white', 'dWhite']]) {
+  const set = final => {
+    const [lo, hi] = levelsNow(), x = fromSlider(+$(id).value);
+    setLevels(which === 'black' ? x : lo, which === 'white' ? x : hi, which, final);
+  };
+  $(id).addEventListener('input', () => set(false));
+  $(id).addEventListener('change', () => set(true));
+  $(id + 'N').addEventListener('change', () => {
+    const x = +$(id + 'N').value, [lo, hi] = levelsNow() || [0, 0];
+    if (Number.isFinite(x)) setLevels(which === 'black' ? x : lo, which === 'white' ? x : hi, which, true);
+  });
+}
+$('dAuto').addEventListener('click', () => {
+  if (!hist) return;
+  delete levels[hist.kind][params.channel]; saveLevels(); fillLevels(); drawCut();
+});
 function showSignalKey() {
   const pv = dstate && dstate.preview, key = $('dSignalKey');
   key.hidden = !$('dSignal').checked;
@@ -248,7 +351,9 @@ function showSignalKey() {
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = $('dDetail').checked || $('dSignal').checked;
-  if (pvActive && pv && detail && pv.id === id && pv.dims && pv.gen) drawTiles(ctx, s, v, T, pv);
+  const tiled = pvActive && pv && detail && pv.id === id && pv.dims && pv.gen;
+  if (!tiled) hideLevels();                      // (the levels are the detail tiles': shown only with them)
+  if (tiled) drawTiles(ctx, s, v, T, pv);
   else if (pvActive && pv && detail && id !== null && !pv.error) {
     // (the preview is on but this section's channel is still being read: its picture will look different, one channel)
     const ch = dstate.channels[params.channel];

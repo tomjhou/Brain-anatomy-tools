@@ -63,7 +63,8 @@ export function viewedPart(s, v, T, W, H) {
 // Draw a layer's tiles in hand (levels `coarsest` down to the screen's, coarse first) and ask for the screen level's
 // missing ones (with layer.top: the coarsest level's too, first). Returns {missing, bare}: tiles still to come, and of
 // those how many have no coarser tile in hand to stand in for them.
-//   layer = {prefix, url(L, x, y), W, H, tile, coarsest (level), top (bool)}
+//   layer = {prefix, url(L, x, y), W, H, tile, coarsest (level), top (bool), ask (false: only draw what is in hand,
+//            e.g. the tiles of the levels just left, under the new ones while those come)}
 export function drawTileLayer(ctx, s, v, T, layer) {
   const { W, H } = layer, TS = layer.tile || 512;
   const Lmax = Math.max(0, Math.ceil(Math.log2(Math.max(W, H) / TS)));
@@ -88,6 +89,7 @@ export function drawTileLayer(ctx, s, v, T, layer) {
     }
   }
   ctx.restore();
+  if (layer.ask === false) return { missing: 0, bare: 0 };
   // what to ask for: (the coarsest level first, if wanted) then this level's, nearest the middle of the screen first
   const need = [], [x0, x1, y0, y1] = range(L), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) need.push([key(L, x, y), L, x, y]);

@@ -184,6 +184,25 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   match_alignment fell back to names, which it now strips). Step 4 treats any .json it was shown with as its project
   (not only *_project.json): before, a project named otherwise was never autosaved, and only the close asked to
   discard. A failed project save is written to the crash log with its traceback.
+- Export renders several sections at once (neuroinfo_stack.export_workers: the Settings' "Sections encoded at once",
+  jpx_aligner.export_parallel / settings key "export_parallel", 1-6, default EXPORT_PARALLEL = 4; fewer if free memory
+  is short, 1 if it cannot be told). OpenJPEG keeps only a few cores busy per encode, which is why. The export log says
+  how many were used. HTJ2K was tried as a faster encoder (2026-12-02): NeuroInfo hung opening it, so it is not used.
+- "Fit the canvas to the sections" (neuroinfo_stack.fitted_copy) keeps the old vertical centre line as the centre (the
+  canvas is symmetric about it across; fitted tightly top to bottom): the midline is aligned on the crosshair, and the
+  atlas alignment counts on it. Edit > Shift all sections across... (start/finish_midline_pick): a click on the current
+  section's midline moves every renderable section by the same edit.dx_um so the point lands on the centre line; one
+  undo step; warns when Step 6 has work for the stack.
+- After an export the window continues from the exported file, whose frames are the sections' places (frame k = place
+  k): export_finished re-files the loaded previews (and frame_previews) under the new numbers. Before, a stack reordered
+  since it was opened showed other sections' pictures under the outlines after an export. Then a dialog reports the
+  export's time (report_export_time).
+- The export's time-remaining estimate (ExportProgressDialog.estimate, every 0.5 s): work = each section's weight
+  (export_weights: re-rendered 0.7 + 0.3 x outline area over the mean; copied 0.02; placeholder 0); work done = the
+  sections finished (export_stack's `finished` callback) plus the part of those under way that their time so far makes
+  of a section's measured duration; rate = work done / time; + FINISH_S for the file write. Counting sections as they
+  started ran short; counting only finished ones jumped up by up to ~2 min at each bunch of completions (several run at
+  once and finish together). Replayed on the sox-98D log: within ~2 s, no jumps.
   A project renamed before its identity was recorded cannot be found: Browse for it once. open_file_dialog's recent list (every program's open dialog): a right-click
   on a row offers Open folder (open_enclosing_folder: Explorer with the file selected, Finder on macOS). poll() reports an error in a "call"
   (status line + traceback to the crash log) instead of swallowing it, and calls queued from an except block bind their

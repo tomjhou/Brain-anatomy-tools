@@ -162,6 +162,24 @@ def atlas_settings(parent):
     return box
 
 
+def export_settings(parent):
+    """The Settings' Export box: how many sections an export renders at once (jpx_aligner.export_parallel), saved at once."""
+    import jpx_aligner as ja
+    box = ttk.LabelFrame(parent, text="Export (Step 4)", padding=(10, 6))
+    row = ttk.Frame(box)
+    row.pack(anchor=tk.W)
+    ttk.Label(row, text="Sections encoded at once:").pack(side=tk.LEFT)
+    var = tk.StringVar(box, str(ja.export_parallel()))
+    combo = ttk.Combobox(row, textvariable=var, values=[str(n) for n in ja.EXPORT_PARALLEL_CHOICES], state="readonly", width=4)
+    combo.pack(side=tk.LEFT, padx=(6, 0))
+    combo.bind("<<ComboboxSelected>>", lambda e: ja.save_settings(**{ja.EXPORT_PARALLEL_KEY: int(var.get())}))
+    ttk.Label(box, text=f"More at once uses more of the processors, and about 11 GB more memory each for a large stack (fewer are\n"
+                        f"used if memory is short). The default is {ja.ns.EXPORT_PARALLEL}. Applies from the next export; the export log\n"
+                        "says how many were used.",
+              foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))
+    return box
+
+
 def settings_dialog(root, app_update=None):
     """The Settings dialog over `root` (any of the assembler's windows): the atlas Step 6 uses, whether updates are downloaded
     automatically (saved at once, for all the apps; only with app_update, i.e. running from the source folder), and the logs.
@@ -192,6 +210,10 @@ def settings_dialog(root, app_update=None):
         ttk.Checkbutton(box, text="Download updates automatically at start-up, then restart", variable=auto,
                         command=lambda: app_update.set_auto_update(auto.get())).pack(anchor=tk.W)
         ttk.Label(box, text=AUTO_UPDATE_NOTE, foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))
+    try:
+        export_settings(body).pack(fill=tk.X, pady=(0, 10))
+    except Exception as e:
+        ttk.Label(body, text=f"The export settings couldn't be shown: {e}", foreground="#a33").pack(anchor=tk.W, pady=(0, 10))
     logs = ttk.LabelFrame(body, text="Logs", padding=(10, 6))
     logs.pack(fill=tk.X)
     ttk.Button(logs, text="Open log folder", command=open_log_folder).pack(anchor=tk.W)

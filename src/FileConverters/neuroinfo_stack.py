@@ -2673,9 +2673,10 @@ class FramePrefetcher:
         self.futures.clear()
 
 
-EXPORT_PARALLEL = 2   # sections rendered at once. OpenJPEG keeps only ~8 of 20 processors busy on one canvas (measured
-                      # 2026-12-02 on a 21440 x 13616 x 3 canvas: one encode 6.6 s; two at once 5.6 s each, three 5.2 s), and
-                      # while one section encodes the other is read and placed. (An earlier measurement, 2 -> barely faster,
+EXPORT_PARALLEL = 4   # sections rendered at once (the default of the Settings' choice; fewer if memory is short). OpenJPEG keeps
+                      # only a few of 20 processors busy on one canvas, and while one section encodes another is read and placed.
+                      # sox-98D (31 sections, 21264 x 13776 x 4), 2026-12-03, whole export per section: 1 at once 13.9 s, 2 8.6 s,
+                      # 4 6.5 s. (Benchmark 2026-12-02, 21440 x 13616 x 3: one encode 6.6 s; two at once 5.6 s each, three 5.2 s.) (An earlier measurement, 2 -> barely faster,
                       # most likely ran one at a time: psutil was not installed, so the memory check assumed 8 GB and allowed 1.)
 EXPORT_CANVASES = 10  # a section's memory, in canvases (w x h x channels x 2 bytes): the render's ~3, and the encoder's own,
                       # measured at 6.5 more (OpenJPEG's 32-bit planes and wavelet buffers)
@@ -2707,22 +2708,23 @@ def available_memory():
     return None
 
 
-def export_workers(stack, n_sections):
-    """How many sections to render at once: EXPORT_PARALLEL, fewer if memory is short (EXPORT_CANVASES canvases of the stack
-    each, plus the scene it is cut from); 1 if the free memory cannot be told."""
+def export_workers(stack, n_sections, parallel=None):
+    """How many sections to render at once: `parallel` (the Settings' choice; EXPORT_PARALLEL if None), fewer if memory is short
+    (EXPORT_CANVASES canvases of the stack each, plus the scene it is cut from); 1 if the free memory cannot be told."""
     need = stack.canvas_w * stack.canvas_h * max(stack.channels, 1) * 2 * EXPORT_CANVASES + 2e9
     avail = available_memory()
     if avail is None:
         return 1
-    return int(max(1, min(EXPORT_PARALLEL, n_sections, avail * 0.8 // need)))
+    return int(max(1, min(parallel or EXPORT_PARALLEL, n_sections, avail * 0.8 // need)))
 
 
 def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=False,
-                 log=print, progress=None, stop_event=None):
-    """Write `stack` with its edits to out_path. Sections whose edit matches
+                 log=print, progress=None, stop_event=None, parallel=None, finished=None):
+    """Write `stack` with its edits to out_path. `parallel`: how many sections to render at once (see export_workers). Sections whose edit matches
     the opened file are copied unchanged unless rerender_all (a stack made in memory from slide scans has no file to copy from:
     every section is rendered, and the JPX is written from scratch).
-    progress(i, n, text) is called before each section."""
+    progress(i, n, text) is called before each section, finished(i) when section i's frame is ready (re-rendered or copied): with
+    several rendered at once, the sections started are not the ones done."""
     t_export = time.time()
     fresh = not stack.jpx_path
     frames = [] if fresh else [b for b in read_boxes(stack.jpx_path) if b.kind == b"jp2c"]
@@ -2745,12 +2747,14 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             scene = None
         return f"section {sec.index + 1} of {len(stack.sections)} ({sec.name}" + (f", scene {scene + 1}" if scene is not None else "") + ")"
 
-    workers = export_workers(stack, len(todo))
+    workers = export_workers(stack, len(todo), parallel)
     threads = max(2, (os.cpu_count() or 4) // workers)   # (each encode gets its share of the processors)
     if todo:
         avail = available_memory()
         log(f"  {workers} section{'s' if workers > 1 else ''} at a time, {threads} encoder threads each"
-            + (f" ({avail / 1e9:.0f} GB of memory free)" if avail else " (free memory unknown: one at a time)"))
+            + (f" ({avail / 1e9:.0f} GB of memory free)" if avail else " (free memory unknown: one at a time)")
+            + (f"; {parallel} chosen in Settings, fewer for lack of memory"
+               if avail and parallel and workers < min(parallel, len(todo)) else ""))
 
     def render(s):
         """Render and encode one section (in a worker thread: several sections go at once, and the single-threaded parts of one
@@ -2769,6 +2773,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         log(f"  {describe(s)}: re-rendered ({len(cs) / 1e6:.1f} MB, {time.time() - t0:.0f} s: reading the source {timings.get('read', 0):.1f} s, "
             f"placing it {timings.get('warp', 0):.1f} s, blanking outside the outline {timings.get('mask', 0):.1f} s, "
             f"encoding the {shape[1]} x {shape[0]} px canvas {time.time() - t_enc:.1f} s; {time.time() - t_export:.0f} s since the start)")
+        if finished is not None:
+            finished(s.index)
         return cs
 
     # The frames that are copied unchanged are not read one after another here: they are read several at a time, ahead of the writing, and
@@ -2806,6 +2812,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             data = prefetch.take(copy_position[id(s)])
             log(f"  {describe(s)}: unchanged, copied ({len(data) / 1e6:.0f} MB; waited {time.time() - t_wait:.1f} s for the read; "
                 f"{time.time() - t_export:.0f} s since the start)")
+            if finished is not None:
+                finished(s.index)
             return data
         return take
 
@@ -2851,17 +2859,22 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
 def fitted_copy(stack, margin=0.1):
     """(a copy of the stack, a description) with the canvas fitted to the sections, as they are placed now: as big as their outlines
     together plus `margin` (a fraction of their size) on every side, and every section moved with them so that the group sits in the
-    middle. The edits are relative to each section's base placement, which is what moves, so they stay as they are. The original
-    stack is not changed. A smaller canvas is quicker to export (the time follows the canvas's area)."""
+    middle. Across, though, the canvas is made symmetric about its old vertical centre line, which stays the centre: the sections
+    are aligned with their midline on it (the crosshair), and the atlas alignment counts on that. The edits are relative to each
+    section's base placement, which is what moves, so they stay as they are. The original stack is not changed. A smaller canvas is
+    quicker to export (the time follows the canvas's area)."""
     pts = [s.stack_points for s in stack.sections if len(s.stack_points)]
     if not pts:
         return stack, "no outlines to fit the canvas to"
     allp = np.vstack(pts)
     lo, hi = allp.min(0), allp.max(0)
     px = stack.pixel_um
-    w = int(np.ceil((hi[0] - lo[0]) / px * (1 + 2 * margin) / 16) * 16)
+    cx = stack.canvas_w / 2 * px                                     # (um: the old centre line)
+    half = max(cx - lo[0], hi[0] - cx)                               # (as far as the sections reach on either side of it)
+    w = int(np.ceil((2 * half + 2 * margin * (hi[0] - lo[0])) / px / 16) * 16)
     h = int(np.ceil((hi[1] - lo[1]) / px * (1 + 2 * margin) / 16) * 16)
-    shift = np.array([w / 2 * px, -h / 2 * px]) - (lo + hi) / 2      # (um: from the middle of the group to the middle of the new canvas)
+    # (um: across, from the old centre line to the new one; down, from the middle of the group to the middle of the new canvas)
+    shift = np.array([(w - stack.canvas_w) / 2 * px, -h / 2 * px - (lo[1] + hi[1]) / 2])
     out = copy.copy(stack)
     out.canvas_w, out.canvas_h = w, h
     out.sections = []

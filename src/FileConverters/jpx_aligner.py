@@ -182,6 +182,19 @@ def load_settings():
         return {}
 
 
+EXPORT_PARALLEL_KEY = "export_parallel"
+EXPORT_PARALLEL_CHOICES = (1, 2, 3, 4, 5, 6)
+
+
+def export_parallel():
+    """How many sections an export renders at once, as chosen in Settings (neuroinfo_stack.EXPORT_PARALLEL if not chosen)."""
+    try:
+        n = int(load_settings().get(EXPORT_PARALLEL_KEY, ns.EXPORT_PARALLEL))
+    except (TypeError, ValueError):
+        n = ns.EXPORT_PARALLEL
+    return min(max(n, 1), max(EXPORT_PARALLEL_CHOICES))
+
+
 def save_settings(**changes):
     """Update the given settings in the file, keeping the others; failures to save are ignored."""
     data = load_settings()
@@ -410,11 +423,34 @@ def distance_to_polygon(points, x, y):
     return float(np.hypot(nearest[:, 0] - x, nearest[:, 1] - y).min())
 
 
+def export_weights(stack, rerender_all):
+    """{section index: its share of an export's work}, for the estimate of the time left: a section re-rendered costs a fixed part
+    (reading, placing, and encoding the canvas, mostly empty) and a part that grows with the tissue in it (measured 2026-12-03 on
+    sox-98D: 14 s for the smallest sections, 20 s for the largest, roughly 70% fixed); one copied unchanged costs almost nothing; a
+    placeholder nothing."""
+    fresh = not stack.jpx_path
+    areas = {}
+    for s in stack.sections:
+        if not s.placeholder and s.renderable and (fresh or rerender_all or s.dirty):
+            areas[s.index] = polygon_area(s.case_points) if len(s.case_points) >= 3 else 0.0
+    mean = (sum(areas.values()) / len(areas)) if areas else 0.0
+    weights = {}
+    for s in stack.sections:
+        if s.index in areas:
+            weights[s.index] = 0.7 + 0.3 * (areas[s.index] / mean if mean > 0 else 1.0)
+        else:
+            weights[s.index] = 0.0 if s.placeholder else 0.02
+    return weights
+
+
 class ExportProgressDialog:
     """The window shown while a JPX is written: what is being done (the text the status bar has), a bar, and a Cancel button."""
 
-    def __init__(self, app, out):
+    def __init__(self, app, out, weights=None):
         self.app = app
+        self.weights = weights or {}      # {section index: its share of the work} (export_weights); sections not named count 1
+        self.started = {}                 # section index -> when it started
+        self.done = {}                    # section index -> when its frame was ready
         dlg = self.dlg = tk.Toplevel(app.root)
         dlg.title("Exporting JPX")
         dlg.transient(app.root)
@@ -430,7 +466,6 @@ class ExportProgressDialog:
         ttk.Label(body, textvariable=self.time_text, foreground="gray30").pack(anchor="w", pady=(8, 0))
         self.t_start = time.time()
         self.t_first = None                 # when the first section was reported: the sections' rate is measured from there
-        self.remaining = None               # (estimated seconds still to go, when it was estimated)
         self.job = None
         self.cancel_button = ttk.Button(body, text="Cancel", command=self.cancel)
         self.cancel_button.pack(side=tk.RIGHT, pady=(14, 0))
@@ -449,26 +484,53 @@ class ExportProgressDialog:
         return f"{hours}:{rest // 60:02d}:{rest % 60:02d}" if hours else f"{rest // 60}:{rest % 60:02d}"
 
     def tick(self):
-        """Twice a second: the elapsed time, and (once two sections have been written) the estimated time remaining, counting down."""
+        """Twice a second: the elapsed time, and (once a section has been written) the estimated time remaining."""
         now = time.time()
         text = f"Elapsed {self.clock(now - self.t_start)}"
-        if self.remaining is None:
+        left = self.estimate(now)
+        if left is None:
             text += "      Estimating the time remaining..." if self.t_first is not None else ""
-        else:
-            left, stamp = self.remaining
-            text += f"      Estimated time remaining {self.clock(left - (now - stamp))}"
+        else:   # (past the estimate, it says so rather than sitting at 0:00)
+            text += f"      Estimated time remaining {self.clock(left)}" if left >= 1 else "      Finishing..."
         self.time_text.set(text)
         self.job = self.dlg.after(500, self.tick)
 
     def update(self, i, n, text):
+        """Section i is starting (export_stack's progress)."""
         self.bar.config(maximum=max(n, 1), value=i)
         self.text.set(text)
+        self.n = n
         now = time.time()
         if self.t_first is None:
             self.t_first = now
-        if i >= 2:      # (i sections are done or under way: the time they took gives the rate; copied ones are quick, re-rendered ones slow,
-            rate = (now - self.t_first) / i          # so the estimate improves as the mix shows itself)
-            self.remaining = (rate * max(n - i, 0), now)
+        self.started.setdefault(i, now)
+
+    def section_done(self, i):
+        """Section i's frame is ready (export_stack's finished)."""
+        self.done[i] = time.time()
+        self.started.setdefault(i, self.done[i])
+
+    def estimate(self, now):
+        """Seconds left, or None before a section is done. The work is each section's weight (export_weights); the work done is that
+        of the sections finished, and the part of those under way that their time so far makes of what a section of their weight
+        takes (from the finished ones). That over the time so far is the rate. Counting only the sections finished (several are
+        under way at once, and they finish in bunches) made the estimate jump up at the first of a bunch and down at the rest; counting
+        sections as they started made it run short."""
+        if self.t_first is None or not self.done:
+            return None
+        w = lambda k: self.weights.get(k, 1.0)
+        per = [(self.done[k] - self.started[k]) / w(k) for k in self.done if w(k) >= 0.1]
+        unit = sum(per) / len(per) if per else None          # (seconds a section of weight 1 takes, start to finish)
+        work = sum(w(k) for k in self.done)
+        if unit:
+            work += sum(w(k) * min(0.95, (now - t) / (w(k) * unit)) for k, t in self.started.items() if k not in self.done and w(k) > 0)
+        total = sum(w(k) for k in range(getattr(self, "n", 0)))
+        if work <= 0 or now <= self.t_first:
+            return None
+        return (total - work) * (now - self.t_first) / work + self.FINISH_S
+
+    FINISH_S = 6.0      # (writing the file once every section is done, and the last sections, which run with processors idle: measured
+                        # ~5-7 s on sox-98D, 31 sections, 3.8 GB)
 
     def cancel(self):
         """Cancel: the export stops at the next section (the one being written finishes first) and nothing is written."""
@@ -818,6 +880,8 @@ class Aligner:
         em.add_command(label="Undo", command=self.do_undo, accelerator="Ctrl+Z")
         em.add_command(label="Reset this section", command=self.reset_section)
         em.add_command(label="Reset all sections", command=self.reset_all)
+        em.add_separator()
+        em.add_command(label="Shift all sections across...", command=self.start_midline_pick)
         menu.add_cascade(label="Edit", menu=em)
         vm = tk.Menu(menu, tearoff=0)
         vm.add_checkbutton(label="Crosshair at the centre of the canvas", variable=self.var_crosshair, command=self.redraw)
@@ -1175,6 +1239,8 @@ class Aligner:
         """The cursor for the image for the current state: Shift and Ctrl show what they change (rotating, panning); with an
         outline selected a drag no longer moves the section, so the cursor is a crosshair (selection box) or, over the
         outline, a hand (a vertex) or a plus (a line, where a double-click adds a vertex)."""
+        if getattr(self, "midline_pick", False):
+            return "sb_h_double_arrow"  # (Edit > Shift all sections across: a click picks the midline)
         if self.mod_shift:
             return CURSOR_ROTATE
         if self.mod_ctrl:
@@ -1953,6 +2019,9 @@ class Aligner:
                         # (redrawing is the costly part: only when the new picture is one of those on view)
                         if sec is not None and abs(sec.index - self.cur) <= 1:
                             self.redraw()
+                elif kind == "export_section_done":
+                    if getattr(self, "export_progress", None) is not None:
+                        self.export_progress.section_done(payload)
                 elif kind == "progress":
                     i, n, text = payload
                     self.progress.config(maximum=n, value=i)
@@ -2373,6 +2442,64 @@ class Aligner:
         self.update_controls()
         self.redraw()
 
+    # ---------------------------------------------------------------- Edit > Shift all sections across
+
+    def start_midline_pick(self):
+        """Edit > Shift all sections across: the next click on the image picks the current section's midline, and every section
+        moves across by the same amount, so that the midline lands on the canvas's vertical centre line (the crosshair). For a stack
+        whose midline left the centre (a canvas fitted before the fitting kept the centre line), or was never put on it."""
+        if not self.stack or self.busy or self.stack.read_only or not self.view:
+            return
+        self.midline_pick = True
+        if not self.var_crosshair.get():
+            self.var_crosshair.set(True)
+            self.redraw()
+        self.update_cursor()
+        self.canvas.focus_set()
+        self.var_status.set("Click on this section's midline: every section moves across by the same amount, so that the point "
+                            "clicked comes onto the centre line (the crosshair). Esc cancels.")
+
+    def end_midline_pick(self, status=""):
+        self.midline_pick = False
+        self.update_cursor()
+        if status:
+            self.var_status.set(status)
+
+    def finish_midline_pick(self, event):
+        st = self.stack
+        if st is None or self.view is None:
+            return self.end_midline_pick()
+        s, ox, _oy = self.view
+        px = st.pixel_um
+        d = st.canvas_w / 2 * px - (event.x - ox) / s * px          # (um: from the point clicked to the centre line, across)
+        self.end_midline_pick()
+        if abs(d) < px:
+            self.var_status.set("That point is already on the centre line: nothing moved.")
+            return
+        movable = [sec for sec in st.sections if not sec.placeholder and sec.renderable]
+        fixed = [sec for sec in st.sections if not sec.placeholder and not sec.renderable]
+        text = (f"Move every section {abs(d):.0f} µm to the {'right' if d > 0 else 'left'}, so that the point clicked is on the "
+                f"centre line?\n\nEach section's own alignment to the others stays as it is. Undo (Ctrl+Z) puts them all back.")
+        if fixed:
+            text += (f"\n\n{len(fixed)} section{'s' if len(fixed) > 1 else ''} can't be moved (the picture is the JPX's own frame) "
+                     "and will stay where {} {}.".format("they" if len(fixed) > 1 else "it", "are" if len(fixed) > 1 else "is"))
+        jpx = st.jpx_path or atlas_step5.planned_jpx_of(self)
+        if jpx and any(atlas_step5.step6_work_of(jpx)):
+            text += ("\n\nStep 6 has atlas work for this stack, made with the sections where they are now: after the move it "
+                     "will be off by the same amount, and the atlas alignment needs redoing.")
+        if not messagebox.askyesno("Shift all sections across", text, parent=self.root):
+            return
+        self.undo.append([(sec.frame, copy.copy(sec.edit)) for sec in movable])
+        for sec in movable:
+            e = copy.copy(sec.edit)
+            e.dx_um += d
+            sec.edit = e
+        self.refresh_list()
+        self.update_controls()
+        self.redraw()
+        self.var_status.set(f"Moved {len(movable)} sections {abs(d):.0f} µm to the {'right' if d > 0 else 'left'}. "
+                            "Export to write them there.")
+
     def do_undo(self):
         if not self.stack or self.busy or not self.undo:
             return
@@ -2630,6 +2757,9 @@ class Aligner:
         if isinstance(event.widget, (tk.Entry, ttk.Entry)) or not self.stack:
             return
         k = event.keysym
+        if k == "Escape" and getattr(self, "midline_pick", False):
+            self.end_midline_pick("Shift all sections across: canceled.")
+            return "break"
         if event.widget is self.canvas and self.sel_outline:   # (with an outline selected on the image)
             if k == "Delete":
                 self.delete_selection()
@@ -3137,6 +3267,9 @@ class Aligner:
     def on_left_press(self, event):
         """A plain left press: with the current outline selected, or on it, this works on the outline; anywhere else it moves
         the section as before (Shift rotates and Ctrl pans, so those never touch the outline)."""
+        if getattr(self, "midline_pick", False):
+            self.finish_midline_pick(event)
+            return "break"
         mode = "rotate" if event.state & 0x1 else "pan" if event.state & 0x4 else "move"
         if not self.stack or not self.view or mode != "move":
             return self.press(event, mode)
@@ -3459,10 +3592,13 @@ class Aligner:
         self.button_cancel.config(state="normal")
         self.update_cursor()
         self.var_status.set(f"Exporting to {out} ...")
-        self.export_progress = ExportProgressDialog(self, out)
+        self.export_progress = ExportProgressDialog(self, out, export_weights(exp, rerender_all))
 
         def progress(i, n, name):
             self.msgs.put(("progress", (i, n, f"Exporting: {name} ({i + 1} of {n})...")))
+
+        def finished(i):
+            self.msgs.put(("export_section_done", i))
 
         def work():
             t0 = time.time()
@@ -3472,7 +3608,7 @@ class Aligner:
             try:
                 ns.export_stack(exp, out, quality_db=quality, rerender_all=rerender_all,
                                 log=log, progress=progress,
-                                stop_event=self.stop_event)
+                                stop_event=self.stop_event, parallel=export_parallel(), finished=finished)
                 log(f"Export finished in {time.time() - t0:.0f} s")
                 self.msgs.put(("export_done", (out, None, time.time() - t0)))
             except ns.UserCanceled:
@@ -3576,20 +3712,35 @@ class Aligner:
         self.var_status.set(f"Exported {os.path.basename(out)} in {seconds:.0f} s. The window now shows the exported file; "
                             "later exports build on it, and your original is unchanged.")
         # Continue from the exported file, so later exports only re-render later changes
-        keep_previews, keep_view, cur = self.previews, self.view, self.cur
+        keep_view, cur = self.view, self.cur
+        # The exported file's frames are the sections in their order now (frame k = place k), whatever frames of the opened file they
+        # were: the pictures already loaded are filed under the new numbers. (Kept under the old ones, a section moved since the stack
+        # was opened showed another section's picture under its own outline.)
+        renumber = {sec.frame: k for k, sec in enumerate(self.stack.sections)}
+        keep_previews = {renumber[f]: pv for f, pv in self.previews.items() if f in renumber}
+        keep_frames = {renumber[f] for f in self.frame_previews if f in renumber}
         try:
             stack = ns.open_stack(out)
         except Exception as e:
             messagebox.showwarning("Exported", f"Exported, but couldn't reopen it: {e}", parent=self.root)
             return
         self.stack = stack
-        self.previews, self.view, self.cur = keep_previews, keep_view, cur
+        self.previews, self.frame_previews, self.view, self.cur = keep_previews, keep_frames, keep_view, cur
+        self.__dict__.pop("display_cache", None)
         self.undo = []
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         self.root.title(f"JPX aligner - {os.path.basename(out)}")
         self.refresh_list()
         self.update_controls()
         self.redraw()
+        self.root.after_idle(lambda: self.report_export_time(out, seconds, len(stack.sections)))
+
+    def report_export_time(self, out, seconds, n_sections):
+        """The time an export took, in a dialog that stays until it is closed (the progress window shows it only for a moment)."""
+        took = f"{int(seconds // 60)} min {seconds % 60:.0f} s" if seconds >= 60 else f"{seconds:.0f} s"
+        each = f" ({seconds / n_sections:.1f} s per section)" if n_sections else ""
+        messagebox.showinfo("Export finished", f"Exported {os.path.basename(out)}\n\nin {took}{each}.\n\n"
+                            "The export log (Tools > Open the log folder) has the details.", parent=self.root)
 
     # ---------------------------------------------------------------- run
 

@@ -173,7 +173,7 @@ def export_settings(parent):
     combo = ttk.Combobox(row, textvariable=var, values=[str(n) for n in ja.EXPORT_PARALLEL_CHOICES], state="readonly", width=4)
     combo.pack(side=tk.LEFT, padx=(6, 0))
     combo.bind("<<ComboboxSelected>>", lambda e: ja.save_settings(**{ja.EXPORT_PARALLEL_KEY: int(var.get())}))
-    ttk.Label(box, text=f"More at once uses more of the processors, and about 11 GB more memory each for a large stack (fewer are\n"
+    ttk.Label(box, text=f"More at once uses more of the processors, and roughly 10-20 GB more memory each for a large stack (fewer are\n"
                         f"used if memory is short). The default is {ja.ns.EXPORT_PARALLEL}. Applies from the next export; the export log\n"
                         "says how many were used.",
               foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))

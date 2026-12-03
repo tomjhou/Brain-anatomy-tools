@@ -3570,9 +3570,16 @@ class Aligner:
                 "are online-only and will be downloaded to re-render them. Continue?", parent=self.root):
             return
         planned = "" if st.jpx_path else atlas_step5.planned_jpx_of(self)     # (named in Step 6 before this export)
+        if st.jpx_path:
+            folder, name = st.folder, os.path.basename(st.jpx_path)
+        elif planned:
+            folder, name = os.path.dirname(planned), os.path.basename(planned)
+        else:
+            # (a stack made from a project: the project's folder and name, as Step 6 suggests them. Not the stack's folder, which is
+            # its first image's: for a Leica project, a Metadata folder deep inside the LAS X project, beside the .xlif files)
+            folder, name = atlas_step5.suggested_jpx_name(self)
         out = filedialog.asksaveasfilename(
-            parent=self.root, title="Export JPX", initialdir=os.path.dirname(planned) if planned else st.folder,
-            initialfile=os.path.basename(st.jpx_path) or os.path.basename(planned) or ns.next_free_name(st.folder),
+            parent=self.root, title="Export JPX", initialdir=folder, initialfile=name,
             defaultextension=".jpx",   # (the dialog asks before overwriting)
             filetypes=[("JPX stacks", "*.jpx")])
         if not out:

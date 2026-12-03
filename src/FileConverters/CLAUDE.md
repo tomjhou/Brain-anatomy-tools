@@ -197,6 +197,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   k): export_finished re-files the loaded previews (and frame_previews) under the new numbers. Before, a stack reordered
   since it was opened showed other sections' pictures under the outlines after an export. Then a dialog reports the
   export's time (report_export_time).
+- Export's suggested file: the opened JPX's; else the JPX named in Step 6 (planned_jpx); else, for a stack made from a
+  project, atlas_step5.suggested_jpx_name (the project's folder; for Leica the .xlef's stack name). Not Stack.folder,
+  which for an in-memory stack is its first image's folder (Leica: .../<scan>/Metadata, beside the .xlif files).
 - The export's time-remaining estimate (ExportProgressDialog.estimate, every 0.5 s): work = each section's weight
   (export_weights: re-rendered 0.7 + 0.3 x outline area over the mean; copied 0.02; placeholder 0); work done = the
   sections finished (export_stack's `finished` callback) plus the part of those under way that their time so far makes

@@ -2678,8 +2678,10 @@ EXPORT_PARALLEL = 4   # sections rendered at once (the default of the Settings' 
                       # sox-98D (31 sections, 21264 x 13776 x 4), 2026-12-03, whole export per section: 1 at once 13.9 s, 2 8.6 s,
                       # 4 6.5 s. (Benchmark 2026-12-02, 21440 x 13616 x 3: one encode 6.6 s; two at once 5.6 s each, three 5.2 s.) (An earlier measurement, 2 -> barely faster,
                       # most likely ran one at a time: psutil was not installed, so the memory check assumed 8 GB and allowed 1.)
-EXPORT_CANVASES = 10  # a section's memory, in canvases (w x h x channels x 2 bytes): the render's ~3, and the encoder's own,
-                      # measured at 6.5 more (OpenJPEG's 32-bit planes and wavelet buffers)
+EXPORT_CANVASES = 7   # a section's memory, in canvases (w x h x channels x 2 bytes), for the check of how many go at once. One
+                      # encode on all 20 threads measured 6.5 canvases more than the render's ~3 (OpenJPEG's 32-bit planes and
+                      # wavelet buffers), but several at once use less each (fewer threads; their peaks don't coincide): sox-98D,
+                      # 4 at once, 5 threads each, ~51 GB in all = ~5.5 canvases each (2026-12-03). 7 leaves ~40% over that.
 
 
 def available_memory():

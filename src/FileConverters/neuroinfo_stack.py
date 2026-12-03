@@ -2684,11 +2684,13 @@ EXPORT_CANVASES = 7   # a section's memory, in canvases (w x h x channels x 2 by
                       # 4 at once, 5 threads each, ~51 GB in all = ~5.5 canvases each (2026-12-03). 7 leaves ~40% over that.
 
 
-def available_memory():
-    """Bytes of memory free now (psutil if it is there, else the system's own call), or None if it cannot be told."""
+def available_memory(total=False):
+    """Bytes of memory free now (psutil if it is there, else the system's own call), or None if it cannot be told.
+    total: the computer's whole memory instead (total_memory)."""
     try:
         import psutil
-        return psutil.virtual_memory().available
+        vm = psutil.virtual_memory()
+        return vm.total if total else vm.available
     except Exception:
         pass
     try:
@@ -2702,12 +2704,17 @@ def available_memory():
             st = Status()
             st.length = ctypes.sizeof(Status)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                return int(st.avail)
-        elif hasattr(os, "sysconf") and "SC_AVPHYS_PAGES" in os.sysconf_names:
-            return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+                return int(st.total if total else st.avail)
+        elif hasattr(os, "sysconf") and ("SC_PHYS_PAGES" if total else "SC_AVPHYS_PAGES") in os.sysconf_names:
+            return os.sysconf("SC_PHYS_PAGES" if total else "SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except Exception:
         pass
     return None
+
+
+def total_memory():
+    """Bytes of memory the computer has, or None if it cannot be told."""
+    return available_memory(total=True)
 
 
 def export_workers(stack, n_sections, parallel=None):

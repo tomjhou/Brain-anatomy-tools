@@ -19,14 +19,17 @@ body.split #view { right: var(--twod); }
 .foldBody { padding-bottom: 4px; }
 /* cell detection */
 .dim { color: var(--muted); }
-#detectBox input[type=number] { width: 58px; background: #1b1f29; color: var(--text); border: 1px solid var(--line);
+#detectBox input[type=number], #cellsBox input[type=number] { width: 58px; background: #1b1f29; color: var(--text); border: 1px solid var(--line);
   border-radius: 4px; padding: 1px 4px; font: inherit; }
-#detectBox input.wide { width: 100%; box-sizing: border-box; background: #1b1f29; color: var(--text);
+#detectBox input.wide, #cellsBox input.wide { width: 100%; box-sizing: border-box; background: #1b1f29; color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
 #detectBox select { width: 100%; }
 #detectBox button.gauge { padding: 0 6px; }
 #detectBox button.gauge.on, #detectBox button.toggle.on { background: var(--accent); color: #000; }
-#detectBox details.sub { margin-top: 6px; }
+#detectBox details.sub { margin-top: 6px; border: 1px solid var(--line); border-radius: 5px; padding: 3px 8px; }
+#detectBox details.sub[open] { padding-bottom: 8px; background: rgba(255,255,255,0.025); }
+#d2dPick label { display: block; margin: 2px 0; }
+#d2dPick #d2dNote { margin-top: 3px; font-size: 11px; }
 #detectBox details.sub summary { cursor: pointer; color: var(--muted); }
 #dSizes label { display: flex; gap: 6px; align-items: baseline; margin: 3px 0; color: var(--text); }
 #dProg { width: 100%; margin-top: 6px; }
@@ -61,6 +64,11 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 #editBar .astatus.muted { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 label { display: block; margin: 8px 0 2px; color: var(--muted); }
 input[type=range] { width: 100%; }
+/* the section interval: a setting, not an amount, so the whole track is blue (no filled/empty halves) */
+#every { -webkit-appearance: none; appearance: none; height: 4px; margin: 8px 0; border-radius: 2px; background: #0075ff; }
+#every::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #0075ff;
+  border: 2px solid #dde3ee; cursor: pointer; }
+#every::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: #0075ff; border: 2px solid #dde3ee; }
 .row { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
 button, select { background: #2c3242; color: var(--text); border: 1px solid var(--line); border-radius: 4px;
                  padding: 3px 9px; cursor: pointer; font: inherit; }
@@ -130,6 +138,13 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #cutHost { position: relative; flex: 1; min-height: 0; }
 #cut { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
 #cutGL { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+/* the cell preview at work (detect.js updateBanner): at the top of the 2D view, the step and a bar */
+#detectMsg { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); width: 300px; padding: 8px 14px 10px;
+             border-radius: 6px; background: rgba(18, 20, 26, 0.88); border: 1px solid var(--line); pointer-events: none; z-index: 3; }
+#detectMsg .dmTitle { font-weight: 600; color: var(--text); }
+#dmStep { color: var(--muted); font-size: 12px; margin: 2px 0 6px; }
+#detectMsg .dmTrack { height: 6px; border-radius: 3px; background: #2c3242; overflow: hidden; }
+#dmBar { height: 100%; width: 0; background: #0075ff; transition: width .25s linear; }
 #cutMsg { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: var(--muted); pointer-events: none; }
 #where { padding: 6px 10px; border-top: 1px solid var(--line); min-height: 2.8em; color: var(--text); background: #171a22; }
 #where .acr { color: var(--accent); font-weight: 600; }
@@ -159,6 +174,8 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #anchorTable .arow2 { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
 #anchorTable .arow2 a { color: var(--accent); cursor: pointer; width: 3.2em; }
 #anchorTable .anchorRow { border-radius: 4px; padding: 1px 4px; margin: 0 -4px; border: 1px solid transparent; }
+/* hovered: a faint lift, well below the selected anchor's orange */
+#anchorTable .anchorRow:hover:not(.here) { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.14); }
 #anchorTable .anchorRow.here { background: rgba(255, 150, 40, 0.16); border-color: rgba(255, 150, 40, 0.55); }
 #anchorTable .anchorRow.here .arow2 a { color: #ffb347; font-weight: 600; }
 #anchorTable .apSlider { width: 100%; margin: 0 0 2px; display: block; }
@@ -218,8 +235,29 @@ button:disabled { opacity: 0.45; cursor: default; }
 /* cell detection's black / white levels: the tissue's histogram, and a slider each under it (detect.js) */
 #dLevels { margin: 4px 0; }
 #dHist { display: block; width: 100%; height: 56px; background: #12151c; border-radius: 3px; }
-#dLevels .levelRow { display: flex; gap: 6px; align-items: center; }
-#dLevels .levelRow span { width: 36px; }
-#dLevels .levelRow input[type=range] { flex: 1; min-width: 0; }
-#dLevels .levelRow input[type=number] { width: 64px; background: #1b1f29; color: var(--text); border: 1px solid var(--line);
-  border-radius: 4px; padding: 1px 4px; font: inherit; }
+/* the black and white values, each under its line (drawHist places them) */
+#dHistVals { position: relative; height: 22px; margin-top: 2px; }
+#dHistVals input { position: absolute; top: 0; width: 56px; box-sizing: border-box; background: #1b1f29; color: var(--text);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 3px; font: inherit; font-size: 11px; text-align: center;
+  -moz-appearance: textfield; }
+#dHistVals input::-webkit-inner-spin-button, #dHistVals input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+/* the channel picker: a swatch of the channel's display colour before its name (a native select cannot show one) */
+#dChanPick { position: relative; }
+#dChanBtn { width: 100%; display: flex; align-items: center; gap: 6px; text-align: left; }
+#dChanBtn .nm { flex: 1; }
+#dChanBtn .caret { color: var(--muted); }
+#dChanPick .sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; border: 1px solid rgba(255,255,255,0.35);
+  flex: none; }
+#dChanList { position: absolute; left: 0; right: 0; top: 100%; z-index: 20; margin-top: 2px; background: #2c3242;
+  border: 1px solid var(--line); border-radius: 4px; padding: 2px 0; box-shadow: 0 4px 12px rgba(0,0,0,0.5); }
+#dChanList div { display: flex; align-items: center; gap: 6px; padding: 3px 8px; cursor: pointer; }
+#dChanList div:hover, #dChanList div.sel { background: #3a4257; }
+/* the cell export buttons: shown greyed until a run has found a section's cells; the hover goes to the row, whose tooltip
+   says why (a disabled button shows none) */
+#dSaveRow button:disabled { pointer-events: none; }
+#dMixed { color: #ffc27a; }        /* (kept sections found with different settings: said, not refused) */
+/* the 3D cell dots' size and brightness (detect.js applyDotStyle) */
+#dDotStyle .dotRow { display: flex; gap: 6px; align-items: center; margin: 2px 0; }
+#dDotStyle .dotRow > span:first-child { width: 64px; flex: none; }
+#dDotStyle .dotRow input[type=range] { flex: 1; min-width: 0; }
+#dDotStyle .dotRow > span:last-child { width: 34px; flex: none; text-align: right; }

@@ -26,10 +26,9 @@
   <div class="foldBody">
   <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
   <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="39">
-  <label for="every">Show every <span id="everyN">1</span> section</label>
+  <label for="every">Interval between sections: <span id="everyN">1</span></label>
   <input id="every" type="range" min="1" max="20" value="1">
   <div class="check"><input id="only" type="checkbox"><label for="only">Only the selected section</label></div>
-  <div class="check"><input id="show2d" type="checkbox" checked><label for="show2d">Atlas cut beside it (2D)</label></div>
   <div class="check"><input id="borders3d" type="checkbox" checked><label for="borders3d">Atlas borders on it in 3D</label></div>
   <div class="row">
     <button data-view="side">Side</button><button data-view="top">Top</button>
@@ -60,39 +59,59 @@
     <div class="foldBody">
     <div id="detectOff" class="astatus" hidden>Finding cells works on a JPX opened from the start window's Step 6 card.</div>
     <div id="detectOn" hidden>
-      <label for="dChannel">Channel</label><select id="dChannel"></select>
-      <label>Image size</label><div id="dSizes"></div>
-      <label for="dThr" title="How much brighter than the tissue around it a pixel must be to belong to a cell (in the channel's own units)">Brightness above surroundings</label>
-      <div class="pair"><input id="dThr" type="range" min="1000" max="20000" step="50"><input id="dThrN" type="number" step="50" min="1000"></div>
+      <label for="dChanBtn">Channel</label>
+      <div id="dChanPick"><button id="dChanBtn" type="button" aria-haspopup="listbox"><span class="sw"></span><span class="nm"></span><span class="caret">▾</span></button><div id="dChanList" role="listbox" hidden></div></div>
+      <select id="dChannel" hidden></select>
+      <div id="dLevels" hidden title="The brightness of the section's tissue (bars: how many pixels, on a log scale), and the black and white levels of the 2D picture (drag the white lines, or type a value under them): at or below black shows black, at or above white full brightness. Kept per channel, for every section, until Auto.">
+        <canvas id="dHist"></canvas>
+        <div id="dHistVals"><input id="dBlackN" type="number" title="Black level: at or below this shows black"><input id="dWhiteN" type="number" title="White level: at or above this shows full brightness"></div>
+        <div class="row"><button id="dAuto" title="Back to each section's own levels (1st to 99.9th percentile of its tissue; above surroundings: 0 to its 99.5th percentile)">Auto</button><span id="dLevelsNote" class="dim"></span></div>
+      </div>
+      <label for="dThrN" title="How much brighter than the tissue around it a pixel must be to belong to a cell (in the channel's own units)">Detection threshold</label>
+      <div class="pair"><input id="dThr" type="range" min="0" max="1000" step="1"><input id="dThrN" type="number" step="50" min="1000"></div>
+      <div class="check" title="The 2D view shows, instead of the picture, how much brighter each pixel is than its surroundings (the rolling-ball background): what the detection threshold is compared with; black where the tissue is no brighter than its surroundings."><input id="dSignal" type="checkbox"><label for="dSignal">Show brightness above surround</label></div>
       <label title="A cell's size: the diameter of a circle of the same area. Smaller ones are speckles; larger ones blood vessels or clumps">Cell diameter (µm), smallest and largest</label>
       <div class="pair"><input id="dMin" type="number" step="0.5" min="0.5"><button id="dMinG" class="gauge" title="Measure the smallest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button>
         <span class="dim">to</span><input id="dMax" type="number" step="1" min="1"><button id="dMaxG" class="gauge" title="Measure the largest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button></div>
-      <details class="sub"><summary>More settings</summary>
+      <details class="sub"><summary>More settings<span id="dHalfNote" class="dim" hidden> (half size on)</span></summary>
         <label for="dBg" title="The tissue around a cell: a blur this wide (sigma, µm). Wider: dim cells next to bright tissue are kept">Surroundings (µm)</label><input id="dBg" type="number" step="5" min="5">
         <label for="dSm" title="Smoothing against pixel noise before the threshold (sigma, µm); 0: none">Smoothing (µm)</label><input id="dSm" type="number" step="0.25" min="0">
+        <label title="Full size finds cells in the JPX's own pixels. Half size decodes and searches at half the resolution: about 3 times faster, for a first look; small cells may be missed">Image size</label><div id="dSizes"></div>
+        <label title="Which picture the 2D view shows while the preview is on">2D picture</label>
+        <div id="d2dPick">
+          <label><input type="radio" name="d2d" value="channel" checked>This channel, full resolution</label>
+          <label><input type="radio" name="d2d" value="all">All channels, as elsewhere in Step 6</label>
+          <div id="d2dNote" class="dim" hidden>The histogram and black / white levels apply to the full-resolution channel only: hidden while all channels are shown.</div>
+        </div>
       </details>
-      <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button></div>
-      <div class="check"><input id="dDetail" type="checkbox" checked><label for="dDetail">Show the channel in full detail</label></div>
-      <div class="check" title="The 2D view shows, instead of the picture, how much brighter each pixel is than its surroundings (the rolling-ball background): what the threshold is compared with. Grey: black where the tissue is no brighter than its surroundings."><input id="dSignal" type="checkbox"><label for="dSignal">Show brightness above surroundings</label></div>
+      <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button><button id="dKeep" disabled title="Keep the cells the preview shows for this section, with these settings, as a run would: they are exported, and a run with the same settings does not find them again">Keep this section's cells</button></div>
       <div id="dSignalKey" class="astatus" hidden></div>
-      <div id="dLevels" hidden title="The brightness of the section's tissue (bars: how many pixels, on a log scale), and the black and white levels of the 2D picture: at or below Black shows black, at or above White full brightness. Kept per channel, for every section, until Auto.">
-        <canvas id="dHist"></canvas>
-        <div class="levelRow"><span class="dim">Black</span><input id="dBlack" type="range" min="0" max="1000" step="1"><input id="dBlackN" type="number"></div>
-        <div class="levelRow"><span class="dim">White</span><input id="dWhite" type="range" min="0" max="1000" step="1"><input id="dWhiteN" type="number"></div>
-        <div class="row"><button id="dAuto" title="Back to each section's own levels (1st to 99.9th percentile of its tissue; above surroundings: 0 to its 99.5th percentile)">Auto</button><span id="dLevelsNote" class="dim"></span></div>
-      </div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
       <progress id="dProg" max="1" value="0" hidden></progress>
       <div id="dRunStatus" class="astatus"></div>
-      <div id="dExport" hidden>
-        <label for="dFile">Export as (saved beside the JPX)</label><input id="dFile" type="text" class="wide">
-        <label for="dMarker">Marker name (the file's first column)</label><input id="dMarker" type="text" class="wide" value="Marker 1">
-        <div class="row"><button id="dSave">Export .csv</button></div>
-        <div id="dSaveStatus" class="astatus"></div>
-      </div>
+    </div>
+    </div>
+  </details>
+  <details class="fold" id="cellsBox">
+    <summary title="The cells found (Keep, or Find cells in all sections): step through the sections to see each one's cells, without any detection running; show them in 3D; export them. Opening D folds C (its preview stops).">D: Cells</summary>
+    <div class="foldBody">
+    <div id="cellsOn" hidden>
+      <div id="dKeptStatus" class="astatus"></div>
+      <div id="dSecKept" class="astatus"></div>
+        <div id="dExport">
+          <label for="dFile">Export as (saved beside the JPX)</label><input id="dFile" type="text" class="wide">
+          <label for="dMarker">Marker name (the file's first column)</label><input id="dMarker" type="text" class="wide" value="Marker 1">
+          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), name_transforms (the transforms now shown) and name_points.csv, beside the JPX">Export for NeuroInfo (.xml)</button></div>
+          <div id="dMixed" class="astatus" hidden></div>
+          <div id="dSaveStatus" class="astatus"></div>
+        </div>
     </div>
     <div class="check"><input id="d3d" type="checkbox" checked><label for="d3d">Cells in the 3D view</label></div>
+    <div id="dDotStyle" title="How the found and loaded cells are drawn in 3D: faint dots that add up where cells crowd, so dense regions glow. Fewer cells: raise the brightness; very many: lower it. (The preview's section stays solid yellow.)">
+      <div class="dotRow"><span class="dim">Dot size</span><input id="dDotSize" type="range" min="1" max="5" step="0.5"><span id="dDotSizeN" class="dim"></span></div>
+      <div class="dotRow"><span class="dim">Brightness</span><input id="dDotBright" type="range" min="0" max="100" step="1"><span class="dim"></span></div>
+    </div>
     <div class="row"><button id="dLoad" title="Show the cells of a NeuroInfo-style _points.csv (NeuroInfo's own, or one exported here) in the 3D view">Load cells from a .csv…</button>
       <input id="dLoadFile" type="file" accept=".csv" multiple hidden></div>
     <div id="dLoaded"></div>
@@ -157,7 +176,7 @@
   <div id="twodBar">
     <!-- the section's name, and what a drag in the view moves (view2d.js showMode) -->
     <div class="title" id="twodTitle"><span id="twodName"></span><span id="modeBadge" hidden></span></div>
-    <button id="close2d" title="Close the 2D panel">✕</button>
+    <button id="close2d" title="Close the 2D panel (deselects the section; pick one to open it again)">✕</button>
     <div class="group"><button id="prev" title="Previous section (←)">◄</button><button id="next" title="Next section (→)">►</button></div>
     <!-- the atlas overlay's controls, in one outlined box -->
     <fieldset class="atlasBox"><legend>Atlas</legend>
@@ -183,7 +202,7 @@
       <span id="secOffset" class="dim"></span></div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button></div>
   </div>
-  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div></div>
+  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
   <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->

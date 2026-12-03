@@ -10,7 +10,11 @@ is what is searched).
                             {"op": "preview", "id", "params"}       preview: the section's cells with these settings
                             {"op": "run", "params"}                 every section, in the background
                             {"op": "cancel"}
+                            {"op": "keep"}                          the preview's cells (its section, its settings) kept as a
+                                                                    run's: exported, and not found again by a run with them
                             {"op": "export", "file", "marker"}      the run's cells as NeuroInfo's _points.csv, beside the JPX
+                            {"op": "export_xml", "file", "marker"}  ... as a NeuroInfo data file: <name>.xml, <name>_transforms,
+                                                                    <name>_points.csv
   GET  /detect/tile         ?id&gen&channel&level&x&y: a TILE-pixel tile of the previewed section's channel at level L
                             (the decoded frame shrunk 2**L times): the detail the 2D panel shows over the picture
   GET  /detect/results.json every finished section's cells (for a page opened or reloaded during or after a run)
@@ -36,14 +40,24 @@ import numpy as np
 
 import cell_detect as cd
 
+from collections import OrderedDict
+
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
 HIST_BINS = 128             # the black / white sliders' histogram: bars
-# the lowest threshold allowed, for 16-bit pictures (scaled to the bit depth: 4 for 8 bits). Below it nearly all tissue
+# the lowest threshold allowed, for 16-bit pictures (scaled to the bit depth the pictures use: 4 for 8 bits, 62 for a
+# 12-bit camera's values held in 16 bits, as Leica's are: see min_threshold). Below it nearly all tissue
 # counts (G3 section 131 in EGFP: half the tissue is 474 above its surroundings; at 1000, 60 000 speckle "cells" and 19
 # M pixels to prepare; at 300, 83 M pixels, 40 s, 0.8 GB), while real cells take 3000 or more
 MIN_THRESHOLD_16BIT = 1000
+PEAK_SLACK = 1.1             # a frame's brightest value may overshoot its bits' top by this much (lossy coding): 4104 is 12 bits
 FLOOR_FRACTION = 0.4         # a preview prepares the cells of thresholds down to this fraction of the one asked for
+# sections whose decoded frame (and its signal, peaks, basins) are kept after moving on: as many as memory allows, keeping
+# free two more frames plus this share of the computer's memory (at least the minimum); see _trim_frames
+FRAME_CACHE_RESERVE = 0.10
+FRAME_CACHE_RESERVE_MIN = 4.0e9
+FRAME_CACHE_UNKNOWN = 4       # (the most kept when free memory cannot be told)
+CELL_CACHE_MAX = 64           # (section, settings) -> cells: a section shown again with the same settings has them at once
 FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
@@ -87,7 +101,11 @@ class DetectionSession:
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
                    "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {},
                    "basins": None, "stage": None, "stage_t": 0.0, "sig_gen": 0}
-        self.tile_cache = {}                   # (gen, channel, level, x, y) -> PNG bytes, oldest first
+        self.tile_cache = {}                   # (id, gen, channel, level, x, y, ...) -> PNG bytes, oldest first
+        self.gen_count = 0                     # numbers each decoded frame and signal (pv gen, sig_gen)
+        self.peak_seen = None                  # the brightest value in the frames decoded so far (min_threshold)
+        self.seq = 0                           # each state told is numbered: the page drops one older than it has
+        self.boot = f"{time.time():.3f}"        # (and which session numbered it: a restarted one counts from 1 again)
         self.pv_request = None
         self.pv_event = threading.Event()
         threading.Thread(target=self._preview_worker, daemon=True, name="detect-preview").start()
@@ -95,6 +113,9 @@ class DetectionSession:
         self.run = {"running": False, "done": 0, "total": 0, "cells": 0, "started": 0.0, "error": "", "params": None,
                     "finished": False, "eta": None}
         self.results = {}                      # id -> dict of arrays (cell_detect) + "atlas" (n x 3)
+        self.result_params = {}                # id -> the settings its cells were found with (Params.as_dict)
+        self.frames = OrderedDict()            # (id, skip) -> a previewed section's pv fields, oldest first (FRAME_CACHE_*)
+        self.cell_cache = OrderedDict()        # (id, settings key) -> cells, oldest first (CELL_CACHE_MAX)
         self.cancel_flag = threading.Event()
         self.saved_to = ""
         self.export_folder = Path(self.jpx).parent         # (where exports go)
@@ -121,18 +142,24 @@ class DetectionSession:
 
     def state(self):
         with self.lock:
+            # (numbered: a request's reply, made before the work, can reach the page after the worker's own later news,
+            # e.g. a threshold change finished in milliseconds; the page keeps the newest)
+            self.seq += 1
             pv = self.pv
             run = dict(self.run)
-            if run["running"] and run["done"]:
-                per = (time.time() - run["started"]) / run["done"]
+            if run["running"] and run["done"] > run.get("reused", 0):
+                per = (time.time() - run["started"]) / (run["done"] - run.get("reused", 0))
                 run["eta"] = round(per * (run["total"] - run["done"]))
             return {
+                "seq": self.seq, "boot": self.boot,
                 "available": True,
                 "sections": len(self.order),
                 "channels": [{"name": c.name, "color": list(c.color)} for c in self.stack.channel_info] or
                             [{"name": f"channel {i + 1}", "color": [255, 255, 255]} for i in range(self.stack.channels)],
                 "bits": int(getattr(self.stack, "bit_depth", 16) or 16),
                 "frame": {"w": self.W, "h": self.H, "pixel_um": self.px},
+                # (each section's z, as a _points.csv's Experiment z gives it: the page places loaded cells on sections)
+                "section_z": {sid: self.reg.section_z(n) for sid, (_sec, n) in self.sections.items()},
                 "sizes": [{"skip": k, "label": "Full size" if k == 0 else "Half size", "pixel_um": self.px * 2 ** k,
                            "estimate_s": self.estimate(k), "measured": bool(self.times[k])} for k in (0, 1)],
                 "preview": {"id": pv["id"], "skip": pv["skip"], "busy": pv["busy"], "error": pv["error"],
@@ -143,25 +170,48 @@ class DetectionSession:
                             "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
                             "sig_channel": pv["key_sig"][0] if pv["key_sig"] else None},
                 "run": run,
-                "results": {"sections": len(self.results), "cells": int(sum(len(r["u"]) for r in self.results.values()))},
+                "results": {"sections": len(self.results), "cells": int(sum(len(r["u"]) for r in self.results.values())),
+                            "by_params": self._results_by_params()},
+                "kept": bool(pv["id"] is not None and pv.get("cells_p") and pv["cells"] is not None
+                             and self.result_params.get(pv["id"]) == pv["cells_p"]),    # (the preview's cells are kept)
+                "cached_sections": [k[0] for k in self.frames if k[1] == pv["skip"]],
                 "saved_to": self.saved_to,
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
                 "min_threshold": self.min_threshold(),
+                "min_known": self.peak_seen is not None,    # (until a frame is decoded the floor may still drop: 12-bit)
+                "peak_seen": self.peak_seen,
             }
+
+    def _results_by_params(self):
+        """[{"params", "sections"}]: the settings the kept cells were found with (more than one: a mixed export)."""
+        groups = {}
+        for sid in self.results:
+            q = self.result_params.get(sid) or {}
+            groups.setdefault(_pkey(q), [q, 0])[1] += 1
+        return [{"params": q, "sections": k} for q, k in groups.values()]
 
     def _tell(self):
         self.view._broadcast({"kind": "detect", "state": self.state()})
 
     # ---- requests --------------------------------------------------------------------------------------------------
     def min_threshold(self):
+        """The lowest threshold allowed: MIN_THRESHOLD_16BIT scaled to the bits the pictures use. A JPX's own bit depth says
+        16 for a 12-bit camera's values (Leica: up to 4095) held in 16 bits, and 1000 was then a quarter of their range; so once
+        a frame has been decoded, the bits its brightest value needs count instead (4095 -> 12 bits -> 62; with PEAK_SLACK, as
+        the JPX's lossy coding overshoots a little: sox-98H's 12-bit frames peak at 4104). (A 16-bit stack whose
+        first frames are dim gets a lower floor until a brighter one comes: the floor only rises after that.)"""
         bits = int(getattr(self.stack, "bit_depth", 16) or 16)
+        if self.peak_seen is not None and bits > 8:
+            bits = min(bits, max(8, int(self.peak_seen / PEAK_SLACK).bit_length()))
         return max(1, round(MIN_THRESHOLD_16BIT * 2 ** (bits - 16)))
 
-    def params_of(self, data):
-        """The page's settings, the threshold no lower than min_threshold."""
+    def params_of(self, data, clamp=True):
+        """The page's settings, the threshold no lower than min_threshold (a preview's is held to it only once its frame is
+        decoded: before that the floor is the 16-bit one, which a 12-bit stack's lower threshold must not be raised to)."""
         p = cd.Params.from_dict(data.get("params"))
-        p.threshold = max(float(self.min_threshold()), p.threshold)
+        if clamp:
+            p.threshold = max(float(self.min_threshold()), p.threshold)
         return p
 
     def handle(self, query, data):
@@ -171,7 +221,7 @@ class DetectionSession:
             if sid not in self.sections:
                 return {"error": "this section has no frame in the JPX to search"}
             with self.lock:
-                self.pv_request = (sid, self.params_of(data))
+                self.pv_request = (sid, self.params_of(data, clamp=False))
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
             self.pv_event.set()
         elif op == "histogram":
@@ -180,10 +230,15 @@ class DetectionSession:
             self.start_run(self.params_of(data))
         elif op == "cancel":
             self.cancel_flag.set()
-        elif op == "export":
+        elif op == "keep":
+            err = self.keep()
+            if err:
+                return dict(self.state(), error=err)
+        elif op in ("export", "export_xml"):
             try:
-                self.export(data.get("file") or self.state()["default_file"], data.get("marker") or "Marker 1",
-                            overwrite=bool(data.get("overwrite")))
+                f = self.export if op == "export" else self.export_neuroinfo
+                f(data.get("file") or self.state()["default_file"], data.get("marker") or "Marker 1",
+                  overwrite=bool(data.get("overwrite")))
             except FileExistsError as e:
                 return dict(self.state(), exists=str(e))
             except (OSError, ValueError) as e:
@@ -219,18 +274,79 @@ class DetectionSession:
     def _superseded(self):
         return self.pv_request is not None
 
+    def _cached_cells(self, sid, p):
+        """Cells found before for this section with exactly these settings (kept, or an earlier preview's), or None."""
+        q = p.as_dict()
+        with self.lock:
+            if sid in self.results and self.result_params.get(sid) == q:
+                return self.results[sid]
+            got = self.cell_cache.get((sid, _pkey(q)))
+            if got is not None:
+                self.cell_cache.move_to_end((sid, _pkey(q)))
+            return got
+
+    def _stash_frame(self):
+        """The section previewed until now is kept (FRAME_KEYS of pv) for a return to it, as memory allows."""
+        pv = self.pv
+        if pv["id"] is None or pv["img"] is None:
+            return
+        with self.lock:
+            self.frames[(pv["id"], pv["skip"])] = {k: pv.get(k) for k in FRAME_KEYS}
+            self.frames.move_to_end((pv["id"], pv["skip"]))
+        self._trim_frames(_frame_bytes(pv))
+
+    def _trim_frames(self, incoming):
+        """Drops the oldest kept frames while free memory is short of what the next frame (about `incoming` bytes) and its
+        work need (two frames) plus the reserve: FRAME_CACHE_RESERVE of the computer's memory, at least
+        FRAME_CACHE_RESERVE_MIN (192 GB: 19 GB). No other limit: memory decides how many. If memory cannot be told,
+        FRAME_CACHE_UNKNOWN sections at most."""
+        import neuroinfo_stack as ns
+        total = ns.total_memory()
+        reserve = max(FRAME_CACHE_RESERVE_MIN, FRAME_CACHE_RESERVE * total) if total else FRAME_CACHE_RESERVE_MIN
+        while True:
+            with self.lock:
+                if not self.frames:
+                    return
+                avail = ns.available_memory()
+                if avail is None:
+                    if len(self.frames) <= FRAME_CACHE_UNKNOWN:
+                        return
+                elif avail >= 2 * incoming + reserve:
+                    return
+                self.frames.popitem(last=False)         # (its arrays are freed at once: nothing else holds them)
+
+    def clear_frames(self):
+        with self.lock:
+            self.frames.clear()
+
     def _preview(self, sid, p):
         sec, n = self.sections[sid]
         pv = self.pv
         with self.lock:
             pv.update(busy=True, error="", stage=None)
         self._tell()
+        # cells found before with these settings: shown at once (the picture's detail follows when it is decoded)
+        q = cd.Params.from_dict(p.as_dict())
+        if self.peak_seen is not None:
+            q.threshold = max(float(self.min_threshold()), q.threshold)
+        early = self._cached_cells(sid, q)
+        if early is not None:
+            self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(early, n),
+                                  "params": {"channel": q.channel, "threshold": q.threshold, "min_um": q.min_um, "max_um": q.max_um}})
         size = "full" if p.skip == 0 else "half"
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
+            self._stash_frame()
             with self.lock:
-                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, cells=None, key_sig=None, key_pk=None, levels=None,
-                          dims=None, display={})
-                self.tile_cache.clear()
+                kept = self.frames.pop((sid, p.skip), None)
+            if kept is not None:                        # (a section seen lately: nothing to read or decode)
+                with self.lock:
+                    pv.update(kept, id=sid, skip=p.skip, cells=None, cells_p=None)
+                self._tell()
+        if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
+            with self.lock:
+                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, cells=None, cells_p=None, key_sig=None,
+                          key_pk=None, levels=None, dims=None, display={})
+            self._trim_frames(_frame_bytes(pv) or (self.W * self.H * 2 * max(1, self.stack.channels) >> 2 * p.skip))
             self._stage("Reading the section's picture from the JPX (the whole frame: slow over a network drive)")
             t0 = time.time()
             stream, frame = cd.read_stream(self.jpx, self.boxes[sec.frame], p.skip)
@@ -239,13 +355,17 @@ class DetectionSession:
             img = cd.decode(stream, p.skip, frame)
             del stream
             t2 = time.time()
+            peak = int(img[::4, ::4].max()) if img.size else 0       # (a sample: 12 vs 16 bits shows in any)
             with self.lock:
-                pv.update(img=img, gen=pv["gen"] + 1, dims=[int(img.shape[1]), int(img.shape[0])])
+                self.peak_seen = peak if self.peak_seen is None else max(self.peak_seen, peak)
+                self.gen_count += 1                # (never reused: a kept section brings its own gen back)
+                pv.update(img=img, gen=self.gen_count, dims=[int(img.shape[1]), int(img.shape[0])])
                 self.times[p.skip].update(read=t1 - t0, decode=t2 - t1)
             self._tell()                       # (the page can show the section's tiles while its cells are found)
             if self._superseded():
                 return
         img, px = pv["img"], self.px * 2 ** p.skip
+        p.threshold = max(float(self.min_threshold()), p.threshold)     # (the floor known now: a frame has been decoded)
         key_sig = (p.channel, p.background_um, p.smooth_um)
         tf = time.time()
         if pv["key_sig"] != key_sig:
@@ -260,7 +380,8 @@ class DetectionSession:
             in_tissue = s_t[ch[::8, ::8] > 0]          # (the signal over the tissue, zeros too: what its picture shows)
             s_t = s_t[s_t > 0]
             with self.lock:
-                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, sig_gen=pv["sig_gen"] + 1,
+                self.gen_count += 1
+                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, sig_gen=self.gen_count,
                           levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0,
                                   "signal_white": max(1.0, float(np.percentile(in_tissue, 99.5))) if in_tissue.size else 65535.0})
             if self._superseded():
@@ -292,7 +413,11 @@ class DetectionSession:
             if not self.times[p.skip].get("find") or key_sig != pv.get("timed_key"):
                 self.times[p.skip]["find"] = time.time() - tf + 4.0     # (+ the run's channel means and atlas positions)
                 pv["timed_key"] = key_sig
-            pv.update(cells=cells, busy=False, stage=None)
+            pv.update(cells=cells, cells_p=p.as_dict(), busy=False, stage=None)
+            self.cell_cache[(sid, _pkey(p.as_dict()))] = cells
+            self.cell_cache.move_to_end((sid, _pkey(p.as_dict())))
+            while len(self.cell_cache) > CELL_CACHE_MAX:
+                self.cell_cache.popitem(last=False)
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n),
                               "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um}})
         self._tell()
@@ -329,7 +454,7 @@ class DetectionSession:
             own = (float(query["lo"]), float(query["hi"])) if "lo" in query and "hi" in query else None
         except ValueError:
             own = None
-        key = (gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ()) + (own or ())
+        key = (pv["id"], gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ()) + (own or ())
         with self.lock:
             png = self.tile_cache.pop(key, None)
             if png is not None:
@@ -419,27 +544,57 @@ class DetectionSession:
         body = {"sections": {sid: self._cells_message(r, self.sections[sid][1]) for sid, r in items}}
         return json.dumps(body).encode(), "application/json", 200
 
+    # ---- keep: the preview's cells as a run's -------------------------------------------------------------------------
+    def keep(self):
+        """The previewed section's cells, as shown (its settings), kept as a run would keep them: with every channel's
+        mean and atlas positions. Returns an error text, or ""."""
+        with self.lock:
+            pv = dict(self.pv)
+            if self.run["running"]:
+                return "A run is going: wait for it to finish (or stop it)."
+        if pv["busy"] or pv["cells"] is None or not pv.get("cells_p") or pv["basins"] is None or pv["img"] is None:
+            return "The preview is not ready: wait for its cells."
+        sid, n = pv["id"], self.sections[pv["id"]][1]
+        p = cd.Params.from_dict(pv["cells_p"])
+        cells = cd.cells_at(pv["basins"], self.px * 2 ** p.skip, p, img=pv["img"], scale=2 ** p.skip)
+        u, v = cells["u"] + 0.5, cells["v"] + 0.5
+        cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
+        with self.lock:
+            self.results[sid] = cells
+            self.result_params[sid] = p.as_dict()
+            self.saved_to = ""
+        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "cells": self._cells_message(cells, n)})
+        self._tell()
+        return ""
+
     # ---- the run -----------------------------------------------------------------------------------------------------
     def start_run(self, p):
+        """Every section not yet found with exactly these settings (kept ones are, and stay); the others' cells go."""
+        q = p.as_dict()
         with self.lock:
             if self.run["running"]:
                 return
             self.cancel_flag.clear()
-            self.results = {}
+            keep = [sid for sid in self.order if sid in self.results and self.result_params.get(sid) == q]
+            self.results = {sid: self.results[sid] for sid in keep}
+            self.result_params = {sid: q for sid in keep}
+            todo = [sid for sid in self.order if sid not in self.results]
             self.saved_to = ""
-            self.run = {"running": True, "done": 0, "total": len(self.order), "cells": 0, "started": time.time(),
-                        "error": "", "params": p.as_dict(), "finished": False, "eta": None}
-        self.view._broadcast({"kind": "detect_clear"})
-        threading.Thread(target=self._run, args=(p,), daemon=True, name="detect-run").start()
+            self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
+                        "cells": int(sum(len(r["u"]) for r in self.results.values())), "started": time.time(),
+                        "error": "", "params": q, "finished": False, "eta": None}
+        self.clear_frames()                    # (the run needs the memory: a few frames at once)
+        self.view._broadcast({"kind": "detect_clear", "keep": keep})
+        threading.Thread(target=self._run, args=(p, todo), daemon=True, name="detect-run").start()
         self._tell()
 
-    def _run(self, p):
+    def _run(self, p, todo):
         q_read, q_dec = queue.Queue(maxsize=1), queue.Queue(maxsize=1)
         stop = object()
         timing = {"read": [], "decode": [], "find": []}
 
         def reader():
-            for sid in self.order:
+            for sid in todo:
                 if self.cancel_flag.is_set():
                     break
                 sec, _n = self.sections[sid]
@@ -493,6 +648,7 @@ class DetectionSession:
                         timing["find"].append(time.time() - t)
                         with self.lock:
                             self.results[sid] = cells
+                            self.result_params[sid] = p.as_dict()
                         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False,
                                               "cells": self._cells_message(cells, n)})
                     except MemoryError:
@@ -545,6 +701,140 @@ class DetectionSession:
         os.replace(tmp, path)
         with self.lock:
             self.saved_to = str(path)
+
+    def export_neuroinfo(self, file_name, marker, overwrite=False):
+        """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
+        '<name>.xml' (the JPX named in its images, one marker of points: experiment um, d = strength), '<name>_transforms'
+        (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv'.
+        Returns the XML's path."""
+        name = os.path.basename(str(file_name).strip())
+        for ext in (".xml", ".csv"):
+            if name.lower().endswith(ext):
+                name = name[:-len(ext)]
+        name = name.removesuffix("_points")
+        if not name:
+            raise ValueError("no file name")
+        folder = Path(self.export_folder)
+        xml_path, tf_folder, csv_path = folder / f"{name}.xml", folder / f"{name}_transforms", folder / f"{name}_points.csv"
+        # NeuroInfo's own files are never written over (as Step 6's Save): a name that is a NeuroInfo data file's, or whose
+        # _transforms folder holds transforms not written here, is refused even with overwrite
+        foreign = _foreign_neuroinfo(xml_path, tf_folder)
+        if foreign:
+            raise ValueError(f"{foreign} is NeuroInfo's own, not an export from here: it is never written over. Choose another name.")
+        if not overwrite:                    # (says each one there already, one per line: the page lists them)
+            there = [p for p in (xml_path, tf_folder, csv_path) if p.exists()]
+            if there:
+                raise FileExistsError("\n".join(str(p) for p in there))
+        with self.lock:
+            items = [(sid, self.results[sid]) for sid in self.order if sid in self.results]
+        if not items:
+            raise ValueError("no cells found yet: run the detection on all sections first")
+        reg = self.reg
+        jpx = Path(self.jpx)
+        xml = neuroinfo_xml(items, self.sections, reg, self.stack, marker, jpx.name, len(self.boxes))
+        csv_text = points_csv(items, self.sections, reg, self.stack, marker)
+        import atlas_alignment as aa
+        import atlas_edit as ae
+        aa.write_transforms(reg, tf_folder, stack_name=jpx.stem)
+        ae._add_saved_folder(tf_folder)       # (ours from now on: a later export under this name may write over it)
+        for path, text in ((csv_path, csv_text), (xml_path, xml)):        # (the XML last: it is what NeuroInfo opens)
+            tmp = path.with_name(path.name + ".partial")
+            with open(tmp, "w", encoding="latin-1", errors="replace", newline="") as f:
+                f.write(text)
+            os.replace(tmp, path)
+        with self.lock:
+            self.saved_to = str(xml_path)
+        return xml_path
+
+
+EXPORT_MARK = "Cells found by the Section Assembler (Step 6, cell detection)"      # (our XMLs' description)
+
+
+def _foreign_neuroinfo(xml_path, tf_folder):
+    """The name of what an export under this name would write over that NeuroInfo made (not this program), or "": an
+    .xml without our description, or a _transforms folder with transform files that Step 6 did not write (atlas_edit
+    is_ours: its saves and these exports are remembered)."""
+    import atlas_alignment as aa
+    import atlas_edit as ae
+    if xml_path.exists():
+        try:
+            with open(xml_path, "r", encoding="latin-1", errors="replace") as f:
+                head = f.read(4096)
+        except OSError:
+            head = ""
+        if EXPORT_MARK not in head:
+            return xml_path.name
+    if tf_folder.is_dir() and not ae.is_ours(tf_folder) and any(aa.FILE_RE.match(p.name) for p in tf_folder.iterdir()):
+        return tf_folder.name
+    return ""
+
+
+FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
+
+
+def _pkey(q):
+    """Settings (Params.as_dict) as a key: equal settings, equal keys."""
+    return tuple(sorted((k, float(v)) for k, v in (q or {}).items()))
+
+
+def _frame_bytes(pv):
+    """Memory a previewed section holds: its decoded frame, signal, peaks and basins."""
+    total = 0
+    for k in ("img", "sig", "peaks"):
+        a = pv.get(k)
+        total += getattr(a, "nbytes", 0) if a is not None else 0
+    B = pv.get("basins")
+    if B is not None:
+        total += sum(getattr(B, f).nbytes for f in ("peak_x", "peak_y", "peak_s", "pix_b", "pix_x", "pix_y", "pix_v"))
+    return total
+
+
+def neuroinfo_xml(items, sections, reg, stack, marker, jpx_name, slices, color="#800080"):
+    """NeuroInfo's data file text, as its own cell detection writes it (G12's files: ISO-8859-1, CRLF, the header copied
+    as NeuroInfo writes it, an all-black thumbnail; points 'x y z d': experiment um, x = px u, y = -px v, z = the section's
+    depth, d = strength; NeuroInfo's own detections keep no section number either)."""
+    esc = lambda s: (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;"))
+    px = float(stack.pixel_um)
+    L = ['<?xml version="1.0" encoding="ISO-8859-1"?>',
+         '<mbf version="4.0" xmlns="https://www.mbfbioscience.com/filespecification"',
+         ' xmlns:nl="https://www.mbfbioscience.com/filespecification"',
+         ' appname="NeuroInfo" appversion="2024.1.1" apprrid="SCR_016788" insrrid="SCR_004314">',
+         f'<description><![CDATA[{EXPORT_MARK}]]></description>',
+         '<descriptionname><![CDATA[]]></descriptionname>',
+         '<descriptionstudy><![CDATA[]]></descriptionstudy>',
+         '<descriptionanimal><![CDATA[]]></descriptionanimal>',
+         '<descriptionnotes><![CDATA[]]></descriptionnotes>',
+         '<filefacts>',
+         '  <sectionmanager currentsection="" sectioninterval="0" startingsection="0"/>',
+         '</filefacts>',
+         '<registration>',
+         '    <coordinate-space name="Default Atlas" type = "Source"/>>',       # (sic: NeuroInfo's own)
+         '    <coordinate-space name="Default Experiment" type = "Target"/>>',
+         '    <calibration></calibration>',
+         '</registration>',
+         '<property name="TimePointManager"><n>2</n><s>-1</s><s>-1</s><n>0</n></property>',
+         '<images>',
+         '  <image>',
+         f'    <filename>{esc(jpx_name)}</filename>',
+         '    <channels merge="no">',
+         '      <channel id="red" source="none"/>',
+         '      <channel id="green" source="none"/>',
+         '      <channel id="blue" source="none"/>',
+         '    </channels>',
+         f'    <scale x="{px:.6f}" y="{px:.6f}"/>',
+         f'    <coord x="0.000000" y="0.000000" z="{float(reg.z0_um):.6f}"/>',
+         f'    <zspacing z="{float(reg.z_spacing_um):.6f}" slices="{int(slices)}"/>',
+         '  </image>',
+         '</images>',
+         '<thumbnail cols="64" rows="64">']
+    L += ['  <thumbnail-line>0x' + '0' * 384 + '</thumbnail-line>'] * 64
+    L += ['</thumbnail>', f'<marker type="Cross" color="{color}" name="{esc(marker)}" varicosity="false">']
+    for sid, r in items:
+        z = reg.section_z(sections[sid][1])
+        u, v, d = np.asarray(r["u"]) + 0.5, np.asarray(r["v"]) + 0.5, np.asarray(r["strength"], float)
+        L += [f'  <point x="{px * a:.2f}" y="{-px * b:.2f}" z="{z:.2f}" d="{s:.2f}"/>' for a, b, s in zip(u, v, d)]
+    L += ['</marker>', '</mbf>', '']
+    return "\r\n".join(L)
 
 
 def points_csv(items, sections, reg, stack, marker):

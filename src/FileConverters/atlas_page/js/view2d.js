@@ -13,7 +13,7 @@
 // section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
 import { $, state, overlayOpacity, levelOpen, movesAlone } from './state.js';
-import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId } from './scene3d.js';
+import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
@@ -88,7 +88,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
 export const cut = $('cut');
 const ctx = cut.getContext('2d');
 export function layout() {
-  const split = $('show2d').checked && (state.selected !== null || state.waiting != null);   // (waiting: scene3d's goTo)
+  const split = state.selected !== null || state.waiting != null;   // (waiting: scene3d's goTo)
   document.body.classList.toggle('split', split);
   resize();
 }
@@ -296,7 +296,7 @@ cut.addEventListener('pointerleave', () => { whereNext = null; });
 $('prev').addEventListener('click', () => step(-1));
 $('next').addEventListener('click', () => step(1));
 $('fit').addEventListener('click', () => { fit(); drawCut(); });
-$('close2d').addEventListener('click', () => { $('show2d').checked = false; layout(); });
+$('close2d').addEventListener('click', () => select(null, false));   // (the panel shows whenever a section is selected)
 $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('showPrev').addEventListener('change', drawCut);
@@ -305,4 +305,3 @@ $('cutOp').addEventListener('input', () => {   // (the server's cut: asked for a
   if (!gpu.ready && (overlayOpacity().boost > 0 || cutBoost > 0)) refreshCut();
   restyleBorders(); drawCut(); draw();
 });
-$('show2d').addEventListener('change', () => { layout(); if (state.selected !== null) refreshCut(); });

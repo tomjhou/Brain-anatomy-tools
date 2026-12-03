@@ -131,6 +131,7 @@ const ARROW = { gap: 200, shaft: 330, head: 210, shaftR: 45, headR: 120, color: 
 // (shaded, so that they look solid: lit by a light at the camera, a little from above, and an even fill; the rest of the
 // scene's materials are unlit, so these lights touch only the arrows)
 const arrowMaterial = new THREE.MeshLambertMaterial({ color: ARROW.color, emissive: 0x3a1800 });
+const arrowHoverMaterial = new THREE.MeshLambertMaterial({ color: 0xffc27a, emissive: 0x8a4a10 });   // (under the pointer)
 const shaftGeom = new THREE.CylinderGeometry(ARROW.shaftR, ARROW.shaftR, ARROW.shaft, 24);
 const headGeom = new THREE.ConeGeometry(ARROW.headR, ARROW.head, 32);
 scene.add(new THREE.AmbientLight(0xffffff, 0.55));
@@ -139,21 +140,32 @@ arrowLight.position.set(0.5, 1, 1);             // (in the camera's frame: from 
 arrowLight.target.position.set(0, 0, -1);       //  shining into the view; both move with the camera)
 camera.add(arrowLight, arrowLight.target);
 scene.add(camera);
-const arrows = new Map();                        // section id -> its arrow (a Group)
+const arrows = new Map();
+let hoverArrow = null;                           // (the arrow under the pointer: brightened)                        // section id -> its arrow (a Group)
 let anchorIds = new Set();
 export const isAnchorId = id => id !== null && id !== undefined && anchorIds.has(String(id));   // (view2d.js: the mode badge)
+// a click on an arrow selects its section: each has an unseen, fatter cylinder around it to click (the arrow itself is thin)
+const ARROW_HIT_R = 2.2 * ARROW.headR;
+const hitGeom = new THREE.CylinderGeometry(ARROW_HIT_R, ARROW_HIT_R, ARROW.shaft + ARROW.head, 12);
+const hitMaterial = new THREE.MeshBasicMaterial({ visible: false });     // (not drawn; the raycaster still finds it)
 function makeArrow() {                           // (pointing along +y, its tip at the origin; the group is turned to point down)
   const g = new THREE.Group();
   const shaft = new THREE.Mesh(shaftGeom, arrowMaterial), head = new THREE.Mesh(headGeom, arrowMaterial);
   head.position.y = -ARROW.head / 2;             // (a cone points along +y: its point at the origin, the tip)
   shaft.position.y = -ARROW.head - ARROW.shaft / 2;
-  g.add(shaft, head);
+  const hit = new THREE.Mesh(hitGeom, hitMaterial);
+  hit.position.y = -(ARROW.shaft + ARROW.head) / 2;
+  hit.userData.arrowHit = true;
+  g.add(shaft, head, hit);
   g.renderOrder = 11;
   scene.add(g);
   return g;
 }
 export function placeAnchorArrows() {
-  for (const [id, g] of arrows) if (!anchorIds.has(id) || !sections.has(id)) { scene.remove(g); arrows.delete(id); }
+  for (const [id, g] of arrows) if (!anchorIds.has(id) || !sections.has(id)) {
+    if (hoverArrow === g) { hoverArrow = null; renderer.domElement.style.cursor = ''; }
+    scene.remove(g); arrows.delete(id);
+  }
   for (const id of anchorIds) {
     const s = sections.get(id);
     if (!s) continue;
@@ -243,21 +255,31 @@ export function firstViewOnce() {                // about 40 sections, evenly sp
   draw();
 }
 
+// a section pointed at elsewhere (an anchor's row in B): drawn a little brighter, with a pale outline, well short of the
+// selected section's full picture and yellow outline
+let hoverId = null;
+const HOVER_SHOW = 0.3;                          // (its veil-piercing copy: fainter than the selected section's)
+export function setHoverSection(id) {
+  if (id === hoverId) return;
+  hoverId = id; applyVisibility();
+}
 export function applyVisibility() {
   const every = +$('every').value;
   const only = $('only').checked && state.selected !== null;
   const op = (+$('secOp').value / 100) ** 2;          // (the slider is the square root: finer steps where it is faint)
-  $('everyN').textContent = every === 1 ? '' : every === 2 ? 'other' : every + 'th';
+  $('everyN').textContent = every;
   for (const [id, s] of sections) {
-    const isSel = id === state.selected;
+    const isSel = id === state.selected, isHov = !isSel && id === hoverId;
     // (at 0 only the selected section is drawn: the brain on its own)
-    s.mesh.visible = only || op === 0 ? isSel : (isSel || s.order % every === 0);
-    s.mesh.material.opacity = isSel ? 1 : op;
+    s.mesh.visible = isHov || (only || op === 0 ? isSel : (isSel || s.order % every === 0));
+    s.mesh.material.opacity = isSel ? 1 : isHov ? Math.max(0.35, op + (1 - op) * 0.4) : op;
     s.mesh.material.alphaTest = op < 1 && !isSel ? 0.01 : 0.5;
     s.mesh.material.depthWrite = isSel || op >= 1;
     s.mesh.material.needsUpdate = true;
-    s.over.visible = isSel;
-    s.edge.visible = isSel;
+    s.over.visible = isSel || isHov;
+    s.over.material.opacity = isSel ? SELECTED_SHOW : HOVER_SHOW;
+    s.edge.visible = isSel || isHov;
+    s.edge.material.color.setHex(isSel ? 0xffd166 : 0xb8964a);     // (hovered: a dim amber, apart from the brain's white)
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
@@ -399,18 +421,66 @@ export function setView(kind) {
   controls.update(); draw();
 }
 
-// clicks (not drags) pick a section
+// The view glides on after a drag (damping). A click while it glides stops it where it is, and does nothing else (the
+// section under the pointer, passing by, is not selected); a click on a still view picks a section, as before.
+let lastMove = 0, dragging = false, stopClick = false;
+controls.addEventListener('change', () => { lastMove = performance.now(); });
+controls.addEventListener('start', () => { dragging = true; });
+controls.addEventListener('end', () => { dragging = false; });
+function stopGlide() {
+  // (OrbitControls keeps the glide's remaining motion to itself: an update without damping uses it up and clears it, and
+  // the camera is then put back where it was, so the view stops still instead of jumping ahead)
+  const pos = camera.position.clone(), quat = camera.quaternion.clone(), target = controls.target.clone();
+  controls.enableDamping = false; controls.update(); controls.enableDamping = true;
+  camera.position.copy(pos); camera.quaternion.copy(quat); controls.target.copy(target);
+  controls.update(); draw();
+}
+// (capture: before OrbitControls' own pointerdown, which starts a drag and would make it look still moving)
+renderer.domElement.addEventListener('pointerdown', e => {
+  stopClick = e.button === 0 && !dragging && performance.now() - lastMove < 120;
+  if (stopClick) stopGlide();
+}, { capture: true });
+
+// clicks (not drags) pick a section; an anchor's arrow picks its section
 const ray = new THREE.Raycaster(), pointer = new THREE.Vector2();
 let downAt = null;
-renderer.domElement.addEventListener('pointerdown', e => { downAt = [e.clientX, e.clientY]; });
-renderer.domElement.addEventListener('pointerup', e => {
-  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || e.button !== 0) return;
+function aimRay(e) {
   const r = renderer.domElement.getBoundingClientRect();
   pointer.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   ray.setFromCamera(pointer, camera);
+}
+function arrowUnder() {                          // the arrow (Group) under the aimed ray, or null
+  const h = ray.intersectObjects([...arrows.values()], true).find(h => h.object.userData.arrowHit);
+  return h ? h.object.parent : null;
+}
+// an arrow under the pointer brightens, and the pointer becomes a hand: it can be clicked
+function setHoverArrow(g) {
+  if (g === hoverArrow) return;
+  for (const a of [hoverArrow, g]) if (a) for (const m of a.children) if (!m.userData.arrowHit)
+    m.material = a === g ? arrowHoverMaterial : arrowMaterial;
+  hoverArrow = g;
+  renderer.domElement.style.cursor = g ? 'pointer' : '';
+  draw();
+}
+renderer.domElement.addEventListener('pointermove', e => {
+  if (e.buttons || !arrows.size) { if (hoverArrow) setHoverArrow(null); return; }   // (not while dragging)
+  aimRay(e); setHoverArrow(arrowUnder());
+});
+renderer.domElement.addEventListener('pointerleave', () => setHoverArrow(null));
+renderer.domElement.addEventListener('pointerdown', e => { downAt = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || e.button !== 0) return;
+  if (stopClick) { stopClick = false; return; }  // (that click stopped the glide)
+  aimRay(e);
+  const arrowHit = arrowUnder();
+  if (arrowHit) {                                // (drawn over the sections, so it comes first)
+    const id = [...arrows].find(([, g]) => g === arrowHit)?.[0];
+    if (id !== undefined && sections.has(id)) { select(id, true); return; }
+  }
   const hits = ray.intersectObjects([...sections.values()].filter(s => s.mesh.visible).map(s => s.mesh), false)
     .filter(h => { const map = h.object.material.map; return !map || alphaAt(map, h.uv) > 0.5; });
-  select(hits.length ? hits[0].object.userData.id : null, true);
+  // (a click beside every section changes nothing: it used to deselect, which closed the 2D view by accident; its ✕ closes it)
+  if (hits.length) select(hits[0].object.userData.id, true);
 });
 const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
 function alphaAt(texture, uv) {                  // (a click on the transparent part of a section passes through it)

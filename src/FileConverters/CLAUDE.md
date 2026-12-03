@@ -367,6 +367,12 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   while leveling is open (previewOn). The chart only marks
   where the anchors are (isAnchorNow = current anchors).
   3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
+  Each arrow group holds an invisible hit cylinder (userData.arrowHit, radius 2.2 x headR) so a click on the arrow
+  selects its section; pointerup raycasts the arrows before the sections. An empty 3D click selects nothing.
+  Hover (pointermove, no button down): the arrow under the pointer swaps to arrowHoverMaterial (paler, brighter) and
+  the cursor becomes a hand.
+  Stop-glide: a left pointerdown within 120 ms of an OrbitControls 'change' (and not mid-drag) calls stopGlide, which
+  zeroes the damping momentum (an undamped controls.update, camera restored) and skips that click's selection.
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
   can_redo). The page's Undo/Redo interleave the sections' edits with Level's hand adjustments: edit.js redoKinds
   remembers which kind each Undo took back, level.js keeps tweakRedo; a new edit of either kind forgets all redo.
@@ -426,16 +432,40 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   tiles only; levels kept per channel and per picture / signal in localStorage atlas3d.detectLevels, for every section,
   until Auto; while new-level tiles come, the last complete layer is drawn under them: drawTileLayer ask:false)), events detect / detect_cells / detect_clear. Preview keeps the decoded
   frame, signal, peaks and their pixels (prepare_basins with floor = FLOOR_FRACTION x the threshold; a lower threshold
-  prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bit depth, which the slider, the page and the
+  prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bits the pictures use (the JPX's bit depth, or fewer
+  once a decoded frame's brightest value shows them, with PEAK_SLACK for lossy overshoot: Leica's 12-bit values in 16 bits
+  -> 62; peak_seen; a preview's threshold is held to it only after its frame is decoded, and the page raises a saved one only
+  once min_known, so a 12-bit stack's low saved threshold is not lost to the 16-bit floor at load), which the slider, the page and the
   session all enforce): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a
   second; its status shows "Finding…" only after 0.3 s). Outdated work stops: prepare_basins(should_stop=) raises
   Stopped when a newer request waits, an outdated answer is not sent, and the page drops answers whose `params` are not
-  its current ones and redraws once per frame; the run is read -> decode -> FINDERS find
-  threads. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
+  its current ones (and states older than one it has shown: each state carries seq + boot, as a request's "busy" reply can
+  arrive after the worker's own "done") and redraws once per frame; the run is read -> decode -> FINDERS find
+  threads. Kept cells: `results` + `result_params` (id -> Params.as_dict). "Keep this section's cells" (op keep) stores
+  the preview's cells as shown (pv cells_p, cells_at with img for channel means, atlas). A run keeps the sections whose
+  result_params equal its own and finds only the rest (run.reused; detect_clear carries `keep`); sections kept with other
+  settings are dropped. The page warns when kept sections mix settings (results.by_params, #dMixed). Caches: `frames`
+  (FRAME_KEYS of pv per (id, skip), no count limit: oldest dropped while ns.available_memory() < 2 frames + reserve,
+  reserve = max(FRAME_CACHE_RESERVE_MIN 4 GB, FRAME_CACHE_RESERVE 10% of ns.total_memory()); FRAME_CACHE_UNKNOWN = 4
+  sections when memory cannot be told; cleared when a run starts) makes a return to a recent section skip read/decode (0.3 s vs 4 s,
+  sox half size); `cell_cache` ((id, _pkey) -> cells, CELL_CACHE_MAX) plus kept results are broadcast at once on a
+  preview with the same settings. gen / sig_gen come from gen_count (never reused: a restored section brings its own
+  back), and server tile keys include the id. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
   latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
   "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left
-  when atlas x > 5700). `export_folder` = beside the JPX. Page side: `atlas_page/js/detect.js` (panel; Preview is a toggle:
-  on, every section or setting change is previewed, the threshold slider at most 4 times a second; the detail as tiles:
+  when atlas x > 5700). `export_folder` = beside the JPX. "Export for NeuroInfo (.xml)" (op export_xml,
+  export_neuroinfo / neuroinfo_xml) writes the set NeuroInfo's own detection saves: `<name>.xml` (header copied from
+  G12's NeuroInfo 2024.1.1 files, CRLF, ISO-8859-1, all-black thumbnail, images = the JPX's name, scale, z0 and spacing,
+  slices = the JPX's frames; one Cross marker, points x = px u, y = -px v, z = section_z(n), d = strength, no section
+  number, as NeuroInfo's), `<name>_transforms` (write_transforms of the current reg, files named by the JPX stem; byte
+  identical to G12's on a round trip; no summary.csv) and `<name>_points.csv`. In `<name>_transforms` only the
+  `<jpx stem>sNNNNNNNN.txt` files are written (others left alone). NeuroInfo's own files are never written over
+  (_foreign_neuroinfo, refused even with overwrite): an .xml without EXPORT_MARK in its description, or a _transforms
+  folder holding transform files that atlas_edit.is_ours does not know; each export's folder is added to
+  atlas_saved_folders (ae._add_saved_folder) so a later export under that name may replace it after the page asks
+  (the exists reply lists only what is there, one path per line). NeuroInfo links a data file to its
+  transforms only by that folder name (nothing in the XML points at it); whether it loads them on open is untested. Page side: `atlas_page/js/detect.js` (two panels: C "Cell detection" finds (channel, histogram, threshold, sizes, More settings, Preview, Keep, the run); D "Cells" (#cellsBox) reviews what is kept: totals (#dKeptStatus) and the selected section's (#dSecKept, from runCells), export, 3D dots, loaded .csv. Opening one folds the other (main.js cellsPanelToggled), so stepping through sections with D open runs no detection; fill is off while either is open; C's panel; Preview is a toggle:
+  on, every section or setting change is previewed, the threshold slider at most 4 times a second; the threshold slider is square-root (position = sqrt of the place in its range: thrToSlider), the box beside it exact; the slider is labelled "Detection threshold", with the "Show brightness above surround" checkbox (dSignal) under it; Image size (full / half, #dSizes) sits in More settings, whose heading says "(half size on)" when it is (More settings is boxed); also there: "2D picture" radios (name d2d, channelOnly()): this channel at full resolution (the decoded tiles, with the histogram) or all channels as elsewhere in Step 6 (no tiles, histogram hidden, #d2dNote says why); black / white have no sliders: the histogram (#dLevels, just under the channel) is dragged, and its values sit in boxes under the lines (placeLevelValues; typed values apply); the channel picker (#dChanPick, colour swatches) sets the hidden #dChannel select and fires its change; a 3D click on no section changes nothing (only the 2D panel's ✕ deselects); the detail as tiles:
   the level matching the screen, TILE_KEEP kept (LRU), the whole-frame tile first, coarser tiles in hand drawn in place
-  of missing ones with "Loading sharper image…", else "Loading…"; 2D cells; the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots drawn last and over
+  of missing ones with "Loading sharper image…", else "Loading…"; 2D cells; the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots: the run's and loaded .csv cells as a density cloud (AdditiveBlending, opacity dotOpacity(bright) = 0.004 x 250^(k/100), size and brightness sliders #dDotStyle, localStorage atlas3d.detectDots; default 2 px, 60), the preview's solid yellow; 2D cell circles: true size but at least CELL_MIN_PX (3 CSS px) radius, so they show zoomed out; loaded .csv sets also show in 2D, in their colours: addCsv draws the 3D dots at once, then placeOnSections (in the page, no server trip; state.section_z gives each section's z) puts each row on the section whose z is nearest its Experiment z, within half the smallest spacing, s = x/(px W), t = -y/(px H); others are unplaced, 3D only, and an alert says how many (300k rows: 3D 0.4 s, 2D +0.06 s); drawn last and over
   everything; any _points.csv loaded in the browser, grouped by marker).

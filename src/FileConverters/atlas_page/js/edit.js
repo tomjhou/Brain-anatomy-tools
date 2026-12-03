@@ -7,7 +7,7 @@
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state, movesAlone } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
-import { select } from './scene3d.js';
+import { select, setHoverSection } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
 
 const GLOBALS = [
@@ -211,7 +211,7 @@ function showAnchors(st) {
   const key = list.map(([n]) => n).join(',');
   if (key !== anchorRowsKey || !list.length) {
     anchorRowsKey = key; anchorSliding = null;
-    table.textContent = '';
+    table.textContent = ''; setHoverSection(null);      // (a row under the pointer that goes says no mouseleave)
     if (!list.length) table.innerHTML = '<div class="astatus">No anchors yet.</div>';
     for (const [i, [n, id]] of list.entries()) {
       if (i > 0) {
@@ -222,6 +222,8 @@ function showAnchors(st) {
         table.appendChild(g);
       }
       const box = document.createElement('div'); box.className = 'anchorRow'; box.dataset.id = String(id); box.dataset.n = n;
+      box.addEventListener('mouseenter', () => setHoverSection(String(id)));    // (that section brighter in 3D)
+      box.addEventListener('mouseleave', () => setHoverSection(null));
       const row = document.createElement('div'); row.className = 'arow2';
       const a = document.createElement('a');
       a.textContent = n; a.title = 'Go to section ' + n;
@@ -238,9 +240,14 @@ function showAnchors(st) {
       const range = document.createElement('input');
       range.type = 'range'; range.step = '1'; range.className = 'apSlider';
       range.title = `Slide section ${n} along anterior-posterior (left: toward the front). It stays between the anchors either side ` +
-                    'of it; the sections up to them are spaced evenly again as it goes. One Undo step for the whole slide.';
+                    'of it; the sections up to them are spaced evenly again as it goes. One Undo step for the whole slide. ' +
+                    'While another section is selected, the first click selects this anchor and leaves the slider where it is.';
       let gesture = null;
-      range.addEventListener('pointerdown', () => { gesture = 'a' + (++gestureId); anchorSliding = n; });
+      range.addEventListener('pointerdown', e => {
+        // (another section selected: this click only selects the anchor; the slider stays put until the next one)
+        if (state.selected !== String(id)) { e.preventDefault(); select(String(id), true); return; }
+        gesture = 'a' + (++gestureId); anchorSliding = n;
+      });
       range.addEventListener('input', () => {
         input.value = (+range.value).toFixed(0);
         sendEdit({ op: 'anchor_ap', number: n, value: +range.value, gesture, id: state.selected },

@@ -16,7 +16,7 @@
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
 import { $, state } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
-         setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows, selectFromServer } from './scene3d.js';
+         setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows, selectFromServer, sliderSteps } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
@@ -27,7 +27,31 @@ import { onLevelEvent, startLevel } from './level.js';
 window.pageStarted = true;                     // (every module arrived: index.html's watchdog need not reload the page)
 try { sessionStorage.removeItem('pageReloads'); } catch (e) {}
 
-// the panel's sections fold up each on its own; all start folded (index.html)
+// the panel's sections fold up each on its own; all start folded (index.html). C (finding cells) needs the panel's height:
+// opening it folds A and B, and opening B folds C. C and D (the cells found) are the two ways of working with cells, one at
+// a time: opening either folds the other (D: no preview runs; C's preview starts and stops with C). While C or D is open
+// the atlas fill is off (the cells show plainly); with both folded it is put back as it was before. Opening C or D with no
+// section selected selects the middle one, so the 2D panel opens with a section in it
+let fillBeforeCells = null;
+function setFill(on) { if ($('fill').checked !== on) { $('fill').checked = on; $('fill').dispatchEvent(new Event('change')); } }
+function cellsPanelToggled(box, other) {
+  if (box.open) {
+    other.open = false;
+    if (fillBeforeCells === null) { fillBeforeCells = $('fill').checked; setFill(false); }
+    if (state.selected === null) {
+      const ids = sliderSteps().filter(id => sections.has(id));             // (in stack order; those that are in)
+      if (ids.length) select(ids[Math.floor((ids.length - 1) / 2)], true);
+    }
+  } else if (!$('detectBox').open && !$('cellsBox').open && fillBeforeCells !== null) {
+    setFill(fillBeforeCells); fillBeforeCells = null;
+  }
+}
+$('detectBox').addEventListener('toggle', () => {
+  if ($('detectBox').open) { $('viewFold').open = false; $('alignBox').open = false; }
+  cellsPanelToggled($('detectBox'), $('cellsBox'));
+});
+$('cellsBox').addEventListener('toggle', () => cellsPanelToggled($('cellsBox'), $('detectBox')));
+$('alignBox').addEventListener('toggle', () => { if ($('alignBox').open) $('detectBox').open = false; });
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
 document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 

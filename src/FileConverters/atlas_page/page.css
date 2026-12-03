@@ -176,9 +176,12 @@ button:disabled { opacity: 0.45; cursor: default; }
 #levelChart #lvStatus:empty { display: none; }
 /* (the left panel's B: the shared settings under the anchors, with a heading of their own) */
 /* (an anchor's size: % of the Scale settings, left-right and dorsal-ventral) */
-#anchorTable.sameScale .sizeRow { display: none; }
-#anchorTable .sizeRow { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
-#anchorTable .arow2.sizeRow input { width: 56px; }
+/* the Scale sliders (edit.js showScaleMode): orange while they set the selected anchor's own scale; grey, read-only, on a
+   section between anchors (the hover goes to the row, whose tooltip says why: a disabled input shows none) */
+.arow.scaleAnchor label { color: #ffc27a; }
+.arow.scaleAnchor input[type=range] { accent-color: #e8942e; }
+.arow.scaleLocked label { color: var(--muted); }
+.arow.scaleLocked input { pointer-events: none; opacity: 0.55; }
 .subhead { margin-top: 10px; padding-top: 6px; border-top: 1px dashed var(--line); font-weight: 600; }
 #levelChart { position: fixed; left: 12px; right: 12px; bottom: 66px; z-index: 6; padding: 6px 10px 6px; background: rgb(28, 31, 40);   /* (opaque: the left panel may reach down behind it) */
               border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); z-index: 4; }

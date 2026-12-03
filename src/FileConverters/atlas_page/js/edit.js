@@ -15,6 +15,8 @@ const GLOBALS = [
   ['scale_x', 'Scale left-right (%)', 80, 160, 0.1], ['scale_y', 'Scale dorsal-ventral (%)', 80, 160, 0.1],
   ['ap_shift', 'Move all along AP (µm)', -2000, 2000, 5], ['spacing', 'Section spacing (µm)', 10, 150, 0.5]];
 let editState = null, gestureId = 0;
+const SCALE_KEYS = new Set(['scale_x', 'scale_y']);
+const SCALE_NAMES = { scale_x: 'left-right', scale_y: 'dorsal-ventral' };
 const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
 (function buildAlignBox() {
   const box = $('alignRows');
@@ -24,11 +26,20 @@ const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
                     `<input id="n_${key}" type="number" step="${step}"></div>`;
     box.appendChild(row);
     const range = row.querySelector('input[type=range]'), num = row.querySelector('input[type=number]');
-    let slideGesture = null;
-    range.addEventListener('pointerdown', () => { slideGesture = 'g' + (++gestureId); });   // (a whole slide is one undo step)
-    range.addEventListener('input', () => { num.value = fmt(range.value, step); sendGlobal(key, +range.value, slideGesture); });
-    range.addEventListener('change', () => { slideGesture = null; });
-    num.addEventListener('change', () => { if (num.value !== '') sendGlobal(key, +num.value, null); });
+    let slideGesture = null, slideAll = false;
+    // (a whole slide is one undo step; a Scale slider Shift-dragged while on an anchor changes every anchor: see scaleMode)
+    range.addEventListener('pointerdown', e => { slideGesture = 'g' + (++gestureId); slideAll = e.shiftKey; });
+    range.addEventListener('input', () => {
+      num.value = fmt(range.value, step);
+      if (SCALE_KEYS.has(key) && scaleMode() === 'anchor') sendAnchorScale(key, +range.value, slideGesture, slideAll);
+      else sendGlobal(key, +range.value, slideGesture);
+    });
+    range.addEventListener('change', () => { slideGesture = null; slideAll = false; });
+    num.addEventListener('change', () => {
+      if (num.value === '') return;
+      if (SCALE_KEYS.has(key) && scaleMode() === 'anchor') sendAnchorScale(key, +num.value, null, false);
+      else sendGlobal(key, +num.value, null);
+    });
   }
 })();
 
@@ -64,6 +75,41 @@ export const sendOp = op => sendEdit(op);          // (another module's edit, e.
 const sendGlobal = (key, value, gesture) =>
   sendEdit({ op: 'global', key, value, gesture, id: state.selected }, (last, op) =>
     last.op === 'global' && last.key === op.key && last.gesture === op.gesture ? (last.value = op.value, true) : false);
+// The Scale sliders: 'global' (blue, the Scale setting of every section: no anchors, or Same scale for all anchors checked);
+// 'anchor' (orange, the selected anchor's own scale: Same scale off; Shift-drag changes every anchor by as much); 'locked'
+// (grey, read-only: Same scale off and a section that is not an anchor, whose scale is in a straight line between the
+// anchors either side, shown as it is).
+function scaleMode(st = editState) {
+  if (!st || !(st.anchors || []).length || $('sameScale').checked) return 'global';
+  return st.section && st.section.anchor ? 'anchor' : 'locked';
+}
+const sendAnchorScale = (key, value, gesture, all) =>
+  sendEdit({ op: 'anchor_scale', number: editState.section.number, key, value, absolute: true, all, gesture, id: state.selected },
+           (last, op) => last.op === 'anchor_scale' && last.key === op.key && last.gesture === op.gesture && op.gesture &&
+                         last.all === op.all && last.number === op.number ? (last.value = op.value, true) : false);
+function showScaleMode(st) {
+  const mode = scaleMode(st), sec = st && st.section, n = sec && sec.number;
+  for (const key of SCALE_KEYS) {
+    const range = $('g_' + key), num = $('n_' + key), row = range.closest('.arow'), label = row.querySelector('label');
+    const name = SCALE_NAMES[key];
+    row.classList.toggle('scaleAnchor', mode === 'anchor');
+    row.classList.toggle('scaleLocked', mode === 'locked');
+    range.disabled = num.disabled = mode === 'locked';
+    label.textContent = mode === 'anchor' ? `Scale of anchor ${n}, ${name} (%)` :
+                        mode === 'locked' ? (sec ? `Scale of section ${n}, ${name} (%), from the anchors` : `Scale ${name} (%)`) :
+                        `Scale ${name} (%)`;
+    row.title = mode === 'anchor' ? `Anchor ${n}'s own scale ${name}. The sections up to the next anchors follow in a straight ` +
+                  'line (beyond an end anchor: as it), each resized about its own centre. Shift-drag: every anchor changes by ' +
+                  'the same amount. One Undo step for the whole slide.' :
+                mode === 'locked' ? 'Only anchors can be set: with "Same scale for all anchors" off, each anchor has its own ' +
+                  'scale, and the sections between them follow in a straight line (this shows the one this section gets). ' +
+                  'Select an anchor, or make this section one, to change it.' : '';
+    const v = mode === 'global' || !sec || !sec.scale ? (st && st.globals[key]) : sec.scale[key === 'scale_x' ? 0 : 1];
+    if (v === undefined || v === null) continue;
+    if (document.activeElement !== range) range.value = v;
+    if (document.activeElement !== num) num.value = fmt(v, 0.1);
+  }
+}
 export const askState = () => sendEdit({ op: 'state', id: state.selected },     // (stepping fast: only the newest is asked)
   (last, op) => last.op === 'state' ? (last.id = op.id, true) : false);
 // Undo and Redo: the sections' edits (atlas_edit's stacks) and Level's hand adjustments (level.js's) in the order they were
@@ -93,6 +139,7 @@ function showEditState(st, forId) {
   editState = st;
   window.dispatchEvent(new CustomEvent('editstate', { detail: st }));     // (level.js: is its estimate still current?)
   for (const [key, , , , step] of GLOBALS) {
+    if (SCALE_KEYS.has(key)) continue;                 // (showScaleMode, from showAnchors: the anchors decide what they show)
     const v = st.globals[key], range = $('g_' + key), num = $('n_' + key);
     if (document.activeElement !== range) range.value = v;
     if (document.activeElement !== num) num.value = fmt(v, step);
@@ -200,22 +247,7 @@ function showAnchors(st) {
                  (last, op) => last.op === 'anchor_ap' && last.number === op.number && last.gesture === op.gesture ? (last.value = op.value, true) : false);
       });
       range.addEventListener('change', () => { gesture = null; anchorSliding = null; });
-      // (its size: left-right and dorsal-ventral, % of the Scale settings below; the sections up to the next anchors follow
-      // in a straight line, each resized about its own centre)
-      const size = document.createElement('div'); size.className = 'arow2 sizeRow';
-      const sl = document.createElement('span'); sl.className = 'dim'; sl.textContent = 'Size %';
-      sl.title = `Section ${n}'s size, as % of the Scale settings (100: as they say). The sections between it and the next anchors ` +
-                 'follow in a straight line (beyond an end anchor: as it), each resized about its own centre.';
-      size.appendChild(sl);
-      for (const [key, name] of [['scale_x', 'left-right'], ['scale_y', 'dorsal-ventral']]) {
-        const f = document.createElement('input');
-        f.type = 'number'; f.step = '0.5'; f.min = '50'; f.max = '200'; f.dataset.key = key;
-        f.title = `Section ${n}'s size ${name}, % of the Scale setting (Undo takes a change back)`;
-        f.addEventListener('change', () => { if (f.value !== '') sendEdit({ op: 'anchor_scale', number: n, key, value: +f.value, id: state.selected }); });
-        const u = document.createElement('span'); u.className = 'dim'; u.textContent = key === 'scale_x' ? 'LR' : 'DV';
-        size.append(f, u);
-      }
-      box.append(row, range, size);
+      box.append(row, range);
       table.appendChild(box);
     }
   }
@@ -225,9 +257,6 @@ function showAnchors(st) {
     if (!box) continue;
     const v = ap[String(n)], input = box.querySelector('input[type=number]'), range = box.querySelector('.apSlider');
     if (document.activeElement !== input) input.value = v !== undefined ? v.toFixed(0) : '';
-    const sz = (st.anchor_scale || {})[String(n)] || [100, 100];
-    for (const f of box.querySelectorAll('.sizeRow input'))
-      if (document.activeElement !== f) f.value = (+sz[f.dataset.key === 'scale_x' ? 0 : 1]).toFixed(1);
     if (anchorSliding !== n && v !== undefined) {
       const [lo, hi] = apLimits(list, ap, i);
       range.min = Math.floor(Math.min(lo, v)); range.max = Math.ceil(Math.max(hi, v)); range.value = v;
@@ -237,13 +266,13 @@ function showAnchors(st) {
   }
   markAnchorHere();
   $('anchClear').disabled = !list.length;
-  // Same scale for all anchors: checked, the anchors' Size % rows are hidden; it shows unchecked by itself whenever an anchor's
-  // size is not 100% (e.g. a stack saved with sizes, or an Undo)
+  // Same scale for all anchors: it shows unchecked by itself whenever an anchor's size differs from the Scale setting (e.g. a
+  // stack saved with sizes, or an Undo); the Scale sliders follow it (showScaleMode)
   const sizes = st.anchor_scale || {};
   const differ = list.some(([n]) => (sizes[String(n)] || [100, 100]).some(v => Math.abs(v - 100) > 1e-6));
   if (differ) $('sameScale').checked = false;
   $('sameScaleRow').hidden = !list.length;
-  table.classList.toggle('sameScale', $('sameScale').checked);
+  showScaleMode(st);
   // along AP the anchors decide once there are any (Move all along AP gives way to their own places; the spacing, to
   // the anchors' own, once there are two)
   const row = key => $('g_' + key).closest('.arow');
@@ -268,11 +297,15 @@ $('sameScale').addEventListener('change', () => {
   const box = $('sameScale'), sizes = (editState && editState.anchor_scale) || {};
   const differ = Object.values(sizes).some(v => v.some(x => Math.abs(x - 100) > 1e-6));
   if (box.checked && differ) {
-    if (!confirm('Put every anchor back at the Scale settings (100%)?\n\nThe sections are resized about their own centres ' +
-                 '(Undo brings the sizes back).')) { box.checked = false; return; }
+    // (one scale for every section again: the average of the anchors' own)
+    const g = editState.globals, ids = Object.keys(sizes);
+    const avg = i => ids.reduce((t, a) => t + g[i ? 'scale_y' : 'scale_x'] * sizes[a][i] / 100, 0) / ids.length;
+    if (!confirm(`One scale for every section again: the average of the anchors', ${avg(0).toFixed(1)}% left-right and ` +
+                 `${avg(1).toFixed(1)}% dorsal-ventral?\n\nThe sections are resized about their own centres (Undo brings the ` +
+                 'anchors\' own scales back).')) { box.checked = false; return; }
     sendEdit({ op: 'anchors_same_scale', id: state.selected });
   }
-  $('anchorTable').classList.toggle('sameScale', box.checked);
+  showScaleMode(editState);
 });
 $('secAnchor').addEventListener('click', () => {
   const on = !(editState && editState.section && editState.section.anchor);

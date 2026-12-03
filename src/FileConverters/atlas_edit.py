@@ -259,7 +259,7 @@ class RegistrationEditor:
         return {"number": n, "rotation": s.in_plane_deg, "shift_x": float(s.shift[0]), "shift_y": float(s.shift[1]),
                 "changed": not self._same_section(n), "pivot": [float(pivot[0]), float(pivot[1])] if pivot is not None else None,
                 "anchor": n in self.anchors, "offset": self.offset(n) if n not in self.anchors else None,
-                "ap": self.ap_position(n)}
+                "ap": self.ap_position(n), "scale": [100 * float(v) for v in s.scale[:2]]}
 
     def state(self, n=None):
         with self.lock:
@@ -351,10 +351,22 @@ class RegistrationEditor:
                     a = int(op.get("number", n if n is not None else -1))       # (stage C's table names the anchor itself)
                     if a in self.anchors:
                         self._set_anchor_ap(a, float(op.get("value")))
-                elif kind == "anchor_scale":                    # ({number, key: scale_x | scale_y, value: % of the scale setting})
+                elif kind == "anchor_scale":
+                    # ({number, key: scale_x | scale_y, value: % of the scale setting; or with "absolute", the anchor's own scale
+                    # in %, as the Scale slider shows it while on an anchor; with "all" too (Shift-drag), every anchor changes by
+                    # the same amount as this one)
                     a = int(op.get("number", n if n is not None else -1))
-                    if a in self.anchors:
-                        self._set_anchor_scale(a, 0 if op.get("key") == "scale_x" else 1, float(op.get("value")) / 100)
+                    i = 0 if op.get("key") == "scale_x" else 1
+                    if a in self.anchors and op.get("absolute"):
+                        target = float(op.get("value")) / 100
+                        g = float(self.scale_global[i])
+                        if op.get("all"):
+                            d = target - g * float(self._scale_factor(a)[i])
+                            self._set_anchor_scales(i, {b: (g * float(self._scale_factor(b)[i]) + d) / g for b in self.anchors})
+                        else:
+                            self._set_anchor_scale(a, i, target / g)
+                    elif a in self.anchors:
+                        self._set_anchor_scale(a, i, float(op.get("value")) / 100)
                 elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
                     new = default_anchors(self.reg.sections)
                     factors = {a: self._scale_factor(a) for a in new}      # (each takes the size it has there)
@@ -364,7 +376,11 @@ class RegistrationEditor:
                     self._set_scales()
                 elif kind == "clear_anchors":            # (even spacing again; the in-plane places stay)
                     self._clear_to_uniform()
-                elif kind == "anchors_same_scale":       # (every anchor back at the Scale settings, each section about its centre)
+                elif kind == "anchors_same_scale":
+                    # (every anchor at one scale again: the average of theirs, which becomes the Scale setting; each section
+                    # resized about its centre)
+                    if self.anchors:
+                        self.scale_global = np.mean([self.scale_global * self._scale_factor(a) for a in self.anchors], axis=0)
                     self.anchor_scale = {a: np.ones(2) for a in self.anchors}
                     self._set_scales()
                     self._set_depths()
@@ -480,6 +496,14 @@ class RegistrationEditor:
         for n in changed if keep_centres else ():
             now = self._frame_point(n, self._pivot(n))
             self._move(n, held[n][0] - now[0], held[n][1] - now[1])
+
+    def _set_anchor_scales(self, i, factors):
+        """Several anchors' size factor i at once ({anchor: factor}), then the sections resized once (see _set_anchor_scale)."""
+        for a, factor in factors.items():
+            self.anchor_scale[a] = np.array(self.anchor_scale.get(a, np.ones(2)), float)
+            self.anchor_scale[a][i] = min(max(factor, 0.5), 2.0)
+        self._set_scales()
+        self._set_depths()
 
     def _set_anchor_scale(self, a, i, factor):
         """Anchor a's size factor i (0: left-right, 1: dorsal-ventral) becomes `factor`. The sections whose factor changes

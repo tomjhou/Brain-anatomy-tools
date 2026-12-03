@@ -256,11 +256,15 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   frame wrong): anchor_scale {a: [fx, fy]} factors on scale_global (the Scale sliders); a section's factor is linear
   between anchors, the end anchor's beyond (_scale_factor); _set_scales() resizes changed sections about their own
   pivots (_move back in the 2D frame), the sliders use keep_centres=False (as before: about the transform centre, hold
-  re-places anchors). New anchor = its current factor; Clear = all back to 1; op anchor_scale {number, key, value %};
-  saved in ANCHOR_FILE "scale" (read_anchor_scales), autosave anchor_scale + scale_global, undo snapshot. Page: each
-  anchor row's "Size %" LR / DV boxes (edit.js showAnchors, st.anchor_scale in %), hidden while "Same scale for all
-  anchors" is checked (the default; shown unchecked whenever a size is not 100%; checking it then asks, and op
-  anchors_same_scale puts them all at 1). "Move all anchors along AP" (op anchors_ap_shift) was removed.
+  re-places anchors). New anchor = its current factor; Clear = all back to 1; op anchor_scale {number, key, value %
+  of the setting; or absolute: the anchor's own %, with all: every anchor by the same amount (_set_anchor_scales)};
+  saved in ANCHOR_FILE "scale" (read_anchor_scales), autosave anchor_scale + scale_global, undo snapshot. Page (edit.js
+  scaleMode / showScaleMode; no per-anchor boxes): the Scale sliders are blue = the global setting (no anchors, or "Same
+  scale for all anchors" checked); orange = the selected anchor's own scale (unchecked; sends anchor_scale absolute,
+  Shift-drag adds all); grey, read-only = a section between anchors, showing its interpolated scale (section_state
+  "scale"; pointer-events off so the row's tooltip shows). The box shows unchecked whenever a factor is not 1; checking it
+  asks, and op anchors_same_scale makes the global the anchors' average and every factor 1. "Move all anchors along AP"
+  (op anchors_ap_shift) was removed.
   The "µm apart each" between anchors (anchor_gaps -> section_thickness) is the section thickness, measured square to the
   (parallel) sections, as the cryostat was set: not the AP gap between centres (= thickness x cos of the cutting angle,
   plus in-plane centre offsets). The Section spacing setting is the same measure. The "Before / after ... (continued)"

@@ -18,6 +18,7 @@ import os
 import re
 import errno
 import sys
+import copy
 import json
 import time
 import collections
@@ -4540,6 +4541,37 @@ class ThumbGrid(ttk.Frame):
         self.on_click(items[min(max(i, 0), len(items) - 1)])
 
 
+def merge_settings(ours, base, disk, opened=(), removed=()):
+    """Merges into `ours` (a viewer's settings, changed in place) what another viewer wrote to the settings file meanwhile: `disk` is
+    the file as it is now, `base` the settings as this viewer last read or wrote them. A setting this viewer changed since `base` keeps
+    its value here; any other takes the file's (another viewer's change, or the same). Dicts are merged key by key, the same way. The
+    recent list is merged instead: the projects opened here since (`opened`, latest last) first, then the file's list, less those
+    taken off here (`removed`, normcase)."""
+    def merge(o, b, d):
+        for k in list(d.keys() | o.keys()):
+            if k in o and k in b and o[k] == b[k] or k not in o and k not in b:     # (unchanged here: the file's)
+                if k in d:
+                    o[k] = d[k]
+                else:
+                    o.pop(k, None)
+            elif isinstance(o.get(k), dict) and isinstance(b.get(k), dict) and isinstance(d.get(k), dict):
+                merge(o[k], b[k], d[k])
+            # (else changed here: kept)
+    if not isinstance(disk, dict):
+        return ours
+    recent = disk.get("recent_files") if isinstance(disk.get("recent_files"), list) else None
+    merge(ours, base, disk)
+    if recent is not None:
+        out, seen = [], set()
+        for p in list(reversed(opened)) + recent:
+            n = os.path.normcase(p)
+            if isinstance(p, str) and n not in seen and n not in removed:
+                seen.add(n)
+                out.append(p)
+        ours["recent_files"] = out[:MAX_RECENT]
+    return ours
+
+
 class XlefViewer:
     def __init__(self, path=None):
         try:      # with tkinterdnd2, .xlef files can be dragged onto the window and into the Open dialog
@@ -4552,6 +4584,9 @@ class XlefViewer:
         self.root.title("XLEF viewer")
         watch_pointer(self.root)                            # (tips placed by the pointer between mouse events: see tooltip.pointer_xy)
         self.settings = self._load_settings()
+        self.settings_base = copy.deepcopy(self.settings)   # (the settings as last read or written: what this viewer changed since)
+        self.recent_opened = []      # projects opened (or picked again) in this viewer since its settings were last written, latest last
+        self.recent_removed = set()  # (normcase) taken off the recent list in this viewer since then
         for depth, rec in (self.settings.get("pyramid_gamma") or {}).items():    # (LAS X's pyramid gamma measured here, where it
             try:                                                                 # differs from the assumed one: see _check_pyramid_gamma)
                 if rec.get("used"):
@@ -5386,6 +5421,8 @@ class XlefViewer:
             return {}
 
     def _save_settings(self):
+        """Writes the settings. Another viewer may be open and have written them since this one read them: what is in the file now is
+        read first and kept, except what this viewer changed (see merge_settings), so neither undoes the other's changes."""
         try:
             if self.root.state() == "normal":
                 self.normal_geometry = self.root.geometry()
@@ -5393,9 +5430,12 @@ class XlefViewer:
                 self.settings["geometry"] = self.normal_geometry     # (not a maximized window's: see _window_moved)
             if getattr(self, "hist_window", None) is not None:
                 self.settings["histogram_geometry"] = self.hist_window.geometry()
+            merge_settings(self.settings, self.settings_base, self._load_settings(), self.recent_opened, self.recent_removed)
             with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.settings, f, indent=1)
-        except OSError:
+            self.settings_base = copy.deepcopy(self.settings)
+            self.recent_opened, self.recent_removed = [], set()
+        except (OSError, TypeError, ValueError):
             pass
 
     def _window_moved(self, event):
@@ -5581,10 +5621,14 @@ class XlefViewer:
     def add_recent(self, path):
         recent = [p for p in self.settings["recent_files"] if os.path.normcase(p) != os.path.normcase(path)]
         self.settings["recent_files"] = [path] + recent[:MAX_RECENT - 1]
+        self.recent_opened.append(path)
+        self.recent_removed.discard(os.path.normcase(path))
         self._save_settings()
 
     def remove_recent(self, path):
         self.settings["recent_files"] = [p for p in self.settings["recent_files"] if os.path.normcase(p) != os.path.normcase(path)]
+        self.recent_opened = [p for p in self.recent_opened if os.path.normcase(p) != os.path.normcase(path)]
+        self.recent_removed.add(os.path.normcase(path))
         self._save_settings()
 
     def ask_open(self):

@@ -53,7 +53,7 @@ Undo: a snapshot before each gesture (a whole drag is one) or each typed value. 
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
 transforms; saving the transforms removes it. Edits offered back but not restored (yet) are moved aside to
 atlas_edits_<key>_earlier.json before this session's own are kept, so working on without restoring never writes over
-them; unsaved_edits() lists them all, for the page and the transforms chooser to point at."""
+them; unsaved_edits() lists them all, for the transforms chooser to point at (the page doesn't: only the loaded transforms' edits)."""
 import hashlib
 import os
 import json
@@ -234,14 +234,6 @@ class RegistrationEditor:
                     break
             except (OSError, ValueError):
                 pass
-        # (unsaved edits made on other transforms of this JPX: the page says where, so that they are not forgotten)
-        here = os.path.normcase(os.path.abspath(self.base_folder))
-        try:
-            self.elsewhere = [{"folder": f, "name": Path(f).name, "time": t}
-                              for k, (f, t) in sorted(unsaved_edits(self.jpx_path, cache_dir).items(), key=lambda kv: kv[1][1],
-                                                      reverse=True) if k != here]
-        except OSError:
-            self.elsewhere = []
 
     # ---- reading the numbers -------------------------------------------------------------------------------------
     def globals(self):
@@ -269,7 +261,7 @@ class RegistrationEditor:
                     "anchor_scale": {str(a): [100 * float(v) for v in self.anchor_scale.get(a, (1.0, 1.0))] for a in self.anchors},
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
-                    "pending_restore": self.pending_restore, "elsewhere": self.elsewhere,
+                    "pending_restore": self.pending_restore,
                     "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
 
@@ -570,6 +562,67 @@ class RegistrationEditor:
         if varies:                          # (every section back at the scale setting, each about its own centre)
             self._set_scales()
         self._set_depths()
+
+    def average_spacing(self):
+        """The distance between sections as they are placed now along the stack (section z + t_z): from the first section to
+        the last, per section between them (um). None with fewer than two sections."""
+        with self.lock:
+            nums = sorted(self.reg.sections)
+            if len(nums) < 2:
+                return None
+            place = lambda n: self.reg.section_z(n) + float(self.reg.sections[n].shift[2])
+            return abs(place(nums[-1]) - place(nums[0])) / (nums[-1] - nums[0])
+
+    def respace(self, new_um):
+        """The stack's distance between sections is new_um now (written into its JPX: atlas_step5.attach_respace): every
+        section stays exactly where it is in the atlas. Section n's z moves by D(n) = sign (new - old)(n - 1), so its t_z
+        (and the loaded files', `original`, as atlas_step5.respace_step6_work changes them on disk, and the undo/redo
+        snapshots') takes D(n) off; its pivot's z moves with it. The spacing setting stays as it is (what the sections are
+        spaced at, with no anchors): its part of t_z, sign (spacing - spacing0)(n - middle), changes by -D(n) + D(middle),
+        so the baselines (tz0) only take off the constant D(middle), and each anchor's own depth takes off D(a) - D(middle)."""
+        with self.lock:
+            sign = 1.0 if self.reg.z_spacing_um > 0 else -1.0
+            old, new = abs(float(self.reg.z_spacing_um)), abs(float(new_um))
+            if not new or abs(new - old) < 1e-9:
+                return
+            D = lambda n: sign * (new - old) * (n - 1)
+            # (from scratch: the stack's centre c is the middle section's z, made again at each opening (aa.scratch_registration),
+            # so it moves with it, by D(middle), and f with it; t_z then takes off D(n) - D(middle), as respace_step6_work
+            # does to those unsaved edits: restored on a scratch made at the new distance, they put each section where it is)
+            dm = D(self.middle) if self.from_scratch else 0.0
+            g = lambda n: D(n) - dm
+
+            def fit(n, s):
+                s.shift = np.asarray(s.shift, float).copy()
+                s.shift[2] -= g(n)
+                if dm:
+                    s.center = np.asarray(s.center, float).copy()
+                    s.center[2] += dm
+                    s.flip_offset = np.asarray(s.flip_offset, float) - s.flip @ np.array([0.0, 0.0, dm])
+            base = D(self.middle) - dm                   # (what the baselines take off: the same for every section)
+            self.reg.z_spacing_um = sign * new
+            for a in self.anchor_depth:
+                self.anchor_depth[a] -= D(a) - D(self.middle)
+            for n, s in self.reg.sections.items():
+                fit(n, s)
+                self.tz0[n] -= base
+                if n in self.original:
+                    fit(n, self.original[n])
+                if self.pivots.get(n) is not None:
+                    p = np.asarray(self.pivots[n], float).copy()
+                    p[2] += D(n)
+                    self.pivots[n] = p
+            self.spacing0 = new
+
+            def moved(snap):
+                sections, ap_shift, spacing, anchors, hold, depth, tz0, scales, scale_global = snap
+                for n, s in sections.items():
+                    fit(n, s)
+                return (sections, ap_shift, spacing, anchors, hold, {a: v - D(a) + D(self.middle) for a, v in depth.items()},
+                        {n: v - base for n, v in tz0.items()}, scales, scale_global)
+            self.undo = [moved(s) for s in self.undo]
+            self.redo = [moved(s) for s in self.redo]
+            self._changed()
 
     def _ap_gain(self, n):
         """Atlas AP um per um of section n's t_z."""

@@ -47,10 +47,10 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 /* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
 #editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
 #editBar #closeBtn:hover { background: #3a1517; }
-#levelAsk, #saveDlg, #cellsAsk { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+#levelAsk, #saveDlg, #cellsAsk, #respaceDlg, #exportDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
            width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
-#levelAsk::backdrop, #saveDlg::backdrop, #cellsAsk::backdrop { background: rgba(0,0,0,.45); }
-#levelAsk .dlgTitle, #saveDlg .dlgTitle, #cellsAsk .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#levelAsk::backdrop, #saveDlg::backdrop, #cellsAsk::backdrop, #respaceDlg::backdrop, #exportDlg::backdrop { background: rgba(0,0,0,.45); }
+#levelAsk .dlgTitle, #saveDlg .dlgTitle, #cellsAsk .dlgTitle, #respaceDlg .dlgTitle, #exportDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
 #cellsAsk #cellsAskText { white-space: pre-line; }
 #levelAsk .dlgButtons, #cellsAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
 #saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
@@ -62,6 +62,18 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 #saveDlg #saveMsg.bad { color: #ff8a80; }
 #saveDlg #saveMsg.warn { color: var(--accent); }
 #saveDlg .dlgButtons { justify-content: flex-end; margin-top: 12px; }
+#respaceDlg { max-width: 460px; }
+#exportDlg { max-width: 420px; }
+#exportDlg .exportOpt { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; cursor: pointer; }
+#exportDlg .exportNote { margin: 2px 0 0 24px; font-size: 12px; }
+#exportDlg .dlgButtons { justify-content: flex-end; margin-top: 14px; }
+#respaceDlg .respaceOpt { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; }
+#respaceDlg input[type=number] { width: 80px; background: #12141a; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+#respaceDlg #respaceWarn { margin-top: 10px; font-size: 12px; white-space: pre-line; }
+#respaceDlg #respaceMsg { margin-top: 8px; min-height: 1.2em; font-size: 12px; white-space: pre-line; }
+#respaceDlg #respaceMsg.bad { color: #ff8a80; }
+#respaceDlg .dlgButtons { justify-content: flex-end; margin-top: 12px; }
+#respaceNow { margin-left: 8px; font-size: 12px; }
 #editBar .astatus.muted { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 label { display: block; margin: 8px 0 2px; color: var(--muted); }
 input[type=range] { width: 100%; }
@@ -76,8 +88,15 @@ button, select { background: #2c3242; color: var(--text); border: 1px solid var(
 button:hover { background: #38405a; }
 .check { display: flex; align-items: center; gap: 6px; margin-top: 8px; color: var(--text); }
 .check label { margin: 0; color: inherit; }
-#status { position: fixed; left: 12px; bottom: 10px; color: var(--muted); }
-#sectionBar { position: fixed; left: 12px; right: 12px; bottom: 34px; z-index: 6; display: flex; align-items: center; gap: 10px;
+/* the help strip (#status: the 3D view's, #status2d: the 2D view's), between the panels and the section bar: split where the
+   panels are, so it follows the divider; one line each (the whole text in its tooltip) */
+#status, #status2d { position: fixed; bottom: 40px; height: 26px; line-height: 26px; padding: 0 10px; box-sizing: border-box;
+                     color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#status { left: 12px; right: 12px; }
+body.split #status { right: var(--twod); }
+#status2d { right: 0; width: var(--twod); display: none; background: #171a22; border-top: 1px solid var(--line); }
+body.split #status2d { display: block; }
+#sectionBar { position: fixed; left: 12px; right: 12px; bottom: 6px; z-index: 6; display: flex; align-items: center; gap: 10px;
               padding: 5px 10px; background: var(--panel); border-radius: 6px; }
 /* (the section bar spans the whole width, under the 2D panel too: finer steps through many sections, and the Level chart
    lines up with it) */

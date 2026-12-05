@@ -244,6 +244,9 @@ class SectionLoader:
         assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def quit(self):
+        ok = getattr(self, "ok_to_quit", None)       # (SerialAssembler: Step 6, open behind this window, finding cells or with
+        if ok is not None and not ok():              # cells not exported: asked first, as it closes with the program)
+            return
         if self.project.slides and not messagebox.askyesno("Quit", "Close without handing the sections to the alignment tool?\n"
                                                            "Your work is saved in the project file.",
                                                            parent=self.root):
@@ -1645,14 +1648,16 @@ class SectionLoader:
         for b in (self.btn_merge,):
             b.config(state="normal" if sel >= 2 and self.mode == "edit" else "disabled")
         self.btn_split.config(state="normal" if sel >= 1 and self.mode == "edit" else "disabled")
-        # (scenes are a .czi's: an image of one section has none to merge within)
-        # (on the grid it acts on all the images shown, so it needs just one with scenes; otherwise on the image on show)
+        # (scenes are a .czi's; an image of one section (a Leica image, a .jp2) is one scene, the whole image: its outlines are
+        # that section's pieces. On the grid it acts on all the images shown; otherwise on the image on show)
+        single = not self.grid_mode and bool(self.project.slides) and sp.is_single(self.slide().path)
         if self.grid_mode:
-            usable = any(not sp.is_single(s.path) and s.accepted for s in self.project.slides)
+            usable = any(s.accepted for s in self.project.slides)
         else:
-            usable = bool(self.project.slides) and not sp.is_single(self.slide().path)
+            usable = bool(self.project.slides)
         self.btn_merge_scenes.config(state="normal" if usable else "disabled",
-                                     text="Merge contours within scenes (all images)" if self.grid_mode else "Merge contours within scenes")
+                                     text="Merge contours within scenes (all images)" if self.grid_mode
+                                     else "Merge this image's contours" if single else "Merge contours within scenes")
         self.btn_delete.config(state="normal" if sel and self.mode == "edit" else "disabled")
         self.btn_add.config(state="normal" if self.mode == "edit" else "disabled")
         self.btn_undo.config(state="normal" if self.undo.get(self.cur) and self.mode == "edit" else "disabled")
@@ -1675,7 +1680,9 @@ class SectionLoader:
         """Merge all the outlines that lie in one scene into a single outline (the fragments of a section: two hemispheres, a piece
         broken off), in the image on show, or in every image while all of them are shown on the grid (or when `everything` is asked: the
         Full auto button). Outlines are counted in the scene their centre is in. With `quiet` no dialog is shown: there is no question about
-        what will be merged, and nothing is said when there is nothing to merge (the status line reports what was done)."""
+        what will be merged, and nothing is said when there is nothing to merge (the status line reports what was done).
+        An image of one section (a Leica image, a .jp2) is one scene, the whole image; Full auto (`everything`) leaves those
+        alone, as it always has: only asked for, their pieces are merged."""
         slides = self.project.slides
         self.sync_project(save=False)
         many = self.grid_mode or everything
@@ -1683,7 +1690,7 @@ class SectionLoader:
         plan = []
         for i in shown:
             s = slides[i]
-            if not s.accepted or len(s.polygons) < 2 or sp.is_single(s.path):   # (only a .czi has scenes)
+            if not s.accepted or len(s.polygons) < 2 or (everything and sp.is_single(s.path)):
                 continue
             boxes = sp.scene_boxes(s.path)
             groups = sp.scene_groups(s.polygons, boxes)          # (the scenes with more than one outline, and which outlines)
@@ -1693,7 +1700,8 @@ class SectionLoader:
         if not plan:
             if not quiet:
                 messagebox.showinfo("Merge contours within scenes", "No scene of " + ("any image shown" if many else "this image")
-                                    + " has more than one outline.", parent=self.root)
+                                    + " has more than one outline" + (" (its outlines must be accepted first)"
+                                    if not many and not slides[self.cur].accepted else "") + ".", parent=self.root)
             return
         total_scenes = sum(n for _, _, n, _, _ in plan)
         total_outlines = sum(d for _, _, _, d, _ in plan)
@@ -1703,7 +1711,9 @@ class SectionLoader:
         for i, _, _, _, groups in plan:
             if many:
                 lines.append(f"{os.path.basename(slides[i].path)}:")
-            lines += [("   " if many else "") + f"scene {sc + 1}: outlines {numbers(idx)}" for sc, idx in groups]
+            whole = sp.is_single(slides[i].path)           # (an image of one section: its one scene is the whole image)
+            lines += [("   " if many else "") + (f"outlines {numbers(idx)}" if whole else f"scene {sc + 1}: outlines {numbers(idx)}")
+                      for sc, idx in groups]
         listing = "\n".join(lines[:16]) + (f"\n... and {len(lines) - 16} more line(s)" if len(lines) > 16 else "")
         where = f"In {len(plan)} image(s)," if many else "In this image,"
         undo_note = "Only the image on the panel can be undone afterwards. " if many else "Undo goes back. "

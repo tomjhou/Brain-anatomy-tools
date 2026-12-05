@@ -7,7 +7,8 @@ vertical middle line; a correction changes the section's own Edit (its rotation 
     level_items(stack, previews, frame_previews)   what section_symmetry.level_stack needs, from the aligner's previews
     corrected_edit(sec, row)                       the section's Edit with a row's correction on top of it
     merge(before, new, params)                     a new estimate of some corrections put into the one there was
-    LevelWindow(app)                               the floating window: Estimate, the three strip charts, Preview, Apply
+    LevelWindow(app)                               the floating window: Estimate (started by itself on opening), the three
+                                                   strip charts, Preview, Apply
 
 Sections the aligner can't place again (no source image: their JPX frame is shown as it is) are held where they are, as Step 6
 holds anchors: their neighbours chain to them. A correction is turn first, about the point the section turns about (its
@@ -171,6 +172,17 @@ class LevelWindow:
         self.update_buttons()
         self.shown_cur = None
         self.poll()
+        self.auto_estimate()
+
+    def auto_estimate(self):
+        """Opened with no estimate: Estimate all starts by itself (once the sections' pictures are all in)."""
+        if self.closed or self.running or self.result is not None or self.app.stack is not self.stack:
+            return
+        if self.app.loading_previews:
+            self.var_status.set("The estimate starts once the sections' pictures are all in...")
+            self.win.after(500, self.auto_estimate)
+            return
+        self.estimate(PARAMS)
 
     # ---- estimating (a worker thread; its news comes back through self.msgs) -----------------------------------------------
     def estimate(self, params):

@@ -18,6 +18,11 @@ const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 6, max_um: 30, 
 let params = Object.assign({}, DEFAULTS);
 try { Object.assign(params, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) {}
 let dstate = null;                    // the session's state (null: none here)
+// (the tab closed or reloaded while cells are being found: the browser asks first. The run goes on in the Section Assembler
+// either way, but its progress is out of sight)
+window.addEventListener('beforeunload', e => {
+  if (dstate && dstate.run && dstate.run.running && !state.closingOnPurpose) { e.preventDefault(); e.returnValue = ''; }
+});
 const pvCells = new Map();            // section id -> its preview cells {st, atlas}
 // the kept cells (Keep, or a run), by marker: marker id -> Map(section id -> {st, atlas}); markers hidden in D (2D, 3D)
 const keptCells = new Map();
@@ -268,8 +273,23 @@ async function exportTo(op, path) {
   if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; }
   show(st);
 }
-$('dSave').addEventListener('click', () => exportCells('export'));
-$('dSaveXml').addEventListener('click', () => exportCells('export_xml'));
+// (one Export…: a dialog picks .xml for NeuroInfo + .csv (the .xml export writes the .csv too) or .csv only; the last
+// choice is remembered)
+const EXPORT_KIND_KEY = 'atlas3d.exportKind';
+$('dSave').addEventListener('click', () => {
+  if (exporting) return;
+  const kind = localStorage.getItem(EXPORT_KIND_KEY) === 'export' ? 'export' : 'export_xml';
+  $(kind === 'export' ? 'exportCsv' : 'exportXml').checked = true;
+  $('exportDlg').showModal();
+});
+$('exportCancel').addEventListener('click', () => $('exportDlg').close());
+$('exportForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const kind = $('exportCsv').checked ? 'export' : 'export_xml';
+  try { localStorage.setItem(EXPORT_KIND_KEY, kind); } catch (_) { /* (not kept) */ }
+  $('exportDlg').close();
+  exportCells(kind);
+});
 
 const minThreshold = () => (dstate && dstate.min_threshold) || 1000;
 let busyTimer = null;
@@ -436,7 +456,7 @@ function show(st) {
   if (run.error) rs.textContent += ' ' + run.error;
   // (greyed until a shown marker has cells: by Keep, a run, or a loaded .csv)
   const none = !st.markers.some(m => m.sections && !hiddenMarkers.has(m.id));
-  $('dSave').disabled = $('dSaveXml').disabled = none;
+  $('dSave').disabled = none;
   $('dSaveRow').title = none ? (st.markers.some(m => m.sections) ? 'Every marker with cells is hidden: show one to export it.' :
     'Nothing to export yet: keep at least one section\u2019s cells ("Keep this section\u2019s cells", or "Find cells in all ' +
     'sections"), or load a .csv. The export has the sections kept so far.') : '';
@@ -1129,7 +1149,7 @@ function setGauge(g) {
   $('dMaxG').classList.toggle('on', !!gauge && gauge.which === 'max_um');
   if (gauge) $('where').innerHTML = `<span class="dim">Size the circle to a ${gauge.which === 'min_um' ? 'smallest' : 'largest'} cell with ` +
                                      'the mouse wheel, then click to use it. Esc cancels.</span>';
-  else $('where').innerHTML = '<span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span>';
+  else $('where').innerHTML = '<span class="dim">Point at the section to name the region there.</span>';
   cut.style.cursor = gauge ? 'none' : '';
   drawCut();
 }

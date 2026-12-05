@@ -161,12 +161,6 @@ function showEditState(st, forId) {
   $('restoredNote').textContent = restoredNow ? `Your unsaved edits from ${st.auto_restored} are back (Undo takes them out).` : '';
   $('restoreBar').hidden = !st.pending_restore;
   $('restoreWhen').textContent = st.pending_restore || '';
-  // unsaved edits kept from other transforms of this stack: offered back when those are loaded (Load transforms…)
-  const other = st.elsewhere || [];
-  $('elsewhere').hidden = !other.length;
-  $('elsewhere').textContent = other.length ? 'Also unsaved: your edits on ' +
-    other.map(e => `${e.name} (${e.time})`).join(', ') + '. To get them back: Load transforms…, choose that folder ' +
-    '(for edits made from scratch: Start from scratch), then Restore them.' : '';
   const s = st.section;
   $('secEdit').hidden = $('anchorGroup').hidden = !s || cellsMode();
   if (s) {
@@ -481,6 +475,57 @@ $('saveForm').addEventListener('submit', async e => {
   $('saveDlg').close();
   $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
   sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });
+});
+// Distance between sections… (atlas_step5.attach_respace): the JPX's distance changed in place, every section staying where it
+// is in the atlas; offered: the average distance as the sections are placed now, or a value typed
+let respaceInfo = null;
+async function getRespace() {
+  try { const r = await fetch('spacing', { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; }
+}
+const um = v => (+v).toLocaleString(undefined, { maximumFractionDigits: 2 });
+function respaceChoice() {
+  const avg = $('respaceAvg').checked && respaceInfo && respaceInfo.average;
+  return avg ? Math.round(respaceInfo.average * 100) / 100 : +$('respaceValue').value;
+}
+function respaceCheck() {
+  const v = respaceChoice(), ok = respaceInfo && !respaceInfo.error && v >= 1 && v < 10000 && Math.abs(v - respaceInfo.now) > 1e-6;
+  $('respaceOk').disabled = !ok;
+}
+$('respaceBtn').addEventListener('click', async () => {
+  respaceInfo = await getRespace();
+  const i = respaceInfo;
+  if (!i || !i.available) { alert('Not connected to the Section Assembler, or it is not editing these transforms.'); return; }
+  $('respaceText').textContent = `${i.jpx || 'The JPX'} records ${um(i.now)} µm between neighbouring sections.`;
+  const hasAvg = i.average !== null && i.average !== undefined;
+  $('respaceAvgLabel').textContent = hasAvg ? `The average as the sections are placed now: ${um(i.average)} µm` : 'The average (needs two sections)';
+  $('respaceAvg').disabled = !hasAvg;
+  $('respaceAvg').checked = hasAvg; $('respaceTyped').checked = !hasAvg;
+  $('respaceValue').value = hasAvg ? Math.round(i.average * 10) / 10 : i.now;
+  $('respaceWarn').textContent = i.error ? '' :
+    `${i.jpx} will be MODIFIED IN PLACE: only the distance it records (a few bytes; its pictures are not touched). Every section ` +
+    'stays where it is in the atlas: Step 6\'s saved transforms and unsaved edits are changed to fit, and so is the project.' +
+    (i.theirs && i.theirs.length ? `\n\nNeuroInfo's own transforms are not changed, and won't fit the new distance: ${i.theirs.join(', ')}.` : '') +
+    '\n\nCells exported before keep the old distance: export them again.';
+  $('respaceMsg').textContent = i.error || ''; $('respaceMsg').className = i.error ? 'bad' : '';
+  respaceCheck();
+  $('respaceDlg').showModal();
+});
+for (const id of ['respaceAvg', 'respaceTyped']) $(id).addEventListener('change', respaceCheck);
+$('respaceValue').addEventListener('input', () => { $('respaceTyped').checked = true; respaceCheck(); });
+$('respaceCancel').addEventListener('click', () => $('respaceDlg').close());
+$('respaceForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const v = respaceChoice();
+  $('respaceOk').disabled = true; $('respaceMsg').className = ''; $('respaceMsg').textContent = 'Changing it…';
+  let j = null;
+  try {
+    j = await (await fetch('spacing', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ um: v }) })).json();
+  } catch (err) { j = { error: 'The Section Assembler did not answer.' }; }
+  if (j.error) { $('respaceMsg').textContent = j.error; $('respaceMsg').className = 'bad'; respaceCheck(); return; }
+  $('respaceDlg').close();
+  $('respaceNow').textContent = `${um(j.now)} µm`;
+  $('alignStatus').textContent = 'Distance between sections changed: ' + (j.done || []).join('; '); $('alignStatus').className = 'astatus';
+  askState();
 });
 $('restoreBtn').addEventListener('click', () => sendEdit({ op: 'restore', id: state.selected }));
 $('discardBtn').addEventListener('click', () => sendEdit({ op: 'discard', id: state.selected }));

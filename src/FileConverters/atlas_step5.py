@@ -392,8 +392,9 @@ def respace_step6_work(jpx_path, old_um, new_um):
     is at z0 - spacing (n - 1)): Step 6's work for the stack (step6_work_of) is moved back to fit, every section staying
     exactly where it is in the atlas. In the model, atlas = F (Rtilt S (Rz (e - c) + t) + c) + f, Rz turns about the stack
     axis, so only e_z + t_z counts along it: section n's z moved by dn = -(new - old)(n - 1), and its t_z becomes t_z - dn.
-    Unsaved edits: their sections' t_z and baselines (tz0) the same, and the spacing setting by new - old (it is kept relative
-    to the stack's); a start from scratch is centred on the middle section, whose z moved too: t_z - (dn - d_middle) for those.
+    Unsaved edits: their sections' t_z the same (a start from scratch is centred on the middle section, whose z moved too:
+    t_z - (dn - d_middle) for those); the spacing setting stays (what the sections are spaced at), so the baselines (tz0) take
+    off only d_middle (none from scratch), and each anchor's depth dn - d_middle (as atlas_edit.RegistrationEditor.respace).
     Returns [what was done, ...]."""
     import json
     old, new = abs(float(old_um)), abs(float(new_um))
@@ -422,9 +423,9 @@ def respace_step6_work(jpx_path, old_um, new_um):
                 sh = [float(x) for x in sd["shift"]]
                 sh[2] -= g(int(k))
                 sd["shift"] = sh
-            doc["tz0"] = {k: float(v) - g(int(k)) for k, v in (doc.get("tz0") or {}).items()}
-            if "spacing" in doc:
-                doc["spacing"] = float(doc["spacing"]) + (new - old)
+            base = dz(mid) - (dz(mid) if is_scratch(doc.get("base", "")) else 0.0)
+            doc["tz0"] = {k: float(v) - base for k, v in (doc.get("tz0") or {}).items()}
+            doc["anchor_depth"] = {k: float(v) - (dz(int(k)) - dz(mid)) for k, v in (doc.get("anchor_depth") or {}).items()}
             tmp = p.with_suffix(".partial")
             tmp.write_text(json.dumps(doc), encoding="utf-8")
             tmp.replace(p)
@@ -432,6 +433,113 @@ def respace_step6_work(jpx_path, old_um, new_um):
         except (OSError, ValueError, TypeError, KeyError) as e:
             done.append(f"unsaved Step 6 edits: NOT changed ({e})")
     return done
+
+
+def record_spacing(root, stack, um, app=None):
+    """Step 6 was opened on a JPX with no distance between sections and asked for it (`um`): for a JPX exported here, it is
+    written into the JPX in place (jpx_spacing_patches) and, with the aligner `app`, into its field and the project. Returns
+    [what was done]; a JPX that can't take it is said, and Step 6 goes on with `um` all the same."""
+    done = []
+    jpx = getattr(stack, "jpx_path", "") or ""
+    if jpx and os.path.isfile(jpx) and not Path(jpx).with_suffix(".xml").is_file():
+        try:
+            patch_jpx(jpx, jpx_spacing_patches(jpx, um))
+            done.append(f"{os.path.basename(jpx)}: {um:g} µm")
+        except (OSError, ValueError) as e:
+            messagebox.showwarning("Distance between sections", f"Couldn't write {um:g} µm into {os.path.basename(jpx)}: {e}\n\n"
+                                   "Step 6 uses it all the same; NeuroInfo won't see it.", parent=root)
+    stack.z_spacing_um = um
+    if app is not None and hasattr(app, "var_spacing"):
+        app.var_spacing.set(f"{um:g}")
+        if getattr(app, "save_project_state", None):
+            app.save_project_state(force=True)
+    return done
+
+
+def _spacing_question(stack):
+    jpx = getattr(stack, "jpx_path", "") or ""
+    text = "Distance between sections (µm)?"
+    if jpx and os.path.isfile(jpx) and not Path(jpx).with_suffix(".xml").is_file():
+        text += (f"\n\n{os.path.basename(jpx)} has none. It will be written into it, in place (a few bytes; its pictures are not "
+                 "touched), for NeuroInfo too.")
+    return text
+
+
+def attach_respace(sia, stack, call, app=None):
+    """Step 6's "Distance between sections..." (stage B): change the distance recorded in the JPX while Step 6 is open, every
+    section staying where it is in the atlas. GET /spacing: {available, now, average (as placed now: the editor's
+    average_spacing), jpx, error (why it can't), theirs (NeuroInfo's own folders, which won't fit)}; POST /spacing {um}: the
+    JPX patched in place (jpx_spacing_patches), Step 6's saved work and unsaved-edit files changed to fit
+    (respace_step6_work), the open editor too (RegistrationEditor.respace), and the stack, the aligner's field and the
+    project (`app`, on the Tk thread through `call`). Only for a JPX exported here, with no NeuroInfo .xml beside it."""
+    def problem():
+        jpx = getattr(stack, "jpx_path", "") or ""
+        if not jpx or not os.path.isfile(jpx):
+            return "The stack has no JPX yet: set the distance in Step 4 before exporting."
+        if Path(jpx).with_suffix(".xml").is_file():
+            return (f"{Path(jpx).with_suffix('.xml').name} beside the JPX records the distance too (NeuroInfo's reconstruction "
+                    "file): this works only for stacks exported by the Section Assembler.")
+        return None
+
+    def info(query=None, data=None):
+        ed = getattr(sia, "editor", None)
+        if ed is None:
+            return {"available": False}
+        jpx = getattr(stack, "jpx_path", "") or ""
+        theirs = []
+        if jpx and os.path.isfile(jpx):
+            mine = {os.path.normcase(str(d)) for d in step6_work_of(jpx)[0]}
+            try:
+                theirs = [d.name for d, _n, _t in v3.find_transform_folders(jpx) if os.path.normcase(str(d)) not in mine]
+            except OSError:
+                pass
+        avg = ed.average_spacing()
+        return {"available": True, "now": abs(float(sia.reg.z_spacing_um or 0.0)), "average": avg,
+                "jpx": os.path.basename(jpx), "error": problem(), "theirs": theirs}
+
+    def handle(query, data):
+        ed = getattr(sia, "editor", None)
+        if ed is None:
+            return {"error": "Step 6 isn't editing these transforms."}
+        why = problem()
+        if why:
+            return {"error": why}
+        try:
+            new = round(float((data or {}).get("um")), 4)
+        except (TypeError, ValueError):
+            return {"error": "Enter the distance in µm."}
+        if not 1.0 <= new < 10000.0:
+            return {"error": "The distance must be between 1 and 9999 µm."}
+        jpx = stack.jpx_path
+        with sia._lock:                                 # (no edit from the page meanwhile)
+            old = abs(float(sia.reg.z_spacing_um or 0.0))
+            if abs(new - old) < 1e-6:
+                return {"error": f"The distance is {old:g} µm already."}
+            try:
+                patch_jpx(jpx, jpx_spacing_patches(jpx, new))
+            except (OSError, ValueError) as e:
+                return {"error": f"Couldn't change it in {os.path.basename(jpx)}: {e}. Nothing was changed."}
+            done = [f"{os.path.basename(jpx)}: {new:g} µm"]
+            flush_edits(sia)                            # (this session's unsaved edits on disk first: changed to fit with the rest)
+            done += respace_step6_work(jpx, old, new)
+            ed.respace(new)
+            ed._autosave()                              # (the open editor's own, over what respace_step6_work made of its file)
+            stack.z_spacing_um = new
+
+        def tk_side():                                  # (the aligner's field and the project)
+            if app is not None and hasattr(app, "var_spacing"):
+                app.var_spacing.set(f"{new:g}")
+                if getattr(app, "save_project_state", None):
+                    app.save_project_state(force=True)
+        call(tk_side)
+        if app is not None:
+            done.append(f"the project: {new:g} µm")
+        out = info()
+        out["done"] = done
+        return out
+
+    sia.view.routes[("GET", "/spacing")] = info
+    sia.view.routes[("POST", "/spacing")] = handle
 
 
 def _same_length_number(value, length, pad=False):
@@ -720,12 +828,11 @@ def _with_folder(app, stack, folder, n_found, read=None):
         return
     px, z0, dz, source = geometry
     if not dz:
-        dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=app.root, minvalue=1, maxvalue=1000)
+        dz = simpledialog.askfloat("Step 6", _spacing_question(stack), parent=app.root, minvalue=1, maxvalue=1000)
         if not dz:
             app.atlas = None
             return
-        if hasattr(app, "var_spacing"):         # (the aligner's field, and so the stack's and the project's: asked once)
-            app.var_spacing.set(f"{dz:g}")
+        record_spacing(app.root, stack, float(dz), app)   # (the JPX, the aligner's field and the project: asked once)
         dz = -abs(dz)
     if reg is None:                                         # (Start from scratch)
         reg = scratch_registration(stack, px, z0, dz)
@@ -738,6 +845,7 @@ def _with_folder(app, stack, folder, n_found, read=None):
     import channel_levels
     channel_levels.ChannelLevels(sia, [(bool(v.get()), float(lo.get()), float(hi.get())) for v, lo, hi in app.chan_vars])
     sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved), restore=app.atlas.get("restore", False))
+    attach_respace(sia, stack, lambda fn: app.msgs.put(("call", fn)), app)
     sia.on_load_transforms = lambda: app.msgs.put(("call", lambda: stack is app.stack and load_other_transforms(
         app.root, lambda fn: app.msgs.put(("call", fn)), lambda text, busy: app.var_status.set(text and f"Step 6: {text}"),
         sia, stack)))
@@ -1041,12 +1149,63 @@ def close_atlas_view(app):
     app.atlas = None
 
 
+def detection_running(sia):
+    """(done, total) of a cell detection run under way in this view, or None."""
+    det = getattr(sia, "detector", None) if sia is not None else None
+    if det is None or getattr(det, "closed", False):
+        return None
+    run = getattr(det, "run", None) or {}
+    return (int(run.get("done", 0)), int(run.get("total", 0))) if run.get("running") else None
+
+
+def unexported_cells(sia):
+    """How many of this view's kept cells are not in a .csv/.xml export (or the file they were loaded from); 0: none."""
+    det = getattr(sia, "detector", None) if sia is not None else None
+    if det is None or getattr(det, "closed", False) or not hasattr(det, "unexported_cells"):
+        return 0
+    try:
+        return det.unexported_cells()
+    except Exception:
+        return 0
+
+
+def ok_to_stop_detection(root, sia):
+    """Closing Step 6 while it is finding cells, or with cells not exported to .csv/.xml: asked first (the window brought up
+    over the browser), as closing stops the run and the cells are only in memory. True: close."""
+    run = detection_running(sia)
+    lost = 0 if run is not None else unexported_cells(sia)
+    if run is None and not lost:
+        return True
+    try:
+        if root.state() == "iconic":
+            root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)                   # (over the browser, which has the focus)
+        root.after(300, lambda: root.attributes("-topmost", False))
+        root.focus_force()
+    except Exception:
+        pass
+    if run is None:
+        return messagebox.askyesno(
+            "Cells not exported",
+            f"{lost:,} cell{'s' if lost != 1 else ''} found in Step 6 {'are' if lost != 1 else 'is'} not exported to a .csv "
+            "or NeuroInfo .xml yet. Closing loses them.\n\nClose anyway?",
+            icon="warning", default=messagebox.NO, parent=root)
+    done, total = run
+    return messagebox.askyesno(
+        "Cells are being found",
+        f"Step 6 is finding cells ({done} of {total} sections done). Closing it stops that, and the cells found in this run "
+        "are lost.\n\nClose Step 6 anyway?", icon="warning", default=messagebox.NO, parent=root)
+
+
 def _close_from_page(app, sia):
     """(Tk thread) The page's Close button, the 3D view opened from the aligner: with atlas edits not saved, the aligner's
     window comes up in front to ask first (as Step 6's own window does); then the view is closed and the aligner stays."""
     state = getattr(app, "atlas", None)
     if not state or state.get("sia") is not sia:
         return                                              # (closed already, or another view since)
+    if not ok_to_stop_detection(app.root, sia):
+        return
     editor = getattr(sia, "editor", None)
     if editor is not None and editor.dirty:
         root = app.root
@@ -1425,10 +1584,11 @@ class StandaloneAtlasView:
             return
         px, z0, dz, source = geometry
         if not dz:
-            dz = simpledialog.askfloat("Step 6", "Distance between sections (um)?", parent=self.root, minvalue=1, maxvalue=1000)
+            dz = simpledialog.askfloat("Step 6", _spacing_question(stack), parent=self.root, minvalue=1, maxvalue=1000)
             if not dz:
                 self.close()
                 return
+            record_spacing(self.root, stack, float(dz))
             dz = -abs(dz)
         if reg is None:                                     # (Start from scratch)
             reg = scratch_registration(stack, px, z0, dz)
@@ -1437,6 +1597,7 @@ class StandaloneAtlasView:
         self.sia = v3.StackInAtlas(stack, reg, {}, set(), None)
         self.sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved),
                                restore=getattr(self, "restore_edits", False))
+        attach_respace(self.sia, stack, lambda fn: self.put("call", fn))
         self.sia.on_load_transforms = lambda: self.put("call", lambda: not self.closed and load_other_transforms(
             self.root, lambda fn: self.put("call", fn), self.transforms_status, self.sia, stack))
         self.sia.on_close_request = lambda: self.put("call", self.close_from_page)
@@ -1517,7 +1678,10 @@ class StandaloneAtlasView:
         assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def ask_close(self):
-        """The Close button and the window's X: with atlas edits not saved yet, asks first (they are kept either way)."""
+        """The Close button and the window's X: with cells being found, or atlas edits not saved yet, asks first (the edits
+        are kept either way)."""
+        if not ok_to_stop_detection(self.root, self.sia):
+            return
         editor = getattr(self.sia, "editor", None) if self.sia is not None else None
         if editor is not None and editor.dirty:
             self.root.deiconify()               # (the window is minimized once the page is open: the question comes up with it)

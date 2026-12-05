@@ -151,6 +151,9 @@ class DetectionSession:
         self.cancel_flag = threading.Event()
         self.saved_to = ""
         self.saved_loaded = False
+        # (cells found or changed here since the last export to .csv/.xml, or the last load of a file: closing would lose them.
+        # A .csv loaded leaves it as it was, its cells being in that file)
+        self.unexported = False
         self.export_folder = Path(self.jpx).parent         # (where the Save dialog starts: the JPX's, then the last one chosen)
         self.last_export = {}                              # "csv" / "xml" -> the name last exported as (offered again)
         # the _points.csv that came with the transforms folder shown (transform_chooser.points_file_of): the page loads it
@@ -362,6 +365,7 @@ class DetectionSession:
                 self.markers, self.results, self.result_params = [], {}, {}
                 self.cell_undo, self.cell_redo = [], []
                 self.active = None
+                self.unexported = False
             # (a marker never used gives way first, so the file's take the first colours and symbols; a name of the file's
             # that is one of them gets a marker again, below)
             for m in [m for m in self.markers if not self.results[m["id"]] and m["params"] is None]:
@@ -410,6 +414,13 @@ class DetectionSession:
                 _, points = self._folder_points()
                 self.saved_to, self.saved_loaded = str(points or ""), True
         return ""
+
+    def unexported_cells(self):
+        """How many kept cells closing would lose (found or changed since the last export or load), 0: none."""
+        with self.lock:
+            if not self.unexported:
+                return 0
+            return int(sum(len(r["u"]) for res in self.results.values() for r in res.values()))
 
     # ---- kept cells edited by hand (the 2D view, while C or D is open) ------------------------------------------------
     def _forget_cell_edits(self, mid, sid=None):
@@ -493,6 +504,7 @@ class DetectionSession:
                 self.cell_undo.append(e)
                 self.cell_redo = []
             self.saved_to = ""
+            self.unexported = True
             mid, sid = e["mid"], e["sid"]
             msg = self._cells_message(self.results[mid][sid], self.sections[sid][1])
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg,
@@ -622,7 +634,7 @@ class DetectionSession:
                 return dict(self.state(), error="No Save dialog here: export from the Step 6 opened in the start window.")
             stem = Path(self.jpx).stem
             name = self.last_export.get("xml" if xml else "csv") or (f"{stem} cells.xml" if xml else f"{stem} cells_points.csv")
-            path = self.ask_save("Export for NeuroInfo (.xml)" if xml else "Export the cells (.csv)", str(self.export_folder),
+            path = self.ask_save("Export .xml for NeuroInfo + .csv" if xml else "Export .csv only", str(self.export_folder),
                                  name, [("NeuroInfo data file", "*.xml")] if xml else [("Points (.csv)", "*.csv")],
                                  ".xml" if xml else ".csv")
             return dict(self.state(), chosen=str(path)) if path else dict(self.state(), cancelled=True)
@@ -967,6 +979,7 @@ class DetectionSession:
             self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
             self.saved_to = ""
+            self.unexported = True
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                               "cells": self._cells_message(cells, n)})
         self._tell()
@@ -991,6 +1004,7 @@ class DetectionSession:
                 self._forget_cell_edits(mid, sid)
             todo = [sid for sid in self.order if sid not in self.results[mid]]
             self.saved_to = ""
+            self.unexported = True
             self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
                         "cells": int(sum(len(r["u"]) for r in self.results[mid].values())), "started": time.time(),
                         "error": "", "params": q, "finished": False, "eta": None, "marker": mid}
@@ -1120,6 +1134,7 @@ class DetectionSession:
         _write_replacing(path, text)
         with self.lock:
             self.saved_to, self.saved_loaded = str(path), False
+            self.unexported = False
 
     def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
@@ -1167,6 +1182,7 @@ class DetectionSession:
             _write_replacing(path, text)
         with self.lock:
             self.saved_to, self.saved_loaded = str(xml_path), False
+            self.unexported = False
         return xml_path
 
 

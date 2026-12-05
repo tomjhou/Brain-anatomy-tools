@@ -52,6 +52,7 @@
       <div id="alignRows"></div>
       <div id="apNote" class="astatus" hidden>Along AP, the anchors decide: their places are set above.</div>
       <div class="check" title="Changing the cutting angle or the scale turns and stretches the whole stack about its middle, so sections far from it move most. Checked: each anchor is put back where it was (in the 2D view and along AP), and the sections between them follow."><input id="anchorsHold" type="checkbox" checked><label for="anchorsHold">Anchors hold when the cutting angle or scale changes</label></div>
+      <div class="row"><button id="respaceBtn" title="Change the distance between sections recorded in the JPX (for NeuroInfo too), every section staying where it is in the atlas">Distance between sections…</button><span id="respaceNow" class="dim"></span></div>
     </div>
   </details>
   <details class="fold" id="detectBox">
@@ -89,7 +90,6 @@
       </details>
       <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button><button id="dKeep" disabled title="Keep the cells the preview shows for this section, with these settings, as a run would: they are exported, and a run with the same settings does not find them again">Keep this section's cells</button></div>
       <div id="dSignalKey" class="astatus" hidden></div>
-      <div class="astatus dim">Kept cells in the 2D view: click to select, drag a rectangle to select many (Shift adds, Alt starts it on a cell), drag to move, Delete removes. Right-drag pans.</div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
       <progress id="dProg" max="1" value="0" hidden></progress>
@@ -101,14 +101,13 @@
     <summary title="The cells found (Keep, or Find cells in all sections): step through the sections to see each one's cells, without any detection running; show them in 3D; export them. Opening D folds C (its preview stops).">D: Cells</summary>
     <div class="foldBody">
     <div id="cellsOn" hidden>
-      <div class="astatus dim">In the 2D view: click a cell to select it, drag a rectangle to select many (Shift: add to the selection; Alt: start the rectangle on a cell), drag a selected cell to move them, Delete removes them. Right-drag pans.</div>
       <div id="dKeptStatus" class="astatus"></div>
       <div id="dSecKept" class="astatus"></div>
       <div id="dMarkers" title="Each marker: shown or not (2D and 3D), its colour (2D, 3D and NeuroInfo), its symbol (2D, unless Draw markers as circles, and NeuroInfo), its name (NeuroInfo's marker name, and the .csv's first column) and its kept cells"></div>
       <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
           <div class="astatus">Export every shown marker with cells.</div>
-          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv…</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), and beside it name_transforms (the transforms now shown) and name_points.csv">Export for NeuroInfo (.xml)…</button></div>
+          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export…</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>
         </div>
@@ -133,7 +132,6 @@
   <div id="restoredNote" class="astatus changed" hidden></div>
   <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
-  <div id="elsewhere" class="astatus changed" hidden></div>
 </div>
 <!-- Level the sections (Level sections… in the top bar): the estimate along the stack, over the bottom of the 3D view (level.js).
      Open: leveling is on (a drag in the 2D view moves only that section; a cross hair there) -->
@@ -172,7 +170,32 @@
   <form method="dialog">
     <div class="dlgTitle">These transforms came with cells</div>
     <div id="cellsAskText"></div>
-    <div class="row dlgButtons"><button value="keep">Keep mine</button><button value="export" title="Export for NeuroInfo (.xml)… first (a Save dialog in the Section Assembler's window), then load the folder's cells">Export mine first…</button><button value="replace">Replace mine</button></div>
+    <div class="row dlgButtons"><button value="keep">Keep mine</button><button value="export" title="Export the .xml for NeuroInfo + .csv first (a Save dialog in the Section Assembler's window), then load the folder's cells">Export mine first…</button><button value="replace">Replace mine</button></div>
+  </form>
+</dialog>
+<!-- Distance between sections… (stage B; edit.js): the JPX's distance changed in place, every section staying where it is -->
+<!-- D's Export…: what to write (the Save dialog then comes up in the Section Assembler's window). detect.js -->
+<dialog id="exportDlg">
+  <form method="dialog" id="exportForm">
+    <div class="dlgTitle">Export cells</div>
+    <label class="exportOpt"><input type="radio" name="exportKind" value="export_xml" id="exportXml"> <b>.xml for NeuroInfo + .csv</b></label>
+    <div class="dim exportNote">name.xml (opens in NeuroInfo with the JPX), and beside it name_points.csv and name_transforms
+      (the transforms now shown)</div>
+    <label class="exportOpt"><input type="radio" name="exportKind" value="export" id="exportCsv"> <b>.csv only</b></label>
+    <div class="dim exportNote">name_points.csv: the cells, NeuroInfo-style (Load cells from a .csv… reads it back)</div>
+    <div class="row dlgButtons"><button type="button" id="exportCancel">Cancel</button><button type="submit" id="exportOk">Export…</button></div>
+  </form>
+</dialog>
+<dialog id="respaceDlg">
+  <form method="dialog" id="respaceForm">
+    <div class="dlgTitle">Distance between sections</div>
+    <div id="respaceText"></div>
+    <label class="respaceOpt"><input type="radio" name="respaceWhich" value="average" id="respaceAvg"> <span id="respaceAvgLabel"></span></label>
+    <label class="respaceOpt"><input type="radio" name="respaceWhich" value="typed" id="respaceTyped"> Another value:
+      <input id="respaceValue" type="number" min="1" max="9999" step="0.1"> µm</label>
+    <div id="respaceWarn" class="dim"></div>
+    <div id="respaceMsg"></div>
+    <div class="row dlgButtons"><button type="button" id="respaceCancel">Cancel</button><button type="submit" id="respaceOk">Change it</button></div>
   </form>
 </dialog>
 <!-- Save transforms as…: the folder's name (beside the JPX; it always ends in _transforms, so that it is found again) -->
@@ -226,7 +249,7 @@
     <div id="chanOff" class="astatus dim" hidden>C shows its own view of one channel: close C to set these.</div>
     <div id="chanRows"></div>
     <div class="chanBtns"><button id="chanAuto" title="Black and white levels from the section in view (every section uses them)">Auto</button><button id="chanReset" title="Back to the levels and colours Step 6 started with">Reset</button><span id="chanNote" class="bad"></span></div></div><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
-  <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
+  <div id="where"><span class="dim">Point at the section to name the region there.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->
 <div id="sectionBar"><span id="loadStatus"></span>
@@ -234,7 +257,10 @@
     <input id="secSlider" type="range" min="0" max="0" value="0" step="1" disabled title="The selected section: drag to step through them (ticks: the sections; orange: the anchors)"></div>
   <span id="secSliderLabel"></span></div>
 <div id="scale3d" class="scaleBar" hidden title="The scale at the centre of the view (the 3D view is in perspective: nearer things are larger, farther ones smaller)"></div>
+<!-- the mouse's help, in a strip above the section bar: the 3D view's under it (also its news: main.js), the 2D view's under
+     the 2D panel (view2d.js hint2d: what a drag does there now), split where the panels are -->
 <div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
+<div id="status2d"></div>
 <!-- The Section Assembler closed (or the connection lost): the page greyed out and blocked, so that no edits are made that
      would go nowhere (main.js). It goes by itself if the connection comes back. -->
 <!-- Step 6 opened again in a newer tab: this one paused, so that the two don't get in each other's way (tabs.js) -->

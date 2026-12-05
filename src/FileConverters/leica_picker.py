@@ -4,8 +4,8 @@
 
 The tree is the project's own (sequences, then a folder per brain, its images), each line with a tick box: ticking a folder ticks
 every image under it that can be used (a click on a line ticks or unticks it; a folder's box ticks all its images, or unticks them
-all when all are ticked). "Tick all" (or Ctrl+A) ticks every usable image in the project, folders or not (a project with no
-folders has no folder box to do it); with all ticked it is "Untick all". Shift+click on an image: every image from the one
+all when all are ticked). The top line, the project itself (not in rows(): the tree's own, kept open), has a box for every
+usable image in the project, folders or not (a project with no folders has no folder box to do it); Ctrl+A does the same. Shift+click on an image: every image from the one
 clicked before to this one (as shown: not those in closed folders) is ticked, or unticked, as that one was left. Columns: size, channels, pixel size; images the assembler can't take (not stitched, a z-stack, unreadable)
 are greyed out with the reason, and can't be ticked. Clicking an image shows its thumbnail (thumb(xlif) -> RGB uint8 array, made in
 the background). Order: as listed in the project (LAS X's order), or by the number in each image's name (where the project lists
@@ -121,7 +121,7 @@ def choose_images(parent, xlef_path, thumb=None):
     f.pack(fill=tk.BOTH, expand=True)
     n_img = sum(1 for r in all_rows if r["kind"] == "image")
     ttk.Label(f, text=f"{os.path.basename(xlef_path)}: {n_img} images. Tick the ones to add (a folder's box ticks all its images, "
-                      "Tick all every image; a project is usually one brain, one folder).", wraplength=820, justify="left").pack(anchor="w")
+                      "the top line's every image; a project is usually one brain, one folder).", wraplength=820, justify="left").pack(anchor="w")
     body = ttk.Frame(f)
     body.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
     left = ttk.Frame(body)
@@ -139,8 +139,14 @@ def choose_images(parent, xlef_path, thumb=None):
     tree.column("#0", width=260)
     tree.tag_configure("off", foreground="gray55")
     ticked = set()
+    TOP = "__project__"                           # (the project's own line: its box ticks every usable image)
+    usable_ids = [r["id"] for r in all_rows if r["kind"] == "image" and r["usable"]]
+    top_name = os.path.basename(xlef_path)
 
     def box(rid):
+        if rid == TOP:
+            n = sum(1 for i in usable_ids if i in ticked)
+            return BOX_OFF if n == 0 else BOX_ON if n == len(usable_ids) else BOX_SOME
         r = by_id[rid]
         if r["kind"] == "image":
             return BOX_ON if rid in ticked else BOX_OFF
@@ -154,6 +160,9 @@ def choose_images(parent, xlef_path, thumb=None):
             out += [c] if by_id[c]["kind"] == "image" else images_under(c)
         return out
 
+    tree.insert("", tk.END, iid=TOP, text=f"{box(TOP)} {top_name}", open=True,
+                values=("", "", "", f"{n_img} image{'s' if n_img != 1 else ''}"))
+    tree.bind("<<TreeviewClose>>", lambda e: tree.after_idle(lambda: tree.item(TOP, open=True)), add="+")     # (it holds everything: kept open)
     for r in all_rows:
         vals = ("", "", "", "")
         if r["kind"] == "image":
@@ -161,17 +170,17 @@ def choose_images(parent, xlef_path, thumb=None):
         else:
             k = len([i for i in images_under(r["id"])])
             vals = ("", "", "", f"{k} image{'s' if k != 1 else ''}")
-        tree.insert(r["parent"], tk.END, iid=r["id"], text=f"{box(r['id'])} {r['name']}", values=vals, open=True,
+        tree.insert(r["parent"] or TOP, tk.END, iid=r["id"], text=f"{box(r['id'])} {r['name']}", values=vals, open=True,
                     tags=("off",) if not r["usable"] else ())
 
     def redraw():
+        tree.item(TOP, text=f"{box(TOP)} {top_name}")
         for r in all_rows:
             tree.item(r["id"], text=f"{box(r['id'])} {r['name']}")
         n = sum(1 for i in ticked if by_id[i]["usable"])
         fs = folders_of(all_rows, ticked)
         var_count.set(f"{n} image{'s' if n != 1 else ''} ticked" + (f", in {len(fs)} folders" if len(fs) > 1 else ""))
         add_btn.state(["!disabled"] if n else ["disabled"])
-        all_btn.config(text="Untick all" if usable_ids and all(i in ticked for i in usable_ids) else "Tick all")
 
     last = {"id": None}                           # (the image clicked last: where a Shift+click's range starts)
 
@@ -184,6 +193,9 @@ def choose_images(parent, xlef_path, thumb=None):
         return True
 
     def toggle(rid, shift=False):
+        if rid == TOP:
+            tick_all()
+            return
         r = by_id[rid]
         if r["kind"] == "image":
             if not r["usable"]:
@@ -260,7 +272,6 @@ def choose_images(parent, xlef_path, thumb=None):
     buttons = ttk.Frame(f)
     buttons.pack(fill=tk.X, pady=(10, 0))
     var_count = tk.StringVar()
-    usable_ids = [r["id"] for r in all_rows if r["kind"] == "image" and r["usable"]]
 
     def tick_all(_event=None):
         if usable_ids and all(i in ticked for i in usable_ids):
@@ -270,10 +281,6 @@ def choose_images(parent, xlef_path, thumb=None):
         redraw()
         return "break"
 
-    all_btn = ttk.Button(buttons, text="Tick all", command=tick_all)
-    all_btn.pack(side=tk.LEFT, padx=(0, 10))
-    if not usable_ids:
-        all_btn.state(["disabled"])
     ttk.Label(buttons, textvariable=var_count).pack(side=tk.LEFT)
     result = {"paths": None}
 

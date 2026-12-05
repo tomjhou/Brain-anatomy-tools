@@ -3542,6 +3542,9 @@ class Aligner:
     def export_dialog(self):
         if not self.stack or self.busy or self.refuse_read_only("export"):
             return
+        # (Step 6 closes once the export is written: cells being found there, or not exported, asked about first)
+        if not atlas_step5.ok_to_stop_detection(self.root, (getattr(self, "atlas", None) or {}).get("sia")):
+            return
         stop_check = False      # (the check of the positions is stopped for the export, once the file is chosen)
         unchecked = [s for s in self.stack.sections if s.czi_assumed]
         if unchecked:
@@ -3582,9 +3585,13 @@ class Aligner:
         except ValueError:
             spacing = 0.0
         if spacing <= 0 and not st.z_spacing_um:
-            messagebox.showerror("Distance between sections", "Enter the distance between adjacent sections, in \u00b5m (as NeuroInfo asks "
-                                 "for when it makes a reconstruction).", parent=self.root)
-            return
+            if not messagebox.askyesno(
+                    "No distance between sections",
+                    "The distance between adjacent sections (\u00b5m) is empty. NeuroInfo needs it to make a reconstruction, and "
+                    "Step 6 to place the sections in the atlas.\n\nYou can export without it and add it later: Step 6 asks for it "
+                    "when it opens, or type it in the distance field here. Either way it is written into the exported JPX in place, "
+                    "without exporting again.\n\nExport without a distance?", icon="warning", parent=self.root):
+                return
         if spacing > 0:
             st.z_spacing_um = spacing
         exp = st      # (the stack to export: with the canvas fitted to the sections, a copy of it, when that is asked for)
@@ -5036,6 +5043,9 @@ class Aligner:
         self.root.destroy()
 
     def quit(self):
+        sia = (getattr(self, "atlas", None) or {}).get("sia")
+        if not atlas_step5.ok_to_stop_detection(self.root, sia):        # (Step 6 finding cells: it closes with this window)
+            return
         lw = self.level_window                 # (an estimate not applied yet: asked about first, as its own Close does)
         if lw is not None and not lw.closed:
             lw.close()

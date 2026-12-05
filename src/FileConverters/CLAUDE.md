@@ -465,6 +465,14 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (a partial read), 0-1 from the full frame (whole read); QUARTER_KEEP / FULL_KEEP frames kept, PNGs in TILE_CACHE. The
   page (atlas_page/js/tiles.js, shared with detection's tiles) asks only below the level of the section's own picture
   (log2(frame width / picture width)), drawing the picture underneath meanwhile ("Loading sharper image…").
+- Step 6 "Distance between sections…" (stage B; atlas_step5.attach_respace, GET/POST /spacing; edit.js #respaceDlg): rewrites
+  the JPX's distance in place while Step 6 is open (only a JPX exported here, no NeuroInfo .xml beside it), offering the
+  average as placed now (RegistrationEditor.average_spacing: first-to-last section z + t_z) or a typed value. Every section
+  stays put: patch_jpx, respace_step6_work (saved folders + unsaved-edit files), RegistrationEditor.respace (live: t_z,
+  original, undo/redo, pivots; the spacing SETTING is kept and the change folded into tz0/anchor_depth; from scratch, c and f
+  move by D(middle) as a reopened scratch would), then the aligner's field + project on the Tk thread. Exports with no
+  distance write 0 (padded: SPACING_ROOM) so it can be patched in later; Step 6 asking for a missing one writes it too
+  (record_spacing).
 - `channel_levels.py` + `atlas_page/js/channels.js`: Step 6's own channel display (2D toolbar "Channels…": a floating
   window, moved to <body> and position:fixed so it can be dragged over the 3D view too; starts at the 2D view's top right,
   hidden with the 2D panel (body:not(.split)); see-through until hovered; place/open in localStorage atlas3d.chanWin*).
@@ -488,6 +496,12 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   section and run while any is stale are refused (stale_error), C shows #dStale and greys Find; cells found stay.
   Export dialogs from there: _ask_save_in_aligner (Step 4's window). close_atlas_view calls close() on the detector and
   frame_tiles (frees the decoded frames, ends their threads): opened and closed repeatedly from Step 4.
+  D has one Export… (#dSave): #exportDlg picks ".xml for NeuroInfo + .csv" (op export_xml, which writes the csv too) or
+  ".csv only" (op export); last choice in localStorage atlas3d.exportKind (default the .xml).
+  Closing with cells at stake: atlas_step5.ok_to_stop_detection(root, sia) asks (default No) when a run is going, or when
+  DetectionSession.unexported (set by runs, Keep, hand edits; cleared by a .csv/.xml export or a replace-all load; a plain
+  .csv load leaves it) has cells. Asked from the page's Close, Step 6's own window, the aligner's quit, Step 4's export
+  (it closes Step 6) and the loader's quit (SerialAssembler sets loader.ok_to_quit while an aligner exists).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
   the decoded frame; optional &lo&hi = the page's own black / white levels, else the section's automatic ones; GET

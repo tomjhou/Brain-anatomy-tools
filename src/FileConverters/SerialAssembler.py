@@ -233,6 +233,9 @@ def detect_and_align():
     aligner, resume = None, None
     while True:
         loader = section_loader.SectionLoader()
+        if aligner is not None:                  # (quitting here closes Step 6 too: cells being found or not exported asked about)
+            loader.ok_to_quit = (lambda a=aligner, lo=loader: __import__("atlas_step5").ok_to_stop_detection(
+                lo.root, (getattr(a, "atlas", None) or {}).get("sia")))
         if resume:
             loader.resume(resume, 2)
         stack = loader.run()

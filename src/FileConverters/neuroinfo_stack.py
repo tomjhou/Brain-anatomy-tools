@@ -228,6 +228,7 @@ XMP_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 JP2_EXTENSIONS = (".jp2", ".j2k", ".j2c", ".jpx")   # the section images this tool can re-render (others, e.g. Zeiss .czi, cannot)
 LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_images.py), one section each, re-rendered like a .jp2
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
+SPACING_ROOM = 8          # (spaces before a missing distance (0) in the aligner data: room for one put in later, in place)
 JSON_FORMAT = "jhoulab-jpx-aligner"
 JSON_VERSION = 3   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces)
 
@@ -3037,10 +3038,15 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         doc = stack_json(stack, out_path)
         for k, d in enumerate(doc["sections"]):
             d["frame"] = k          # (in the file written the frames are the sections in order, whatever frames of the opened file they came from)
-        extra = [ALIGNER_UUID + json.dumps(doc, separators=(",", ":")).encode("utf-8")]
+        text = json.dumps(doc, separators=(",", ":"))
+        if not stack.z_spacing_um:
+            # (no distance yet: 0, padded so a distance put in later in place (atlas_step5.jpx_spacing_patches) fits; the XMP's
+            # SizeZ "0.000000" has room for up to 9999.999 µm as it is)
+            text = re.sub(r'"z_spacing_um":0(\.0)?(?=[,}])', '"z_spacing_um":' + " " * SPACING_ROOM + "0.0", text, count=1)
+        extra = [ALIGNER_UUID + text.encode("utf-8")]
         if fresh:
             write_jpx_new(codestreams, out_path, stack.canvas_w, stack.canvas_h, stack.channel_info, stack.pixel_um, extra_payloads=extra,
-                          z_spacing_um=stack.z_spacing_um or 240.0)
+                          z_spacing_um=stack.z_spacing_um or 0.0)
         else:
             write_jpx_like(stack.jpx_path, codestreams, out_path, extra_payloads=extra,
                            pixel_um=stack.pixel_um if stack.pixel_corrected else None, z_spacing_um=stack.z_spacing_um or None)

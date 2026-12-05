@@ -183,6 +183,7 @@ window.addEventListener('editstate', e => {
 // whatever it is (green); an anchor with Adjust alone on, only it (green); otherwise an anchor carries the sections between it
 // and the next anchors (orange). Any other section moves on its own, as always, and has no badge.
 function showMode() {
+  hint2d();
   const b = $('modeBadge');
   const editing = state.editOK !== false && aligned() && state.selected !== null && !cellsMode();
   if (editing && levelling()) {
@@ -200,6 +201,22 @@ function showMode() {
     b.hidden = true;
   }
 }
+// The help strip's 2D half: what the mouse does in the 2D view now (C or D open: the cells; atlas-aligned and editable: the
+// section; otherwise just the view)
+function hint2d() {
+  const el = $('status2d');
+  let t;
+  if (state.selected === null) t = '';
+  else if (cellsMode())
+    t = 'Click/drag cell(s) to select and move (alt-click to prevent drag when selecting) ' +
+        ' · Delete removes · right-drag pans · wheel zooms';
+  else if (aligned() && state.editOK !== false)
+    t = (levelling() ? 'Drag section to move only it' : 'Drag the section to move it') +
+        ' · drag outside it (or Shift-drag) to rotate · right-drag or Ctrl-drag pans · wheel zooms';
+  else t = 'Drag to pan · wheel zooms';
+  if (el.textContent !== t) { el.textContent = t; el.title = t; }
+}
+
 // Leveling open: a cross hair (and, before anchors are chosen, no atlas: leveling only straightens each
 // section's turn and centres it left-right): up-down, the atlas's midline (the line Level centres sections on) at this
 // section's depth; across, the middle of the view's frame (the middle of the 2D view as fitted). It moves with zoom and pan.

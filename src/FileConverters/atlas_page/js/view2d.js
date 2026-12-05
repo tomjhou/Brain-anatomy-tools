@@ -253,6 +253,10 @@ cut.addEventListener('wheel', e => {
 let drag = null;
 cut.addEventListener('contextmenu', e => e.preventDefault());
 cut.addEventListener('pointerdown', e => {
+  // (a click here doesn't take the focus by itself: the section slider kept it, with its outline, and took the keys,
+  // so Delete didn't reach the selected cells)
+  const f = document.activeElement;
+  if (f && f !== document.body && f.blur) f.blur();
   cut.setPointerCapture(e.pointerId);
   if (gaugeDown(e)) return;
   if (cellDown(e)) { updateCutCursor(e); if (cellHover(e)) cut.style.cursor = 'move'; return; }   // (C or D open: a cell, or a rectangle)

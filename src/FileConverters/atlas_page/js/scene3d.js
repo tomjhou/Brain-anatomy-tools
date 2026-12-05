@@ -76,9 +76,24 @@ async function loadShell(info) {
   scene.add(shell);
 }
 
+// a line drawn shifted on screen by whole device pixels (dx right, dy down), whatever the zoom
+const lineViewport = new THREE.Vector4();
+function shiftedLine(dx, dy) {
+  const m = new THREE.ShaderMaterial({
+    uniforms: { color: { value: new THREE.Color(0xffd166) }, shift: { value: new THREE.Vector2(dx, -dy) },
+                size: { value: new THREE.Vector2(1, 1) } },
+    vertexShader: `uniform vec2 shift; uniform vec2 size;
+      void main() { vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                    p.xy += 2.0 * shift / size * p.w; gl_Position = p; }`,
+    fragmentShader: 'uniform vec3 color; void main() { gl_FragColor = vec4(color, 1.0); }' });
+  return m;
+}
+function sizeShifted(l, r) { r.getCurrentViewport(lineViewport); l.material.uniforms.size.value.set(lineViewport.z, lineViewport.w); }
+
 export function disposeSection(s) {
   scene.remove(s.mesh); s.mesh.material.map?.dispose(); s.mesh.material.dispose(); s.over.material.dispose();
   if (s.edge.geometry !== frameGeometry) s.edge.geometry.dispose();
+  for (const l of s.edge.userData.thick || []) l.material.dispose();
 }
 function clearSections() { for (const s of sections.values()) disposeSection(s); sections.clear(); }
 
@@ -113,6 +128,11 @@ export function addSection(info, order) {
                                   new THREE.LineBasicMaterial({ color: 0xffd166 }));
   edge.visible = false;
   mesh.add(edge);
+  // (a selected anchor's outline twice as thick: WebGL draws lines 1 pixel wide whatever the width asked, so the same
+  // outline again, shifted by one screen pixel right, down, and both)
+  edge.userData.thick = [[1, 0], [0, 1], [1, 1]].map(([dx, dy]) => {
+    const l = new THREE.LineLoop(edge.geometry, shiftedLine(dx, dy)); l.visible = false; l.onBeforeRender = r => sizeShifted(l, r); edge.add(l); return l;
+  });
   // the selected section once more, half see-through, after the others: what is in front of it veils it only half as much
   const over = new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, alphaTest: 0.5,
                                                                    opacity: SELECTED_SHOW, depthWrite: false }));
@@ -140,8 +160,8 @@ arrowLight.position.set(0.5, 1, 1);             // (in the camera's frame: from 
 arrowLight.target.position.set(0, 0, -1);       //  shining into the view; both move with the camera)
 camera.add(arrowLight, arrowLight.target);
 scene.add(camera);
-const arrows = new Map();
-let hoverArrow = null;                           // (the arrow under the pointer: brightened)                        // section id -> its arrow (a Group)
+const arrows = new Map();                        // section id -> its arrow (a Group)
+let hoverArrow = null;                           // (the arrow under the pointer, or its section's: brightened)
 let anchorIds = new Set();
 export const isAnchorId = id => id !== null && id !== undefined && anchorIds.has(String(id));   // (view2d.js: the mode badge)
 // a click on an arrow selects its section: each has an unseen, fatter cylinder around it to click (the arrow itself is thin)
@@ -196,6 +216,8 @@ window.addEventListener('editstate', e => {
   anchorIds = ids;
   placeAnchorArrows();
   drawSliderTicks();                             // (the section slider's orange ticks)
+  updateSectionBar();                            // (its thumb: orange on an anchor)
+  applyVisibility();                             // (the selected section's outline: thicker on an anchor)
   drawCut();                                     // (the 2D bar's mode badge: an anchor carries its neighbours)
 });
 
@@ -255,8 +277,8 @@ export function firstViewOnce() {                // about 40 sections, evenly sp
   draw();
 }
 
-// a section pointed at elsewhere (an anchor's row in B): drawn a little brighter, with a pale outline, well short of the
-// selected section's full picture and yellow outline
+// a section pointed at (under the pointer in 3D: what a click would select; or an anchor's row in B): drawn a little
+// brighter, with a pale outline, well short of the selected section's full picture and yellow outline
 let hoverId = null;
 const HOVER_SHOW = 0.3;                          // (its veil-piercing copy: fainter than the selected section's)
 export function setHoverSection(id) {
@@ -280,6 +302,7 @@ export function applyVisibility() {
     s.over.material.opacity = isSel ? SELECTED_SHOW : HOVER_SHOW;
     s.edge.visible = isSel || isHov;
     s.edge.material.color.setHex(isSel ? 0xffd166 : 0xb8964a);     // (hovered: a dim amber, apart from the brain's white)
+    for (const l of s.edge.userData.thick) l.visible = isSel && anchorIds.has(String(id));   // (an anchor: twice as thick)
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
@@ -307,19 +330,23 @@ export function updateSectionBar() {
   slider.disabled = list.length < 2 || n === 0;
   const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);
   if (i >= 0 && document.activeElement !== slider) slider.value = i;
+  slider.classList.toggle('onAnchor', isAnchorId(at));      // (an orange thumb on an anchor)
   if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not in yet)`;
   else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
   drawSliderTicks();
 }
 // Ticks under the slider's track at each step's thumb centre (as level.js's chart lines up with them): blue for a section,
-// orange for an anchor (drawn last, longer, so that one shows among dense blue ones); a section not in yet, dimmer.
+// orange for an anchor (drawn last, longer, so that one shows among dense blue ones, and past the thumb's edge); a section
+// not in yet, dimmer. (The canvas reaches 3 px above and below the slider, for the anchors' ticks.)
 const TICK_THUMB = 7;                            // (half the thumb: its centre's first and last places)
 let ticksKey = '';
+let staleIds = new Set();                        // (sections whose pieces Step 4 moved after their transforms were made: red ticks)
+export function setStaleSections(ids) { staleIds = new Set(ids.map(String)); ticksKey = ''; drawSliderTicks(); }
 export function drawSliderTicks() {
   const c = $('secTicks'), list = sliderSteps();
   const r = c.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
-  const key = [r.width, r.height, dpr, list.length, [...anchorIds].join(','), sections.size].join('|');
+  const key = [r.width, r.height, dpr, list.length, [...anchorIds].join(','), sections.size, [...staleIds].join(',')].join('|');
   if (key === ticksKey) return;                  // (nothing changed: e.g. only the selection moved)
   ticksKey = key;
   c.width = Math.round(r.width * dpr); c.height = Math.round(r.height * dpr);
@@ -338,9 +365,15 @@ export function drawSliderTicks() {
   g.beginPath();
   list.forEach((id, i) => { if (!sections.has(id)) { g.moveTo(x(i), mid + 3); g.lineTo(x(i), mid + 6); } });
   g.stroke();
+  if (staleIds.size) {                           // (pieces moved in Step 4 since their transforms: red, below the track)
+    g.strokeStyle = '#ff4d4d'; g.lineWidth = 3;
+    g.beginPath();
+    list.forEach((id, i) => { if (staleIds.has(String(id))) { g.moveTo(x(i), mid + 3); g.lineTo(x(i), mid + 9); } });
+    g.stroke();
+  }
   g.strokeStyle = '#ff9a2e'; g.lineWidth = 2;
   g.beginPath();
-  list.forEach((id, i) => { if (anchorIds.has(String(id))) { g.moveTo(x(i), mid - 7); g.lineTo(x(i), mid + 8); } });
+  list.forEach((id, i) => { if (anchorIds.has(String(id))) { g.moveTo(x(i), mid - 8); g.lineTo(x(i), mid + 8.5); } });
   g.stroke();
 }
 window.addEventListener('resize', drawSliderTicks);
@@ -453,34 +486,52 @@ function arrowUnder() {                          // the arrow (Group) under the 
   const h = ray.intersectObjects([...arrows.values()], true).find(h => h.object.userData.arrowHit);
   return h ? h.object.parent : null;
 }
-// an arrow under the pointer brightens, and the pointer becomes a hand: it can be clicked
+// what a click here would select (the aimed ray): an anchor's arrow first (drawn over the sections), else the nearest
+// shown section where it is not see-through; or null
+function pickHere() {
+  const g = arrowUnder();
+  if (g) {
+    const id = [...arrows].find(([, a]) => a === g)?.[0];
+    if (id !== undefined && sections.has(id)) return id;
+  }
+  const hits = ray.intersectObjects([...sections.values()].filter(s => s.mesh.visible).map(s => s.mesh), false)
+    .filter(h => { const map = h.object.material.map; return !map || alphaAt(map, h.uv) > 0.5; });
+  return hits.length ? hits[0].object.userData.id : null;
+}
+// an arrow brightens
 function setHoverArrow(g) {
   if (g === hoverArrow) return;
   for (const a of [hoverArrow, g]) if (a) for (const m of a.children) if (!m.userData.arrowHit)
     m.material = a === g ? arrowHoverMaterial : arrowMaterial;
   hoverArrow = g;
-  renderer.domElement.style.cursor = g ? 'pointer' : '';
   draw();
 }
+// Hover: the section a click would select brightens (setHoverSection), and its arrow if it is an anchor; the pointer
+// becomes a hand. Not while dragging; worked out at most once a frame (a section's see-through test reads its picture)
+let hoverEvent = null;
+function hoverAt(id) {
+  setHoverSection(id);
+  setHoverArrow(id !== null ? arrows.get(id) || null : null);
+  renderer.domElement.style.cursor = id !== null ? 'pointer' : '';
+}
 renderer.domElement.addEventListener('pointermove', e => {
-  if (e.buttons || !arrows.size) { if (hoverArrow) setHoverArrow(null); return; }   // (not while dragging)
-  aimRay(e); setHoverArrow(arrowUnder());
+  if (e.buttons) { if (hoverId !== null || hoverArrow) hoverAt(null); return; }
+  if (!hoverEvent) requestAnimationFrame(() => {
+    const ev = hoverEvent; hoverEvent = null;
+    if (!ev) return;
+    aimRay(ev); hoverAt(pickHere());
+  });
+  hoverEvent = e;
 });
-renderer.domElement.addEventListener('pointerleave', () => setHoverArrow(null));
+renderer.domElement.addEventListener('pointerleave', () => { hoverEvent = null; hoverAt(null); });
 renderer.domElement.addEventListener('pointerdown', e => { downAt = [e.clientX, e.clientY]; });
 renderer.domElement.addEventListener('pointerup', e => {
   if (!downAt || Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4 || e.button !== 0) return;
   if (stopClick) { stopClick = false; return; }  // (that click stopped the glide)
   aimRay(e);
-  const arrowHit = arrowUnder();
-  if (arrowHit) {                                // (drawn over the sections, so it comes first)
-    const id = [...arrows].find(([, g]) => g === arrowHit)?.[0];
-    if (id !== undefined && sections.has(id)) { select(id, true); return; }
-  }
-  const hits = ray.intersectObjects([...sections.values()].filter(s => s.mesh.visible).map(s => s.mesh), false)
-    .filter(h => { const map = h.object.material.map; return !map || alphaAt(map, h.uv) > 0.5; });
+  const id = pickHere();
   // (a click beside every section changes nothing: it used to deselect, which closed the 2D view by accident; its ✕ closes it)
-  if (hits.length) select(hits[0].object.userData.id, true);
+  if (id !== null) select(id, true);
 });
 const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
 function alphaAt(texture, uv) {                  // (a click on the transparent part of a section passes through it)

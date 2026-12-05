@@ -1,20 +1,24 @@
 """Step 6: which of a JPX's atlas-transform folders to use, when there are several (NeuroInfo's exports, and the
 '<stack>_edited_transforms' folders saved from the Step 6 page).
 
-    choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False)
+    choose_transform_folder(parent, jpx_path, folders, remembered=None, open_folder=None)
 
 folders are atlas_view3d.find_transform_folders' (folder, number of section files, date of its newest section file).
 Returns the folder (a Path), SCRATCH ("Start from scratch": no transforms; Step 6 makes a plain registration to align
 with anchors, atlas_alignment.scratch_registration), or None when cancelled. With no folder found, the list says so and offers
-Another folder... and Start from scratch; with exactly one (and nothing else remembered), that one is used without asking. Otherwise a list: newest first by default (a heading
-sorts by that column; clicked again, the other way), the folder used last time selected, Enter or a double-click uses it.
-always_ask (the Step 6 page's Load transforms): the list even for a single folder. The list comes to the front (it may be asked
-for from the browser, with this program's window behind it).
+Another folder... and Start from scratch. Otherwise a list, always, even for a single folder (so that Start from scratch,
+Show in Explorer and Rename are always there): newest first by default (a heading sorts by that column; clicked again, the
+other way), the folder used last time (else the first) selected, Enter or a double-click uses it. The list comes to the front
+(it may be asked for from the browser, with this program's window behind it).
 
 Unsaved edits made from scratch (never saved, so in no folder) are a row of their own, "From scratch (unsaved edits)": choosing it
 returns the never-made '<stack> (from scratch)' folder they are kept under (Step 6 restores them), where the Start from scratch
 button returns SCRATCH (a fresh start; the old edits are still offered back on the page). Step 6 restores a chosen folder's
 unsaved edits by itself.
+
+Right-click a folder: Show in Explorer (Finder on a Mac), and Rename... (rename_set: the folder with the .xml and
+_points.csv of the same name beside it, everything Step 6 keeps about it following). The folder Step 6 has open (open_folder:
+the page's Load transforms) is not renamed.
 
 Cell detections: NeuroInfo's cell detection named X writes X_points.csv and the X_transforms folder it used side by side,
 so a folder <X>_transforms with an <X>_points.csv beside it holds that detection's transforms. Its cells are counted per
@@ -23,6 +27,9 @@ marker in the background (a large file takes seconds) and shown as they come; co
 import json
 import os
 import queue
+import re
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -109,6 +116,207 @@ def describe_counts(counts):
     return f"{sum(counts.values()):,}: {parts}"
 
 
+# ---- the folder's set: Show in Explorer, Rename ----------------------------------------------------------------------
+SHOW_LABEL = "Show in Finder" if sys.platform == "darwin" else "Show in Explorer"
+_BAD_NAME = re.compile(r'[\\/:*?"<>|]')
+
+
+def show_in_explorer(path):
+    """The folder that holds `path`, opened with `path` selected (Explorer; Finder on a Mac; else the folder opened)."""
+    path = os.path.normpath(str(path))
+    if sys.platform.startswith("win"):
+        subprocess.Popen(f'explorer /select,"{path}"')
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", "-R", path])
+    else:
+        subprocess.Popen(["xdg-open", os.path.dirname(path)])
+
+
+def set_of(folder):
+    """[(path, new-name maker)] of what is renamed with a <name>_transforms folder: itself, and the <name>.xml (a NeuroInfo
+    data file: NeuroInfo pairs it with the folder by name) and <name>_points.csv beside it, those that are there."""
+    folder = Path(folder)
+    stem = folder.name[:-len(TRANSFORMS_SUFFIX)]
+    out = [(folder, lambda s: s + TRANSFORMS_SUFFIX)]
+    for tail in (".xml", POINTS_SUFFIX):
+        p = folder.with_name(stem + tail)
+        if p.is_file():
+            out.append((p, lambda s, tail=tail: s + tail))
+    return out
+
+
+def clean_stem(text):
+    """The name typed (without _transforms), checked: ValueError says what is wrong."""
+    stem = " ".join(str(text).split())
+    if stem.lower().endswith(TRANSFORMS_SUFFIX):
+        stem = stem[:-len(TRANSFORMS_SUFFIX)].rstrip()
+    if not stem:
+        raise ValueError("Type a name.")
+    if _BAD_NAME.search(stem) or stem.endswith("."):
+        raise ValueError('A name can\'t have \\ / : * ? " < > | in it, or end with a dot.')
+    return stem
+
+
+def rename_set(folder, new_stem):
+    """Renames a transforms folder, with its .xml and _points.csv (set_of), to new_stem + their endings, all or none: one
+    that can't be renamed (open in NeuroInfo, a name taken) puts back those done (ValueError says why). Then what Step 6
+    keeps about the folder follows it (_follow_rename). Returns the new folder."""
+    folder = Path(folder)
+    stem = clean_stem(new_stem)
+    same = lambda a, b: os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    pairs = [(p, p.with_name(make(stem))) for p, make in set_of(folder)]
+    taken = [t.name for p, t in pairs if t.exists() and not same(p, t)]
+    if taken:
+        raise ValueError(f"{', '.join(taken)} {'is' if len(taken) == 1 else 'are'} taken already. Choose another name.")
+    done = []
+    for p, t in pairs:
+        if p.name == t.name:
+            continue
+        try:
+            os.rename(p, t)
+            done.append((p, t))
+        except OSError as e:
+            for a, b in reversed(done):
+                try:
+                    os.rename(b, a)
+                except OSError:
+                    pass
+            if isinstance(e, PermissionError):
+                raise ValueError(f"{p.name}{' (or a file in it)' if p.is_dir() else ''} is open in another program: "
+                                 "NeuroInfo, if that data set is "
+                                 "loaded there, or an Explorer window showing it. Close it there and try again. Nothing was "
+                                 "renamed.") from None
+            raise ValueError(f"Couldn't rename {p.name}: {e.strerror or e}. Nothing was renamed.") from None
+    new_folder = pairs[0][1]
+    _follow_rename(dict(done), folder, new_folder)
+    return new_folder
+
+
+def _follow_rename(moved, old, new):
+    """What Step 6 keeps about a renamed folder, kept for its new name: unsaved edits made on it (filed by the folder:
+    atlas_edit.autosave_key), the folder used last for each JPX, the folders Step 6 saved (so that it stays "Step 6
+    (your edits)"), and the cell counts of its _points.csv."""
+    norm = lambda p: os.path.normcase(os.path.abspath(str(p)))
+    o, n = norm(old), str(new)
+    try:
+        import atlas_edit as ae
+        import atlas_view3d as v3
+        cache = Path(v3.CACHE_DIR)
+        for p in ae._autosave_files(cache):
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict) or "base" not in doc or "jpx" not in doc or norm(doc["base"]) != o:
+                continue
+            k_old, k_new = ae.autosave_key(doc["jpx"], old), ae.autosave_key(doc["jpx"], new)
+            for tail in ("", "_earlier", "_level"):
+                f = cache / f"atlas_edits_{k_old}{tail}.json"
+                if not f.is_file():
+                    continue
+                try:
+                    d = json.loads(f.read_text(encoding="utf-8"))
+                    if isinstance(d, dict) and "base" in d:
+                        d["base"] = n
+                    (cache / f"atlas_edits_{k_new}{tail}.json").write_text(json.dumps(d), encoding="utf-8")
+                    if k_new != k_old:
+                        f.unlink()
+                except (OSError, ValueError):
+                    pass
+    except Exception:
+        pass
+    try:
+        import jpx_aligner as ja
+        s = ja.load_settings()
+        known = s.get("atlas_transforms", {})
+        if isinstance(known, dict) and any(isinstance(v, str) and norm(v) == o for v in known.values()):
+            ja.save_settings(atlas_transforms={k: (n if isinstance(v, str) and norm(v) == o else v) for k, v in known.items()})
+        saved = [p for p in s.get("atlas_saved_folders", []) if isinstance(p, str)]
+        if any(norm(p) == o for p in saved):
+            ja.save_settings(atlas_saved_folders=[n if norm(p) == o else p for p in saved])
+    except Exception:
+        pass
+    try:
+        with _counts_lock:                       # (the counts are filed by the file's path, size and date)
+            cache_path = _counts_cache()
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            changed = False
+            for a, b in moved.items():
+                if Path(a).name.endswith(POINTS_SUFFIX):
+                    head = norm(a) + "|"
+                    for key in [k for k in cache if k.startswith(head)]:
+                        cache[norm(b) + "|" + key[len(head):]] = cache[key]
+                        changed = True
+            if changed:
+                cache_path.write_text(json.dumps(cache), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def _ask_rename(parent, folder):
+    """The Rename dialog: the new name (without _transforms), what is renamed with it shown as it is typed. Renames
+    (rename_set) when OK'd; a refusal is said in it, to try another name. The new folder, or None."""
+    folder = Path(folder)
+    old = folder.name[:-len(TRANSFORMS_SUFFIX)]
+    items = set_of(folder)
+    dlg = tk.Toplevel(parent)
+    dlg.withdraw()
+    dlg.title("Rename")
+    dlg.transient(parent)
+    f = ttk.Frame(dlg, padding=12)
+    f.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(f, text="New name:").pack(anchor="w")
+    row = ttk.Frame(f)
+    row.pack(fill=tk.X, pady=(2, 6))
+    var = tk.StringVar(value=old)
+    entry = ttk.Entry(row, textvariable=var, width=52)
+    entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    ttk.Label(row, text=TRANSFORMS_SUFFIX, foreground="gray40").pack(side=tk.LEFT)
+    listing = ttk.Label(f, justify="left", foreground="gray30")
+    listing.pack(anchor="w")
+    ttk.Label(f, foreground="gray30", wraplength=520, justify="left",
+              text="Renamed together, as NeuroInfo pairs them by name. The section files inside keep their names (they are "
+                   "named after the JPX). Unsaved Step 6 edits made on it, and \"used last time\", follow it.").pack(
+        anchor="w", pady=(6, 0))
+    msg = ttk.Label(f, foreground="#b00020", wraplength=520, justify="left")
+    msg.pack(anchor="w", pady=(6, 0))
+    result = {"folder": None}
+
+    def show(*_):
+        try:
+            stem = clean_stem(var.get())
+            msg.configure(text="")
+        except ValueError as e:
+            stem = None
+            msg.configure(text=str(e))
+        listing.configure(text="\n".join(f"{p.name}  \u2192  {make(stem) if stem else '?'}" for p, make in items))
+
+    def ok(event=None):
+        try:
+            result["folder"] = rename_set(folder, var.get())
+        except ValueError as e:
+            msg.configure(text=str(e))
+            return
+        dlg.destroy()
+
+    var.trace_add("write", show)
+    show()
+    buttons = ttk.Frame(f)
+    buttons.pack(fill=tk.X, pady=(10, 0))
+    ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
+    ttk.Button(buttons, text="Rename", command=ok, default="active").pack(side=tk.RIGHT, padx=(0, 6))
+    dlg.bind("<Return>", ok)
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    place_on_parent_monitor(dlg, parent)
+    dlg.deiconify()
+    dlg.lift()
+    entry.focus_set()
+    entry.select_range(0, tk.END)
+    dlg.grab_set()
+    dlg.wait_window()
+    return result["folder"]
+
+
 def _kind(folder):
     import atlas_edit
     return "Step 6 (your edits)" if atlas_edit.is_ours(folder) else "NeuroInfo"
@@ -157,15 +365,14 @@ def _scratch_work(unsaved):
     return None
 
 
-def choose_transform_folder(parent, jpx_path, folders, remembered=None, always_ask=False):
+def choose_transform_folder(parent, jpx_path, folders, remembered=None, open_folder=None):
+    # (asked even for a single folder: once it was used without asking, and starting from scratch then meant loading it
+    # first and Load transforms... after)
     folders = _with_remembered(folders, remembered)
-    unsaved = _unsaved(jpx_path)
-    if len(folders) == 1 and not always_ask and _scratch_work(unsaved) is None:
-        return Path(folders[0][0])
-    return _ask(parent, jpx_path, folders, remembered, unsaved)
+    return _ask(parent, jpx_path, folders, remembered, _unsaved(jpx_path), open_folder)
 
 
-def _ask(parent, jpx_path, folders, remembered, unsaved):
+def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
     base = Path(jpx_path).parent
     dlg = tk.Toplevel(parent)
     dlg.withdraw()
@@ -186,7 +393,8 @@ def _ask(parent, jpx_path, folders, remembered, unsaved):
                    "<name>_points.csv beside a <name>_transforms folder (the detection those transforms were made "
                    "with), per marker.\n\"Unsaved edits\": atlas edits made on that folder and not saved, kept on this computer; "
                    f"choosing it brings them back (Undo on the page takes them back out). \"{SCRATCH_ROW}\": edits made from "
-                   "scratch and not saved.").pack(anchor="w", pady=(2, 8))
+                   f"scratch and not saved.\nRight-click a folder: {SHOW_LABEL}, or Rename... (with its .xml and "
+                   "_points.csv).").pack(anchor="w", pady=(2, 8))
 
     holder = ttk.Frame(f)
     holder.pack(fill=tk.BOTH, expand=True)
@@ -337,6 +545,45 @@ def _ask(parent, jpx_path, folders, remembered, unsaved):
     except Exception:
         pass
     tree.bind("<Double-1>", lambda e: use() if tree.identify_row(e.y) else None)
+
+    # right-click: Show in Explorer, Rename... (not the folder Step 6 has open: its saves and unsaved edits go to it)
+    menu = tk.Menu(dlg, tearoff=0)
+
+    def rename(iid):
+        folder = rows[iid][0]
+        new = _ask_rename(dlg, folder)
+        dlg.grab_set()                                   # (the rename dialog had it)
+        if new is None:
+            return
+        _, values, stamp = rows[iid]
+        values = dict(values, name=Path(new).name + values["name"][len(Path(folder).name):])
+        rows[iid] = (Path(new), values, stamp)
+        tree.item(iid, values=[values[k] for k in keys])
+
+    def popup(event):
+        iid = tree.identify_row(event.y)
+        if not iid:
+            return
+        tree.selection_set(iid)
+        tree.focus(iid)
+        folder = rows[iid][0]
+        real = iid != "scratch" and Path(folder).is_dir()
+        is_open = open_folder is not None and same(folder, open_folder)
+        menu.delete(0, "end")
+        menu.add_command(label=SHOW_LABEL, state="normal" if real else "disabled",
+                         command=lambda: show_in_explorer(folder))
+        menu.add_command(label="Rename..." + ("   (open in Step 6 now: load other transforms first)" if is_open else ""),
+                         state="normal" if real and Path(folder).name.endswith(TRANSFORMS_SUFFIX) and not is_open
+                         else "disabled", command=lambda: rename(iid))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    tree.bind("<Button-3>", popup)
+    if sys.platform == "darwin":                         # (a Mac: the right button is 2; Control-click as well)
+        tree.bind("<Button-2>", popup)
+        tree.bind("<Control-Button-1>", popup)
     dlg.bind("<Return>", use)
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)

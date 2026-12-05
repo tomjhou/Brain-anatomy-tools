@@ -45,6 +45,7 @@ class FrameTiles:
         self.wanted = OrderedDict()                      # (id, skip) waiting to be read, newest last
         self.event = threading.Event()
         self.pngs = OrderedDict()
+        self.closed = False
         threading.Thread(target=self._reader, daemon=True, name="frame-tiles").start()
         sia.view.routes[("GET", "/frame/info")] = self.info
         sia.view.routes[("GET", "/frame/tile")] = self.tile
@@ -65,9 +66,21 @@ class FrameTiles:
                 self.event.set()
         return None
 
+    def close(self):
+        """The view is closed: the decoded frames go, and the reading thread ends."""
+        self.closed = True
+        with self.lock:
+            self.wanted.clear()
+            for c in self.cache.values():
+                c.clear()
+            self.pngs.clear()
+        self.event.set()
+
     def _reader(self):
-        while True:
+        while not self.closed:
             self.event.wait()
+            if self.closed:
+                return
             with self.lock:
                 if not self.wanted:
                     self.event.clear()

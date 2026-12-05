@@ -865,6 +865,16 @@ class RegistrationEditor:
                                                "Choose another name.")
         return {"folder": str(folder), "exists": exists, "ours": ours, "error": error}
 
+    def anchor_doc(self, stack_name=None):
+        """ANCHOR_FILE's text for the anchors as they are now (saved or not): which sections, anchors hold, each one's scale.
+        Written beside the transforms by save, and by the cells export (detect_session.export_neuroinfo)."""
+        with self.lock:
+            anchors = list(self.anchors)
+            return json.dumps({"stack": stack_name or self.reg.stack_name, "anchors": anchors, "anchors_hold": self.anchors_hold,
+                               "scale": {str(a): [float(x) for x in self.anchor_scale.get(a, (1.0, 1.0))] for a in anchors},
+                               "note": "Step 6 of the section assembler: which sections are anchors. NeuroInfo does not use this file."},
+                              indent=1)
+
     def save(self, name=None, overwrite=False):
         """Writes every section's ITK file into the output folder (eight at a time: a network drive costs a request per
         file): the default '<stack>_edited_transforms', or `name` + SUFFIX, beside the JPX. NeuroInfo's own folders are never
@@ -882,10 +892,7 @@ class RegistrationEditor:
             items = sorted(self.reg.sections.items())
             texts = [(folder / f"{name}s{n:08d}.txt", aa.transform_text(s)) for n, s in items]
             anchors, hold = list(self.anchors), self.anchors_hold
-            anchor_doc = json.dumps({"stack": name, "anchors": anchors, "anchors_hold": hold,
-                                     "scale": {str(a): [float(x) for x in self.anchor_scale.get(a, (1.0, 1.0))] for a in anchors},
-                                     "note": "Step 6 of the section assembler: which sections are anchors. NeuroInfo does not use this file."},
-                                    indent=1)
+            anchor_doc = self.anchor_doc(name)
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda pt: pt[0].write_text(pt[1], encoding="latin-1", newline="\r\n"), texts))
         (folder / ANCHOR_FILE).write_text(anchor_doc, encoding="utf-8")

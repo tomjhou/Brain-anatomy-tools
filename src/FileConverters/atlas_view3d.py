@@ -410,13 +410,29 @@ def section_texture(rgb, mask, max_px=TEXTURE_MAX_PX):
     return data.tobytes()
 
 
-def outline_unit(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
-    """The section's outline in texture (s, t) coordinates, (N, 2); empty if it has none."""
-    ph, pw = preview_shape[:2]
+def outline_polys(sec, is_frame):
+    """The section's outline, and those of its pieces moved away from it (Step 4), shown: in stack um where the frame has
+    them (is_frame: the saved placement), else in source um (where the section's own placement puts them now)."""
     P = sec.case_points
-    if is_frame and len(P):     # (where the frame has it: the saved placement)
-        A = edit_affine(sec, sec.saved_edit)
-        P = (P @ sec.R.T + sec.t) @ A[:2, :2].T + A[:2, 2]
+    if not len(P):
+        return []
+    base = sec.effective(sec.saved_edit) if is_frame else sec.effective()
+    R, t = base
+    polys = [(R @ P.T).T + t if is_frame else P]
+    for p in sec.pieces:
+        if p.placed and not p.hidden and len(p.points) >= 3:
+            Q = sec.piece_points(p, base)                         # (stack um)
+            polys.append(Q if is_frame else np.linalg.solve(R, (Q - t).T).T)
+    return polys
+
+
+def outline_unit(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
+    """The section's outline in texture (s, t) coordinates, (N, 2); empty if it has none. With pieces moved off it (Step 4):
+    one outline around it and them (the page takes one)."""
+    import neuroinfo_stack as ns
+    ph, pw = preview_shape[:2]
+    polys = outline_polys(sec, is_frame)
+    P = polys[0] if len(polys) == 1 else ns.union_outline(polys) if polys else np.zeros((0, 2))
     if not len(P):
         return np.zeros((0, 2))
     px = stack.pixel_um
@@ -426,23 +442,36 @@ def outline_unit(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0
     return np.c_[col / (pw * kx), row / (ph * ky)]
 
 
+def pieces_on_texture(sec, stack, rgb, mask, kx, ky, source_offset=(0.0, 0.0)):
+    """A section's picture from its source (its preview's pixels, kx, ky source px each) with its pieces moved as Step 4
+    has them: blank where they were, drawn where they are (within the picture's square). Returns (rgb, mask)."""
+    import neuroinfo_stack as ns
+    ox, oy = source_offset
+    S = np.array([[kx, 0, 0.5 * kx - 0.5 - ox], [0, ky, 0.5 * ky - 0.5 - oy], [0, 0, 1.0]])     # picture px -> source px
+    M = np.vstack([ns.canvas_to_source_matrix(*sec.effective(), stack.pixel_um), [0, 0, 1]])  # canvas px -> source px
+    out = np.ascontiguousarray(rgb, np.float32)
+    alpha = mask.astype(np.uint8)
+    P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1.0]])   # (source px + offset) -> picture px
+    ns.place_pieces(out, out.copy(), sec, stack.pixel_um, offset=source_offset, out_to_canvas=np.linalg.inv(M) @ S,
+                    src_to_image=P, alpha=alpha)
+    return out, alpha.astype(bool)
+
+
 def outline_mask(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
-    """The section's outline filled, on its preview's pixels (all True if it has no outline)."""
+    """The section's outline filled, on its preview's pixels (all True if it has no outline); its moved pieces' (Step 4) too."""
     import cv2
     ph, pw = preview_shape[:2]
-    P = sec.case_points
-    if is_frame and len(P):     # (where the frame has it: the saved placement)
-        A = edit_affine(sec, sec.saved_edit)
-        P = (P @ sec.R.T + sec.t) @ A[:2, :2].T + A[:2, 2]
-    if not len(P):
+    polys = outline_polys(sec, is_frame)
+    if not polys:
         return np.ones((ph, pw), bool)
     px = stack.pixel_um
-    col, row = P[:, 0] / px, -P[:, 1] / px
-    if not is_frame:
-        col, row = col + source_offset[0], row + source_offset[1]
-    pts = np.c_[col / kx, row / ky]
     m = np.zeros((ph, pw), np.uint8)
-    cv2.fillPoly(m, [np.round(pts * 4).astype(np.int32)], 1, shift=2)
+    for P in polys:
+        col, row = P[:, 0] / px, -P[:, 1] / px
+        if not is_frame:
+            col, row = col + source_offset[0], row + source_offset[1]
+        pts = np.c_[col / kx, row / ky]
+        cv2.fillPoly(m, [np.round(pts * 4).astype(np.int32)], 1, shift=2)
     return m > 0
 
 
@@ -791,6 +820,42 @@ def find_transform_folders(jpx_path, progress=None):
     return [(d, n, t) for t, d, n in sorted(found, key=lambda x: x[0], reverse=True)]
 
 
+def pieces_out_of_date(stack, folder):
+    """Sections whose pieces were changed in Step 4 (Section.pieces_changed_at) after Step 6's work on them was made: their
+    transform file in `folder`, and the cells file beside it (<name>_points.csv). {"transforms": [section numbers],
+    "cells": [...], "ids": [section ids (frames) in either]}. A section's transform saved again since is no longer listed."""
+    import atlas_alignment as aa
+    changed = {sec.index + 1: (sec.frame, sec.pieces_changed_at) for sec in stack.sections if sec.pieces_changed_at}
+    out = {"transforms": [], "cells": [], "ids": []}
+    if not changed or not folder:
+        return out
+    made = {}
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                m = aa.FILE_RE.match(e.name)
+                if m:
+                    made[int(m["n"])] = e.stat().st_mtime
+    except OSError:
+        pass
+    try:
+        import transform_chooser
+        points = transform_chooser.points_file_of(Path(folder))
+        cells_made = os.path.getmtime(points) if points and os.path.isfile(points) else None
+    except (OSError, ImportError):
+        cells_made = None
+    for n, (frame, when) in sorted(changed.items()):
+        late_tf = n in made and made[n] < when
+        late_cells = cells_made is not None and cells_made < when
+        if late_tf:
+            out["transforms"].append(n)
+        if late_cells:
+            out["cells"].append(n)
+        if late_tf or late_cells:
+            out["ids"].append(frame)
+    return out
+
+
 def frame_of_registration(reg):
     """The atlas-aligned 2D view's frame for these sections (atlas_slice.plane_frame of their planes' normals: each
     section's experiment x and y axes, through its transform)."""
@@ -874,6 +939,10 @@ class StackInAtlas:
             mask = outline_mask(sec, self.stack, is_frame, small.shape, skx, sky, off)
         else:                       # (no outline, e.g. a JPX opened read-only: what is not black)
             mask = rgb.max(axis=2) > NO_OUTLINE_THRESHOLD
+        if not is_frame and any(p.placed for p in sec.pieces):
+            rgb, mask = pieces_on_texture(sec, self.stack, rgb, mask, skx, sky, off)
+        import neuroinfo_stack as ns
+        self.__dict__.setdefault("_pieces_sent", {})[sec.frame] = ns.pieces_key(sec.pieces)   # (as drawn: _refresh)
         M = self._matrix(sec, parts)
         self._sent[str(sec.frame)] = M
         return {"id": sec.frame, "label": f"{n}: {sec.name}", "order": n - 1, "matrix": M,
@@ -1096,7 +1165,7 @@ class StackInAtlas:
     def _transforms_info(self, query, data):
         return {"available": self.on_load_transforms is not None, "can_close": self.on_close_request is not None,
                 "folder": self.transforms_folder.name if self.transforms_folder else "",
-                "path": str(self.transforms_folder or "")}
+                "path": str(self.transforms_folder or ""), "pieces": pieces_out_of_date(self.stack, self.transforms_folder)}
 
     def _close_request(self, query, data):
         """(server thread) The page's Close: passed to the host (its window asks about unsaved edits, as its X does)."""
@@ -1131,7 +1200,8 @@ class StackInAtlas:
                 print(f"atlas_view3d: after new transforms: {type(e).__name__}: {e}", flush=True)
         with self.view._lock:
             frame = dict(self.view._scene["frame"])
-        self.view._broadcast({"kind": "transforms", "folder": Path(folder).name, "path": str(folder), "frame": frame})
+        self.view._broadcast({"kind": "transforms", "folder": Path(folder).name, "path": str(folder), "frame": frame,
+                              "pieces": pieces_out_of_date(self.stack, folder)})
 
     def edit(self, data):
         """(server thread) One edit from the page; the sections it moved are sent on; returns the editor's state."""
@@ -1220,6 +1290,34 @@ class StackInAtlas:
                 self._sent[key] = M
         if changed:
             self.view.set_matrices(changed)
+        # (pieces moved in Step 4: those sections' pictures made again, a moment after the last change, off this thread)
+        import neuroinfo_stack as ns
+        keys = self.__dict__.setdefault("_pieces_sent", {})
+        redo = []
+        for sec in self.stack.sections:
+            k = ns.pieces_key(sec.pieces)
+            if keys.get(sec.frame, ()) != k and (sec.pieces or sec.frame in keys):
+                keys[sec.frame] = k
+                if str(sec.frame) in self._sent:
+                    redo.append(sec)
+        if redo:
+            pending = self.__dict__.setdefault("_pieces_redo", {})
+            pending.update({s.frame: s for s in redo})
+            old = getattr(self, "_pieces_timer", None)
+            if old is not None:
+                old.cancel()
+            self._pieces_timer = threading.Timer(0.4, self._redo_pieces)
+            self._pieces_timer.daemon = True
+            self._pieces_timer.start()
+
+    def _redo_pieces(self):
+        with self._lock:
+            secs = list(self.__dict__.get("_pieces_redo", {}).values())
+            self._pieces_redo = {}
+        try:
+            self.add(secs)
+        except Exception:
+            pass
 
     def select(self, sec):
         self.view.select(None if sec is None else sec.frame)

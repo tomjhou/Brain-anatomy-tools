@@ -15,6 +15,10 @@ export const state = {
 // Leveling is on while its chart is open (the top bar's Level sections…, level.js): a drag in the 2D view then moves only
 // that section, anchors too, and the 2D view shows a cross hair.
 export const levelOpen = () => !$('levelChart').hidden;
+// C or D open (finding cells, or the cells found): the 2D view edits cells instead of the section's alignment (a drag
+// moves a cell, Delete removes the selected ones, Undo and Redo are the cells'; detect.js), and the section's Rotation,
+// Shift and anchor tools are hidden (edit.js)
+export const cellsMode = () => $('detectBox').open || $('cellsBox').open;
 // A drag, Rotation, Shift or Reset of the selected section moves it alone (an anchor does not carry its neighbours)
 export const movesAlone = () => levelOpen() || (state.alone !== null && String(state.alone) === String(state.selected));
 

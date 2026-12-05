@@ -216,7 +216,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Which transforms (both entry points): `find_transform_folders` lists every `*_transforms` folder beside the JPX (and one
   level down) holding this stack's section files, with their newest file's date; `transform_chooser.py` asks when there
   are 2+ (newest first, sortable headings, the folder used last time preselected and listed even if not found; Step 6's own
-  `_edited_transforms` marked), uses a single one without asking, and browses when there are none.
+  `_edited_transforms` marked), and asks even for a single one (so Start from scratch is always offered; 2026-12-04), and browses when there are none.
 - `atlas_slice.py`: the 2D view's atlas cut. Samples annotation_25 (labels = ABC parcellation indices, names at division /
   structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
   through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
@@ -292,6 +292,17 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   exactly), Apply = one undo step. Sections with frame previews / not renderable are passed as `fixed`. The preview is
   Aligner.level_preview {frame: row}, drawn through Aligner.shown(sec) (picture, outline, pivot cross only). Closing
   the window (or quitting the aligner) with an estimate not applied asks: Apply / close without / stay.
+  Step 4 pieces (`step4_pieces.py`, the Pieces box under Current section): `ns.Piece` = outline in source um + its own
+  turn/move in stack um about its pivot_src, after the section's placement (Section.piece_effective / piece_points), or
+  hidden. `ns.place_pieces` blanks moved/hidden pieces where the section has them and warps each moved one from the source
+  into its box (out = canvas, a view, or any out_to_canvas; src_to_image for previews; optional alpha): used by
+  render_section (export), Aligner.warp_display (draw_into), and atlas_view3d.pieces_on_texture (Step 6 from source
+  previews; frames already have them). Step 6's outline = ns.union_outline of the section's and moved pieces' outlines
+  (atlas_view3d.outline_polys). Saved in stack_json (version 3 only with pieces; `pieces`, `pieces_changed_at`), carried
+  by section_project.build_stack's matched sections; Section.dirty includes pieces_dirty. Undo step ("pieces", frame,
+  [Piece copies]). Step 6: atlas_view3d.pieces_out_of_date compares pieces_changed_at with each section's transform file
+  and the folder's _points.csv dates -> GET /transforms and the 'transforms' event carry `pieces` -> #piecesNote and red
+  slider ticks (scene3d.setStaleSections); StackInAtlas._refresh re-sends a section's picture 0.4 s after its pieces change.
   Aligner undo steps: [(frame, Edit), ...] (placement), ("outline", frame, points), ("order", [sections], cur frame,
   deleted count) pushed by move_to and OrderDialog.apply (undo brings back what Thumbnails took out, drops its new
   placeholders). Delete stays permanent: it strips its section from every step. show_again (back from step 3) drops the
@@ -322,6 +333,18 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   and calls atlas_step5.shift_step6_work(out, d, dc): each transform's shift t -> t - Rz d (exact: e' = e + d), scratch-
   based autosaves t - Rz (d - dc) (their scratch centre moves with the canvas). d of an earlier export can be recovered:
   JPX base t - old canvas centre (the scratch transforms' centre) + R pivot_src, the same for every section.
+  Distance between sections changed after Step 6 work (aligner Tools > "Change the distance between sections...",
+  atlas_step5.change_spacing(app, new=None), or the distance field for a stack that is a JPX: typing changes nothing
+  (on_spacing), Enter / FocusOut calls commit_spacing -> change_spacing(app, new), which asks with a warning icon, default
+  No, "MODIFIED IN PLACE" up front; refused or canceled, the field shows the old value again): the
+  JPX is patched in place (jpx_spacing_patches + patch_jpx: every xmp:SizeZ and our aligner JSON's "z_spacing_um",
+  same-length strings, old bytes backed up to CACHE_DIR/respace_backup_*.json; refused for a JPX without our aligner JSON
+  or with a <stem>.xml beside it), the project's z_spacing_um set, and respace_step6_work(jpx, old, new) keeps every
+  section in place in the atlas: Rz turns about the stack axis, so only e_z + t_z counts; section n's z moves by
+  dn = -(new - old)(n - 1), t_z -> t_z - dn in each Step 6 folder (step6_work_of: NeuroInfo's are listed, not changed);
+  autosaves the same for sections' shift and tz0, spacing setting + (new - old); scratch-based ones t_z - (dn - d_middle)
+  (the scratch centre is the middle section's z). An export over a JPX with another SizeZ (export_old_spacing, read before
+  the export) calls respace_step6_work too. Checked on a made-up stack: atlas moves < 1e-11 um, only the 20 value bytes change.
   Export quality: ns.encode_frame encodes at effective_quality_db = quality + 20 log10(65535 / frame peak) (capped 100):
   the dB are of the frame's own range. Plain 60 dB of 65535 flattened 12-bit-valued Leica frames (peak ~3500) into blocks
   (RMS error ~62 counts, files of a few MB); full-range frames are unchanged. Exports made before this need exporting again.
@@ -369,8 +392,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
   Each arrow group holds an invisible hit cylinder (userData.arrowHit, radius 2.2 x headR) so a click on the arrow
   selects its section; pointerup raycasts the arrows before the sections. An empty 3D click selects nothing.
-  Hover (pointermove, no button down): the arrow under the pointer swaps to arrowHoverMaterial (paler, brighter) and
-  the cursor becomes a hand.
+  Hover (pointermove, no button down, once a frame): pickHere (the same pick as a click: arrow first, else the nearest
+  shown section where it is not see-through) gives the section a click would select; it gets setHoverSection's look (the
+  one B's anchor rows use), its arrow (an anchor) arrowHoverMaterial, and the cursor a hand; pointerleave clears.
   Stop-glide: a left pointerdown within 120 ms of an OrbitControls 'change' (and not mid-drag) calls stopGlide, which
   zeroes the damping momentum (an undamped controls.update, camera restored) and skips that click's selection.
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
@@ -389,7 +413,21 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Opening leveling with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
   by hand and applied without estimating (also again after an Apply while it is open). Estimate {"keep": true} keeps the
   tweaked rows as they are; a stopped/failed estimate puts back what there was. Page lost (SSE error > 1.5 s): main.js
-  greys everything out under #disconnected and swallows input until the news reconnects. G4: 16 s, re-estimate after Apply ~0. Preview (on by
+  greys everything out under #disconnected and swallows input until the news reconnects. Two pages of one Step 6 ("Show in
+  browser again"): tabs.js, BroadcastChannel 'step6-page' (per origin = per Step 6 port); the newest says "in-use" on start
+  and older ones pause under #otherTab (preview off via detect.stopPreview, keydown swallowed in capture), "Use this tab
+  instead" takes over and pauses the other. Cell editing (C or D open: state.cellsMode): edit.startEditDrag refuses, so
+  the section never moves and a drag off a cell pans; #secEdit / #anchorGroup hidden and the badge off; opening C or D
+  folds B and closes leveling, opening B or Level folds C and D. detect.js: hover (cellAt: nearest middle within the
+  drawn circle, at least 6 px) drawn brighter ('lighter'), click selects (filled at 45% in its colour inside a white
+  ring), Shift-click toggles, a left press on no cell (or Alt-press anywhere) drags a dashed rectangle (rubber, drawn in screen px by drawRubber) and selectInRect selects the editable cells whose middles are inside (Shift adds; a press hardly moved clears instead), cursor crosshair; right- or Ctrl-drag pans; drag on a cell moves every selected cell (page copy moved live, one cell_edit "move" per marker on
+  release), Delete / Backspace deletes, Esc or a click on no cell unselects; only shown markers' kept cells, not the
+  preview's or loaded 3D-only sets. Server: detect_session.cell_edit (kind move / delete / undo / redo; "count" must
+  match or it is refused; a run going refuses), stacks cell_undo / cell_redo (state cell_undo / cell_redo counts), an
+  entry forgotten when its marker's section's cells are replaced (Keep, a run, import, marker delete); broadcast
+  detect_cells with "edit" (a move keeps the page's selection, anything else clears it). Undo / Redo buttons and
+  Ctrl+Z / Ctrl+Y go to state.cellEdits while cellsMode (edit.showUndo swaps titles and enabled states; 'celledits'
+  event after each detect state). A moved cell keeps its strength, size and channels as found. G4: 16 s, re-estimate after Apply ~0. Preview (on by
   default): view2d.displayTransform = level.previewTransform (turn about the result's frame pivot, du) composed with
   pictureTransform, for the picture, previous overlay and detect tiles/cells only (the cut and hover keep pictureTransform);
   skipped for sections that are anchors now. While the preview shows a non-anchor section, 2D drags adjust its row
@@ -398,7 +436,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
   (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
 - Load transforms… (page, beside Save): POST /transforms/load -> `sia.on_load_transforms` (set by both hosts) ->
-  `atlas_step5.load_other_transforms` on the Tk thread: find folders (worker), `choose_transform_folder(always_ask=True)`
+  `atlas_step5.load_other_transforms` on the Tk thread: find folders (worker), `choose_transform_folder`
   (comes to the front), read (worker), `StackInAtlas.use_registration(reg, folder)`: new reg + frame, fresh editor (a dirty
   one's edits autosaved first; the page confirms), matrices sent, then {"kind": "transforms", folder, frame} (page: planeFrame,
   cut, state). Pictures are not re-read. `registration_listeners`: DetectionSession re-places its cells (its `reg` is a
@@ -416,7 +454,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (read_payload): over the network one large read is quicker, and partial reads were starved of Python by the finders.
   Checked on G3 section 131 against NeuroInfo's CTB / GFP detections (matched within 8 um): 93/125 CTB and 49/58 GFP
   found at threshold 5000 in EGFP (the earlier blob-and-split method: 75 and 42; it dropped bright regions over 300 um); NeuroInfo's positions map to the frame exactly (frame px = experiment um / 0.65, y negated).
-- `frame_tiles.py`: the normal 2D view sharpens as it zooms (start window's Step 6 only). GET /frame/info, GET
+- `frame_tiles.py`: the normal 2D view sharpens as it zooms (where Step 6 shows the JPX's frames: see detect_session). GET /frame/info, GET
   /frame/tile?id&level&x&y: TILE px tiles of the JPX frame, all channels through sia.colorize (exactly the section
   picture's colours), alpha where the frame is non-zero; 202 while the frame is read (one reader thread, newest request
   first), then event frame_ready (the page re-asks its waiting tiles). Levels >= 2 from the frame read at quarter size
@@ -424,6 +462,14 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   page (atlas_page/js/tiles.js, shared with detection's tiles) asks only below the level of the section's own picture
   (log2(frame width / picture width)), drawing the picture underneath meanwhile ("Loading sharper image…").
 - `detect_session.py`: the page's cell detection (start window's Step 6 only: it searches the JPX's own frames).
+  It runs where Step 6 shows the JPX's own frames: the start window's Step 6, and Step 6 opened from Step 4 when the
+  stack is a JPX exported (or opened) and not changed since (atlas_step5._frames_as_exported: then _build_frames reads
+  the frames as the standalone load does, instead of _build's source previews, and no _check_rebuild timer). There
+  frames_stale(app, stack) = {all: reordered / deleted / pixel size relabelled / another stack, sections: numbers of
+  sections dirty in Step 4} is told in state()["stale"] (after_redraw re-tells it when it changes): preview of a stale
+  section and run while any is stale are refused (stale_error), C shows #dStale and greys Find; cells found stay.
+  Export dialogs from there: _ask_save_in_aligner (Step 4's window). close_atlas_view calls close() on the detector and
+  frame_tiles (frees the decoded frames, ends their threads): opened and closed repeatedly from Step 4.
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
   the decoded frame; optional &lo&hi = the page's own black / white levels, else the section's automatic ones; GET
@@ -453,8 +499,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   back), and server tile keys include the id. Export = NeuroInfo's _points.csv exactly (two header rows, CRLF,
   latin-1; experiment um, strength = peak signal, every channel's mean, atlas um, region at the ABC substructure (its
   "-unassigned" ones as their structure), Allen id from an ontology*.csv beside the CCF browser's atlas, hemisphere left
-  when atlas x > 5700). `export_folder` = beside the JPX. "Export for NeuroInfo (.xml)" (op export_xml,
-  export_neuroinfo / neuroinfo_xml) writes the set NeuroInfo's own detection saves: `<name>.xml` (header copied from
+  when atlas x > 5700). No name box: each Export button posts op export_ask, the server calls `ask_save` (set by atlas_step5's Step 6 window: ask_save_from_page, a Tk asksaveasfilename on the Tk thread via put('call'), the window deiconified/topmost while it asks and iconified again; the server thread waits) with `export_folder` (beside the JPX, then the last folder chosen) and `last_export[kind]` (else '<stem> cells_points.csv' / '<stem> cells.xml'); then op export / export_xml with the full `path` and confirmed (the dialog asked about the chosen file itself: overwrite if it exists; the XML's other two still asked about on the page). Before writing anything, `_check_not_open` renames each existing target to `.probe` and back (Windows: a file another program has open, e.g. the .xml NeuroInfo has loaded, can't be renamed or replaced: WinError 5 "Access is denied") and opens it r+b; a refusal says which file and to close it in NeuroInfo, nothing written. `_write_replacing` writes `.partial` then os.replace, deleting the .partial if that fails.
+  Cells that came with the transforms folder (2026-12-04): state `folder_cells` = transform_chooser.points_file_of(sia.transforms_folder) ({name, path, size, too_big > 600 MB}, looked at once per folder) until handled (`folder_cells_done`, survives a page reload); GET /detect/folder_cells.csv serves it. Page `folderCells()` (end of startDetect, and after a 'transforms' event's reloadRunCells) loads it via addCsv(..., {folder, replaceAll}) → import with replace_all (every marker, its cells and the cell undo stacks go) and folder (marks handled; saved_to = the csv, saved_loaded true: "As loaded from:"). Only when kept cells exist AND saved_to is "" (changed since export/load) the #cellsAsk dialog asks Replace mine / Export mine first… (exportCells('export_xml'), then asked again unless saved) / Keep mine (op folder_cells_skip). A folder without a points file leaves the cells (they follow the transforms: _new_registration). Test stub: sox_serve.py's det._folder_points override and POST /test_offer. Note: browser-tool scripts that await page dialogs see the page's close handlers run only after the script returns.
+  Transform chooser right-click (transform_chooser): Show in Explorer (`explorer /select,"path"`; Mac `open -R`), Rename… (_ask_rename → rename_set: the folder plus `<name>.xml` and `<name>_points.csv` beside it, all or none with rollback, NeuroInfo's sets too (user OK'd 2026-12-04); `_follow_rename` re-keys autosaves atlas_edits_<key>{,_earlier,_level}.json by autosave_key(jpx, new folder), atlas_transforms remembered values, atlas_saved_folders, and the points-count cache). Disabled for the scratch row and for `open_folder` (the folder Step 6 has open: load_other_transforms passes it). "Export for NeuroInfo (.xml)" (op export_xml,
+  export_neuroinfo / neuroinfo_xml; its `<name>_transforms` also gets ANCHOR_FILE from the Step 6 editor's anchors as
+  they are then, editor.anchor_doc, so Step 6 opening that folder shows them; none: an old one is removed) writes the set NeuroInfo's own detection saves: `<name>.xml` (header copied from
   G12's NeuroInfo 2024.1.1 files, CRLF, ISO-8859-1, all-black thumbnail, images = the JPX's name, scale, z0 and spacing,
   slices = the JPX's frames; one Cross marker, points x = px u, y = -px v, z = section_z(n), d = strength, no section
   number, as NeuroInfo's), `<name>_transforms` (write_transforms of the current reg, files named by the JPX stem; byte
@@ -464,8 +513,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   folder holding transform files that atlas_edit.is_ours does not know; each export's folder is added to
   atlas_saved_folders (ae._add_saved_folder) so a later export under that name may replace it after the page asks
   (the exists reply lists only what is there, one path per line). NeuroInfo links a data file to its
-  transforms only by that folder name (nothing in the XML points at it); whether it loads them on open is untested. Markers (detect_session): kept cells are per marker, results[mid][sid] / result_params[mid][sid]; markers = [{id, name, color, symbol, params}], active = the one C's Keep and run fill (the run's own marker is run['marker']; the others' cells stay); a preview records its settings into the active marker's params; ops marker_add {params} / _select / _edit {name | color | symbol} / _delete (not the last; not while its run goes); names unique; symbols MARKER_SYMBOLS (NeuroInfo's own names, seen in the lab's XMLs: Cross, OpenCircle, Dot, Plus, OpenUpTriangle, ...), colours MARKER_COLORS in turn. Exports write every marker with cells: an XML <marker type=symbol color name> each, the CSV's first column = its name. results.json is {markers: {mid: {sid: cells}}}; detect_cells / detect_clear carry marker. Page: C's #dMarkSel + #dMarkAdd (adoptMarker: a newly active marker's params fill C and preview); D's #dMarkers rows (shown checkbox: hiddenMarkers, page-only; colour; symbol; name; count; delete), rebuilt only when a marker changes and not while one of its boxes has focus (a refused edit forces it); keptCells: marker -> Map(section -> cells); 2D draws each shown marker in its colour, the preview (yellow) instead of the active marker's; 3D one cloud per marker (markerPoints). Page side: `atlas_page/js/detect.js` (two panels: C "Cell detection" finds (channel, histogram, threshold, sizes, More settings, Preview, Keep, the run); D "Cells" (#cellsBox) reviews what is kept: totals (#dKeptStatus) and the selected section's (#dSecKept, from runCells), export, 3D dots, loaded .csv. Opening one folds the other (main.js cellsPanelToggled), so stepping through sections with D open runs no detection; fill is off while either is open; C's panel; Preview is a toggle:
+  transforms only by that folder name (nothing in the XML points at it); whether it loads them on open is untested. Markers (detect_session): kept cells are per marker, results[mid][sid] / result_params[mid][sid]; markers = [{id, name, color, symbol, params}], active = the one C's Keep and run fill (the run's own marker is run['marker']; the others' cells stay); a preview records its settings into the active marker's params; ops marker_add {params} / _select / _edit {name | color | symbol} / _delete (not the last; not while its run goes); names unique; symbols MARKER_SYMBOLS (NeuroInfo's own names, seen in the lab's XMLs: Cross, OpenCircle, Dot, Plus, OpenUpTriangle, ...), colours MARKER_COLORS in turn. Exports write every marker with cells but those hidden on the page (export ops carry skip = hiddenMarkers; the export greys when no shown marker has cells): an XML <marker type=symbol color name> each, the CSV's first column = its name. Import (op import {file, groups: [{name, replace, sections: {sid: {x, y (experiment um), strength, channels|null}}}]}, import_cells): a loaded _points.csv's placed cells as markers, one per marker name (empty: the file's stem); a marker never used (no cells, no params) is dropped first so the file's take the first colours/symbols; a same-named marker with cells is replaced if the page's confirm said so, else a new "<name> (2)"; u = x/px - 0.5, v = -y/px - 0.5, atlas from the registration now shown, diameter_um / area_um2 0 (a _points.csv has no size: 2D draws them at the Cells slider's size), channels kept only if their count is the stack's; result_params = {"imported": file} (so _pkey takes strings; a run or Keep finds them again: the page confirms first) and the marker gets "imported": file. results.json is {markers: {mid: {sid: cells}}}; detect_cells / detect_clear carry marker. Page: C's #dMarkSel + #dMarkAdd (adoptMarker: a newly active marker's params fill C and preview); D's #dMarkers rows (shown checkbox: hiddenMarkers, page-only; colour; symbol; name; count; delete), rebuilt only when a marker changes and not while one of its boxes has focus (a refused edit forces it); keptCells: marker -> Map(section -> cells); 2D draws each shown marker in its colour, the preview (yellow) instead of the active marker's; 3D one cloud per marker (markerPoints). Page side: `atlas_page/js/detect.js` (two panels: C "Cell detection" finds (channel, histogram, threshold, sizes, More settings, Preview, Keep, the run); D "Cells" (#cellsBox) reviews what is kept: totals (#dKeptStatus) and the selected section's (#dSecKept, from runCells), export, 3D dots, loaded .csv. Opening one folds the other (main.js cellsPanelToggled), so stepping through sections with D open runs no detection; fill is off while either is open; C's panel; Preview is a toggle:
   on, every section or setting change is previewed, the threshold slider at most 4 times a second; the threshold slider is square-root (position = sqrt of the place in its range: thrToSlider), the box beside it exact; the slider is labelled "Detection threshold", with the "Show brightness above surround" checkbox (dSignal) under it; Image size (full / half, #dSizes) sits in More settings, whose heading says "(half size on)" when it is (More settings is boxed); also there: "2D picture" radios (name d2d, channelOnly()): this channel at full resolution (the decoded tiles, with the histogram) or all channels as elsewhere in Step 6 (no tiles, histogram hidden, #d2dNote says why); black / white have no sliders: the histogram (#dLevels, just under the channel) is dragged, and its values sit in boxes under the lines (placeLevelValues; typed values apply); the channel picker (#dChanPick, colour swatches) sets the hidden #dChannel select and fires its change; a 3D click on no section changes nothing (only the 2D panel's ✕ deselects); the detail as tiles:
   the level matching the screen, TILE_KEEP kept (LRU), the whole-frame tile first, coarser tiles in hand drawn in place
-  of missing ones with "Loading sharper image…", else "Loading…"; 2D cells; the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots: the run's and loaded .csv cells as a density cloud (AdditiveBlending, opacity dotOpacity(bright) = 0.004 x 250^(k/100), size and brightness sliders #dDotStyle, localStorage atlas3d.detectDots; default 2 px, 60), the preview's solid yellow; 2D cell circles: true size but at least cellMinPx() = Dot size + 1 CSS px radius (default 3), so they show zoomed out; the Dot size slider redraws 2D too; loaded .csv sets also show in 2D, in their colours: addCsv draws the 3D dots at once, then placeOnSections (in the page, no server trip; state.section_z gives each section's z) puts each row on the section whose z is nearest its Experiment z, within half the smallest spacing, s = x/(px W), t = -y/(px H); others are unplaced, 3D only, and an alert says how many (300k rows: 3D 0.4 s, 2D +0.06 s); drawn last and over
+  of missing ones with "Loading sharper image…", else "Loading…"; 2D cells; the round measuring cursor: view2d.js passes it wheel / pointer events first; 3D dots: the run's and loaded .csv cells as a density cloud (AdditiveBlending, opacity set per frame by each cloud's onBeforeRender autoOpacity = 1 / (projected density x dot footprint): measureProjection (in showPoints) bins the shown clouds along each atlas axis into 50 um squares and takes the density at which the densest 5% of cells sit; the view direction's squared components blend the three; footprint = (dot px x um per px at the cloud centre's distance)^2; the Brightness slider is relative, 2^((rel-50)/12.5), Auto button back to 50; localStorage atlas3d.detectDots2 {size, rel}; default 2 px, 50), the preview's solid yellow; 2D cell circles: a fixed size on the section, cell2dUm across (the 2D toolbar's Cells slider #cellSize, 5-120 um, and #cellSizeAuto, default on: autoCellUm = 0.7 x the median nearest-neighbour distance over every shown marker's kept cells in all sections (25 um grid, capped at 50, sampled past 200k), 6-35 um, one size for every section, measured in showPoints; moving the slider turns Auto off; localStorage atlas3d.cell2dUm / atlas3d.cell2dAuto; shown once detection is on), so they scale with the zoom; a cell found larger keeps its own size; at least 1 px; D's Dot size is the 3D dots' only; loaded .csv sets also show in 2D, in their colours: addCsv draws the 3D dots at once, then placeOnSections (in the page, no server trip; state.section_z gives each section's z) puts each row on the section whose z is nearest its Experiment z, within half the smallest spacing (a file whose own step, its smallest z gap, differs from the stack's state.z_spacing by over 0.5%, e.g. written before Steps 4-5's distance was changed, has its z rescaled about state.z0 first), s = x/(px W), t = -y/(px H); with a detection session the placed rows then become markers (op import, below) and the loaded set keeps only the rows on no section ("<marker> (on no section)", 3D only, not exported; an alert says how many); without one the set is drawn in 2D as before (300k rows: 3D 0.4 s, 2D +0.06 s; as markers 310k rows 2.5 s); drawn last and over
   everything; any _points.csv loaded in the browser, grouped by marker).

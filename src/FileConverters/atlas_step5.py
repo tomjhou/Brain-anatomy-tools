@@ -156,7 +156,8 @@ def load_other_transforms(root, call, status, sia, stack):
         import transform_chooser
         status("Choose the atlas transforms (in the Section Assembler's window)...", False)
         folder, restore = _from_chooser(stack, transform_chooser.choose_transform_folder(
-            root, v3.stack_jpx(stack) or stack.folder, folders, sia.transforms_folder, always_ask=True))
+            root, v3.stack_jpx(stack) or stack.folder, folders, sia.transforms_folder,
+            open_folder=None if is_scratch(sia.transforms_folder) else sia.transforms_folder))
         if folder is None:
             finish("")
             return
@@ -386,6 +387,204 @@ def shift_step6_work(jpx_path, d_um, dc_um=(0.0, 0.0)):
     return done
 
 
+def respace_step6_work(jpx_path, old_um, new_um):
+    """The distance between sections changed from old_um to new_um (the stack's; NeuroInfo stacks go down in z, so section n
+    is at z0 - spacing (n - 1)): Step 6's work for the stack (step6_work_of) is moved back to fit, every section staying
+    exactly where it is in the atlas. In the model, atlas = F (Rtilt S (Rz (e - c) + t) + c) + f, Rz turns about the stack
+    axis, so only e_z + t_z counts along it: section n's z moved by dn = -(new - old)(n - 1), and its t_z becomes t_z - dn.
+    Unsaved edits: their sections' t_z and baselines (tz0) the same, and the spacing setting by new - old (it is kept relative
+    to the stack's); a start from scratch is centred on the middle section, whose z moved too: t_z - (dn - d_middle) for those.
+    Returns [what was done, ...]."""
+    import json
+    old, new = abs(float(old_um)), abs(float(new_um))
+    if not old or not new or abs(new - old) < 1e-9:
+        return []
+    dz = lambda n: -(new - old) * (n - 1)
+    folders, saves = step6_work_of(jpx_path)
+    done = []
+    for f in folders:
+        try:
+            reg = aa.read_transforms(f)
+            for n, s in reg.sections.items():
+                s.shift = np.asarray(s.shift, float).copy()
+                s.shift[2] -= dz(n)
+            aa.write_transforms(reg, f)
+            done.append(f"{f.name}: changed to fit")
+        except (OSError, ValueError) as e:
+            done.append(f"{f.name}: NOT changed ({e})")
+    for p in saves:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            numbers = sorted(int(k) for k in doc.get("sections", {}))
+            mid = numbers[len(numbers) // 2] if numbers else 1
+            g = (lambda n: dz(n) - dz(mid)) if is_scratch(doc.get("base", "")) else dz
+            for k, sd in doc.get("sections", {}).items():
+                sh = [float(x) for x in sd["shift"]]
+                sh[2] -= g(int(k))
+                sd["shift"] = sh
+            doc["tz0"] = {k: float(v) - g(int(k)) for k, v in (doc.get("tz0") or {}).items()}
+            if "spacing" in doc:
+                doc["spacing"] = float(doc["spacing"]) + (new - old)
+            tmp = p.with_suffix(".partial")
+            tmp.write_text(json.dumps(doc), encoding="utf-8")
+            tmp.replace(p)
+            done.append("unsaved Step 6 edits: changed to fit")
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            done.append(f"unsaved Step 6 edits: NOT changed ({e})")
+    return done
+
+
+def _same_length_number(value, length, pad=False):
+    """`value` written in exactly `length` characters (more or fewer decimals), or None. pad: spaces in front allowed (JSON)."""
+    for d in range(9, -1, -1):
+        s = f"{value:.{d}f}"
+        if len(s) == length:
+            return s
+        if len(s) < length and pad:
+            return " " * (length - len(s)) + s
+    return None
+
+
+def jpx_spacing_patches(jpx_path, new_um):
+    """The bytes to change in a JPX exported here for its distance between sections to be new_um, without writing it again:
+    [(file offset, old bytes, new bytes)], each the same length (every image's xmp:SizeZ in the XMP, which NeuroInfo reads,
+    and "z_spacing_um" in this program's own alignment data). Raises ValueError if the JPX was not made here, or a value
+    does not fit in place."""
+    import re
+    import neuroinfo_stack as ns
+    patches, xmp, ours = [], 0, 0
+    with open(jpx_path, "rb") as f:
+        for b in ns.read_boxes(jpx_path):
+            if b.kind != b"uuid" or b.payload_length <= 16:
+                continue
+            head = ns.read_payload(f, b, 16)
+            if head not in (ns.XMP_UUID, ns.ALIGNER_UUID):
+                continue
+            data = ns.read_payload(f, b)
+            if head == ns.XMP_UUID:
+                pattern, pad = rb'xmp:SizeZ="([^"]*)"', False
+            else:
+                pattern, pad = rb'"z_spacing_um":(\s*[0-9.eE+-]+)', True
+            for m in re.finditer(pattern, data):
+                old = m.group(1)
+                s = _same_length_number(float(new_um), len(old), pad)
+                if s is None:
+                    raise ValueError(f"{new_um:g} µm does not fit where the JPX keeps {old.decode().strip()}")
+                patches.append((b.payload_offset + m.start(1), old, s.encode()))
+                if head == ns.XMP_UUID:
+                    xmp += 1
+                else:
+                    ours += 1
+    if not ours:
+        raise ValueError("this JPX was not exported by the Section Assembler (export it again with the new distance instead)")
+    if not xmp:
+        raise ValueError("this JPX has no distance between sections recorded for NeuroInfo")
+    return patches
+
+
+def patch_jpx(jpx_path, patches):
+    """Write `patches` (jpx_spacing_patches) into the JPX in place, after checking each old value is still there; the old
+    bytes are kept in the cache first (respace_backup_*.json), to put back by hand if ever needed."""
+    import json
+    with open(jpx_path, "r+b") as f:
+        for off, old, _new in patches:
+            f.seek(off)
+            if f.read(len(old)) != old:
+                raise ValueError("the JPX changed while this was being done: nothing written")
+        try:
+            v3.CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            (v3.CACHE_DIR / f"respace_backup_{Path(jpx_path).stem}_{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps(
+                {"jpx": str(jpx_path), "patches": [[off, old.decode("latin-1"), new.decode("latin-1")] for off, old, new in patches]}),
+                encoding="utf-8")
+        except OSError:
+            pass
+        for off, _old, new in patches:
+            f.seek(off)
+            f.write(new)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def change_spacing(app, new=None):
+    """The aligner's Tools > "Change the distance between sections..." (asks for the distance), or a new value typed in its
+    distance field (`new`): for a stack exported here, the distance is changed in its JPX in place (jpx_spacing_patches: the
+    pictures are not touched), in the project, and in what Step 6 made for it (respace_step6_work: every section stays where
+    it is in the atlas). Before an export, it is just the field's value. True if it was changed."""
+    st = app.stack
+    if st is None:
+        messagebox.showinfo("Distance between sections", "Open a stack first.", parent=app.root)
+        return False
+    if getattr(app, "atlas", None) is not None or any(v._server is not None for v in v3._open_views):
+        messagebox.showinfo("Distance between sections", "Close Step 6 first: it is showing the stack at the present distance.",
+                            parent=app.root)
+        return False
+    old = float(st.z_spacing_um or 0.0)
+    jpx = st.jpx_path if st.jpx_path and os.path.isfile(st.jpx_path) else ""
+    work_of = jpx or planned_jpx_of(app)
+    if new is None:
+        new = simpledialog.askfloat(
+            "Distance between sections",
+            f"Distance between neighbouring sections, in µm (now {old:g}).\n\nFor sections cut at 40 µm with every 8th kept: 320.",
+            parent=app.root, initialvalue=old or None, minvalue=1.0, maxvalue=100000.0)
+    if not new or new <= 0 or abs(new - old) < 1e-9:
+        return False
+    patches = []
+    if jpx:
+        if Path(jpx).with_suffix(".xml").is_file():
+            messagebox.showerror("Distance between sections", f"{Path(jpx).with_suffix('.xml').name} beside the JPX records the "
+                                 "distance too (NeuroInfo's reconstruction file): this works only for stacks exported here.",
+                                 parent=app.root)
+            return False
+        try:
+            patches = jpx_spacing_patches(jpx, new)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Distance between sections", f"Can't change it in {os.path.basename(jpx)}: {e}", parent=app.root)
+            return False
+    folders, saves = step6_work_of(work_of) if work_of and old else ([], [])
+    theirs = []
+    if jpx:
+        mine = {os.path.normcase(str(d)) for d in folders}
+        try:
+            theirs = [d.name for d, _n, _t in v3.find_transform_folders(jpx) if os.path.normcase(str(d)) not in mine]
+        except OSError:
+            pass
+    what = ([f"{os.path.basename(jpx)}: the distance it records (in place, a few bytes; its pictures are not touched)"] if jpx else []) + \
+           ["the project"] + [f"Step 6's {d.name}: changed so that every section stays where it is in the atlas" for d in folders] + \
+           (["unsaved Step 6 edits: the same"] if saves else [])
+    text = f"Change the distance between sections from {old:g} to {new:g} µm?\n\n"
+    if jpx:
+        text += (f"{os.path.basename(jpx)} will be MODIFIED IN PLACE: the file itself is changed, not a copy. Only the "
+                 f"distance it records changes (a few bytes); its pictures are not touched. To change it back later, enter "
+                 f"{old:g} here again.\n\n")
+    text += "This changes:\n- " + "\n- ".join(what)
+    if theirs:
+        text += ("\n\nNeuroInfo's own transforms are not changed, and won't fit the new distance: " + ", ".join(theirs) + ".")
+    if jpx:
+        text += ("\n\nCells exported before keep the old distance: export them again from Step 6. NeuroInfo files that refer "
+                 "to this JPX by the old distance should be made again too.")
+    if not messagebox.askyesno("Distance between sections", text, icon=messagebox.WARNING if jpx else messagebox.QUESTION,
+                               default=messagebox.NO if jpx else messagebox.YES, parent=app.root):
+        return False
+    done = []
+    if patches:
+        try:
+            patch_jpx(jpx, patches)
+            done.append(f"{os.path.basename(jpx)}: {new:g} µm")
+        except (OSError, ValueError) as e:
+            messagebox.showerror("Distance between sections", f"Couldn't change {os.path.basename(jpx)}: {e}\n\nNothing else was "
+                                 "changed.", parent=app.root)
+            return False
+    if old:
+        done += respace_step6_work(work_of, old, new)
+    st.z_spacing_um = new
+    app.var_spacing.set(f"{new:g}")
+    if getattr(app, "save_project_state", None):
+        app.save_project_state(force=True)
+    done.append(f"the project: {new:g} µm")
+    messagebox.showinfo("Distance between sections", "Done:\n\n- " + "\n- ".join(done), parent=app.root)
+    return True
+
+
 def rename_step6_work(old_jpx, new_jpx):
     """Rename what Step 6 made for `old_jpx` (step6_work_of) to go with `new_jpx`: each folder named '<old stem>...' becomes
     '<new stem>...' beside the new JPX (if it is free), its files '<old stem>s00000001.txt'... '<new stem>s00000001.txt'..., its
@@ -545,12 +744,119 @@ def _with_folder(app, stack, folder, n_found, read=None):
         problems.append(f"{source} says {px} um per pixel, the stack {stack.pixel_um}")
     app.var_status.set(f"Step 6: atlas transforms from {folder.name}"
                        + (f" (chosen from {n_found} folders)" if n_found > 1 else "") + "; making the 3D view...")
-    _build(app, sia, open_browser=True)
+    boxes = _frames_as_exported(app, stack)
+    if boxes is not None:
+        # (exported and not changed since: the JPX's own frames are shown, as Step 6 opened by itself shows them, so that
+        # cell detection, which searches them, and the sharper 2D view work here too)
+        _start_detection(app, sia, stack, boxes)
+        _build_frames(app, sia, stack, boxes)
+    else:
+        _build(app, sia, open_browser=True)
     if problems:
         messagebox.showwarning("Step 6: the transforms may not fit this stack",
                                "NeuroInfo's atlas transforms may not fit this stack:\n\n- " + "\n- ".join(problems),
                                parent=app.root)
-    app.timer("atlas3d", REBUILD_CHECK_MS, lambda: _check_rebuild(app))
+    if boxes is None:
+        app.timer("atlas3d", REBUILD_CHECK_MS, lambda: _check_rebuild(app))
+
+
+def _frames_as_exported(app, stack):
+    """The JPX's frame boxes when Step 4's stack is a JPX exported (or opened) and not changed since, so its frames are
+    what Step 4 has; else None (not exported yet, or changed: Step 6 draws the sections from their sources instead)."""
+    import neuroinfo_stack as ns
+    if not stack.jpx_path or stack.read_only or stack.changed or not os.path.isfile(stack.jpx_path):
+        return None
+    try:
+        boxes = [b for b in ns.read_boxes(stack.jpx_path) if b.kind == b"jp2c"]
+    except OSError:
+        return None
+    if any(not s.placeholder and not (0 <= s.frame < len(boxes)) for s in stack.sections):
+        return None
+    return boxes
+
+
+def frames_stale(app, stack):
+    """(any thread) What Step 4 changed since the export, so the frames are no longer what it has: {"all": reordered,
+    deleted or relabelled; "sections": numbers of sections moved, turned, flipped or with pieces changed}."""
+    if app.stack is not stack or stack.reordered or stack.pixel_corrected:
+        return {"all": True, "sections": []}
+    return {"all": False, "sections": [s.index + 1 for s in stack.sections if s.dirty]}
+
+
+def _start_detection(app, sia, stack, boxes):
+    import detect_session
+    import frame_tiles
+    sia.detector = detect_session.DetectionSession(sia, boxes)
+    sia.detector.ask_save = lambda *a: _ask_save_in_aligner(app, *a)
+    sia.detector.frames_stale = lambda: frames_stale(app, stack)
+    sia.frame_tiles = frame_tiles.FrameTiles(sia, boxes)
+    app.atlas["stale_key"] = None
+
+
+def _ask_save_in_aligner(app, title, folder, name, filetypes, ext):
+    """(a server thread) The page's Export buttons, Step 6 opened from Step 4: a Save dialog in Step 4's window (brought
+    up over the browser to ask). The path chosen, or None."""
+    done, out = threading.Event(), {}
+
+    def ask():
+        try:
+            from tkinter import filedialog
+            root = app.root
+            try:
+                if root.state() == "iconic":
+                    root.deiconify()
+                root.lift()
+                root.attributes("-topmost", True)                 # (over the browser, which has the focus)
+                root.after(300, lambda: root.attributes("-topmost", False))
+                root.focus_force()
+            except Exception:
+                pass
+            out["path"] = filedialog.asksaveasfilename(parent=root, title=title, initialdir=folder, initialfile=name,
+                                                       filetypes=filetypes + [("All files", "*.*")], defaultextension=ext)
+        finally:
+            done.set()
+    app.msgs.put(("call", ask))
+    done.wait()
+    return out.get("path") or None
+
+
+def _build_frames(app, sia, stack, boxes):
+    """Step 6 from Step 4 on an exported, unchanged JPX: the frames read (small, cached) coarse to fine and each added to
+    the page as it comes, as Step 6 opened by itself does. Step 4's edits made since move them (their placement), as for
+    any frame."""
+    from concurrent.futures import ThreadPoolExecutor
+    app.atlas["building"] = True
+    state = app.atlas
+    sia.previews, sia.frame_previews, sia.colorize = {}, set(), _colorizer(app)
+
+    def work():
+        try:
+            try:
+                v, f = v3.brain_shell()
+                sia.view.set_shell(v, f)
+            except (OSError, ValueError) as e:
+                app.msgs.put(("status", f"Step 6: no brain outline ({e})"))
+            secs = [s for s in stack.sections if not s.placeholder and sia.section_number(s) in sia.reg.sections]
+            sia.view.set_expected(len(secs), [{"id": s.frame, "order": sia.section_number(s) - 1,
+                                               "label": f"{sia.section_number(s)}: {s.name}"} for s in secs])
+            url = sia.view.start(open_browser=True)
+            order = [secs[i] for i in coarse_to_fine(len(secs))]
+            done = 0
+            with ThreadPoolExecutor(STANDALONE_WORKERS) as pool:
+                for sec, pv in pool.map(lambda s: (s, load_small_frame(stack.jpx_path, boxes[s.frame], s.frame)), order):
+                    if getattr(app, "atlas", None) is not state:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        return
+                    sia.previews[sec.frame] = pv
+                    sia.frame_previews.add(sec.frame)
+                    sia.add([sec])
+                    done += 1
+                    app.msgs.put(("status", f"Step 6: {done} of {len(secs)} sections in the atlas (the JPX's own "
+                                            f"pictures, for finding cells), shown in your browser ({url})"))
+        except Exception as e:      # (shown, not raised: this runs off the Tk thread)
+            app.msgs.put(("status", f"Step 6: couldn't make the 3D view: {e}"))
+        app.msgs.put(("call", lambda: getattr(app, "atlas", None) is state and _built(app, len(sia.previews))))
+    threading.Thread(target=work, daemon=True, name="atlas-frames").start()
 
 
 def _build(app, sia, open_browser=False):
@@ -607,6 +913,13 @@ def after_redraw(app, force=False):
     if app.stack is not sia.stack:
         return
     sia.refresh()
+    det = getattr(sia, "detector", None)
+    if det is not None:
+        st = frames_stale(app, sia.stack)
+        key = (st["all"], tuple(st["sections"]))
+        if key != state.get("stale_key"):
+            state["stale_key"] = key
+            det._tell()
     cur = app.stack.sections[app.cur] if app.stack.sections else None
     key = None if cur is None else cur.frame
     if force or state.get("selected", -2) != key:
@@ -715,6 +1028,10 @@ def close_atlas_view(app):
     state = getattr(app, "atlas", None)
     if state and state.get("sia") is not None:
         flush_edits(state["sia"])
+        for part in ("detector", "frame_tiles"):
+            obj = getattr(state["sia"], part, None)
+            if obj is not None:
+                obj.close()
         state["sia"].view.stop()
     app.atlas = None
 
@@ -1121,6 +1438,7 @@ class StandaloneAtlasView:
         if self.boxes:                  # (cell detection searches the JPX's own frames: only here, where they are what is shown)
             import detect_session
             self.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
+            self.detector.ask_save = self.ask_save_from_page
             import frame_tiles          # (the 2D view sharpening as it zooms in: the frames read on demand)
             self.frame_tiles = frame_tiles.FrameTiles(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
         problems = self.sia.mismatch()
@@ -1199,6 +1517,40 @@ class StandaloneAtlasView:
             if choice is None or (choice == "save" and not save_as_from_window(self.root, editor)):
                 return
         self.close()
+
+    def ask_save_from_page(self, title, folder, name, filetypes, ext):
+        """(a server thread) The page's Export buttons: a Save dialog in this window, the name offered filled in. The window
+        comes up over the browser to ask (it is minimized while the page is open) and goes back down after. The path
+        chosen, or None (canceled, or the window closed)."""
+        done, out = threading.Event(), {}
+
+        def ask():
+            try:
+                if self.closed:
+                    return
+                from tkinter import filedialog
+                try:
+                    was_down = self.root.state() == "iconic"
+                    self.root.deiconify()
+                    self.root.lift()
+                    self.root.attributes("-topmost", True)            # (over the browser, which has the focus)
+                    self.root.after(300, lambda: not self.closed and self.root.attributes("-topmost", False))
+                    self.root.focus_force()
+                except Exception:
+                    was_down = False
+                out["path"] = filedialog.asksaveasfilename(parent=self.root, title=title, initialdir=folder,
+                                                           initialfile=name, filetypes=filetypes + [("All files", "*.*")],
+                                                           defaultextension=ext)
+                if was_down and not self.closed:
+                    self.root.iconify()
+            finally:
+                done.set()
+
+        self.put("call", ask)
+        while not done.wait(1.0):
+            if self.closed:
+                return None
+        return out.get("path") or None
 
     def close_from_page(self):
         """The page's Close button: as the window's X. If it asks about unsaved edits, the window comes up in front to ask

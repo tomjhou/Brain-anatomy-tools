@@ -14,13 +14,15 @@
 //
 // The modules import each other in a circle; that is fine as long as module top level only builds its own things and
 // adds listeners: everything that calls across modules runs from here, after all of them are loaded.
-import { $, state } from './state.js';
+import { $, state, cellsMode, levelOpen } from './state.js';
 import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatrix, select, step,
          setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows, selectFromServer, sliderSteps } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
-import { startDetect, onDetectEvent, cancelGauge, reloadRunCells } from './detect.js';
+import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, stopPreview, deleteSelectedCells, forgetCellSelection,
+         folderCells } from './detect.js';
+import { startTabs, onPaused } from './tabs.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
 import { onLevelEvent, startLevel } from './level.js';
 
@@ -37,6 +39,8 @@ function setFill(on) { if ($('fill').checked !== on) { $('fill').checked = on; $
 function cellsPanelToggled(box, other) {
   if (box.open) {
     other.open = false;
+    $('alignBox').open = false;                    // (C and D edit cells, not the alignment: B, and leveling, close)
+    if (levelOpen()) $('lcClose').click();
     if (fillBeforeCells === null) { fillBeforeCells = $('fill').checked; setFill(false); }
     if (state.selected === null) {
       const ids = sliderSteps().filter(id => sections.has(id));             // (in stack order; those that are in)
@@ -51,20 +55,26 @@ $('detectBox').addEventListener('toggle', () => {
   cellsPanelToggled($('detectBox'), $('cellsBox'));
 });
 $('cellsBox').addEventListener('toggle', () => cellsPanelToggled($('cellsBox'), $('detectBox')));
-$('alignBox').addEventListener('toggle', () => { if ($('alignBox').open) $('detectBox').open = false; });
+$('alignBox').addEventListener('toggle', () => { if ($('alignBox').open) $('detectBox').open = $('cellsBox').open = false; });
+// (leveling moves sections: C and D fold when it opens)
+$('levelBtn').addEventListener('click', () => setTimeout(() => { if (levelOpen()) $('detectBox').open = $('cellsBox').open = false; }, 0));
 for (const id of ['brainOp', 'secOp', 'every', 'only', 'borders3d']) $(id).addEventListener('input', applyVisibility);
 document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 
-// the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit, Ctrl+Y (or Ctrl+Shift+Z) redoes it
+// the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit (with C or D open, a cell edit),
+// Ctrl+Y (or Ctrl+Shift+Z) redoes it; with C or D open Delete removes the selected cells and Esc unselects them
 window.addEventListener('keydown', e => {
-  if (e.key === 'Escape') cancelGauge();
+  if (e.key === 'Escape') { cancelGauge(); if (cellsMode()) forgetCellSelection(); }
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.id === 'secSlider') return;                           // (its own arrow keys step it, and so the section)
   if (e.target.tagName === 'SELECT') return;
   if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)
   const k = e.key.toLowerCase();
-  if ((e.ctrlKey || e.metaKey) && state.editOK && (k === 'y' || (k === 'z' && e.shiftKey))) { redo(); e.preventDefault(); return; }
-  if ((e.ctrlKey || e.metaKey) && k === 'z' && state.editOK) { undo(); e.preventDefault(); return; }
+  // (C or D open: Undo and Redo are the cells', and Delete removes the selected cells: detect.js)
+  const can = state.editOK || cellsMode();
+  if ((e.ctrlKey || e.metaKey) && can && (k === 'y' || (k === 'z' && e.shiftKey))) { redo(); e.preventDefault(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'z' && can) { undo(); e.preventDefault(); return; }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && cellsMode()) { deleteSelectedCells(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
   if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }
   else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }
@@ -137,7 +147,7 @@ events.onmessage = e => {
     window.movesReceived = (window.movesReceived || 0) + 1;
     draw();
   } else if (msg.kind === 'select') selectFromServer(msg.id);
-  else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells(); }
+  else if (msg.kind === 'transforms') { onTransforms(msg); if (msg.folder) reloadRunCells().then(folderCells); }
   else if (msg.kind === 'atlas') onAtlasChanged(msg);
 };
 // another atlas chosen in the Section Assembler's Settings: its brain, and its regions for the cuts and names (the sections stay)
@@ -182,6 +192,8 @@ events.onopen = () => {
 loadGpu();
 askState();
 startTransforms();
+onPaused(on => { if (on) stopPreview(); });
+startTabs();
 startDetect();
 startFrameTiles();
 startLevel();

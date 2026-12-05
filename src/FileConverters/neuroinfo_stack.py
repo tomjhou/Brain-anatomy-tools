@@ -229,7 +229,7 @@ JP2_EXTENSIONS = (".jp2", ".j2k", ".j2c", ".jpx")   # the section images this to
 LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_images.py), one section each, re-rendered like a .jp2
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
 JSON_FORMAT = "jhoulab-jpx-aligner"
-JSON_VERSION = 2   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot)
+JSON_VERSION = 3   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces)
 
 
 class UserCanceled(Exception):
@@ -390,6 +390,55 @@ class Edit:
                 and abs(self.dx_um - other.dx_um) < tol and abs(self.dy_um - other.dy_um) < tol)
 
 
+@dataclass
+class Piece:
+    """A part of a section's tissue moved on its own (broken off and mounted in the wrong place), or hidden (debris, a fold).
+    points: its outline in the section's source coordinates (um, as Section.case_points). Its move, in stack coordinates
+    about its own centre (pivot_src, the centre of what its outline covers, fixed when it is made), comes after the
+    section's own placement:  p -> c + Rot(rotation) * (p - c) + (dx, dy), c the pivot as placed with the section. So a
+    section moved or turned carries its pieces with it. Hidden: blanked, wherever it is.
+    changed_at: when it was last changed (time.time()), for Step 6 to tell work made before it."""
+    points: np.ndarray
+    rotation_deg: float = 0.0
+    dx_um: float = 0.0
+    dy_um: float = 0.0
+    hidden: bool = False
+    pivot_src: np.ndarray = None
+    changed_at: float = 0.0
+
+    def __post_init__(self):
+        self.points = np.asarray(self.points, float).reshape(-1, 2)
+        self.rotation_deg, self.dx_um, self.dy_um = float(self.rotation_deg), float(self.dx_um), float(self.dy_um)
+        self.hidden = bool(self.hidden)
+        self.pivot_src = filled_centroid(self.points) if self.pivot_src is None else np.asarray(self.pivot_src, float)
+        self.changed_at = float(self.changed_at or 0.0)
+
+    @property
+    def placed(self):
+        """Not where the section has it (moved, turned or hidden): it changes the picture."""
+        return self.hidden or abs(self.rotation_deg) > 1e-9 or abs(self.dx_um) > 1e-9 or abs(self.dy_um) > 1e-9
+
+    def copy(self):
+        return Piece(self.points.copy(), self.rotation_deg, self.dx_um, self.dy_um, self.hidden, self.pivot_src.copy(),
+                     self.changed_at)
+
+    def to_json(self):
+        return {"points": np.round(self.points, 4).tolist(), "pivot_src": np.round(self.pivot_src, 6).tolist(),
+                "rotation_deg": self.rotation_deg, "dx_um": self.dx_um, "dy_um": self.dy_um, "hidden": self.hidden,
+                "changed_at": round(self.changed_at, 3)}
+
+    @staticmethod
+    def from_json(d):
+        return Piece(np.array(d["points"], float).reshape(-1, 2), d.get("rotation_deg", 0.0), d.get("dx_um", 0.0),
+                     d.get("dy_um", 0.0), bool(d.get("hidden", False)), d.get("pivot_src"), d.get("changed_at", 0.0))
+
+
+def pieces_key(pieces):
+    """What the pieces are, to tell whether they changed (Section.saved_pieces)."""
+    return tuple((p.points.round(4).tobytes(), round(p.rotation_deg, 9), round(p.dx_um, 6), round(p.dy_um, 6), p.hidden)
+                 for p in pieces)
+
+
 def first_crossing(P):
     """(i, j) with i < j for two edges of the closed outline P ((n, 2)) that cross each other (edges i -> i+1 and j -> j+1, not
     neighbours), or None if the outline does not cross itself. Touching and collinear edges do not count."""
@@ -498,6 +547,10 @@ class Section:
     frame: int = -1            # which frame of the opened JPX is this section's (index is its position now, which the user can change)
     origin_key: str = ""       # for a section made in step 1: a code for the outline it was given there (see section_project.outline_key)
     placeholder: bool = False  # a blank frame NeuroInfo inserted to keep the spacing even where a section is missing: no source, no outline
+    pieces: list = field(default_factory=list)   # Piece: parts of its tissue moved or hidden on their own (rendered from the source)
+    saved_pieces: tuple = None                   # pieces_key of the pieces as the opened file has them (to tell whether they changed)
+    pieces_changed_at: float = 0.0               # when its pieces last changed (time.time()), kept in the alignment data: Step 6 tells
+                                                 # its work on the section made before that (removing a piece counts too)
 
     def __post_init__(self):
         if self.frame < 0:
@@ -509,6 +562,8 @@ class Section:
         self.pivot_src = np.asarray(self.pivot_src, float)
         if self.saved_points is None:
             self.saved_points = self.case_points.copy()
+        if self.saved_pieces is None:
+            self.saved_pieces = pieces_key(self.pieces)
 
     @property
     def base_stack_points(self):
@@ -529,17 +584,34 @@ class Section:
         is edited, or the image would jump)."""
         return self.R @ self.pivot_src + self.t
 
-    def effective(self):
-        """(R, t) including the edit: source um -> stack um."""
-        E = self.edit.matrix()
+    def effective(self, edit=None):
+        """(R, t) including the edit (its own, or `edit`, e.g. saved_edit): source um -> stack um."""
+        edit = self.edit if edit is None else edit
+        E = edit.matrix()
         c = self.center
-        d = np.array([self.edit.dx_um, self.edit.dy_um])
+        d = np.array([edit.dx_um, edit.dy_um])
         return E @ self.R, c + E @ (self.t - c) + d
 
     @property
     def stack_points(self):
         R, t = self.effective()
         return (R @ self.case_points.T).T + t
+
+    def piece_effective(self, piece, base=None):
+        """(R, t) of a piece: source um -> stack um (the section's placement, `base` or its own, then the piece's move)."""
+        R, t = self.effective() if base is None else base
+        E = rot(piece.rotation_deg)
+        c = R @ piece.pivot_src + t
+        return E @ R, c + E @ (t - c) + np.array([piece.dx_um, piece.dy_um])
+
+    def piece_points(self, piece, base=None):
+        """A piece's outline where it is now, stack um."""
+        R, t = self.piece_effective(piece, base)
+        return (R @ piece.points.T).T + t
+
+    @property
+    def pieces_dirty(self):
+        return pieces_key(self.pieces) != self.saved_pieces
 
     @property
     def mirrored(self):
@@ -552,8 +624,8 @@ class Section:
 
     @property
     def dirty(self):
-        """The placement was edited: the image has to be rendered again."""
-        return not self.edit.same_as(self.saved_edit)
+        """The placement was edited (or its pieces): the image has to be rendered again."""
+        return not self.edit.same_as(self.saved_edit) or self.pieces_dirty
 
     @property
     def outline_dirty(self):
@@ -606,6 +678,11 @@ class Stack:
             for name in ("edit", "saved_edit"):
                 e = getattr(sec, name)
                 setattr(sec, name, Edit(e.rotation_deg, e.dx_um * f, e.dy_um * f, e.flip))
+            was_saved = not sec.pieces_dirty
+            for p in sec.pieces:
+                p.points, p.pivot_src, p.dx_um, p.dy_um = p.points * f, p.pivot_src * f, p.dx_um * f, p.dy_um * f
+            if was_saved:
+                sec.saved_pieces = pieces_key(sec.pieces)
         self.pixel_um = float(new_um)
         self.source_pixel_um = 0.0
         self.pixel_corrected = True
@@ -1071,7 +1148,9 @@ def stack_from_json(doc, folder, jpx_path=""):
             pivot_src=d["pivot_src"] if d.get("pivot_src") is not None else (    # (no pivot recorded: the first versions' default)
                 np.array(d["case_points"], float).reshape(-1, 2).mean(0) if len(d["case_points"]) else None),
             czi_origin=tuple(d["czi_origin"]) if d.get("czi_origin") else None, origin_key=d.get("origin_key", ""),
-            frame=d.get("frame", -1), czi_assumed=bool(d.get("czi_assumed", False)), placeholder=bool(d.get("placeholder", False))))
+            frame=d.get("frame", -1), czi_assumed=bool(d.get("czi_assumed", False)), placeholder=bool(d.get("placeholder", False)),
+            pieces=[Piece.from_json(p) for p in d.get("pieces") or []],
+            pieces_changed_at=float(d.get("pieces_changed_at", 0.0))))
     return stack
 
 
@@ -1148,12 +1227,18 @@ def stack_json(stack, out_path):
             secs[-1]["czi_assumed"] = True        # (its position is the scan's shared one, not yet checked against the section's own frame)
         if s.placeholder:
             secs[-1]["placeholder"] = True
+        if s.pieces:
+            secs[-1]["pieces"] = [p.to_json() for p in s.pieces]
+        if s.pieces_changed_at:
+            secs[-1]["pieces_changed_at"] = round(s.pieces_changed_at, 3)
     # Version 2 only when needed (an outline was edited or removed, so the pivot is no longer the outline's centroid);
     # otherwise the file stays readable by the first version of this tool.
     needs_v2 = any(not len(s.case_points) or not np.allclose(s.pivot_src, s.case_points.mean(0), atol=1e-4)
                    for s in stack.sections)
+    # (version 3 only with pieces: an older version refuses the file rather than losing them unseen)
     return {
-        "format": JSON_FORMAT, "version": 2 if needs_v2 else 1,
+        "format": JSON_FORMAT,
+        "version": 3 if any(s.pieces or s.pieces_changed_at for s in stack.sections) else 2 if needs_v2 else 1,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "origin": stack.origin, "pixel_um": stack.pixel_um, "z_spacing_um": stack.z_spacing_um,
         "source_pixel_um": stack.source_pixel_um,
@@ -2452,9 +2537,113 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
         cv2.fillPoly(mask, [np.column_stack([P[:, 0] / stack.pixel_um, -P[:, 1] / stack.pixel_um]).round().astype(np.int32)], 1)
         for c in range(out.shape[2]):      # (a mask, not out[mask == 0] = 0, which is slow on a canvas this big)
             out[..., c] = cv2.bitwise_and(out[..., c], out[..., c], mask=mask)
+    if use_edit and any(p.placed for p in section.pieces):
+        place_pieces(out, source, section, stack.pixel_um, offset, interpolation)
     if timings is not None:
         timings.update(read=t_read - t_start, warp=t_warp - t_read, mask=time.time() - t_warp)
     return out
+
+
+def _um_to_px(P, pixel_um):
+    return np.column_stack([P[:, 0] / pixel_um, -P[:, 1] / pixel_um])
+
+
+def place_pieces(out, source, section, pixel_um, offset=(0.0, 0.0), interpolation=cv2.INTER_LINEAR, base=None, view=None,
+                 src_to_image=None, out_to_canvas=None, alpha=None):
+    """The section's pieces on `out` (the section already drawn there with its placement, `base` or its own): each moved or
+    hidden piece is blanked where the section has it, and each moved one drawn again from `source` where it goes (over
+    whatever is there; later pieces over earlier ones). Where `out` is: the canvas (default); a view of it, `view` =
+    (scale, ox, oy) with out px = o + canvas px * scale; or any, out_to_canvas = 3x3 (out px -> canvas px). src_to_image: 3x3,
+    source px -> `source`'s own px when it is a smaller copy (a preview), else None. alpha: a mask (out's size, uint8) to
+    follow: 0 where pieces went from, 1 where they are now. Only the box each piece covers is warped."""
+    if out_to_canvas is None:
+        s, ox, oy = view if view is not None else (1.0, 0.0, 0.0)
+        out_to_canvas = np.array([[1 / s, 0, -ox / s], [0, 1 / s, -oy / s], [0, 0, 1.0]])
+    canvas_to_out = np.linalg.inv(out_to_canvas)
+    to_out = lambda P: _um_to_px(P, pixel_um) @ canvas_to_out[:2, :2].T + canvas_to_out[:2, 2]
+    h, w = out.shape[:2]
+    moved = [p for p in section.pieces if p.placed and len(p.points) >= 3]
+    if not moved:
+        return out
+    Rb, tb = section.effective() if base is None else base
+    gone = np.zeros((h, w), np.uint8)                 # (where the moved pieces were)
+    for p in moved:
+        cv2.fillPoly(gone, [np.round(to_out((Rb @ p.points.T).T + tb) * 16).astype(np.int32)], 1, shift=4)
+    keep = cv2.bitwise_not(gone * 255)
+    if out.ndim == 2:                                 # (a mask, not np.where: no copy of a full-size canvas)
+        out[:] = cv2.bitwise_and(out, out, mask=keep)
+    else:
+        for c in range(out.shape[2]):
+            plane = np.ascontiguousarray(out[..., c])
+            out[..., c] = cv2.bitwise_and(plane, plane, mask=keep)
+    if alpha is not None:
+        alpha[gone > 0] = 0
+    src = source if source.ndim == 3 else source[..., None]
+    for p in moved:
+        if p.hidden:
+            continue
+        Q = to_out(section.piece_points(p, base))
+        x0, y0 = np.floor(Q.min(0)).astype(int) - 1
+        x1, y1 = np.ceil(Q.max(0)).astype(int) + 2
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        R, t = section.piece_effective(p, base)
+        M = np.vstack([canvas_to_source_matrix(R, t, pixel_um), [0, 0, 1]])     # canvas px -> source px
+        M[:2, 2] += offset
+        if src_to_image is not None:
+            M = src_to_image @ M
+        box = np.array([[1, 0, x0], [0, 1, y0], [0, 0, 1.0]])                    # the box's px -> out px
+        A = (M @ out_to_canvas @ box)[:2]
+        mask = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(mask, [np.round((Q - [x0, y0]) * 16).astype(np.int32)], 1, shift=4)
+        sel = mask.astype(bool)
+        if alpha is not None:
+            alpha[y0:y1, x0:x1][sel] = 1
+        for c in range(src.shape[2]):
+            patch = cv2.warpAffine(src[..., c], A, (x1 - x0, y1 - y0), flags=interpolation | cv2.WARP_INVERSE_MAP,
+                                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            if out.ndim == 2:
+                out[y0:y1, x0:x1][sel] = patch[sel]
+            else:
+                out[y0:y1, x0:x1, c][sel] = patch[sel]
+    return out
+
+
+def _filled(P, shape, k=1.0):
+    m = np.zeros(shape, np.uint8)
+    cv2.fillPoly(m, [np.round(np.asarray(P) * k * 16).astype(np.int32)], 1, shift=4)
+    return m
+
+
+def union_outline(polys, cells=1500):
+    """One outline (n, 2) around what the polygons (each (n, 2), the same units) cover together, for places that take one
+    outline per section (Step 6's page, NeuroInfo): their union, drawn on a grid `cells` across; parts apart are joined by
+    closing the gaps (up to 3% of the extent), else the convex hull of all."""
+    polys = [np.asarray(P, float).reshape(-1, 2) for P in polys if len(P) >= 3]
+    if not polys:
+        return np.zeros((0, 2))
+    if len(polys) == 1:
+        return polys[0]
+    allp = np.vstack(polys)
+    lo, span = allp.min(0), max(float(np.ptp(allp, axis=0).max()), 1e-9)
+    k = (cells - 1) / span
+    shape = (int(np.ceil(np.ptp(allp[:, 1]) * k)) + 3, int(np.ceil(np.ptp(allp[:, 0]) * k)) + 3)
+    m = np.zeros(shape, np.uint8)
+    for P in polys:
+        m |= _filled((P - lo) * k + 1, shape)
+    r = 1
+    while True:
+        n, _lab = cv2.connectedComponents(m, connectivity=8)
+        if n <= 2 or r > 0.03 * cells:
+            break
+        r *= 2
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+    found, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if len(found) != 1:
+        return cv2.convexHull(allp.astype(np.float32)).reshape(-1, 2).astype(float)
+    C = found[0].reshape(-1, 2).astype(float)
+    return (C - 1) / k + lo
 
 
 QUALITY_MAX_DB = 100.0          # (the encoder's PSNR target, at most: beyond ~96 dB a 16-bit frame does not change)

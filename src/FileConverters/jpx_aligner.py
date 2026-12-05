@@ -16,6 +16,7 @@ Mouse (in the image):
   drag                move the current section (outside its outline: rotate it)
   Shift+drag, or right-drag   rotate it about its center
   Ctrl+drag, or middle-drag   pan the view;  wheel: zoom
+  (Pieces box, Edit pieces on: the mouse moves and turns pieces of the section instead: step4_pieces.py)
 Keys:
   arrows              nudge 5 um (Shift: 50 um)
   [  ]                rotate +0.1 / -0.1 deg (Shift: 1 deg)
@@ -51,6 +52,7 @@ import neuroinfo_dialogs
 from section_order import OrderGrid, THUMB_W, THUMB_H
 from tooltip import Tooltip
 import step4_level
+import step4_pieces
 from order_editor import OrderEditor, SIZES, placeholder_image
 
 ns.ensure_packages({"PIL": "pillow"})
@@ -844,6 +846,7 @@ class Aligner:
         self.var_status = tk.StringVar(self.root, "Open a reconstruction.jpx to start (File > Open).")
         self.chan_vars = []         # per channel (visible BooleanVar, lo DoubleVar, hi DoubleVar)
 
+        self.pieces = step4_pieces.PiecesTool(self)   # (Edit pieces: parts of a section moved on their own)
         self.build()
         self.root.protocol("WM_DELETE_WINDOW", self.quit)
         self.timer("poll", 100, self.poll)
@@ -888,6 +891,7 @@ class Aligner:
         menu.add_cascade(label="View", menu=vm)
         tm = tk.Menu(menu, tearoff=0)
         tm.add_command(label="Analyze project", command=self.analyze_project)
+        tm.add_command(label="Change the distance between sections...", command=lambda: atlas_step5.change_spacing(self))
         tm.add_command(label="Open the log folder", command=self.open_log_folder)
         menu.add_cascade(label="Tools", menu=tm)
         menu.add_command(label="\u25c4 Back to step 3: order sections", command=self.go_back_to_ordering)
@@ -913,7 +917,7 @@ class Aligner:
         ttk.Label(draw, textvariable=self.var_draw_sel, justify=tk.LEFT).pack(anchor="w", padx=(18, 0))
         ttk.Label(draw, foreground="gray30", justify=tk.LEFT,
                   text="click an outline: select it\nthen: drag a square = move it\n"
-                       "drag a box = select squares\ndrag a selection = move the group\n"
+                       "drag a line = move the line\ndrag a box = select squares\ndrag a selection = move the group\n"
                        "double-click a line = add a vertex\nDelete = remove vertex / outline\n"
                        "click elsewhere: deselect").pack(anchor="w")
         ttk.Label(left, text="* changed since opened\n~ edited  |  F flipped", foreground="gray30",
@@ -1088,6 +1092,8 @@ class Aligner:
                                       wraplength=round(250 * self.root.winfo_fpixels("1i") / 96))
         self.label_detail.grid(row=7, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
+        self.pieces.build(right)
+
         f = ttk.LabelFrame(right, text="Compare with", padding=6)
         f.pack(fill=tk.X, pady=(0, 6))
         for text, val in (("Previous section", "previous"), ("Next section", "next"), ("Nothing", "none")):
@@ -1117,7 +1123,13 @@ class Aligner:
         self.export_advanced[0].grid(row=0, column=0, sticky="e")
         self.export_advanced[1].grid(row=0, column=1, sticky="w", padx=4)
         ttk.Label(f, text="Distance between sections (\u00b5m)").grid(row=2, column=0, sticky="e", pady=(4, 0))
-        ttk.Entry(f, textvariable=self.var_spacing, width=6).grid(row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+        self.spacing_entry = ttk.Entry(f, textvariable=self.var_spacing, width=6)
+        self.spacing_entry.grid(row=2, column=1, sticky="w", padx=4, pady=(4, 0))
+        Tooltip(self.spacing_entry, "The distance between neighbouring sections (\u00b5m), written into the JPX. For a stack that is "
+                "a JPX already, a new value (Enter, or click elsewhere) changes it in the JPX at once, after asking, and keeps "
+                "Step 6's atlas alignment where it is (as Tools > Change the distance between sections...).")
+        self.spacing_entry.bind("<Return>", lambda e: self.commit_spacing())
+        self.spacing_entry.bind("<FocusOut>", lambda e: self.commit_spacing())
         self.fit_row = ttk.Frame(f)    # (only for a stack made in memory: one opened from a JPX keeps its canvas)
         ttk.Checkbutton(self.fit_row, text="Fit the canvas to the sections, margin", variable=self.var_fit).pack(side=tk.LEFT)
         ttk.Entry(self.fit_row, textvariable=self.var_margin, width=4).pack(side=tk.LEFT, padx=3)
@@ -1241,6 +1253,8 @@ class Aligner:
         outline, a hand (a vertex) or a plus (a line, where a double-click adds a vertex)."""
         if getattr(self, "midline_pick", False):
             return "sb_h_double_arrow"  # (Edit > Shift all sections across: a click picks the midline)
+        if self.pieces.active():
+            return CURSOR_PAN if self.mod_ctrl else self.pieces.cursor()
         if self.mod_shift:
             return CURSOR_ROTATE
         if self.mod_ctrl:
@@ -1267,6 +1281,8 @@ class Aligner:
         """What the pointer is over on the image and what can be done there ("" when not over the image or no stack)."""
         if not self.stack or not self.pointer_in_canvas or self.busy:
             return ""
+        if self.pieces.active():
+            return self.pieces.hint()
         if self.mod_shift:
             return "Drag to rotate the section"
         if self.mod_ctrl:
@@ -1275,8 +1291,8 @@ class Aligner:
             if self.hover[0] == "vertex":
                 return ("Drag point to move, DEL key to delete" if self.sel_outline else
                         "Click to select the outline and this point")
-            return ("Double-click on line to add point" if self.sel_outline else
-                    "Click to select the outline; double-click on line to add point")
+            return ("Drag line to move it; double-click on line to add point" if self.sel_outline else
+                    "Click to select the outline; drag line to move it; double-click to add point")
         if self.sel_outline:
             return "Drag to select several points; click elsewhere to deselect"
         if self.outside:
@@ -1321,15 +1337,45 @@ class Aligner:
             (s.frame, s.czi_assumed, s.czi_origin, s.name, s.source_path, tuple(asdict(s.edit).values()), len(s.case_points), round(float(s.case_points.sum()), 3),
              round(float(s.pivot_src.sum()), 3), round(float(s.t.sum()), 3)) for s in st.sections))
 
+    def update_spacing_entry(self):
+        """(The field was read-only for a JPX once; it is always editable now: commit_spacing.)"""
+        if getattr(self, "spacing_entry", None) is not None:
+            self.spacing_entry.config(state="normal")
+
+    def _spacing_is_jpx(self):
+        st = getattr(self, "stack", None)
+        return st is not None and bool(st.jpx_path) and os.path.isfile(st.jpx_path)
+
     def on_spacing(self):
         """The distance between sections typed here is the stack's at once (and so the project's, at the next autosave), not only
-        the JPX's at export: step 3 may have left it blank for this. A blank or bad entry changes nothing."""
+        the JPX's at export: step 3 may have left it blank for this. A blank or bad entry changes nothing. For a stack that is a
+        JPX, nothing happens while typing: commit_spacing, on Enter or leaving the field, changes the JPX and Step 6's work."""
         try:
             spacing = float(self.var_spacing.get())
         except ValueError:
             return
-        if spacing > 0 and getattr(self, "stack", None) is not None:
+        if spacing > 0 and getattr(self, "stack", None) is not None and not self._spacing_is_jpx():
             self.stack.z_spacing_um = spacing
+
+    def commit_spacing(self):
+        """Enter in the distance field, or leaving it: for a stack that is a JPX, a new value is put into the JPX, the project
+        and Step 6's work (atlas_step5.change_spacing, which asks first); refused or canceled, the field shows the distance
+        the stack has again."""
+        if getattr(self, "committing_spacing", False) or not self._spacing_is_jpx():
+            return
+        old = float(self.stack.z_spacing_um or 0.0)
+        try:
+            new = float(self.var_spacing.get())
+        except ValueError:
+            new = 0.0
+        if new > 0 and abs(new - old) < 1e-9:
+            return
+        self.committing_spacing = True              # (the dialogs take the focus away from the field: not asked twice)
+        try:
+            if new <= 0 or not atlas_step5.change_spacing(self, new):
+                self.var_spacing.set(f"{old:g}" if old > 0 else "")
+        finally:
+            self.committing_spacing = False
 
     def save_project_state(self, force=False):
         """Write the stack's alignment into the project file it came from (nothing if it did not come from one). True if the file
@@ -1649,6 +1695,7 @@ class Aligner:
         self.auto2_pending = False
         self.build_channel_controls()
         self.var_spacing.set(f"{stack.z_spacing_um:g}" if stack.z_spacing_um > 0 else "")
+        self.update_spacing_entry()
         if stack.jpx_path:
             self.fit_row.grid_remove()
         else:
@@ -2297,6 +2344,7 @@ class Aligner:
         self.draw_thumbnail()
         s = self.stack.sections[self.cur]
         self.label_section.config(text=f"{self.cur + 1}. {s.name}")
+        self.pieces.update_box()
         e = s.edit
         self.var_rot.set(f"{-e.rotation_deg:.3f}")   # shown clockwise-positive; the Edit itself stays counterclockwise-positive
         self.var_dx.set(f"{e.dx_um:.1f}")
@@ -2507,6 +2555,9 @@ class Aligner:
         if isinstance(step, tuple) and step[0] == "order":   # a change of the order: the sections as they were
             self.undo_order_step(step)
             return
+        if isinstance(step, tuple) and step[0] == "pieces":  # pieces moved, made or removed: the section's pieces as they were
+            self.pieces.undo_step(step)
+            return
         if isinstance(step, tuple):                         # an outline edit: the section's outline as it was
             self.undo_outline_step(step)
             return
@@ -2693,6 +2744,8 @@ class Aligner:
                 self.drag["a0"] = math.atan2(-(event.y - cy), event.x - cx)
 
     def motion(self, event):
+        if self.pieces.drag is not None and self.pieces.on_motion(event):
+            return
         if self.odrag:
             self.outline_motion(event)
             return
@@ -2732,6 +2785,8 @@ class Aligner:
 
     def release(self, _event):
         self.root.after_idle(self.refresh_canvas_cursor)   # (after the release has been handled)
+        if self.pieces.on_release(_event):
+            return
         if self.odrag:
             self.outline_release(_event)
             return
@@ -2759,6 +2814,8 @@ class Aligner:
         k = event.keysym
         if k == "Escape" and getattr(self, "midline_pick", False):
             self.end_midline_pick("Shift all sections across: canceled.")
+            return "break"
+        if self.pieces.active() and self.pieces.on_key(event) == "break":
             return "break"
         if event.widget is self.canvas and self.sel_outline:   # (with an outline selected on the image)
             if k == "Delete":
@@ -2974,7 +3031,8 @@ class Aligner:
         T = self.preview_to_view(sec) if layer is not None else None
         if T is None:
             return None
-        return cv2.warpAffine(layer, T, (vw, vh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
+        out = cv2.warpAffine(layer, T, (vw, vh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
+        return self.pieces.draw_into(sec, layer, out) if sec.pieces else out
 
     def warp_section(self, sec, vw, vh):
         """(image vh x vw x C float32 in raw units, coverage mask) of a section in the view."""
@@ -3117,6 +3175,7 @@ class Aligner:
         c.create_line(px - 8, py, px + 8, py, fill=cur_color, tags="overlay")
         c.create_line(px, py - 8, px, py + 8, fill=cur_color, tags="overlay")
         self.draw_vertex_marks()
+        self.pieces.draw_overlay(cur)
         if cur.frame not in self.previews and self.loading_previews:
             box = c.create_text(vw / 2, vh / 2, text="Loading preview...", fill="white", font=("Segoe UI", max(10, min(28, int((vw - 80) / 11))), "bold"), tags="overlay")
             x0, y0, x1, y1 = c.bbox(box)
@@ -3238,6 +3297,10 @@ class Aligner:
             return
         self.mod_shift, self.mod_ctrl = bool(event.state & 0x1), bool(event.state & 0x4)
         self.pointer_in_canvas = True
+        if self.pieces.active():
+            self.pieces.on_hover(event)
+            self.refresh_canvas_cursor()
+            return
         sec = self.stack.sections[self.cur]
         hit = self.hit_test(event.x, event.y) if len(sec.case_points) else None
         hover = None if hit is None else (hit[0], hit[1])
@@ -3270,6 +3333,8 @@ class Aligner:
         if getattr(self, "midline_pick", False):
             self.finish_midline_pick(event)
             return "break"
+        if self.pieces.active():
+            return self.pieces.on_press(event)
         mode = "rotate" if event.state & 0x1 else "pan" if event.state & 0x4 else "move"
         if not self.stack or not self.view or mode != "move":
             return self.press(event, mode)
@@ -3289,8 +3354,12 @@ class Aligner:
             elif i not in self.sel_vertices:
                 self.sel_vertices = {i}
             ctx.update(kind="vertex", clicked=i, start=sec.case_points.copy(), idx=sorted(self.sel_vertices))
-        elif not self.sel_outline:
-            self.sel_outline, self.sel_vertices = True, set()   # (pressed on a line: just select the outline)
+        elif hit is not None and hit[0] == "edge":
+            # (on a line: a click selects the outline; a drag moves the line, its two end points together)
+            if not self.sel_outline:
+                self.sel_outline, self.sel_vertices = True, set()
+            n = len(sec.case_points)
+            ctx.update(kind="edge", start=sec.case_points.copy(), idx=sorted({hit[1], (hit[1] + 1) % n}))
         elif hit is None:
             ctx.update(kind="rubber")
             self.prov_sel = set()
@@ -3299,6 +3368,8 @@ class Aligner:
 
     def on_double_click(self, event):
         """Double-click on a line of the current outline: add a vertex there."""
+        if self.pieces.active():
+            return self.pieces.on_double(event)
         if not self.stack or not self.view or event.state & 0x5:
             return self.on_left_press(event)
         sec = self.stack.sections[self.cur]
@@ -3319,12 +3390,12 @@ class Aligner:
         sec = self.stack.sections[self.cur]
         if not d["moved"] and math.hypot(event.x - d["x0"], event.y - d["y0"]) > 4:
             d["moved"] = True
-            if d["kind"] == "vertex":
+            if d["kind"] in ("vertex", "edge"):
                 self.push_outline_undo(sec)
                 sec.case_points = d["start"].copy()
         if not d["moved"]:
             return
-        if d["kind"] == "vertex":
+        if d["kind"] in ("vertex", "edge"):
             s = self.view[0]
             px = self.stack.pixel_um
             delta = self.stack_delta_to_source(sec, (event.x - d["x0"]) / s * px, -(event.y - d["y0"]) / s * px)
@@ -3351,6 +3422,8 @@ class Aligner:
                 self.sel_vertices = {d["clicked"]}   # a click on a vertex: just that one
             else:
                 self.refresh_list_item(sec.index)
+        elif d["kind"] == "edge" and d["moved"]:
+            self.refresh_list_item(sec.index)
         elif d["kind"] == "rubber":
             self.canvas.delete("rubber")
             if d["moved"]:
@@ -3363,6 +3436,8 @@ class Aligner:
     def on_right_press(self, event):
         """A right press on a selected vertex of the outline opens a menu to delete it (as in NeuroInfo); anywhere else it
         starts a rotation, as before."""
+        if self.pieces.active():
+            return self.pieces.on_press(event, right=True)
         if self.stack and self.view and self.sel_outline and self.sel_vertices and not self.odrag and not self.drag:
             sec = self.stack.sections[self.cur]
             hit = self.hit_test(event.x, event.y) if len(sec.case_points) else None
@@ -3587,6 +3662,10 @@ class Aligner:
             tidy()          # (canceled, or put elsewhere: the folder made for the dialog goes again if it is still empty)
         if not out:
             return
+        try:                    # (the distance the JPX had: Step 6's work made on it is moved to fit if the export changes it)
+            self.export_old_spacing = ns.read_xmp_spacing(out) if os.path.isfile(out) else 0.0
+        except Exception:
+            self.export_old_spacing = 0.0
         self.check_stopped_for_export = False
         if stop_check and self.verifying:
             # (stopped only now that the export is going ahead; the sections being checked finish, which takes a few seconds)
@@ -3706,6 +3785,15 @@ class Aligner:
         atlas_step5.close_atlas_view(self)
         planned = atlas_step5.planned_jpx_of(self)
         self.after_export_rename(out)
+        old_dz, new_dz = getattr(self, "export_old_spacing", 0.0), float(self.stack.z_spacing_um or 0.0)
+        self.export_old_spacing = 0.0
+        if old_dz and new_dz and abs(old_dz - new_dz) > 1e-6:
+            done = atlas_step5.respace_step6_work(out, old_dz, new_dz)
+            if done:
+                messagebox.showinfo(
+                    "Step 6's work changed to fit", f"The JPX had {old_dz:g} µm between sections and now has {new_dz:g} µm. What "
+                    "Step 6 made for it was changed to match, so the sections stay where they were in the atlas:\n\n- " +
+                    "\n- ".join(done), parent=self.root)
         d, dc = getattr(self, "export_shift", (np.zeros(2), np.zeros(2)))
         self.export_shift = (np.zeros(2), np.zeros(2))
         if np.any(np.abs(d) > 1e-6):
@@ -3740,6 +3828,7 @@ class Aligner:
         self.undo = []
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         self.root.title(f"JPX aligner - {os.path.basename(out)}")
+        self.update_spacing_entry()
         self.refresh_list()
         self.update_controls()
         self.redraw()

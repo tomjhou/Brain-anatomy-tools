@@ -5,9 +5,9 @@
 // The left panel's "Atlas alignment (all sections)" (the shared settings, and the anchors), the 2D bar's Undo and ☆ Anchor, the top right's #editBar
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
-import { $, state, movesAlone } from './state.js';
+import { $, state, movesAlone, cellsMode } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
-import { select, setHoverSection } from './scene3d.js';
+import { select, setHoverSection, setStaleSections } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
 
 const GLOBALS = [
@@ -117,15 +117,18 @@ export const askState = () => sendEdit({ op: 'state', id: state.selected },     
 let redoKinds = [];
 export function forgetRedo() { redoKinds = []; updateRedo(); }
 function updateRedo() {
+  if (cellsMode()) { showUndo(); return; }
   const top = redoKinds[redoKinds.length - 1];
   $('redoBtn').disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
 }
 export const undo = () => {
+  if (cellsMode()) { if (state.cellEdits) state.cellEdits.undo(); return; }      // (C or D open: the cells' Undo, detect.js)
   if (undoLevelTweak()) redoKinds.push('tweak');   // (Level's hand adjustments first, when they are the newest)
   else if (editState && editState.can_undo) { sendEdit({ op: 'undo', id: state.selected }); redoKinds.push('edit'); }
   updateRedo();
 };
 export const redo = () => {
+  if (cellsMode()) { if (state.cellEdits) state.cellEdits.redo(); return; }
   while (redoKinds.length) {
     const kind = redoKinds.pop();
     if (kind === 'tweak') { if (redoLevelTweak()) break; }     // (gone with its estimate, e.g. after an Apply: on to the next)
@@ -144,7 +147,7 @@ function showEditState(st, forId) {
     if (document.activeElement !== range) range.value = v;
     if (document.activeElement !== num) num.value = fmt(v, step);
   }
-  $('undoBtn').disabled = !st.can_undo && !levelTweaked();
+  if (!cellsMode()) $('undoBtn').disabled = !st.can_undo && !levelTweaked();
   updateRedo();
   const status = $('alignStatus');
   if (st.dirty) { status.textContent = 'Changed: not saved yet'; status.className = 'astatus changed'; status.title = ''; }
@@ -165,7 +168,7 @@ function showEditState(st, forId) {
     other.map(e => `${e.name} (${e.time})`).join(', ') + '. To get them back: Load transforms…, choose that folder ' +
     '(for edits made from scratch: Start from scratch), then Restore them.' : '';
   const s = st.section;
-  $('secEdit').hidden = $('anchorGroup').hidden = !s;
+  $('secEdit').hidden = $('anchorGroup').hidden = !s || cellsMode();
   if (s) {
     if (document.activeElement !== $('secRot')) $('secRot').value = s.rotation.toFixed(2);
     if (document.activeElement !== $('secX')) $('secX').value = s.shift_x.toFixed(1);
@@ -180,6 +183,32 @@ function showEditState(st, forId) {
   }
   showAnchors(st);
 }
+
+// C or D opened or folded (state.js cellsMode): the section's Rotation, Shift and anchor tools hidden or shown again, and
+// Undo / Redo switched between the cells' edits (detect.js: state.cellEdits) and the alignment's
+export function showUndo() {
+  const u = $('undoBtn'), r = $('redoBtn');
+  if (cellsMode()) {
+    const [nu, nr] = state.cellEdits ? state.cellEdits.counts() : [0, 0];
+    u.disabled = !nu; r.disabled = !nr;
+    u.title = 'Undo the last change to the cells: a move or a delete (Ctrl+Z)';
+    r.title = 'Redo what Undo took back from the cells (Ctrl+Y, or Ctrl+Shift+Z)';
+    return;
+  }
+  u.title = 'Undo the last change to the atlas alignment (Ctrl+Z)';
+  r.title = 'Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)';
+  u.disabled = !(editState && editState.can_undo) && !levelTweaked();
+  const top = redoKinds[redoKinds.length - 1];
+  r.disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
+}
+function cellsModeChanged() {
+  const s = editState && editState.section;
+  $('secEdit').hidden = $('anchorGroup').hidden = !s || cellsMode() || !state.editOK;
+  $('undoGroup').hidden = !state.editOK && !cellsMode();
+  showUndo();
+}
+for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', cellsModeChanged);
+window.addEventListener('celledits', showUndo);      // (detect.js: the cells' Undo / Redo counts changed)
 
 // ---- B: Anchors (atlas_edit: moving an anchor carries the sections up to the next anchors along; once there are
 // anchors, they own the stack's AP: their places are typed here, and the AP settings below them step aside) -------------------------
@@ -241,18 +270,44 @@ function showAnchors(st) {
       range.type = 'range'; range.step = '1'; range.className = 'apSlider';
       range.title = `Slide section ${n} along anterior-posterior (left: toward the front). It stays between the anchors either side ` +
                     'of it; the sections up to them are spaced evenly again as it goes. One Undo step for the whole slide. ' +
-                    'While another section is selected, the first click selects this anchor and leaves the slider where it is.';
+                    'While another section is selected, a click selects this anchor and leaves the slider where it is; a ' +
+                    'click and drag selects it and slides it.';
       let gesture = null;
-      range.addEventListener('pointerdown', e => {
-        // (another section selected: this click only selects the anchor; the slider stays put until the next one)
-        if (state.selected !== String(id)) { e.preventDefault(); select(String(id), true); return; }
-        gesture = 'a' + (++gestureId); anchorSliding = n;
-      });
-      range.addEventListener('input', () => {
+      const slide = () => {
         input.value = (+range.value).toFixed(0);
         sendEdit({ op: 'anchor_ap', number: n, value: +range.value, gesture, id: state.selected },
                  (last, op) => last.op === 'anchor_ap' && last.number === op.number && last.gesture === op.gesture ? (last.value = op.value, true) : false);
+      };
+      range.addEventListener('pointerdown', e => {
+        if (state.selected === String(id)) { gesture = 'a' + (++gestureId); anchorSliding = n; return; }
+        // (another section selected: the click selects this anchor and leaves the slider where it is; dragging on from
+        // there slides it, by as much as the pointer moves: the thumb doesn't jump to the pointer)
+        e.preventDefault(); select(String(id), true);
+        const x0 = e.clientX, v0 = +range.value, pid = e.pointerId;
+        let dragging = false;
+        range.setPointerCapture(pid);
+        const move = ev => {
+          if (ev.pointerId !== pid) return;
+          if (!dragging) {
+            if (Math.abs(ev.clientX - x0) < 3) return;      // (a click's small wobble: not a drag)
+            dragging = true; gesture = 'a' + (++gestureId); anchorSliding = n;
+          }
+          const span = Math.max(1, range.getBoundingClientRect().width - 14);   // (the thumb's centre travels the width less the thumb)
+          const lo = +range.min, hi = +range.max;
+          const v = Math.min(hi, Math.max(lo, Math.round(v0 + (ev.clientX - x0) * (hi - lo) / span)));
+          if (v !== +range.value) { range.value = v; slide(); }
+        };
+        const up = ev => {
+          if (ev.pointerId !== pid) return;
+          range.removeEventListener('pointermove', move); range.removeEventListener('pointerup', up);
+          range.removeEventListener('pointercancel', up);
+          if (range.hasPointerCapture(pid)) range.releasePointerCapture(pid);
+          gesture = null; anchorSliding = null;
+        };
+        range.addEventListener('pointermove', move); range.addEventListener('pointerup', up);
+        range.addEventListener('pointercancel', up);
       });
+      range.addEventListener('input', slide);
       range.addEventListener('change', () => { gesture = null; anchorSliding = null; });
       box.append(row, range);
       table.appendChild(box);
@@ -332,6 +387,20 @@ $('undoBtn').addEventListener('click', undo);
 $('redoBtn').addEventListener('click', redo);
 
 // ---- Load transforms…: other transforms of this stack (the Section Assembler asks which, in its window) ------------------
+// Sections whose pieces were moved in Step 4 after these transforms (or the cells that came with them) were made: said
+// under the transforms' name, and red ticks on the section slider (scene3d.js), until their transforms are saved again
+function showPiecesNote(p) {
+  const el = $('piecesNote'), t = (p && p.transforms) || [], c = (p && p.cells) || [];
+  const list = a => (a.length > 12 ? a.slice(0, 12).join(', ') + ` and ${a.length - 12} more` : a.join(', '));
+  const parts = [];
+  if (t.length) parts.push(`the transforms of section${t.length > 1 ? 's' : ''} ${list(t)}`);
+  if (c.length) parts.push(`the cells of section${c.length > 1 ? 's' : ''} ${list(c)}`);
+  el.hidden = !parts.length;
+  el.textContent = parts.length ? 'Pieces were moved in Step 4 after ' + parts.join(' and ') + ' were made: check ' +
+    (t.length ? 'their alignment' : '') + (t.length && c.length ? ' and ' : '') + (c.length ? 'detect their cells again' : '') + '.' : '';
+  el.title = 'Step 4 moved, hid or removed pieces of these sections\' tissue since. Their transforms stop being listed once saved again.';
+  setStaleSections((p && p.ids) || []);
+}
 function showTransformsFolder(name, path) {
   $('tfFolder').textContent = !name ? '' : name.endsWith(' (from scratch)') ? 'Transforms: none (started from scratch)' : 'Transforms: ' + name;
   $('tfFolder').title = path || '';
@@ -342,6 +411,7 @@ export async function startTransforms() {
     $('loadTfBtn').hidden = !r.available;
     $('closeBtn').hidden = !r.can_close;
     showTransformsFolder(r.folder, r.path);
+    showPiecesNote(r.pieces);
   } catch (e) {}
 }
 $('loadTfBtn').addEventListener('click', async () => {
@@ -366,6 +436,7 @@ export function onTransforms(msg) {            // (the sections' new places came
   if (msg.folder) {
     state.planeFrame = msg.frame;
     showTransformsFolder(msg.folder, msg.path);
+    showPiecesNote(msg.pieces);
     unfitViews(); forgetServerCut(); refreshCut(); drawCut();
   } else if (msg.message) { $('alignStatus').textContent = msg.message; $('alignStatus').className = 'astatus changed'; }
   askState();
@@ -421,7 +492,7 @@ $('secY').addEventListener('change', () => sendEdit({ op: 'set_section', id: sta
 // the mouse in the atlas-aligned 2D view (view2d.js passes its pointer events here first)
 let editDrag = null;
 export function startEditDrag(e) {              // true: this press edits the section (else view2d.js pans)
-  if (!aligned() || !state.editOK || state.selected === null || e.ctrlKey || e.button !== 0) return false;
+  if (!aligned() || !state.editOK || state.selected === null || e.ctrlKey || e.button !== 0 || cellsMode()) return false;
   // (Level's preview showing this section: the drag adjusts the estimate's correction for it instead: level.js)
   const row = levelRowToEdit(state.selected);
   if (row) beginLevelTweak(row);
@@ -457,6 +528,7 @@ const TURN_CURSOR = 'url("data:image/svg+xml;utf8,' + encodeURIComponent(
   '</g></svg>') + '") 12 12, alias';
 export function updateCutCursor(e, panning = false) {
   if (editDrag) { cut.style.cursor = editDrag.rotate ? TURN_CURSOR : 'move'; return; }     // (what the drag under way does)
+  if (cellsMode()) { cut.style.cursor = panning ? 'grabbing' : 'crosshair'; return; }       // (a rectangle; over a cell: view2d.js)
   cut.style.cursor = panning ? 'grabbing' : !aligned() || !state.editOK || state.selected === null ? 'grab' : e.ctrlKey ? 'grab'
     : e.shiftKey || !overSection(e) ? TURN_CURSOR : 'move';
 }

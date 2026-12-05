@@ -1229,6 +1229,10 @@ def build_stack(project, margin=0.2):
             # the image keeps the placement it was given: same base transform, same edit about the same pivot (a point of the image)
             sec.R, sec.t = np.array(o["base_R"], float), np.array(o["base_t"], float)
             sec.edit, sec.saved_edit = ns.Edit(**o["edit"]), ns.Edit(**o["edit"])
+            # (its pieces too: outlines on the image, so they hold whatever its outline is now)
+            sec.pieces = [ns.Piece.from_json(q) for q in o.get("pieces") or []]
+            sec.saved_pieces = ns.pieces_key(sec.pieces)
+            sec.pieces_changed_at = float(o.get("pieces_changed_at", 0.0))
             if o.get("pivot_src") is not None:
                 sec.pivot_src = np.array(o["pivot_src"], float)
             if o.get("origin_key") and o["origin_key"] == sec.origin_key:     # (the outline is the one step 1 gave it, as it was: keep it as it is

@@ -8,7 +8,7 @@
 // Three r160 GLSL3: declare `out` / `in` and the fragment output yourself (no gl_FragColor, no varying).
 import * as THREE from 'three';
 import { $, state, overlayOpacity } from './state.js';
-import { borders, sections, applyVisibility } from './scene3d.js';
+import { borders, sections, applyVisibility, isAnchorId } from './scene3d.js';
 import { aligned, pictureTransform, drawCut, forgetServerCut, refreshCut, cutAlpha } from './view2d.js';
 
 export const gpu = { ready: false, header: null, labels: null, dims: null, origin: null };
@@ -23,7 +23,7 @@ const CUT_FRAGMENT = `
   precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
   uniform usampler3D labels; uniform usampler2D codes;
   uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
-  uniform int level; uniform int fill; uniform float opacity; uniform float boost;
+  uniform int level; uniform int fill; uniform float opacity; uniform float boost; uniform int thick;
   in vec3 vAtlas;
   out highp vec4 fragColor;
   uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
@@ -61,6 +61,9 @@ const CUT_FRAGMENT = `
     uint c = codeOf(l);
     bool inside = l > 0u;
     bool rim = inside != (lx > 0u) || inside != (ly > 0u) || inside != (lxm > 0u) || inside != (lym > 0u);
+    if (thick == 1 && !rim)                                   // (an anchor: the rim twice as wide, 2 pixels each side)
+      rim = inside != (labelAt(vAtlas + 2.0 * dx) > 0u) || inside != (labelAt(vAtlas + 2.0 * dy) > 0u) ||
+            inside != (labelAt(vAtlas - 2.0 * dx) > 0u) || inside != (labelAt(vAtlas - 2.0 * dy) > 0u);
     bool edge = c != codeOf(lx) || c != codeOf(ly);
     vec4 col = vec4(0.0);
     bool tissue = inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u;   // (row 3: brain tissue, not ventricle)
@@ -76,7 +79,7 @@ function cutMaterial() {
     glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
     uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
                 origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
-                fill: { value: 0 }, opacity: { value: 0.85 }, boost: { value: 0 }, toAtlas: { value: new THREE.Matrix4() } },
+                fill: { value: 0 }, opacity: { value: 0.85 }, boost: { value: 0 }, thick: { value: 0 }, toAtlas: { value: new THREE.Matrix4() } },
     transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
@@ -91,6 +94,7 @@ function setCutLook(mat) {
   const lv = $('level').value;                   // (off: nothing drawn)
   u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
+  u.thick.value = isAnchorId(state.selected) ? 1 : 0;      // (an anchor: the brain's outline twice as thick)
   const o = overlayOpacity();
   u.opacity.value = lv === 'off' ? 0 : o.scale;
   u.boost.value = lv === 'off' ? 0 : o.boost;

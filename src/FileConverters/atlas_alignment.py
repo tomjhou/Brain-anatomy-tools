@@ -243,8 +243,17 @@ def scratch_registration(numbers, stack_name, pixel_um, z0_um, z_spacing_um, can
 def read_stack_geometry(xml_path):
     """(pixel um, z0 um, z spacing um, slices) from the <images><image> entry of a NeuroInfo .xml (e.g. a detection
     run's or the stack's own); None for any that are missing."""
-    text = Path(xml_path).read_text(encoding='latin-1', errors='replace')
-    head = text[:text.find('</images>')] if '</images>' in text else text[:200000]
+    # (only the head: read in pieces up to </images>, at most 1 MB; a detection .xml can be tens of MB of points after it)
+    head = ''
+    with open(xml_path, encoding='latin-1', errors='replace', newline='') as f:
+        while len(head) < 1_000_000:
+            piece = f.read(65536)
+            if not piece:
+                break
+            head += piece
+            if '</images>' in head:
+                break
+    head = head[:head.find('</images>')] if '</images>' in head else head[:200000]
 
     def attr(tag, name):
         m = re.search(rf'<{tag}\b[^>]*\b{name}="([^"]+)"', head)

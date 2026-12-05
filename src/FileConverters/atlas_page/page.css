@@ -47,11 +47,12 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 /* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
 #editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
 #editBar #closeBtn:hover { background: #3a1517; }
-#levelAsk, #saveDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+#levelAsk, #saveDlg, #cellsAsk { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
            width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
-#levelAsk::backdrop, #saveDlg::backdrop { background: rgba(0,0,0,.45); }
-#levelAsk .dlgTitle, #saveDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
-#levelAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
+#levelAsk::backdrop, #saveDlg::backdrop, #cellsAsk::backdrop { background: rgba(0,0,0,.45); }
+#levelAsk .dlgTitle, #saveDlg .dlgTitle, #cellsAsk .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#cellsAsk #cellsAskText { white-space: pre-line; }
+#levelAsk .dlgButtons, #cellsAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
 #saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
 #saveDlg input[type=text] { flex: 1; min-width: 0; background: #12141a; color: var(--text); border: 1px solid var(--line);
                             border-radius: 4px; padding: 4px 6px; font: inherit; }
@@ -86,7 +87,7 @@ button:hover { background: #38405a; }
 /* (the slider over a canvas of ticks, one at each section's step, under the track: blue, the anchors orange; the knob hides
    the ones under it) */
 #secSliderWrap { flex: 1; min-width: 60px; position: relative; display: flex; align-items: center; }
-#secTicks { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; }
+#secTicks { position: absolute; left: 0; top: -3px; width: 100%; height: calc(100% + 6px); pointer-events: none; }
 #secSlider { flex: 1; min-width: 60px; position: relative; margin: 0; }
 /* The section slider marks a position, not a percent done: one blue track on both sides of the thumb
    (the browser's own slider fills the left side), and a blue thumb. */
@@ -98,6 +99,9 @@ button:hover { background: #38405a; }
   margin-top: -5px; border-radius: 50%; background: #5b9bff; border: 2px solid #dde3ee; }
 #secSlider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: #5b9bff;
   border: 2px solid #dde3ee; }
+/* (on an anchor: an orange thumb, as the anchor's tick it covers) */
+#secSlider.onAnchor::-webkit-slider-thumb { background: #ff9a2e; }
+#secSlider.onAnchor::-moz-range-thumb { background: #ff9a2e; }
 #secSliderLabel { color: var(--accent); white-space: nowrap; flex: none; width: 11.5em; text-align: right; overflow: hidden;
                   text-overflow: ellipsis; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
@@ -153,12 +157,13 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
           color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
 #panel { max-height: calc(100vh - 150px); overflow-y: auto; }     /* (clear of the section bar and scale bar below) */
-/* scale bars, lower left of the 3D view (above the section bar) and of the 2D panel */
+/* scale bars: lower right of the 3D view (above the section bar; clear of the A-D panel), lower left of the 2D panel */
 .scaleBar { position: absolute; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; color: var(--text);
             font-size: 12px; text-shadow: 0 0 3px #000, 0 0 3px #000; pointer-events: none; z-index: 3; }
 .scaleBar .line { display: block; height: 6px; box-sizing: border-box; border: 2px solid var(--text); border-top: none;
                   filter: drop-shadow(0 0 2px #000); }
-#scale3d { position: fixed; left: 16px; bottom: 78px; pointer-events: auto; }
+#scale3d { position: fixed; right: 16px; bottom: 78px; pointer-events: auto; align-items: flex-end; }
+body.split #scale3d { right: calc(var(--twod) + 16px); }      /* (the 2D panel open: at the 3D view's own right edge) */
 #scale2d { left: 14px; bottom: 12px; }
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
@@ -183,6 +188,16 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
                             padding: 1px 4px; font: inherit; }
 #anchorTable .arow2 button { padding: 0 6px; }
 #anchorTable .gap { color: var(--muted); font-size: 11px; padding-left: 3.6em; }
+/* (every anchor one line: its number, slider and X, in the same places whether selected or not; the selected one adds its
+   typed AP on a second line, under the slider) */
+#anchorTable .anchorRow { display: flex; flex-wrap: wrap; align-items: center; column-gap: 6px; }
+#anchorTable .anchorRow .arow2 { display: contents; }
+#anchorTable .anchorRow .apSlider { order: 1; flex: 1; min-width: 0; width: auto; margin: 2px 0; }
+#anchorTable .anchorRow .arow2 button { order: 2; }
+#anchorTable .anchorRow::after { content: ""; order: 3; flex-basis: 100%; }      /* (the line break) */
+#anchorTable .anchorRow .arow2 input { order: 4; margin: 0 0 3px calc(3.2em + 6px); }
+#anchorTable .anchorRow .arow2 .dim { order: 5; margin-bottom: 3px; }
+#anchorTable .anchorRow:not(.here) .arow2 input, #anchorTable .anchorRow:not(.here) .arow2 .dim { display: none; }
 .astatus.changed { color: var(--accent); }
 .astatus.bad { color: #ff8a8a; }
 #restoreBar { margin-top: 6px; padding: 6px; border: 1px solid var(--accent); border-radius: 4px; }
@@ -232,6 +247,16 @@ button:disabled { opacity: 0.45; cursor: default; }
 #disconnected .dcTitle { font-size: 34px; font-weight: 700; color: #ff6b6b; letter-spacing: 0.04em; margin-bottom: 10px; }
 #disconnected .dcText { font-size: 14px; line-height: 1.45; margin-top: 8px; }
 #disconnected .dcWait { font-size: 12px; color: var(--muted); margin-top: 14px; }
+/* Step 6 opened again in a newer tab: this one greyed out and blocked under a banner (tabs.js) */
+#otherTab { position: fixed; inset: 0; z-index: 999; display: flex; align-items: center; justify-content: center;
+            background: rgba(20, 22, 28, 0.72); backdrop-filter: grayscale(1) blur(2px); cursor: not-allowed; }
+#otherTab[hidden] { display: none; }
+#otherTab .otBanner { max-width: 480px; margin: 16px; padding: 22px 28px; border-radius: 10px; text-align: center;
+                      background: #2a2312; border: 2px solid var(--accent); box-shadow: 0 10px 40px rgba(0, 0, 0, 0.6); cursor: default; }
+#otherTab .otTitle { font-size: 28px; font-weight: 700; color: var(--accent); margin-bottom: 10px; }
+#otherTab .otText { font-size: 14px; line-height: 1.45; margin: 8px 0 16px; }
+#otherTab button { font-size: 14px; padding: 6px 14px; }
+#otherTab .otNote { font-size: 12px; color: var(--muted); margin-top: 8px; }
 /* cell detection's black / white levels: the tissue's histogram, and a slider each under it (detect.js) */
 #dLevels { margin: 4px 0; }
 #dHist { display: block; width: 100%; height: 56px; background: #12151c; border-radius: 3px; }
@@ -261,6 +286,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 #dDotStyle .dotRow > span:first-child { width: 64px; flex: none; }
 #dDotStyle .dotRow input[type=range] { flex: 1; min-width: 0; }
 #dDotStyle .dotRow > span:last-child { width: 34px; flex: none; text-align: right; }
+#dDotStyle .dotRow > button:last-child { flex: none; padding: 1px 6px; }
 
 /* markers: C's picker; D's rows (shown, colour, symbol, name, cells, delete), one line each within the panel's width */
 #dMarkRow select { flex: 1; min-width: 0; }

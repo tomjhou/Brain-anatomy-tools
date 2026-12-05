@@ -12,11 +12,11 @@
 // The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: a drag on the
 // section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
-import { $, state, overlayOpacity, levelOpen, movesAlone } from './state.js';
+import { $, state, overlayOpacity, levelOpen, movesAlone, cellsMode } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
-import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown } from './detect.js';
+import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { previewTransform } from './level.js';
 
@@ -178,7 +178,7 @@ window.addEventListener('editstate', e => {
 // and the next anchors (orange). Any other section moves on its own, as always, and has no badge.
 function showMode() {
   const b = $('modeBadge');
-  const editing = state.editOK !== false && aligned() && state.selected !== null;
+  const editing = state.editOK !== false && aligned() && state.selected !== null && !cellsMode();
   if (editing && levelling()) {
     b.textContent = 'Level: this section only'; b.className = 'alone'; b.hidden = false;
     b.title = 'Leveling is open: a drag turns or moves only this section, anchors too (nothing is carried along).';
@@ -255,18 +255,26 @@ cut.addEventListener('contextmenu', e => e.preventDefault());
 cut.addEventListener('pointerdown', e => {
   cut.setPointerCapture(e.pointerId);
   if (gaugeDown(e)) return;
+  if (cellDown(e)) { updateCutCursor(e); if (cellHover(e)) cut.style.cursor = 'move'; return; }   // (C or D open: a cell, or a rectangle)
   if (startEditDrag(e)) { updateCutCursor(e); return; }
   const v = viewNow(); drag = [e.clientX, e.clientY, v.ox, v.oy];
   updateCutCursor(e, true);                       // (panning: the grabbing hand, whichever button)
 });
-cut.addEventListener('pointerup', e => { drag = null; endEditDrag(); updateCutCursor(e); });
+cut.addEventListener('pointerup', e => {
+  if (cellDragging()) { cellUp(e); return; }
+  // (a click on no cell, not a pan: the cells selected are unselected)
+  if (drag && e.button === 0 && Math.hypot(e.clientX - drag[0], e.clientY - drag[1]) < 4) cellClickAway();
+  drag = null; endEditDrag(); updateCutCursor(e);
+});
 let whereBusy = false, whereNext = null;
 cut.addEventListener('pointermove', e => {
   const v = viewNow();
   if (gaugeMove(e)) return;
+  if (cellDragging()) { cellMove(e); return; }
   updateCutCursor(e, !!drag);
   if (editDragging()) { moveEditDrag(e); return; }
   if (drag) { v.ox = drag[2] + e.clientX - drag[0]; v.oy = drag[3] + e.clientY - drag[1]; drawCut(); return; }
+  if (cellHover(e)) cut.style.cursor = 'move';     // (C or D open: the cell under the pointer brightens)
   const s = sections.get(state.selected); if (!s) return;
   const [u, t] = viewToTexture(s, ...viewPoint(e));
   if (!aligned() && (u < 0 || u > 1 || t < 0 || t > 1)) { $('where').innerHTML = '<span class="dim">Outside the section.</span>'; return; }
@@ -290,7 +298,7 @@ function showWhere(info) {
       `<span class="dim">${esc(lv.structure[1])} · ${esc(lv.division[1])}</span> · ${at}`
     : `<span class="dim">Outside the brain</span> · ${at}`;
 }
-cut.addEventListener('pointerleave', () => { whereNext = null; });
+cut.addEventListener('pointerleave', () => { whereNext = null; clearCellHover(); });
 
 // the bar
 $('prev').addEventListener('click', () => step(-1));

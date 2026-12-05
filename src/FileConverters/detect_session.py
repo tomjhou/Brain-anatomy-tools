@@ -3,8 +3,9 @@
 detect_session.py
 
 Cell detection for Step 6's page: the page's "Cell detection" panel talks to a DetectionSession through atlas_view3d's
-routes; the finding itself is cell_detect's. Only the start window's Step 6 has one (it shows a JPX's own frames, which
-is what is searched).
+routes; the finding itself is cell_detect's. It searches the JPX's own frames, so Step 6 has one where it shows them: opened
+from the start window, or from Step 4 on a stack exported and not changed since (atlas_step5._with_folder). There,
+frames_stale() (set by the host) names the sections Step 4 has changed since: they are not searched until exported again.
 
   POST /detect              {"op": "state"}                         -> the state (below)
                             {"op": "preview", "id", "params"}       preview: the section's cells with these settings
@@ -12,14 +13,24 @@ is what is searched).
                             {"op": "cancel"}
                             {"op": "keep"}                          the preview's cells (its section, its settings) kept as a
                                                                     run's: exported, and not found again by a run with them
-                            {"op": "export", "file"}                every marker's kept cells as NeuroInfo's _points.csv, beside
-                                                                    the JPX (the marker's name in the first column)
+                            {"op": "export_ask", "kind"}            a Save dialog in the Section Assembler's window (ask_save,
+                                                                    set by the host): {"chosen": path} or {"cancelled": true}
+                            {"op": "export", "path", "skip"}        every marker's kept cells (but those in skip: the markers
+                                                                    hidden on the page) as NeuroInfo's _points.csv, beside the
+                                                                    JPX (the marker's name in the first column)
                             {"op": "export_xml", "file"}            ... as a NeuroInfo data file: <name>.xml (a <marker> each:
                                                                     its name, colour, symbol), <name>_transforms, <name>_points.csv
                             {"op": "marker_add", "params"}          a new marker (with these settings), selected
                             {"op": "marker_select", "id"}           the marker that preview, Keep and the run work for
                             {"op": "marker_edit", "id", "name" | "color" | "symbol"}
                             {"op": "marker_delete", "id"}           it and its kept cells (not the last one, nor while it runs)
+                            {"op": "import", "file", "groups"}      a loaded _points.csv's cells as markers (import_cells);
+                                    "replace_all": every marker there goes first; "folder": the file is the transforms
+                                    folder's own (state's folder_cells), handled from now on (and the cells count as saved)
+                            {"op": "folder_cells_skip"}             the transforms folder's own cells are not loaded (kept mine)
+                            GET /detect/folder_cells.csv            the transforms folder's own _points.csv (folder_cells)
+                            {"op": "cell_edit", "kind", ...}        kept cells edited by hand in the 2D view (cell_edit):
+                                                                    "move" / "delete" some of a section's, "undo", "redo"
   GET  /detect/tile         ?id&gen&channel&level&x&y: a TILE-pixel tile of the previewed section's channel at level L
                             (the decoded frame shrunk 2**L times): the detail the 2D panel shows over the picture
   GET  /detect/results.json every finished section's cells (for a page opened or reloaded during or after a run)
@@ -109,6 +120,7 @@ class DetectionSession:
                 self.sections[str(sec.frame)] = (sec, n)
         self.order = sorted(self.sections, key=lambda i: self.sections[i][1])
         self.lock = threading.RLock()
+        self.closed = False                    # (the view was closed: close())
         sia.registration_listeners.append(self._new_registration)
         self.times = {0: {}, 1: {}}            # measured seconds per section: read / decode / find
         # preview
@@ -131,15 +143,62 @@ class DetectionSession:
         self.active = "m1"
         self.marker_count = 1
         self.results = {"m1": {}}              # marker id -> section id -> dict of arrays (cell_detect) + "atlas" (n x 3)
+        # kept cells moved or deleted by hand (cell_edit): what Undo and Redo put back, newest last
+        self.cell_undo, self.cell_redo = [], []
         self.result_params = {"m1": {}}        # marker id -> section id -> the settings its cells were found with
         self.frames = OrderedDict()            # (id, skip) -> a previewed section's pv fields, oldest first (FRAME_CACHE_*)
         self.cell_cache = OrderedDict()        # (id, settings key) -> cells, oldest first (CELL_CACHE_MAX)
         self.cancel_flag = threading.Event()
         self.saved_to = ""
-        self.export_folder = Path(self.jpx).parent         # (where exports go)
+        self.saved_loaded = False
+        self.export_folder = Path(self.jpx).parent         # (where the Save dialog starts: the JPX's, then the last one chosen)
+        self.last_export = {}                              # "csv" / "xml" -> the name last exported as (offered again)
+        # the _points.csv that came with the transforms folder shown (transform_chooser.points_file_of): the page loads it
+        # with them (state's folder_cells), once per folder; the folder whose cells were loaded or turned down
+        self.folder_cells_done = None
+        self._folder_cells_seen = None                     # (folder, folder_cells' answer): looked at once per folder
+        # the host's Save dialog (atlas_step5's Step 6 window): ask_save(title, folder, name, filetypes, ext) -> path or None,
+        # called on a server thread, waits for the answer
+        self.ask_save = None
+        # (Step 4 open: the sections changed there since the export, so their frames are not what Step 4 has now)
+        self.frames_stale = None                           # () -> {"all": bool, "sections": [numbers]}, or None
         sia.view.routes[("POST", "/detect")] = self.handle
         sia.view.routes[("GET", "/detect/tile")] = self.tile_png
         sia.view.routes[("GET", "/detect/results.json")] = self.results_json
+        sia.view.routes[("GET", "/detect/folder_cells.csv")] = self.folder_cells_csv
+
+    def close(self):
+        """The view is closed (Step 6 opened from Step 4 is closed and opened again often): a run stops, what is kept in
+        memory (decoded frames: a GB or so) goes, and the preview's thread ends."""
+        self.closed = True
+        self.cancel_flag.set()
+        with self.lock:
+            self.frames.clear()
+            self.cell_cache.clear()
+            self.tile_cache.clear()
+            self.pv.update(img=None, sig=None, peaks=None, basins=None, cells=None)
+        self.pv_event.set()
+
+    def stale(self):
+        """{"all", "sections"}: what Step 4 changed since the frames were exported (nothing when it is not open)."""
+        try:
+            return self.frames_stale() if self.frames_stale is not None else {"all": False, "sections": []}
+        except Exception:
+            return {"all": False, "sections": []}
+
+    def stale_error(self, sid=None):
+        """Why a section (or, without one, the run) can't be searched now: changed in Step 4 since the export; else ""."""
+        st = self.stale()
+        if st["all"]:
+            return "Sections were reordered or deleted in Step 4 since the export: export again (Step 5) to find cells."
+        if sid is None and st["sections"]:
+            n = st["sections"]
+            return (f"Step 4 changed section{'s' if len(n) > 1 else ''} {', '.join(map(str, n[:12]))}"
+                    f"{' and more' if len(n) > 12 else ''} since the export: export again (Step 5) to find cells.")
+        if sid is not None and sid in self.sections and self.sections[sid][1] in st["sections"]:
+            return (f"Step 4 changed section {self.sections[sid][1]} since the export: export again (Step 5) to find "
+                    "its cells.")
+        return ""
 
     # ---- state ---------------------------------------------------------------------------------------------------
     def estimate(self, skip):
@@ -171,6 +230,7 @@ class DetectionSession:
             return {
                 "seq": self.seq, "boot": self.boot,
                 "available": True,
+                "stale": self.stale(),
                 "sections": len(self.order),
                 "channels": [{"name": c.name, "color": list(c.color)} for c in self.stack.channel_info] or
                             [{"name": f"channel {i + 1}", "color": [255, 255, 255]} for i in range(self.stack.channels)],
@@ -178,6 +238,7 @@ class DetectionSession:
                 "frame": {"w": self.W, "h": self.H, "pixel_um": self.px},
                 # (each section's z, as a _points.csv's Experiment z gives it: the page places loaded cells on sections)
                 "section_z": {sid: self.reg.section_z(n) for sid, (_sec, n) in self.sections.items()},
+                "z0": float(self.reg.z0_um), "z_spacing": float(self.reg.z_spacing_um or 0.0),
                 "sizes": [{"skip": k, "label": "Full size" if k == 0 else "Half size", "pixel_um": self.px * 2 ** k,
                            "estimate_s": self.estimate(k), "measured": bool(self.times[k])} for k in (0, 1)],
                 "preview": {"id": pv["id"], "skip": pv["skip"], "busy": pv["busy"], "error": pv["error"],
@@ -190,6 +251,7 @@ class DetectionSession:
                 "run": run,
                 # the selected marker's kept cells (C's Keep and run); every marker's below
                 "results": self._marker_results(self.active),
+                "cell_undo": len(self.cell_undo), "cell_redo": len(self.cell_redo),
                 "markers": [dict(m, **self._marker_results(m["id"])) for m in self.markers],
                 "active": self.active,
                 "symbols": list(MARKER_SYMBOLS),
@@ -197,12 +259,61 @@ class DetectionSession:
                              and self.result_params[self.active].get(pv["id"]) == pv["cells_p"]),  # (the preview's are kept)
                 "cached_sections": [k[0] for k in self.frames if k[1] == pv["skip"]],
                 "saved_to": self.saved_to,
+                "saved_loaded": self.saved_loaded,          # (saved_to is the file they were loaded from, not an export)
+                "folder_cells": self.folder_cells(),
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
                 "min_threshold": self.min_threshold(),
                 "min_known": self.peak_seen is not None,    # (until a frame is decoded the floor may still drop: 12-bit)
                 "peak_seen": self.peak_seen,
             }
+
+    FOLDER_CELLS_MAX = 600 * 2 ** 20        # (larger: not loaded by itself; the browser could not hold the text)
+
+    def _folder_points(self):
+        folder = getattr(self.sia, "transforms_folder", None)
+        if folder is None:
+            return None, None
+        import transform_chooser
+        try:
+            return Path(folder), transform_chooser.points_file_of(folder)
+        except OSError:
+            return Path(folder), None
+
+    def folder_cells(self):
+        """The cells that came with the transforms folder shown (its <name>_points.csv), while not handled yet:
+        {"name", "path", "size", "too_big"}, or None."""
+        folder = getattr(self.sia, "transforms_folder", None)
+        key = os.path.normcase(str(folder)) if folder is not None else None
+        if key is None or key == self.folder_cells_done:
+            return None
+        if self._folder_cells_seen is None or self._folder_cells_seen[0] != key:    # (looked at once per folder: a network
+            _, points = self._folder_points()                                       # drive, and the state is asked often)
+            found = None
+            if points is not None:
+                try:
+                    size = points.stat().st_size
+                    found = {"name": points.name, "path": str(points), "size": size, "too_big": size > self.FOLDER_CELLS_MAX}
+                except OSError:
+                    pass
+            self._folder_cells_seen = (key, found)
+        return self._folder_cells_seen[1]
+
+    def _folder_cells_handled(self):
+        folder, _ = self._folder_points()
+        self.folder_cells_done = os.path.normcase(str(folder)) if folder is not None else None
+
+    def folder_cells_csv(self, query, data):
+        """(GET) The transforms folder's own _points.csv, as text (latin-1, as the exports write it)."""
+        _, points = self._folder_points()
+        if points is None:
+            return b"", "text/plain", 404
+        try:
+            if points.stat().st_size > self.FOLDER_CELLS_MAX:
+                return b"too large", "text/plain", 413
+            return points.read_bytes(), "text/csv; charset=latin-1", 200
+        except OSError as e:
+            return str(e).encode(), "text/plain", 500
 
     def _marker_results(self, mid):
         """(lock held) A marker's kept cells: {"sections", "cells", "by_params"}."""
@@ -222,23 +333,185 @@ class DetectionSession:
     def _marker(self, mid):
         return next((m for m in self.markers if m["id"] == mid), None)
 
+    def _new_marker(self, name, params=None):
+        """(lock held) A marker added at the end, in the next colour and symbol not used yet; its id."""
+        self.marker_count += 1
+        mid = f"m{self.marker_count}"
+        colors = [c for c in MARKER_COLORS if c not in {m["color"] for m in self.markers}] or list(MARKER_COLORS)
+        symbols = [x for x in MARKER_SYMBOLS if x not in {m["symbol"] for m in self.markers}] or list(MARKER_SYMBOLS)
+        self.markers.append({"id": mid, "name": name, "color": colors[0], "symbol": symbols[0], "params": params})
+        self.results[mid], self.result_params[mid] = {}, {}
+        return mid
+
+    def import_cells(self, data):
+        """A loaded _points.csv's cells (the page has put each on its section) as markers, one per marker name in the file:
+        groups [{"name", "replace", "sections": {id: {"x", "y" (experiment um), "strength", "channels" (or none)}}}].
+        A marker of that name with no cells, or "replace", takes them (its own cells go); else a new marker, its name made
+        unique. Their atlas places come from the registration now shown; no size is known (0); their settings are
+        {"imported": file}, so a run or Keep finds them again. A marker never used (no cells, no settings) gives way.
+        Returns an error text, or ""."""
+        src = os.path.basename(str(data.get("file") or "")) or "a .csv"
+        nch = len(self.stack.channel_info) or int(self.stack.channels)
+        with self.lock:
+            if self.run["running"]:
+                return "A run is going: wait for it to finish (or stop it), then load the file again."
+            groups = [g for g in data.get("groups") or [] if any(sid in self.sections for sid in g.get("sections") or {})]
+            if not groups:
+                return "No cells of this file are on this JPX's sections."
+            if data.get("replace_all"):              # (the file's cells instead of every marker there: they all go)
+                self.markers, self.results, self.result_params = [], {}, {}
+                self.cell_undo, self.cell_redo = [], []
+                self.active = None
+            # (a marker never used gives way first, so the file's take the first colours and symbols; a name of the file's
+            # that is one of them gets a marker again, below)
+            for m in [m for m in self.markers if not self.results[m["id"]] and m["params"] is None]:
+                self.markers.remove(m)
+                del self.results[m["id"]], self.result_params[m["id"]]
+            first = None
+            for g in groups:
+                name = " ".join(str(g.get("name") or "").split()) or os.path.splitext(src)[0]
+                m = self._marker_named(name)
+                if m is not None and (g.get("replace") or not self.results[m["id"]]):
+                    mid = m["id"]
+                else:
+                    if m is not None:
+                        k = 2
+                        while self._marker_named(f"{name} ({k})"):
+                            k += 1
+                        name = f"{name} ({k})"
+                    mid = self._new_marker(name)
+                    m = self._marker(mid)
+                res = {}
+                for sid, c in (g.get("sections") or {}).items():
+                    if sid not in self.sections:
+                        continue
+                    x, y = np.asarray(c.get("x") or [], float), np.asarray(c.get("y") or [], float)
+                    k = len(x)
+                    u, v = x / self.px - 0.5, -y / self.px - 0.5          # (as the exports write them: px (u + 0.5))
+                    st = np.asarray(c.get("strength") or [], float)
+                    cells = {"u": u, "v": v, "diameter_um": np.zeros(k), "area_um2": np.zeros(k),
+                             "strength": st if len(st) == k else np.zeros(k)}
+                    ch = c.get("channels")
+                    if ch is not None and len(ch) == k and k and len(ch[0]) == nch:
+                        cells["channels"] = np.asarray(ch, float)
+                    n = self.sections[sid][1]
+                    cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u + 0.5, v + 0.5])) if k else np.zeros((0, 3))
+                    res[sid] = cells
+                self.results[mid] = res
+                self._forget_cell_edits(mid)
+                self.result_params[mid] = {sid: {"imported": src} for sid in res}
+                m["imported"] = src
+                first = first or mid
+            if self._marker(self.active) is None:
+                self.active = first
+            self.saved_to = ""
+            if data.get("folder"):                   # (the folder's own: loaded as saved, and not offered again)
+                self._folder_cells_handled()
+                _, points = self._folder_points()
+                self.saved_to, self.saved_loaded = str(points or ""), True
+        return ""
+
+    # ---- kept cells edited by hand (the 2D view, while C or D is open) ------------------------------------------------
+    def _forget_cell_edits(self, mid, sid=None):
+        """(lock held) A marker's (or one of its sections') cells were replaced: its hand edits can't be undone any more."""
+        keep = lambda e: not (e["mid"] == mid and (sid is None or e["sid"] == sid))
+        self.cell_undo = [e for e in self.cell_undo if keep(e)]
+        self.cell_redo = [e for e in self.cell_redo if keep(e)]
+
+    def _place_cells(self, cells, sid):
+        """(lock held) Atlas places again from u, v (after a move)."""
+        u, v = cells["u"] + 0.5, cells["v"] + 0.5
+        cells["atlas"] = self.reg.frame_to_atlas(self.sections[sid][1], np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
+
+    def _apply_cell_edit(self, e, forward):
+        """(lock held) One hand edit done (forward) or undone. delete: the rows at idx (ascending) go, kept in e["rows"];
+        undone, they go back where they were. move: u, v of the cells at idx set to e["new"] (forward) or e["old"]."""
+        cells, idx = self.results[e["mid"]][e["sid"]], np.asarray(e["idx"], int)
+        k = len(cells["u"])
+        per_cell = [key for key, a in cells.items() if isinstance(a, np.ndarray) and a.ndim >= 1 and len(a) == k]
+        if e["kind"] == "delete":
+            if forward:
+                e["rows"] = {key: cells[key][idx].copy() for key in per_cell}
+                for key in per_cell:
+                    cells[key] = np.delete(cells[key], idx, axis=0)
+            else:
+                for key, rows in e["rows"].items():
+                    a = cells[key]
+                    for j, i in enumerate(idx):              # (ascending: each goes back to its own place)
+                        a = np.insert(a, i, rows[j], axis=0)
+                    cells[key] = a
+        else:
+            uv = np.asarray(e["new" if forward else "old"], float)
+            cells["u"][idx], cells["v"][idx] = uv[:, 0], uv[:, 1]
+            cells["atlas"] = np.asarray(cells["atlas"], float)
+            u, v = cells["u"][idx] + 0.5, cells["v"][idx] + 0.5
+            if len(idx):
+                cells["atlas"][idx] = self.reg.frame_to_atlas(self.sections[e["sid"]][1], np.column_stack([u, v]))
+
+    def cell_edit(self, data):
+        """Kept cells edited by hand: {"kind": "move", "marker", "id", "count", "idx": [...], "s": [...], "t": [...]} (their
+        new places, texture units), {"kind": "delete", "marker", "id", "count", "idx"}, {"kind": "undo"}, {"kind": "redo"}.
+        count: how many cells the page has for the section (not what is here: refused, the page is out of date). A moved
+        cell keeps its brightness and size as found. Returns an error text, or ""."""
+        kind = data.get("kind")
+        with self.lock:
+            if self.run["running"]:
+                return "A run is going: wait for it to finish (or stop it) to edit cells."
+            if kind in ("undo", "redo"):
+                src, dst = (self.cell_undo, self.cell_redo) if kind == "undo" else (self.cell_redo, self.cell_undo)
+                if not src:
+                    return ""
+                e = src.pop()
+                if e["sid"] not in self.results.get(e["mid"], {}):      # (its cells went since: nothing to undo there)
+                    return ""
+                self._apply_cell_edit(e, forward=kind == "redo")
+                dst.append(e)
+            else:
+                mid, sid = str(data.get("marker")), str(data.get("id"))
+                cells = self.results.get(mid, {}).get(sid)
+                if cells is None:
+                    return "These cells are not kept any more."
+                k = len(cells["u"])
+                if int(data.get("count", -1)) != k:
+                    return "The cells changed meanwhile: try again."
+                idx = [int(i) for i in data.get("idx") or []]
+                if not idx or min(idx) < 0 or max(idx) >= k or len(set(idx)) != len(idx):
+                    return "No such cells."
+                order = np.argsort(idx)
+                idx_sorted = [idx[i] for i in order]
+                e = {"mid": mid, "sid": sid, "kind": kind, "idx": idx_sorted}
+                if kind == "move":
+                    s_, t_ = np.asarray(data.get("s"), float), np.asarray(data.get("t"), float)
+                    if len(s_) != len(idx) or len(t_) != len(idx) or not (np.isfinite(s_).all() and np.isfinite(t_).all()):
+                        return "No places for the cells."
+                    s_, t_ = s_[order], t_[order]
+                    e["old"] = np.column_stack([cells["u"][idx_sorted], cells["v"][idx_sorted]])
+                    e["new"] = np.column_stack([s_ * self.W - 0.5, t_ * self.H - 0.5])
+                elif kind != "delete":
+                    return "Not a cell edit."
+                self._apply_cell_edit(e, forward=True)
+                self.cell_undo.append(e)
+                self.cell_redo = []
+            self.saved_to = ""
+            mid, sid = e["mid"], e["sid"]
+            msg = self._cells_message(self.results[mid][sid], self.sections[sid][1])
+        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg,
+                              "edit": e["kind"] if kind not in ("undo", "redo") else kind})
+        return ""
+
+    def _marker_named(self, name):
+        return next((m for m in self.markers if m["name"] == name), None)
+
     def marker_op(self, op, data):
         """marker_add / _select / _edit / _delete. Returns an error text, or ""."""
         with self.lock:
             if op == "marker_add":
-                self.marker_count += 1
-                mid = f"m{self.marker_count}"
                 used = {m["name"] for m in self.markers}
                 k = len(self.markers) + 1
                 while f"Marker {k}" in used:
                     k += 1
-                colors = [c for c in MARKER_COLORS if c not in {m["color"] for m in self.markers}] or list(MARKER_COLORS)
-                symbols = [x for x in MARKER_SYMBOLS if x not in {m["symbol"] for m in self.markers}] or list(MARKER_SYMBOLS)
                 params = data.get("params")
-                self.markers.append({"id": mid, "name": f"Marker {k}", "color": colors[0], "symbol": symbols[0],
-                                     "params": cd.Params.from_dict(params).as_dict() if params else None})
-                self.results[mid], self.result_params[mid] = {}, {}
-                self.active = mid
+                self.active = self._new_marker(f"Marker {k}", cd.Params.from_dict(params).as_dict() if params else None)
                 return ""
             m = self._marker(str(data.get("id")))
             if m is None:
@@ -269,6 +542,7 @@ class DetectionSession:
                     return "This marker's run is going: stop it first."
                 self.markers.remove(m)
                 del self.results[m["id"]], self.result_params[m["id"]]
+                self._forget_cell_edits(m["id"])
                 if self.active == m["id"]:
                     self.active = self.markers[0]["id"]
             self.saved_to = ""
@@ -303,6 +577,9 @@ class DetectionSession:
             sid = str(data.get("id"))
             if sid not in self.sections:
                 return {"error": "this section has no frame in the JPX to search"}
+            err = self.stale_error(sid)
+            if err:
+                return dict(self.state(), error=err)
             with self.lock:
                 self.pv_request = (sid, self.params_of(data, clamp=False))
                 self._marker(self.active)["params"] = self.pv_request[1].as_dict()    # (the marker's settings now)
@@ -311,6 +588,9 @@ class DetectionSession:
         elif op == "histogram":
             return self.histogram(data)
         elif op == "run":
+            err = self.stale_error()
+            if err:
+                return dict(self.state(), error=err)
             self.start_run(self.params_of(data))
         elif op == "cancel":
             self.cancel_flag.set()
@@ -318,15 +598,45 @@ class DetectionSession:
             err = self.keep()
             if err:
                 return dict(self.state(), error=err)
+        elif op == "import":
+            err = self.import_cells(data)
+            self._tell()
+            if err:
+                return dict(self.state(), error=err)
+        elif op == "folder_cells_skip":
+            with self.lock:
+                self._folder_cells_handled()
+        elif op == "cell_edit":
+            err = self.cell_edit(data)
+            self._tell()
+            if err:
+                return dict(self.state(), error=err)
         elif op.startswith("marker_"):
             err = self.marker_op(op, data)
             self._tell()
             if err:
                 return dict(self.state(), error=err)
+        elif op == "export_ask":
+            xml = data.get("kind") == "xml"
+            if self.ask_save is None:
+                return dict(self.state(), error="No Save dialog here: export from the Step 6 opened in the start window.")
+            stem = Path(self.jpx).stem
+            name = self.last_export.get("xml" if xml else "csv") or (f"{stem} cells.xml" if xml else f"{stem} cells_points.csv")
+            path = self.ask_save("Export for NeuroInfo (.xml)" if xml else "Export the cells (.csv)", str(self.export_folder),
+                                 name, [("NeuroInfo data file", "*.xml")] if xml else [("Points (.csv)", "*.csv")],
+                                 ".xml" if xml else ".csv")
+            return dict(self.state(), chosen=str(path)) if path else dict(self.state(), cancelled=True)
         elif op in ("export", "export_xml"):
             try:
                 f = self.export if op == "export" else self.export_neuroinfo
-                f(data.get("file") or self.state()["default_file"], overwrite=bool(data.get("overwrite")))
+                path = Path(str(data.get("path") or ""))
+                if not data.get("path"):
+                    return dict(self.state(), error="No file chosen.")
+                # (the Save dialog asked already about writing over the chosen file itself)
+                overwrite = bool(data.get("overwrite")) or (bool(data.get("confirmed")) and path.exists())
+                f(path.name, overwrite=overwrite, skip=data.get("skip") or (), folder=path.parent)
+                self.export_folder = path.parent
+                self.last_export["csv" if op == "export" else "xml"] = path.name
             except FileExistsError as e:
                 return dict(self.state(), exists=str(e))
             except (OSError, ValueError) as e:
@@ -335,9 +645,11 @@ class DetectionSession:
 
     # ---- preview (one worker thread: the newest request wins) ------------------------------------------------------
     def _preview_worker(self):
-        while True:
+        while not self.closed:
             self.pv_event.wait()
             self.pv_event.clear()
+            if self.closed:
+                return
             with self.lock:
                 req, self.pv_request = self.pv_request, None
             if req is None:
@@ -652,6 +964,7 @@ class DetectionSession:
         with self.lock:
             mid = self.active
             self.results[mid][sid] = cells
+            self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
             self.saved_to = ""
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
@@ -674,6 +987,8 @@ class DetectionSession:
             keep = [sid for sid in self.order if sid in res and rq.get(sid) == q]
             self.results[mid] = {sid: res[sid] for sid in keep}
             self.result_params[mid] = {sid: q for sid in keep}
+            for sid in set(res) - set(keep):
+                self._forget_cell_edits(mid, sid)
             todo = [sid for sid in self.order if sid not in self.results[mid]]
             self.saved_to = ""
             self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
@@ -745,6 +1060,7 @@ class DetectionSession:
                         with self.lock:
                             if mid in self.results:               # (not if the marker was deleted meanwhile)
                                 self.results[mid][sid] = cells
+                                self._forget_cell_edits(mid, sid)
                                 self.result_params[mid][sid] = p.as_dict()
                         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                                               "cells": self._cells_message(cells, n)})
@@ -778,34 +1094,34 @@ class DetectionSession:
         self._tell()
 
     # ---- export: NeuroInfo's _points.csv -------------------------------------------------------------------------------
-    def _export_groups(self):
-        """[(marker, [(section id, cells), ...])] for every marker with kept cells, in the markers' order."""
+    def _export_groups(self, skip=()):
+        """[(marker, [(section id, cells), ...])] for every marker with kept cells (but those in skip: hidden on the page),
+        in the markers' order."""
+        skip = set(skip)
         with self.lock:
             groups = [(dict(m), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
-                      for m in self.markers]
+                      for m in self.markers if m["id"] not in skip]
         groups = [g for g in groups if g[1]]
         if not groups:
-            raise ValueError("no cells kept yet: keep a section's cells, or find them in all sections")
+            raise ValueError("no cells to export: no shown marker has kept cells")
         return groups
 
-    def export(self, file_name, overwrite=False):
+    def export(self, file_name, overwrite=False, skip=(), folder=None):
         name = os.path.basename(str(file_name).strip())
         if not name:
             raise ValueError("no file name")
         if not name.lower().endswith(".csv"):
             name += ".csv"
-        path = Path(self.export_folder) / name
+        path = Path(folder or self.export_folder) / name
         if path.exists() and not overwrite:
             raise FileExistsError(str(path))
-        text = points_csv(self._export_groups(), self.sections, self.reg, self.stack)
-        tmp = path.with_name(path.name + ".partial")
-        with open(tmp, "w", encoding="latin-1", errors="replace", newline="") as f:
-            f.write(text)
-        os.replace(tmp, path)
+        _check_not_open([path])
+        text = points_csv(self._export_groups(skip), self.sections, self.reg, self.stack)
+        _write_replacing(path, text)
         with self.lock:
-            self.saved_to = str(path)
+            self.saved_to, self.saved_loaded = str(path), False
 
-    def export_neuroinfo(self, file_name, overwrite=False):
+    def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
         '<name>.xml' (the JPX named in its images, a marker of points each: experiment um, d = strength), '<name>_transforms'
         (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv'.
@@ -817,7 +1133,7 @@ class DetectionSession:
         name = name.removesuffix("_points")
         if not name:
             raise ValueError("no file name")
-        folder = Path(self.export_folder)
+        folder = Path(folder or self.export_folder)
         xml_path, tf_folder, csv_path = folder / f"{name}.xml", folder / f"{name}_transforms", folder / f"{name}_points.csv"
         # NeuroInfo's own files are never written over (as Step 6's Save): a name that is a NeuroInfo data file's, or whose
         # _transforms folder holds transforms not written here, is refused even with overwrite
@@ -828,26 +1144,81 @@ class DetectionSession:
             there = [p for p in (xml_path, tf_folder, csv_path) if p.exists()]
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
-        groups = self._export_groups()
-        reg = self.reg
         jpx = Path(self.jpx)
+        # (nothing is written while one of them is open in another program: NeuroInfo has its data file open)
+        _check_not_open([xml_path, csv_path] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
+        groups = self._export_groups(skip)
+        reg = self.reg
         xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
         csv_text = points_csv(groups, self.sections, reg, self.stack)
         import atlas_alignment as aa
         import atlas_edit as ae
         aa.write_transforms(reg, tf_folder, stack_name=jpx.stem)
+        # (the anchors as Step 6 has them now, so that Step 6 opening this folder shows them; none: no file, and one an
+        # earlier export left there goes)
+        editor = getattr(self.sia, "editor", None)
+        anchors_file = tf_folder / ae.ANCHOR_FILE
+        if editor is not None and editor.anchors:
+            anchors_file.write_text(editor.anchor_doc(jpx.stem), encoding="utf-8")
+        elif anchors_file.is_file():
+            anchors_file.unlink()
         ae._add_saved_folder(tf_folder)       # (ours from now on: a later export under this name may write over it)
         for path, text in ((csv_path, csv_text), (xml_path, xml)):        # (the XML last: it is what NeuroInfo opens)
-            tmp = path.with_name(path.name + ".partial")
-            with open(tmp, "w", encoding="latin-1", errors="replace", newline="") as f:
-                f.write(text)
-            os.replace(tmp, path)
+            _write_replacing(path, text)
         with self.lock:
-            self.saved_to = str(xml_path)
+            self.saved_to, self.saved_loaded = str(xml_path), False
         return xml_path
 
 
 EXPORT_MARK = "Cells found by the Section Assembler (Step 6, cell detection)"      # (our XMLs' description)
+
+
+def _open_elsewhere_message(path):
+    return (f"{Path(path).name} is open in another program (NeuroInfo keeps a data file open while it is loaded), so it "
+            "can't be written over. Close it there, then export again.")
+
+
+def _check_not_open(paths):
+    """Raises OSError saying so if one of these files (those there already) is open in another program. Windows: a file
+    another program has open can't be renamed (nor replaced), so each is renamed and back again; a sharing lock that still
+    lets it be renamed shows when it is opened for writing."""
+    for p in map(Path, paths):
+        if not p.is_file():
+            continue
+        probe = p.with_name(p.name + ".probe")
+        try:
+            os.rename(p, probe)
+        except OSError:
+            raise OSError(_open_elsewhere_message(p)) from None
+        try:
+            os.rename(probe, p)
+        except OSError as e:
+            raise OSError(f"{p.name} was renamed to {probe.name} to test it, and could not be renamed back ({e}): "
+                          "rename it back by hand.") from None
+        try:
+            with open(p, "r+b"):
+                pass
+        except PermissionError:
+            raise OSError(_open_elsewhere_message(p)) from None
+
+
+def _write_replacing(path, text):
+    """The text written beside the file first, then in its place (a failed write never leaves half a file); the partial
+    file goes if it can't be put in place."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".partial")
+    try:
+        with open(tmp, "w", encoding="latin-1", errors="replace", newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        if isinstance(e, PermissionError) and path.exists():
+            raise OSError(_open_elsewhere_message(path)) from None
+        raise
 
 
 def _foreign_neuroinfo(xml_path, tf_folder):
@@ -874,7 +1245,7 @@ FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "levels", "d
 
 def _pkey(q):
     """Settings (Params.as_dict) as a key: equal settings, equal keys."""
-    return tuple(sorted((k, float(v)) for k, v in (q or {}).items()))
+    return tuple(sorted((k, v if isinstance(v, str) else float(v)) for k, v in (q or {}).items()))   # (imported: the file)
 
 
 def _frame_bytes(pv):

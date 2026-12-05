@@ -57,8 +57,9 @@
   <details class="fold" id="detectBox">
     <summary title="Show or hide cell detection">C: Cell detection</summary>
     <div class="foldBody">
-    <div id="detectOff" class="astatus" hidden>Finding cells works on a JPX opened from the start window's Step 6 card.</div>
+    <div id="detectOff" class="astatus" hidden>Finding cells searches the JPX's own pictures: export the stack (Step 5) and open Step 6 again, or open the JPX from the start window's Step 6 card.</div>
     <div id="detectOn" hidden>
+      <div id="dStale" class="astatus bad" hidden></div>
       <label for="dMarkSel" title="The kind of cell being found: Keep and Find cells in all sections fill this marker, and leave the others as they are. Each marker keeps its own settings below (channel, threshold, sizes). Name, colour and NeuroInfo symbol: in D">Marker</label>
       <div class="row" id="dMarkRow"><select id="dMarkSel"></select><button id="dMarkAdd" title="A new marker, starting from the settings now shown (e.g. another channel, or another size range on the same channel)">+ New marker</button></div>
       <label for="dChanBtn">Channel</label>
@@ -88,6 +89,7 @@
       </details>
       <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button><button id="dKeep" disabled title="Keep the cells the preview shows for this section, with these settings, as a run would: they are exported, and a run with the same settings does not find them again">Keep this section's cells</button></div>
       <div id="dSignalKey" class="astatus" hidden></div>
+      <div class="astatus dim">Kept cells in the 2D view: click to select, drag a rectangle to select many (Shift adds, Alt starts it on a cell), drag to move, Delete removes. Right-drag pans.</div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
       <progress id="dProg" max="1" value="0" hidden></progress>
@@ -99,23 +101,24 @@
     <summary title="The cells found (Keep, or Find cells in all sections): step through the sections to see each one's cells, without any detection running; show them in 3D; export them. Opening D folds C (its preview stops).">D: Cells</summary>
     <div class="foldBody">
     <div id="cellsOn" hidden>
+      <div class="astatus dim">In the 2D view: click a cell to select it, drag a rectangle to select many (Shift: add to the selection; Alt: start the rectangle on a cell), drag a selected cell to move them, Delete removes them. Right-drag pans.</div>
       <div id="dKeptStatus" class="astatus"></div>
       <div id="dSecKept" class="astatus"></div>
       <div id="dMarkers" title="Each marker: shown or not (2D and 3D), its colour (2D, 3D and NeuroInfo), its NeuroInfo symbol, its name (NeuroInfo's marker name, and the .csv's first column) and its kept cells"></div>
       <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
-          <label for="dFile">Export as (saved beside the JPX; every marker with cells)</label><input id="dFile" type="text" class="wide">
-          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), name_transforms (the transforms now shown) and name_points.csv, beside the JPX">Export for NeuroInfo (.xml)</button></div>
+          <div class="astatus">Export every shown marker with cells: each button opens a Save dialog in the Section Assembler's window (beside the JPX at first, then where you last saved), with a name filled in to change or keep.</div>
+          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv…</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), and beside it name_transforms (the transforms now shown) and name_points.csv">Export for NeuroInfo (.xml)…</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>
         </div>
     </div>
     <div class="check"><input id="d3d" type="checkbox" checked><label for="d3d">Cells in the 3D view</label></div>
-    <div id="dDotStyle" title="How the found and loaded cells are drawn in 3D: faint dots that add up where cells crowd, so dense regions glow. Fewer cells: raise the brightness; very many: lower it. (The preview's section stays solid yellow.)">
+    <div id="dDotStyle" title="How the found and loaded cells are drawn in 3D: faint dots that add up where cells crowd, so dense regions glow. Brightness is set by itself: the cells are counted through the whole depth looked through (from this direction, at this zoom), and the densest few per cent just reach full brightness. The slider makes it brighter or dimmer than that (middle: as set by itself). (The preview's section stays solid yellow.)">
       <div class="dotRow"><span class="dim">Dot size</span><input id="dDotSize" type="range" min="1" max="5" step="0.5"><span id="dDotSizeN" class="dim"></span></div>
-      <div class="dotRow"><span class="dim">Brightness</span><input id="dDotBright" type="range" min="0" max="100" step="1"><span class="dim"></span></div>
+      <div class="dotRow"><span class="dim">Brightness</span><input id="dDotBright" type="range" min="0" max="100" step="1"><button id="dDotAuto" title="Back to the brightness set by itself (the slider's middle)">Auto</button></div>
     </div>
-    <div class="row"><button id="dLoad" title="Show the cells of a NeuroInfo-style _points.csv (NeuroInfo's own, or one exported here) in the 3D view">Load cells from a .csv…</button>
+    <div class="row"><button id="dLoad" title="A NeuroInfo-style _points.csv (NeuroInfo's own, or one exported here): its cells on this JPX's sections become markers (one per marker name in the file: name, colour and symbol editable below, and exported); any on no section show in 3D only">Load cells from a .csv…</button>
       <input id="dLoadFile" type="file" accept=".csv" multiple hidden></div>
     <div id="dLoaded"></div>
     </div>
@@ -125,6 +128,7 @@
 <div id="editBar">
   <div class="row"><button id="levelBtn" class="toggle" title="Level the sections: turn each one, and centre it left-right, so that it is mirror-symmetric about the atlas's midline (an estimate along the stack, strip charts, Apply). While it is open, a drag in the 2D view moves only that section, anchors too. Any time: before the anchors, or to touch up after them.">Level sections…</button><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a folder beside the JPX whose name you choose (for NeuroInfo's transform import); NeuroInfo's own folders are never changed">Save transforms as…</button><button id="closeBtn" hidden title="Close the Section Assembler's Step 6 window, as its own Close button does: with edits not saved yet, it asks first (in its window)">Close</button></div>
   <div id="tfFolder" class="astatus muted"></div>
+  <div id="piecesNote" class="astatus bad" hidden></div>
   <div id="alignStatus" class="astatus"></div>
   <div id="restoredNote" class="astatus changed" hidden></div>
   <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
@@ -163,6 +167,14 @@
     Apply does. Green: levelled by hand. Click: go to a section (the charts line up with the section slider below).
     Shift-click: select points (white rings), then Interpolate.</div>
 </div>
+<!-- the transforms loaded came with cells, and the cells here have changed since they were exported (detect.js folderCells) -->
+<dialog id="cellsAsk">
+  <form method="dialog">
+    <div class="dlgTitle">These transforms came with cells</div>
+    <div id="cellsAskText"></div>
+    <div class="row dlgButtons"><button value="keep">Keep mine</button><button value="export" title="Export for NeuroInfo (.xml)… first (a Save dialog in the Section Assembler's window), then load the folder's cells">Export mine first…</button><button value="replace">Replace mine</button></div>
+  </form>
+</dialog>
 <!-- Save transforms as…: the folder's name (beside the JPX; it always ends in _transforms, so that it is found again) -->
 <dialog id="saveDlg">
   <form method="dialog" id="saveForm">
@@ -203,6 +215,9 @@
       <button id="secAnchor" class="toggle" title="Make this section an anchor, or stop it being one: moving or turning an anchor carries the sections between it and the next anchors along">☆ Anchor</button>
       <button id="secAlone" class="toggle" hidden title="On: a drag (or Rotation, Shift, Reset) moves only this anchor, as if it were not one; the sections around it stay where they are, and so does its place along AP. Goes off by itself when another section is selected.">Adjust alone</button>
       <span id="secOffset" class="dim"></span></div>
+    <div class="group" id="cellSizeGroup" hidden title="How big the cells' circles are drawn here, in µm on the section: they grow and shrink as you zoom. A cell found larger than this is drawn at its own size. Auto: a size from how closely the cells sit (their typical distance to the nearest other cell, over every section: the same size for all), so that neighbours barely overlap; moving the slider turns Auto off. (The 3D view's dots have their own Dot size, in D.)">
+      <label for="cellSize">Cells</label><input id="cellSize" type="range" min="5" max="120" step="1"><span id="cellSizeN" class="dim"></span>
+      <input id="cellSizeAuto" type="checkbox"><label for="cellSizeAuto">Auto</label></div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button></div>
   </div>
   <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
@@ -217,6 +232,16 @@
 <div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
 <!-- The Section Assembler closed (or the connection lost): the page greyed out and blocked, so that no edits are made that
      would go nowhere (main.js). It goes by itself if the connection comes back. -->
+<!-- Step 6 opened again in a newer tab: this one paused, so that the two don't get in each other's way (tabs.js) -->
+<div id="otherTab" hidden>
+  <div class="otBanner">
+    <div class="otTitle">Open in another tab</div>
+    <div class="otText">This stack's Step 6 was opened again in a newer browser tab: use that one. This tab is paused so
+      that the two don't get in each other's way (each would run its own cell preview). It can be closed.</div>
+    <button id="otUse">Use this tab instead</button>
+    <div class="otNote">(the other tab is paused then)</div>
+  </div>
+</div>
 <div id="disconnected" hidden>
   <div class="dcBanner">
     <div class="dcTitle">Disconnected</div>

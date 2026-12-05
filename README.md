@@ -119,6 +119,9 @@ download it again.
 
 <p align="center"><img src="src/readme_images/section_assembler.webp" width="800" alt="The section assembler: two dozen slides, each with its sections outlined and numbered in order"></p>
 
+Which file is which (project files, stacks, alignment folders, cell files), and which to pick when it asks:
+[Section Assembler files](docs/section-assembler-files.md).
+
 
 
 <details>

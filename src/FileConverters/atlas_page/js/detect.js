@@ -8,9 +8,9 @@
 // its cells, a few seconds at full size; the Section Assembler always works on the newest request). "Find cells in all sections" runs
 // in the Section Assembler; its cells arrive section by section ('detect_cells' events) and can then be exported.
 import * as THREE from 'three';
-import { $, state } from './state.js';
+import { $, state, cellsMode } from './state.js';
 import { scene, sections, draw } from './scene3d.js';
-import { displayTransform, drawCut, cut } from './view2d.js';
+import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
 import { drawTileLayer, drawFrameTiles, showLoading } from './tiles.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
@@ -108,6 +108,7 @@ function setPreview(on) {
   if (dstate) show(dstate);
 }
 $('dPreview').addEventListener('click', () => setPreview(!pvActive));
+export function stopPreview() { if (pvActive) setPreview(false); }   // (the page paused: tabs.js)
 // opening C turns the preview on; folding C turns it off again
 $('detectBox').addEventListener('toggle', () => { if ($('detectBox').open !== pvActive) setPreview($('detectBox').open); });
 // the 2D picture (More settings): this channel at full resolution (the decoded tiles), or all channels as elsewhere
@@ -166,13 +167,16 @@ function showMarkers(st) {
     for (const m of ms) {
       const r = document.createElement('div');
       r.className = 'mrow' + (m.id === st.active ? ' active' : ''); r.dataset.id = m.id;
-      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D)"${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
+      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of the export."${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
         `<input type="color" value="${m.color.toLowerCase()}" title="Its colour: the circles in 2D, the dots in 3D, and in NeuroInfo">` +
         `<select title="Its symbol in NeuroInfo">${st.symbols.map(s => `<option${s === m.symbol ? ' selected' : ''}>${s}</option>`).join('')}</select>` +
         `<input class="mname" type="text" value="${escHtml(m.name)}" title="Its name: NeuroInfo's marker name, and the .csv's first column">` +
         `<span class="mcount dim"></span><button title="Delete this marker and its kept cells">✕</button>`;
       const [chk, col, sym, name] = r.querySelectorAll('input, select');
-      chk.addEventListener('change', () => { if (chk.checked) hiddenMarkers.delete(m.id); else hiddenMarkers.add(m.id); rebuildPoints(); drawCut(); });
+      chk.addEventListener('change', () => {
+        if (chk.checked) hiddenMarkers.delete(m.id); else hiddenMarkers.add(m.id);
+        rebuildPoints(); drawCut(); if (dstate) show(dstate);          // (and the export: a hidden marker is left out)
+      });
       col.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, color: col.value }));
       sym.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, symbol: sym.value }));
       name.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, name: name.value }));
@@ -201,6 +205,9 @@ function showMarkers(st) {
   }
 }
 $('dKeep').addEventListener('click', async () => {
+  const m = markerList().find(x => x.id === dstate.active);
+  if (m && m.imported && keptOf(m.id).get(String(state.selected))?.st.length &&
+      !confirm(`${m.name}\u2019s cells in this section came from ${m.imported}. Replace them with the preview\u2019s?`)) return;
   const st = await post({ op: 'keep' });
   if (!st) return;
   if (st.error) { $('dPvStatus').textContent = st.error; $('dPvStatus').className = 'astatus bad'; }
@@ -214,17 +221,37 @@ $('dRun').addEventListener('click', () => {
   const todo = dstate.sections - same;
   const est = Math.round(size.estimate_s * todo / Math.max(1, dstate.sections));
   if (!todo) { alert('Every section\u2019s cells are kept already with these settings: there is nothing to find.'); return; }
-  const mname = (markerList().find(m => m.id === dstate.active) || {}).name || 'this marker';
+  const m = markerList().find(x => x.id === dstate.active), mname = (m || {}).name || 'this marker';
   if (!confirm(`Find ${mname}’s cells in ${same ? `the other ${todo} of ` : 'all '}${dstate.sections} sections at ${size.label.toLowerCase()}, in ${dstate.channels[params.channel].name}?` +
                (same ? `\n\n${same} section(s) already kept with these settings are used as they are.` : '') +
                (other ? `\n\n${other} section(s) kept with other settings are found again with these.` : '') +
+               (m && m.imported && dstate.results.sections ? `\n\nIts cells loaded from ${m.imported} are replaced by the ones found.` : '') +
                '\n\nThe other markers\u2019 cells stay as they are.' +
                `\n\nThis takes about ${fmtDur(est)}. Keep the Step 6 window open while it runs.`)) return;
   post({ op: 'run', params }).then(st => st && show(st));
 });
 $('dCancel').addEventListener('click', () => post({ op: 'cancel' }));
+// Export: the Section Assembler asks where (a Save dialog in its window, the name filled in: export_ask), then writes there.
+// The dialog asks about writing over the chosen file; for NeuroInfo's three, the others there already are asked about here.
+let exporting = false;
 async function exportCells(op) {
-  const body = { op, file: $('dFile').value };
+  if (exporting) return;
+  exporting = true;
+  const ss = $('dSaveStatus');
+  try {
+    ss.textContent = 'Choose where to save, in the Section Assembler\u2019s window\u2026'; ss.className = 'astatus'; ss.title = '';
+    const asked = await post({ op: 'export_ask', kind: op === 'export_xml' ? 'xml' : 'csv' });
+    if (!asked || asked.error || !asked.chosen) {
+      ss.textContent = asked && asked.error ? asked.error : 'Not saved.'; ss.className = asked && asked.error ? 'astatus bad' : 'astatus';
+      if (asked) show(asked);
+      return;
+    }
+    ss.textContent = 'Saving\u2026';
+    await exportTo(op, asked.chosen);
+  } finally { exporting = false; }
+}
+async function exportTo(op, path) {
+  const body = { op, path, confirmed: true, skip: [...hiddenMarkers] };      // (hidden markers are not exported)
   let st = await post(body);
   if (st && st.exists) {
     // (the NeuroInfo export writes three things; the server lists just those there already, one per line)
@@ -235,6 +262,7 @@ async function exportCells(op) {
         `Exporting for NeuroInfo writes the .xml, its _transforms folder and its _points.csv. Replace ${there.length > 1 ? 'these' : 'it'}?`
       : `${st.exists}\n\nThis file exists already. Replace it?`;
     if (confirm(ask)) st = await post(Object.assign(body, { overwrite: true }));
+    else { $('dSaveStatus').textContent = 'Not saved.'; }
   }
   if (!st) return;
   if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; }
@@ -328,7 +356,13 @@ function show(st) {
   adoptMarker(st);
   showMarkers(st);
   updateBanner(st);
-  $('detectOn').hidden = false; $('detectOff').hidden = true; $('cellsOn').hidden = false;
+  $('detectOn').hidden = false; $('detectOff').hidden = true; $('cellsOn').hidden = false; $('cellSizeGroup').hidden = false;
+  // (Step 6 opened from Step 4: sections changed there since the export are not searched until it is exported again)
+  const stale = st.stale || { all: false, sections: [] }, sn = stale.sections || [];
+  $('dStale').hidden = !stale.all && !sn.length;
+  $('dStale').textContent = stale.all ? 'Sections were reordered or deleted in Step 4 since the export: export again (Step 5) to find cells.' :
+    sn.length ? `Step 4 changed section${sn.length > 1 ? 's' : ''} ${sn.slice(0, 12).join(', ')}${sn.length > 12 ? ' and more' : ''} ` +
+                `since the export: export again (Step 5) to find ${sn.length > 1 ? 'their' : 'its'} cells (cells already found stay).` : '';
   const sel = $('dChannel');
   if (sel.options.length !== st.channels.length) {
     sel.innerHTML = st.channels.map((c, i) => `<option value="${i}">${c.name}</option>`).join('');
@@ -390,7 +424,7 @@ function show(st) {
   }
   // the run
   const run = st.run, rs = $('dRunStatus');
-  $('dRun').disabled = run.running; $('dCancel').hidden = !run.running;
+  $('dRun').disabled = run.running || !!(st.stale && (st.stale.all || (st.stale.sections || []).length)); $('dCancel').hidden = !run.running;
   $('dProg').hidden = !run.running; $('dProg').max = Math.max(1, run.total); $('dProg').value = run.done;
   rs.className = run.error ? 'astatus bad' : 'astatus';
   if (run.running) rs.textContent = `Section ${run.done} of ${run.total} · ${fmtN(run.cells)} cells` +
@@ -400,10 +434,12 @@ function show(st) {
   else rs.textContent = '';
   if (run.total && run.reused) rs.textContent += ` (${run.reused} kept from before)`;
   if (run.error) rs.textContent += ' ' + run.error;
-  const none = !st.markers.some(m => m.sections);    // (greyed until a section's cells are kept: by Keep or a run)
+  // (greyed until a shown marker has cells: by Keep, a run, or a loaded .csv)
+  const none = !st.markers.some(m => m.sections && !hiddenMarkers.has(m.id));
   $('dSave').disabled = $('dSaveXml').disabled = none;
-  $('dSaveRow').title = none ? 'Nothing to export yet: keep at least one section\u2019s cells ("Keep this section\u2019s cells", ' +
-    'or "Find cells in all sections"). The export has the sections kept so far.' : '';
+  $('dSaveRow').title = none ? (st.markers.some(m => m.sections) ? 'Every marker with cells is hidden: show one to export it.' :
+    'Nothing to export yet: keep at least one section\u2019s cells ("Keep this section\u2019s cells", or "Find cells in all ' +
+    'sections"), or load a .csv. The export has the sections kept so far.') : '';
   // D: the kept cells, all markers' and the selected section's (the page's own copy: keptCells)
   const total = st.markers.reduce((n, m) => n + m.cells, 0), withCells = st.markers.filter(m => m.sections).length;
   $('dKeptStatus').textContent = withCells ?
@@ -418,8 +454,8 @@ function show(st) {
   const pvReady = pvActive && st.preview.cells !== null && !st.preview.busy && st.preview.id === state.selected;
   $('dKeep').disabled = !pvReady || st.run.running || st.kept;
   $('dKeep').textContent = pvReady && st.kept ? 'Cells kept' : 'Keep this section\u2019s cells';
-  if (!$('dFile').value) $('dFile').value = st.default_file;
-  if (st.saved_to) { $('dSaveStatus').textContent = 'Saved: ' + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
+  window.dispatchEvent(new Event('celledits'));        // (edit.js: the cells' Undo / Redo, while C or D is open)
+  if (st.saved_to) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
                      $('dSaveStatus').className = 'astatus'; }
 }
 
@@ -435,6 +471,7 @@ function showSectionKept() {
 
 // a new section selected (scene3d.select): its preview, when the preview is on
 export function onSectionSelected() {
+  forgetCellSelection();
   showSectionKept();
   if (pvActive) preview();
   if (dstate) show(dstate);
@@ -450,6 +487,7 @@ export function onDetectEvent(msg) {
                              q.min_um !== params.min_um || q.max_um !== params.max_um)) return;
     (msg.preview ? pvCells : keptOf(msg.marker || 'm1')).set(String(msg.id), msg.cells);
     if (!msg.preview) showSectionKept();
+    if (!msg.preview && msg.edit !== 'move' && String(msg.id) === String(state.selected)) forgetCellSelection(msg.marker || 'm1');
     if (msg.preview) for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k);
     redrawSoon(String(msg.id) === state.selected);
   } else if (msg.kind === 'detect_clear') {            // (a run starts: the sections it reuses keep their cells)
@@ -480,6 +518,60 @@ export async function startDetect() {
   if (!st || !st.available) { $('detectOff').hidden = false; $('detectOn').hidden = true; return; }
   show(st);
   if (st.markers.some(m => m.sections)) await reloadRunCells();     // (a page opened or reloaded after a run: its cells)
+  await folderCells();
+}
+
+// ---- the cells that came with the transforms folder (its <name>_points.csv): loaded with it ------------------------
+// Once per folder (the Section Assembler remembers: a reloaded page doesn't load them again). They take the place of
+// every marker there; cells changed since they were last exported (or never exported) are asked about first: replace
+// them, export them first (then replace), or keep them (the folder's are not loaded; yours follow the new transforms).
+let folderCellsBusy = false;
+export async function folderCells() {
+  if (folderCellsBusy || !dstate || !dstate.available) return;
+  folderCellsBusy = true;
+  const ks = $('dKeptStatus');
+  try {
+    let st = null;
+    try { st = await post({ op: 'state' }); } catch (e) {}
+    if (!st || !st.available) return;
+    show(st);
+    const fc = st.folder_cells;
+    if (!fc) return;
+    if (fc.too_big) {
+      show(await post({ op: 'folder_cells_skip' }));
+      ks.textContent = `${fc.name} came with these transforms, but at ${Math.round(fc.size / 2 ** 20)} MB it is too large ` +
+                       'to load here.';
+      return;
+    }
+    for (;;) {
+      const mine = markerList().filter(m => m.cells), n = mine.reduce((k, m) => k + m.cells, 0);
+      if (!mine.length || dstate.saved_to) break;          // (none, or all of them exported as they are: replaced)
+      const a = await askFolderCells(fc, n, mine.length);
+      if (a === 'replace') break;
+      if (a === 'export') { await exportCells('export_xml'); continue; }   // (exported: replaced; else asked again)
+      show(await post({ op: 'folder_cells_skip' }));
+      ks.textContent = `Kept your cells: ${fc.name}, which came with these transforms, was not loaded (Load .csv… loads it).`;
+      return;
+    }
+    ks.textContent = `Loading the cells that came with these transforms (${fc.name})…`;
+    const r = await fetch('detect/folder_cells.csv');
+    if (!r.ok) throw new Error(await r.text() || `${r.status}`);
+    await addCsv(fc.name, await r.text(), { folder: true, replaceAll: true });
+  } catch (e) {
+    ks.textContent = `Couldn\u2019t load the cells that came with these transforms: ${e.message}`;
+  } finally { folderCellsBusy = false; }
+}
+function askFolderCells(fc, n, markers) {
+  const dlg = $('cellsAsk');
+  $('cellsAskText').textContent =
+    `${fc.name}. You have ${fmtN(n)} cells (${markers} marker${markers > 1 ? 's' : ''}) that have changed since they ` +
+    'were last exported. Loading the folder\u2019s cells replaces yours.\n\nYour cells stay ' +
+    'correct either way: they are placed in the atlas by whichever transforms are shown.';
+  return new Promise(resolve => {
+    dlg.returnValue = '';
+    dlg.addEventListener('close', () => resolve(dlg.returnValue || 'keep'), { once: true });
+    dlg.showModal();
+  });
 }
 // the run's cells as the Section Assembler has them (also after other transforms were loaded: their atlas places changed)
 export async function reloadRunCells() {
@@ -672,8 +764,78 @@ function showSignalKey() {
     `Your threshold: ${fmtN(params.threshold)}.`;
 }
 
-// the 2D cell circles' smallest radius on screen (CSS px): follows D's Dot size (1-5 px -> 2-6; the default 2 -> 3)
-const cellMinPx = () => dotStyle.size + 1;
+// the 2D cell circles' diameter in um on the section (the 2D toolbar's Cells slider, 20-120, kept in localStorage): they
+// scale with the zoom; a cell found larger is drawn at its own size
+// Auto (the default): from how closely the kept cells sit, over every section together (one size for all: autoCellUm)
+const CELL2D_KEY = 'atlas3d.cell2dUm', CELL2D_AUTO_KEY = 'atlas3d.cell2dAuto';
+let cell2dManual = 60, cell2dAuto = true, autoUm = 60, cell2dUm = 60;
+try {
+  const v = +localStorage.getItem(CELL2D_KEY); if (v >= 5 && v <= 120) cell2dManual = v;
+  cell2dAuto = localStorage.getItem(CELL2D_AUTO_KEY) !== '0';
+} catch (e) {}
+function showCellSize() {
+  cell2dUm = cell2dAuto ? autoUm : cell2dManual;
+  $('cellSize').value = cell2dUm; $('cellSizeN').textContent = `${cell2dUm} µm`;
+  $('cellSizeAuto').checked = cell2dAuto;
+}
+showCellSize();
+$('cellSize').addEventListener('input', () => {
+  cell2dManual = +$('cellSize').value; cell2dAuto = false;
+  try { localStorage.setItem(CELL2D_KEY, String(cell2dManual)); localStorage.setItem(CELL2D_AUTO_KEY, '0'); } catch (e) {}
+  showCellSize(); drawCut();
+});
+$('cellSizeAuto').addEventListener('change', () => {
+  cell2dAuto = $('cellSizeAuto').checked;
+  try { localStorage.setItem(CELL2D_AUTO_KEY, cell2dAuto ? '1' : '0'); } catch (e) {}
+  showCellSize(); drawCut();
+});
+// The typical distance from a cell to its nearest neighbour on its section (the median, over every shown marker's kept
+// cells in every section; each counted up to NN_CAP), and circles AUTO_FRACTION of that across (AUTO_MIN .. AUTO_MAX um):
+// neighbours then barely overlap, and dense stacks get small circles, sparse ones larger. A grid of NN_BIN um cells finds
+// the neighbours (looking two cells around); past 200 000 cells only a sample is measured (every cell is a neighbour).
+const NN_BIN = 25, NN_CAP = 50, AUTO_FRACTION = 0.7, AUTO_MIN = 6, AUTO_MAX = 35;
+function autoCellUm() {
+  const f = dstate && dstate.frame;
+  if (!f) return autoUm;
+  const us = f.w * f.pixel_um, ut = f.h * f.pixel_um;
+  const bySection = new Map();
+  for (const m of markerList()) {
+    if (hiddenMarkers.has(m.id)) continue;
+    for (const [sid, c] of keptOf(m.id)) if (c.st.length) (bySection.get(sid) || bySection.set(sid, []).get(sid)).push(c.st);
+  }
+  let total = 0; for (const ls of bySection.values()) for (const l of ls) total += l.length;
+  if (total < 2) return autoUm;
+  const every = Math.max(1, Math.ceil(total / 200000)), d = [];
+  for (const lists of bySection.values()) {
+    const xs = [], ys = [];
+    for (const l of lists) for (const p of l) { xs.push(p[0] * us); ys.push(p[1] * ut); }
+    const grid = new Map(), key = (i, j) => i * 1000003 + j;
+    for (let k = 0; k < xs.length; k++) {
+      const g = key(Math.floor(xs[k] / NN_BIN), Math.floor(ys[k] / NN_BIN));
+      (grid.get(g) || grid.set(g, []).get(g)).push(k);
+    }
+    for (let k = 0; k < xs.length; k += every) {
+      const i0 = Math.floor(xs[k] / NN_BIN), j0 = Math.floor(ys[k] / NN_BIN);
+      let best = NN_CAP * NN_CAP;
+      for (let i = i0 - 2; i <= i0 + 2; i++) for (let j = j0 - 2; j <= j0 + 2; j++) {
+        const cell = grid.get(key(i, j)); if (!cell) continue;
+        for (const q of cell) {
+          if (q === k) continue;
+          const dx = xs[q] - xs[k], dy = ys[q] - ys[k], dd = dx * dx + dy * dy;
+          if (dd < best) best = dd;
+        }
+      }
+      d.push(Math.sqrt(best));
+    }
+  }
+  d.sort((a, b) => a - b);
+  const median = d[Math.floor(d.length / 2)];
+  return Math.round(Math.min(AUTO_MAX, Math.max(AUTO_MIN, AUTO_FRACTION * median)));
+}
+function measureCellSize() {
+  const um = autoCellUm();
+  if (um !== autoUm) { autoUm = um; if (cell2dAuto) { showCellSize(); drawCut(); } }
+}
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = channelOnly() || $('dSignal').checked;
@@ -701,8 +863,9 @@ export function drawDetectLayer(ctx, s, v) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
     ctx.save(); ctx.transform(...T);
     ctx.lineWidth = 1.5 / (v.k * Math.sqrt(det));
-    // (true size, but never under cellMinPx() on screen: zoomed out, a 10 um cell would be less than a pixel and vanish)
-    const minPx = cellMinPx(), minS = minPx / (v.k * Math.hypot(T[0], T[1])), minT = minPx / (v.k * Math.hypot(T[2], T[3]));
+    // (cell2dUm across, or the cell's own size if larger; and never under a pixel on screen)
+    const minS = Math.max(cell2dUm / 2 / us, 1 / (v.k * Math.hypot(T[0], T[1]))),
+          minT = Math.max(cell2dUm / 2 / ut, 1 / (v.k * Math.hypot(T[2], T[3])));
     for (const [st, color] of sets) {
       ctx.strokeStyle = color;
       ctx.beginPath();
@@ -712,10 +875,201 @@ export function drawDetectLayer(ctx, s, v) {
       }
       ctx.stroke();
     }
+    // (C or D open: the selected cells filled in their colour inside a white ring; the one under the pointer brighter)
+    if (cellsMode() && (selectedCells.size || hover)) {
+      const px = 1 / (v.k * Math.sqrt(det));             // (one screen pixel, in the picture's units)
+      const one = (mid, i, f) => {
+        const c = keptOf(mid).get(id), m = markerList().find(x => x.id === mid);
+        if (!c || !m || hiddenMarkers.has(mid) || !c.st[i]) return;
+        const [cs, ct, d] = c.st[i], rs = Math.max(d / 2 / us, minS), rt = Math.max(d / 2 / ut, minT);
+        f(cs, ct, rs, rt, m.color);
+      };
+      for (const key of selectedCells) {
+        const [mid, i] = splitKey(key);
+        one(mid, i, (cs, ct, rs, rt, color) => {
+          ctx.beginPath(); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
+          ctx.globalAlpha = 0.45; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+          ctx.lineWidth = 2 * px; ctx.strokeStyle = color; ctx.stroke();
+          ctx.beginPath(); ctx.ellipse(cs, ct, rs + 3 * px, rt + 3 * px, 0, 0, 2 * Math.PI);
+          ctx.lineWidth = 2 * px; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+        });
+      }
+      if (hover) one(hover.mid, hover.i, (cs, ct, rs, rt, color) => {
+        ctx.save(); ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath(); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
+        ctx.globalAlpha = 0.3; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+        ctx.lineWidth = 3.5 * px; ctx.strokeStyle = color; ctx.stroke(); ctx.stroke();
+        ctx.restore();
+      });
+    }
     ctx.restore();
   }
   if (gauge && gauge.at) drawGauge(ctx, s, v, T);
+  drawRubber(ctx);
 }
+
+// ---- C or D open: the kept cells edited by hand in the 2D view -------------------------------------------------------
+// The cell under the pointer is drawn brighter. A click selects it (Shift-click: adds it, or takes it out again); a drag
+// moves it, and every other selected cell with it; a drag from no cell (or Alt-drag from anywhere) draws a rectangle and
+// selects the cells in it (Shift: adds them); Delete (or Backspace) removes the selected ones; Esc, or a click on no
+// cell, unselects. Right- or Ctrl-drag pans, as elsewhere in the 2D view. Only the kept cells of shown markers, as drawn (not the preview's yellow ones, nor a loaded set's
+// shown in 3D only). Each move or delete is a step of the cells' own Undo, kept in the Section Assembler (cell_edit):
+// the 2D bar's Undo / Redo and Ctrl+Z / Ctrl+Y are the cells' while C or D is open (edit.js). A moved cell keeps the
+// brightness and size it was found with; its atlas place follows it.
+let hover = null;                                  // {mid, i}: the cell under the pointer
+const selectedCells = new Set();                   // 'mid:i' on the selected section
+let cellDrag = null;                               // {items: [{mid, i, c, s0, t0}], at: [s, t], x, y, moved, key, shift}
+let rubber = null;                                 // the rectangle being dragged: {x0, y0, x1, y1} (client px), shift
+const cellKey = (mid, i) => `${mid}:${i}`;
+const splitKey = k => { const j = k.lastIndexOf(':'); return [k.slice(0, j), +k.slice(j + 1)]; };
+export function forgetCellSelection(mid) {         // (all, or one marker's)
+  let any = false;
+  for (const k of [...selectedCells]) if (mid === undefined || splitKey(k)[0] === mid) { selectedCells.delete(k); any = true; }
+  if (mid === undefined || (hover && hover.mid === mid)) { if (hover) any = true; hover = null; }
+  if (any) drawCut();
+}
+function editableCells(id) {                       // [{mid, c}]: the kept cells drawn on section id that can be edited
+  if (!dstate || !dstate.available || id === null || !cellsMode()) return [];
+  const pvc = pvCells.get(id), out = [];
+  for (const m of markerList()) {
+    if (hiddenMarkers.has(m.id) || (pvc && m.id === dstate.active)) continue;
+    const c = keptOf(m.id).get(id);
+    if (c && c.st.length) out.push({ mid: m.id, c });
+  }
+  return out;
+}
+function texAt(e, T) {                             // the pointer in the section's texture units (s, t), as drawn
+  const [x, y] = viewPoint(e), [a, b, c, d, ex, f] = T, det = a * d - b * c;
+  const X = x - ex, Y = y - f;
+  return [(d * X - c * Y) / det, (a * Y - b * X) / det];
+}
+function cellAt(e) {                               // the cell whose circle (as drawn; at least 6 px) is under the pointer: nearest middle
+  const id = state.selected, s = sections.get(id);
+  if (!s || !cellsMode()) return null;
+  const T = displayTransform(s, id), [ps, pt] = texAt(e, T), [us, ut] = sectionUm(s), v = viewNow();
+  const umPx = us / (v.k * Math.hypot(T[0], T[1])), minR = Math.max(cell2dUm / 2, 6 * umPx);
+  let best = null, bd = Infinity;
+  for (const { mid, c } of editableCells(id)) {
+    const st = c.st;
+    for (let i = 0; i < st.length; i++) {
+      const dx = (ps - st[i][0]) * us, dy = (pt - st[i][1]) * ut, q = dx * dx + dy * dy, r = Math.max(st[i][2] / 2, minR);
+      if (q <= r * r && q < bd) { bd = q; best = { mid, i }; }
+    }
+  }
+  return best;
+}
+export function cellHover(e) {                     // (view2d.js, on every move without a button down): true over a cell
+  const h = cellsMode() ? cellAt(e) : null;
+  if ((h && h.mid) !== (hover && hover.mid) || (h && h.i) !== (hover && hover.i)) { hover = h; drawCut(); }
+  return !!h;
+}
+export function clearCellHover() { if (hover) { hover = null; drawCut(); } }
+export const cellDragging = () => cellDrag !== null;
+export function cellDown(e) {                      // true: a left press while C or D is open (a cell, or a rectangle)
+  if (!cellsMode() || e.button !== 0 || e.ctrlKey || e.metaKey || state.selected === null) return false;
+  const h = e.altKey ? null : cellAt(e);
+  if (!h) {                                        // (no cell under it, or Alt: a rectangle)
+    e.preventDefault();
+    rubber = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, shift: e.shiftKey };
+    cellDrag = { items: [], rubber: true };
+    return true;
+  }
+  const id = state.selected, key = cellKey(h.mid, h.i), s = sections.get(id);
+  if (e.shiftKey) {
+    if (selectedCells.has(key)) selectedCells.delete(key); else selectedCells.add(key);
+    cellDrag = { items: [], shift: true };
+    drawCut();
+    return true;
+  }
+  if (!selectedCells.has(key)) { selectedCells.clear(); selectedCells.add(key); }
+  const items = [];
+  for (const k of selectedCells) {
+    const [mid, i] = splitKey(k), c = keptOf(mid).get(id);
+    if (c && c.st[i]) items.push({ mid, i, c, s0: c.st[i][0], t0: c.st[i][1] });
+  }
+  cellDrag = { items, at: texAt(e, displayTransform(s, id)), x: e.clientX, y: e.clientY, moved: false, key };
+  drawCut();
+  return true;
+}
+export function cellMove(e) {
+  if (rubber) { rubber.x1 = e.clientX; rubber.y1 = e.clientY; drawCut(); return; }
+  const d = cellDrag, s = sections.get(state.selected);
+  if (!d.items.length || !s) return;
+  if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 3) return;        // (a click, not a drag, so far)
+  d.moved = true;
+  const [ps, pt] = texAt(e, displayTransform(s, state.selected)), ds = ps - d.at[0], dt = pt - d.at[1];
+  for (const it of d.items) { it.c.st[it.i][0] = it.s0 + ds; it.c.st[it.i][1] = it.t0 + dt; }
+  drawCut();
+}
+export async function cellUp() {
+  if (rubber) { const r = rubber; rubber = null; cellDrag = null; selectInRect(r); return; }
+  const d = cellDrag; cellDrag = null;
+  if (!d || !d.items.length) return;
+  if (!d.moved) {                                  // (a click on a cell of several selected: that one alone)
+    selectedCells.clear(); selectedCells.add(d.key); drawCut();
+    return;
+  }
+  const byMarker = new Map();
+  for (const it of d.items) {
+    if (!byMarker.has(it.mid)) byMarker.set(it.mid, { idx: [], s: [], t: [], c: it.c });
+    const g = byMarker.get(it.mid);
+    g.idx.push(it.i); g.s.push(it.c.st[it.i][0]); g.t.push(it.c.st[it.i][1]);
+  }
+  for (const [mid, g] of byMarker)
+    await cellOp({ kind: 'move', marker: mid, id: String(state.selected), count: g.c.st.length, idx: g.idx, s: g.s, t: g.t });
+}
+// the rectangle let go: the editable cells whose middles are inside it selected (Shift: added); hardly moved, a click on
+// no cell: everything unselected (Shift: nothing changes)
+function selectInRect(r) {
+  const small = Math.abs(r.x1 - r.x0) < 3 && Math.abs(r.y1 - r.y0) < 3;
+  if (!r.shift) selectedCells.clear();
+  const id = state.selected, s = sections.get(id);
+  if (!small && s) {
+    const T = displayTransform(s, id), v = viewNow(), b = cut.getBoundingClientRect();
+    const xa = Math.min(r.x0, r.x1) - b.left, xb = Math.max(r.x0, r.x1) - b.left;
+    const ya = Math.min(r.y0, r.y1) - b.top, yb = Math.max(r.y0, r.y1) - b.top;
+    for (const { mid, c } of editableCells(id)) c.st.forEach(([cs, ct], i) => {
+      const x = v.ox + v.k * (T[0] * cs + T[2] * ct + T[4]), y = v.oy + v.k * (T[1] * cs + T[3] * ct + T[5]);
+      if (x >= xa && x <= xb && y >= ya && y <= yb) selectedCells.add(cellKey(mid, i));
+    });
+  }
+  drawCut();
+}
+function drawRubber(ctx) {
+  if (!rubber) return;
+  const b = cut.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  const x = Math.min(rubber.x0, rubber.x1) - b.left, y = Math.min(rubber.y0, rubber.y1) - b.top;
+  const w = Math.abs(rubber.x1 - rubber.x0), h = Math.abs(rubber.y1 - rubber.y0);
+  ctx.save(); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.08)'; ctx.fillRect(x, y, w, h);
+  ctx.setLineDash([5, 4]); ctx.lineWidth = 1; ctx.strokeStyle = '#ffffff';
+  ctx.strokeRect(Math.round(x) + 0.5, Math.round(y) + 0.5, Math.round(w), Math.round(h));
+  ctx.restore();
+}
+export function cellClickAway() { if (cellsMode() && selectedCells.size) { selectedCells.clear(); drawCut(); } }
+export async function deleteSelectedCells() {      // (main.js: Delete or Backspace while C or D is open)
+  if (!selectedCells.size) return false;
+  const id = String(state.selected), byMarker = new Map();
+  for (const k of selectedCells) { const [mid, i] = splitKey(k); (byMarker.get(mid) || byMarker.set(mid, []).get(mid)).push(i); }
+  selectedCells.clear(); hover = null;
+  for (const [mid, idx] of byMarker) {
+    const c = keptOf(mid).get(id);
+    if (c) await cellOp({ kind: 'delete', marker: mid, id, count: c.st.length, idx });
+  }
+  return true;
+}
+async function cellOp(body) {
+  const st = await post(Object.assign({ op: 'cell_edit' }, body));
+  if (!st) return;
+  if (st.error) { alert(st.error); await reloadRunCells(); }    // (refused: the cells as the Section Assembler has them)
+  show(st);
+}
+state.cellEdits = {
+  undo: () => cellOp({ kind: 'undo' }),
+  redo: () => cellOp({ kind: 'redo' }),
+  counts: () => [dstate && dstate.cell_undo || 0, dstate && dstate.cell_redo || 0],
+};
+for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () => { forgetCellSelection(); drawCut(); });
 
 // ---- the round cursor that measures a cell: the wheel sizes it, a click sets the smallest / largest size ----------
 let gauge = null;                     // {which: 'min_um' | 'max_um', d: um, at: [x, y] css px in the panel}
@@ -779,15 +1133,58 @@ export function gaugeDown(e) {
 // Many cells (a run: hundreds of thousands) are drawn as a density cloud: small, faint dots that add up where they crowd, so
 // dense regions glow and sparse ones stay dim, instead of one solid block. Their size and brightness are the user's
 // (Size / Brightness under "Cells in the 3D view", kept in localStorage); the preview's few (one section) stay solid.
-const DOTS_KEY = 'atlas3d.detectDots';
-const dotStyle = { size: 2, bright: 60 };            // bright: 0..100, on a log scale of opacity (dotOpacity)
+// The dots add up where they overlap on the screen, so how bright a region looks is the number of cells along the line of
+// sight through it, however deep. Their opacity is set by itself at every frame (autoOpacity), so that where the cells are
+// densest as seen (the densest 5% of them) they just add up to full brightness: the cells per um^2 seen from this direction
+// (projDensity: the front, side and top projections, blended by how much the view looks along each), times the um^2 a dot
+// covers at this zoom. The Brightness slider scales that: its middle (50) is the automatic level, each 12.5 twice or half.
+const DOTS_KEY = 'atlas3d.detectDots2';
+const dotStyle = { size: 2, rel: 50 };              // rel: 0..100, 50 = automatic
 try { Object.assign(dotStyle, JSON.parse(localStorage.getItem(DOTS_KEY) || '{}')); } catch (e) {}
-const dotOpacity = k => 0.004 * 250 ** (k / 100);    // (0 -> 0.004, 60 -> 0.11, 100 -> 1)
+const PROJ_BIN = 50, PROJ_TOP = 0.05;               // um; the share of cells counted as "the densest"
+let proj = null;                                    // {d: [seen along x, along y, along z] cells/um^2, c: [x, y, z]}
+const _dir = new THREE.Vector3(), _size = new THREE.Vector2();
+function autoOpacity(renderer, _scene, camera, _geometry, material) {
+  if (!proj) { material.opacity = 0.1; return; }
+  camera.getWorldDirection(_dir);
+  const w = [_dir.x * _dir.x, _dir.y * _dir.y, _dir.z * _dir.z];
+  const dens = w[0] * proj.d[0] + w[1] * proj.d[1] + w[2] * proj.d[2];          // (cells per um^2, as seen)
+  renderer.getSize(_size);
+  const dist = Math.max(1, Math.hypot(camera.position.x - proj.c[0], camera.position.y - proj.c[1], camera.position.z - proj.c[2]));
+  const umPerPx = 2 * dist * Math.tan(camera.fov * Math.PI / 360) / Math.max(1, _size.y);
+  const area = (dotStyle.size * umPerPx) ** 2;                                   // (um^2 a dot covers)
+  const auto = dens > 0 ? 1 / (dens * area) : 1;
+  material.opacity = Math.min(1, Math.max(0.0005, auto * 2 ** ((dotStyle.rel - 50) / 12.5)));
+}
+// the shown clouds' cells projected along each axis onto PROJ_BIN um squares; the density PROJ_TOP of the cells are at or above
+function measureProjection() {
+  const arrays = [];
+  for (const [mid, p] of markerPoints) if (p.visible && !hiddenMarkers.has(mid)) arrays.push(p.geometry.attributes.position?.array);
+  for (const s of loaded) if (s.points.visible) arrays.push(s.points.geometry.attributes.position?.array);
+  let n = 0, c = [0, 0, 0];
+  for (const a of arrays) if (a) for (let i = 0; i < a.length; i += 3) { c[0] += a[i]; c[1] += a[i + 1]; c[2] += a[i + 2]; n++; }
+  if (!n) { proj = null; return; }
+  c = c.map(v => v / n);
+  const d = [0, 1, 2].map(axis => {
+    const [b, e] = [[1, 2], [0, 2], [0, 1]][axis], bins = new Map();
+    for (const a of arrays) if (a) for (let i = 0; i < a.length; i += 3) {
+      const k = Math.floor(a[i + b] / PROJ_BIN) * 100003 + Math.floor(a[i + e] / PROJ_BIN);
+      bins.set(k, (bins.get(k) || 0) + 1);
+    }
+    const counts = [...bins.values()].sort((x, y) => y - x);
+    let acc = 0;
+    for (const k of counts) { acc += k; if (acc >= PROJ_TOP * n) return k / (PROJ_BIN * PROJ_BIN); }
+    return counts[counts.length - 1] / (PROJ_BIN * PROJ_BIN);
+  });
+  proj = { d, c };
+}
 const dotMaterial = (color, cloud) => new THREE.PointsMaterial({
   size: cloud ? dotStyle.size : 3, sizeAttenuation: false, color, transparent: true, depthTest: false, depthWrite: false,
-  opacity: cloud ? dotOpacity(dotStyle.bright) : 1, blending: cloud ? THREE.AdditiveBlending : THREE.NormalBlending });
+  opacity: cloud ? 0.1 : 1, blending: cloud ? THREE.AdditiveBlending : THREE.NormalBlending });
 function dots(color, cloud = true) {
-  const p = new THREE.Points(new THREE.BufferGeometry(), dotMaterial(color, cloud)); p.frustumCulled = false; p.renderOrder = 20; return p;
+  const p = new THREE.Points(new THREE.BufferGeometry(), dotMaterial(color, cloud)); p.frustumCulled = false; p.renderOrder = 20;
+  if (cloud) p.onBeforeRender = autoOpacity;
+  return p;
 }
 const pvPoints = dots(0xffe066, false);              // (added to the scene by startDetect)
 const markerPoints = new Map();                       // marker id -> its kept cells' cloud, in its colour
@@ -800,12 +1197,16 @@ function pointsOf(mid) {
 }
 function applyDotStyle() {                            // (the kept cells' and the loaded files')
   for (const p of [...markerPoints.values(), ...loaded.map(s => s.points)]) {
-    p.material.size = dotStyle.size; p.material.opacity = dotOpacity(dotStyle.bright);
+    p.material.size = dotStyle.size;
   }
   $('dDotSizeN').textContent = `${dotStyle.size} px`;
-  draw(); drawCut();                                  // (the size is also the 2D circles' smallest: cellMinPx)
+  draw();
 }
-for (const [id, key] of [['dDotSize', 'size'], ['dDotBright', 'bright']]) {
+$('dDotAuto').addEventListener('click', () => {
+  dotStyle.rel = 50; $('dDotBright').value = 50; applyDotStyle();
+  try { localStorage.setItem(DOTS_KEY, JSON.stringify(dotStyle)); } catch (e) {}
+});
+for (const [id, key] of [['dDotSize', 'size'], ['dDotBright', 'rel']]) {
   $(id).value = dotStyle[key];
   $(id).addEventListener('input', () => {
     dotStyle[key] = +$(id).value; applyDotStyle();
@@ -832,6 +1233,7 @@ function showPoints() {
   pvPoints.visible = on;
   for (const [mid, p] of markerPoints) p.visible = on && !hiddenMarkers.has(mid);
   for (const s of loaded) s.points.visible = on && s.show;
+  measureProjection(); measureCellSize();
   draw();
 }
 $('d3d').addEventListener('change', showPoints);
@@ -843,23 +1245,30 @@ $('dLoadFile').addEventListener('change', async () => {
   }
   $('dLoadFile').value = '';
 });
-function addCsv(name, text) {
+// opts.folder: the transforms folder's own cells (placed now, replacing every marker if opts.replaceAll; no questions)
+function addCsv(name, text, opts = {}) {
   // NeuroInfo's _points.csv: two header rows; 'Atlas' in the first names the atlas x, y, z columns, the second row's first
-  // 'x' is the Experiment (image) x, y, z; the marker is column 0 (the numbers come before the region names, so splitting
-  // at commas is safe up to them)
+  // 'x' is the Experiment (image) x, y, z, then 'strength' and a 'channel ...' column each; the marker is column 0 (the
+  // numbers come before the region names, so splitting at commas is safe up to them)
   const lines = text.split(/\r?\n/);
-  const head = lines[0].split(','), ax = head.indexOf('Atlas'), ex = (lines[1] || '').split(',').indexOf('x');
+  const head = lines[0].split(','), h2 = (lines[1] || '').split(',');
+  const ax = head.indexOf('Atlas'), ex = h2.indexOf('x'), si = h2.indexOf('strength');
   if (ax < 0) throw new Error('not a NeuroInfo points file (no "Atlas" columns)');
-  const groups = new Map();                          // marker -> {atlas: [[x, y, z]], img: [[x, y, z]]}
+  const chs = []; for (let k = 0; k < ax; k++) if (/^channel /.test(h2[k] || '')) chs.push(k);
+  const groups = new Map();              // marker -> {atlas: [[x, y, z]], img: [[x, y, z]], strength: [], ch: [[...]]}
   for (let i = 2; i < lines.length; i++) {
     const f = lines[i].split(',');
     if (f.length <= ax + 2) continue;
     const p = [+f[ax], +f[ax + 1], +f[ax + 2]];
     if (!p.every(Number.isFinite)) continue;
-    if (!groups.has(f[0])) groups.set(f[0], { atlas: [], img: [] });
+    if (!groups.has(f[0])) groups.set(f[0], { atlas: [], img: [], strength: [], ch: [] });
     const g = groups.get(f[0]);
     g.atlas.push(p);
-    if (ex >= 0) g.img.push([+f[ex], +f[ex + 1], +f[ex + 2]]);
+    if (ex >= 0) {
+      g.img.push([+f[ex], +f[ex + 1], +f[ex + 2]]);
+      if (si >= 0) g.strength.push(+f[si] || 0);
+      if (chs.length) g.ch.push(chs.map(k => +f[k] || 0));
+    }
   }
   if (!groups.size) throw new Error('no cells in it');
   const added = [];
@@ -868,16 +1277,19 @@ function addCsv(name, text) {
     const points = dots(color);
     setPositions(points, [g.atlas]); scene.add(points);
     const set = { name, marker, points, show: true, color, css: '#' + color.toString(16).padStart(6, '0'),
-                  count: g.atlas.length, bySection: null, img: g.img };
+                  count: g.atlas.length, bySection: null, g };
     loaded.push(set); added.push(set);
   }
   listLoaded(); showPoints();
-  // the 2D view's circles: after the 3D dots are drawn (the placement waits a frame, so they show first)
-  if (ex >= 0) setTimeout(() => placeOnSections(name, added), 50);
+  if (opts.folder) return ex >= 0 ? placeOnSections(name, added, opts) : post({ op: 'folder_cells_skip' }).then(show);
+  // then each cell on its section (after the 3D dots are drawn: the placement waits a frame, so they show first)
+  if (ex >= 0) setTimeout(() => placeOnSections(name, added).catch(e => alert(`${name}: ${e.message}`)), 50);
 }
 // Each loaded cell on the section whose z is nearest its Experiment z (within half the sections' smallest spacing; else
-// it is on none: another JPX's, shown in 3D only), at s = x / (px W), t = -y / (px H) (as points_csv writes them)
-function placeOnSections(name, sets) {
+// it is on none: another JPX's), at s = x / (px W), t = -y / (px H) (as points_csv writes them). With a detection session
+// the placed cells become markers (one per marker name: kept cells like any others, their colour, symbol and name
+// editable in D, and exported); those on no section stay here as a set shown in 3D only. Without one, the set is drawn.
+async function placeOnSections(name, sets, opts = {}) {
   const zmap = dstate && dstate.section_z, f = dstate && dstate.frame;
   if (!zmap || !f) return;
   const zs = Object.entries(zmap).map(([id, z]) => [z, id]).sort((a, b) => a[0] - b[0]);
@@ -885,23 +1297,86 @@ function placeOnSections(name, sets) {
   let tol = Infinity;
   for (let i = 1; i < zs.length; i++) { const g = zs[i][0] - zs[i - 1][0]; if (g > 0) tol = Math.min(tol, g / 2); }
   if (!Number.isFinite(tol)) tol = 1;
+  // A file written before the distance between sections was changed (Steps 4-5) has the old distance in its z: its
+  // sections are told apart by the file's own step (the smallest gap between its z values; missing sections only make
+  // gaps larger), rescaled to the stack's about z0, so each cell still goes to its own section
+  const z0 = +dstate.z0 || 0, sp = Math.abs(+dstate.z_spacing || 0);
+  let fileSp = Infinity;
+  { const all = [...new Set(sets.flatMap(s => s.g.img.map(p => p[2])))].sort((a, b) => a - b);
+    for (let i = 1; i < all.length; i++) { const g = all[i] - all[i - 1]; if (g > 1e-6) fileSp = Math.min(fileSp, g); } }
+  const zk = (sp > 0 && Number.isFinite(fileSp) && Math.abs(fileSp / sp - 1) > 0.005) ? sp / fileSp : 1;
   const sx = 1 / (f.pixel_um * f.w), sy = 1 / (f.pixel_um * f.h);
+  const r2 = v => Math.round(v * 100) / 100;
   let placed = 0, none = 0;
   for (const set of sets) {
-    const by = {};
-    for (const [x, y, z] of set.img) {
+    const by = {}, secs = {}, off = [], g = set.g;
+    g.img.forEach(([x, y, z], i) => {
+      z = z0 + (z - z0) * zk;
       let lo = 0, hi = zs.length - 1;                 // (the nearest z: binary search)
       while (hi - lo > 1) { const m = (lo + hi) >> 1; if (zs[m][0] <= z) lo = m; else hi = m; }
       const j = Math.abs(zs[lo][0] - z) <= Math.abs(zs[hi][0] - z) ? lo : hi;
-      if (!(Math.abs(zs[j][0] - z) <= tol)) { none++; continue; }
-      (by[zs[j][1]] ||= []).push([x * sx, -y * sy, 0]);
+      if (!(Math.abs(zs[j][0] - z) <= tol)) { none++; off.push(g.atlas[i]); return; }
+      const id = zs[j][1];
+      (by[id] ||= []).push([x * sx, -y * sy, 0]);
+      const c = secs[id] ||= { x: [], y: [], strength: [], channels: g.ch.length ? [] : null };
+      c.x.push(r2(x)); c.y.push(r2(y)); c.strength.push(g.strength[i] || 0);
+      if (c.channels) c.channels.push(g.ch[i]);
       placed++;
-    }
-    set.bySection = by; set.img = null;
+    });
+    Object.assign(set, { bySection: by, secs, off });
   }
-  drawCut();
-  if (none) alert(`${name}: ${fmtN(none)} of ${fmtN(placed + none)} cells are on no section of this JPX ` +
-                  '(their z matches none): they show in 3D only.');
+  if (!dstate.available || !placed) {                 // (no markers to make: the set is drawn, in 2D too)
+    for (const set of sets) set.g = set.secs = null;
+    if (opts.folder && dstate.available) show(await post({ op: 'folder_cells_skip' }));
+    drawCut();
+    if (none) alert(`${name}: ${fmtN(none)} of ${fmtN(placed + none)} cells are on no section of this JPX ` +
+                    '(their z matches none): they show in 3D only.');
+    return;
+  }
+  // the placed cells as markers: a marker of the same name with cells already is replaced, or kept beside (asked)
+  const stem = name.replace(/\.csv$/i, '').replace(/_points$/i, '');
+  const groups = [];
+  for (const set of sets) {
+    if (!Object.keys(set.secs).length) continue;
+    const mname = set.marker || stem, k = Object.values(set.secs).reduce((n, c) => n + c.x.length, 0);
+    const there = markerList().find(m => m.name === mname.trim().replace(/\s+/g, ' ') && m.cells);
+    const replace = !opts.folder && !!there && confirm(`${there.name} has ${fmtN(there.cells)} kept cells already. Replace them with the ` +
+      `${fmtN(k)} from ${name}?\n\nCancel: add the file\u2019s as a new marker beside it.`);
+    groups.push({ name: mname, replace, sections: set.secs });
+  }
+  $('dKeptStatus').textContent = `Adding ${fmtN(placed)} cells from ${name} as markers…`;
+  const st = await post({ op: 'import', file: name, groups, replace_all: !!opts.replaceAll, folder: !!opts.folder });
+  if (!st || st.error) {                              // (kept as a drawn set, as without a session)
+    for (const set of sets) set.g = set.secs = null;
+    drawCut();
+    alert(`${name}: ${st ? st.error : 'the Section Assembler did not answer'} Its cells are shown, but not as markers.`);
+    if (st) show(st);
+    return;
+  }
+  show(st);
+  if (opts.replaceAll) {                              // (every marker went: so do the sets loaded before, and the selection)
+    forgetCellSelection();
+    for (const s of loaded.filter(s => !sets.includes(s))) {
+      scene.remove(s.points); s.points.geometry.dispose(); s.points.material.dispose(); loaded.splice(loaded.indexOf(s), 1);
+    }
+  }
+  await reloadRunCells();
+  if (opts.folder) $('dKeptStatus').textContent = `Loaded ${fmtN(placed)} cells that came with these transforms (${name}).`;
+  // the set keeps only the cells on no section (3D only); none: it goes
+  for (const set of sets) {
+    const i = loaded.indexOf(set);
+    if (!set.off.length) {
+      scene.remove(set.points); set.points.geometry.dispose(); set.points.material.dispose();
+      if (i >= 0) loaded.splice(i, 1);
+    } else {
+      setPositions(set.points, [set.off]); set.count = set.off.length;
+      set.marker = `${set.marker || stem} (on no section)`;
+    }
+    set.bySection = set.g = set.secs = set.off = null;
+  }
+  listLoaded(); showPoints(); drawCut();
+  if (none) alert(`${name}: ${fmtN(none)} of ${fmtN(placed + none)} cells are on no section of this JPX (their z matches ` +
+                  'none): they show in 3D only, under "Loaded", and are not exported.');
 }
 function listLoaded() {
   const box = $('dLoaded'); box.innerHTML = '';

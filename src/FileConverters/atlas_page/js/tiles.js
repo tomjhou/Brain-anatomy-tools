@@ -10,6 +10,11 @@ import { $ } from './state.js';
 import { cut, drawCut, fitView } from './view2d.js';
 
 const TILE_KEEP = 300, MAX_IN_FLIGHT = 4;
+// Zoomed far in (as the xlef viewer): from PIXEL_ZOOM screen pixels per picture pixel, the pixels are drawn as hard squares
+// (no smoothing) with a faint line along their edges
+export const PIXEL_ZOOM = 16;
+export const MAX_PIXEL_ZOOM = 32;   // (the most the 2D view zooms in)
+const PIXEL_GRID_COLOR = '#484848';   // (the xlef viewer's)
 const tiles = new Map();              // key -> {state: 'loading' | 'waiting' | 'ready' | 'failed', img}; least recently used first
 let inFlight = 0, wanted = [];
 
@@ -77,7 +82,7 @@ export function drawTileLayer(ctx, s, v, T, layer) {
   const range = lev => [Math.floor(s0 * W / span(lev)), Math.floor((s1 * W - 1e-6) / span(lev)),
                         Math.floor(t0 * H / span(lev)), Math.floor((t1 * H - 1e-6) / span(lev))];
   const pad = 0.6 / (Math.sqrt(Math.abs(seen.det)) * v.k);           // (a hair of overlap: no seams between tiles)
-  ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = true;
+  ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = !hardPixels(v, T, W, H);
   for (let lev = coarsest; lev >= L; lev--) {
     const [x0, x1, y0, y1] = range(lev);
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
@@ -116,12 +121,52 @@ export function drawTileLayer(ctx, s, v, T, layer) {
   return { missing, bare };
 }
 
+// screen (device) pixels per picture pixel, for a W x H picture drawn by T, and whether that is PIXEL_ZOOM or more
+export function screenPerPixel(v, T, W, H) {
+  const dpr = window.devicePixelRatio || 1;
+  return Math.min(Math.hypot(T[0], T[1]) / W, Math.hypot(T[2], T[3]) / H) * v.k * dpr;
+}
+export const hardPixels = (v, T, W, H) => screenPerPixel(v, T, W, H) >= PIXEL_ZOOM - 1e-9;
+// the faint line along every pixel's edge of a W x H picture, when zoomed in that far (only over the section: inside its
+// outline, as the frame tiles are)
+export function drawPixelGrid(ctx, s, v, T, W, H) {
+  if (!W || !H || !hardPixels(v, T, W, H)) return;
+  const [s0, t0, s1, t1] = viewedPart(s, v, T, W, H).rect;
+  const i0 = Math.floor(s0 * W), i1 = Math.ceil(s1 * W), j0 = Math.floor(t0 * H), j1 = Math.ceil(t1 * H);
+  if ((i1 - i0) + (j1 - j0) > 4000) return;
+  const dpr = window.devicePixelRatio || 1, [a, b, c, d, e, f] = T;
+  // (not turned: each line on a whole screen pixel, crisp rather than smeared over two)
+  const square = Math.abs(b) < 1e-6 * Math.abs(a) && Math.abs(c) < 1e-6 * Math.abs(d), snap = q => square ? Math.round(q) + 0.5 : q;
+  const scr = (u, t) => [snap(dpr * (v.k * (a * u + c * t + e) + v.ox)), snap(dpr * (v.k * (b * u + d * t + f) + v.oy))];
+  ctx.save();
+  const o = s.outline || [];
+  if (o.length >= 6) {
+    ctx.transform(...T);
+    ctx.beginPath(); ctx.moveTo(o[0], o[1]);
+    for (let k = 2; k + 1 < o.length; k += 2) ctx.lineTo(o[k], o[k + 1]);
+    ctx.closePath(); ctx.clip();
+  }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.strokeStyle = PIXEL_GRID_COLOR; ctx.lineWidth = 1;
+  ctx.beginPath();
+  const ta = j0 / H, tb = j1 / H, ua = i0 / W, ub = i1 / W;
+  for (let i = i0; i <= i1; i++) { const [x0, y0] = scr(i / W, ta), [x1, y1] = scr(i / W, tb); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
+  for (let j = j0; j <= j1; j++) { const [x0, y0] = scr(ua, j / H), [x1, y1] = scr(ub, j / H); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); }
+  ctx.stroke();
+  ctx.restore();
+}
+// the picture whose pixels are the finest shown in the normal view: the JPX frame (frame tiles), else the section's own
+export const finestPicture = s => frameInfo ? [frameInfo.w, frameInfo.h] : s.image ? [s.image.width, s.image.height] : null;
+export const hasFrameTiles = () => !!frameInfo;
+
 // ---- the normal view's colour picture (frame_tiles.py): wherever it is sharper than the section's picture -----------------
 let frameInfo = null;                 // {w, h, tile} of the JPX frames, or null (no frame tiles here)
+let framesGen = 0;                    // (the Channels window's levels they are coloured by: channels.js; new levels, new tiles)
+export function setFramesGen(g) { framesGen = g || 0; }
 export async function startFrameTiles() {
   try { const r = await fetch('frame/info'); if (r.ok) { const j = await r.json(); if (j.available) frameInfo = j; } } catch (e) {}
 }
-export function onFrameReady(msg) { forgetWaiting(`frame|${msg.id}|`); drawCut(); }
+export function onFrameReady(msg) { forgetWaiting(`frame|${framesGen}|${msg.id}|`); drawCut(); }
 export function drawFrameTiles(ctx, s, v, T, id) {
   if (!frameInfo || !s.image) { showLoading(''); return; }
   // (the starting view too: a big canvas, e.g. a fitted export 21504 px wide, comes as a picture of at most 512 px, drawn
@@ -143,8 +188,9 @@ export function drawFrameTiles(ctx, s, v, T, id) {
     ctx.closePath(); ctx.clip();
     ctx.setTransform(m);
   }
-  const got = drawTileLayer(ctx, s, v, T, { prefix: `frame|${id}|`, W, H, tile: frameInfo.tile, coarsest: pictureLevel - 1,
-                                             url: (L, x, y) => `frame/tile?id=${id}&level=${L}&x=${x}&y=${y}` });
+  const g = framesGen;
+  const got = drawTileLayer(ctx, s, v, T, { prefix: `frame|${g}|${id}|`, W, H, tile: frameInfo.tile, coarsest: pictureLevel - 1,
+                                             url: (L, x, y) => `frame/tile?id=${id}&level=${L}&x=${x}&y=${y}&g=${g}` });
   ctx.restore();
   showLoading(got.missing ? 'Loading sharper image…' : '');          // (the section's own picture stands in meanwhile)
 }

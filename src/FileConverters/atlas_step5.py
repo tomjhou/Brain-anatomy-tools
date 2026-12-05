@@ -734,6 +734,9 @@ def _with_folder(app, stack, folder, n_found, read=None):
     sia = v3.StackInAtlas(stack, reg, dict(app.previews), set(app.frame_previews), _colorizer(app),
                           on_select=lambda frame: app.msgs.put(("call", lambda: _picked(app, frame))))
     app.atlas.update(sia=sia, folder=folder)
+    # (Step 6's own channel levels: this JPX's as last set in its Channels window, else Step 4's as they are now)
+    import channel_levels
+    channel_levels.ChannelLevels(sia, [(bool(v.get()), float(lo.get()), float(hi.get())) for v, lo, hi in app.chan_vars])
     sia.start_editing(folder, on_saved=lambda saved: _remember_folder(stack, saved), restore=app.atlas.get("restore", False))
     sia.on_load_transforms = lambda: app.msgs.put(("call", lambda: stack is app.stack and load_other_transforms(
         app.root, lambda fn: app.msgs.put(("call", fn)), lambda text, busy: app.var_status.set(text and f"Step 6: {text}"),
@@ -827,7 +830,7 @@ def _build_frames(app, sia, stack, boxes):
     from concurrent.futures import ThreadPoolExecutor
     app.atlas["building"] = True
     state = app.atlas
-    sia.previews, sia.frame_previews, sia.colorize = {}, set(), _colorizer(app)
+    sia.previews, sia.frame_previews = {}, set()       # (the colours: sia.channel_levels')
 
     def work():
         try:
@@ -862,7 +865,9 @@ def _build_frames(app, sia, stack, boxes):
 def _build(app, sia, open_browser=False):
     """Make every section's picture (worker thread), then show / refresh the page."""
     app.atlas["building"] = True
-    sia.previews, sia.frame_previews, sia.colorize = dict(app.previews), set(app.frame_previews), _colorizer(app)
+    sia.previews, sia.frame_previews = dict(app.previews), set(app.frame_previews)
+    if getattr(sia, "channel_levels", None) is None:     # (else Step 6's own colours, from its Channels window)
+        sia.colorize = _colorizer(app)
     count = len(sia.previews)
 
     def work():
@@ -1484,9 +1489,12 @@ class StandaloneAtlasView:
                         pool.shutdown(wait=False, cancel_futures=True)
                         return
                     if sia.colorize is None:
-                        # (as the aligner last showed this JPX, if it did; else automatic, from this first frame)
-                        sia.colorize = colorizer(remembered_levels(stack.jpx_path, pv[0].shape[2])
-                                                 or auto_levels(pv[0], 2 ** stack.bit_depth - 1), stack.channel_info)
+                        # (Step 6's own levels, as its Channels window last had them for this JPX; else as the aligner
+                        # last showed it, if it did; else automatic, from this first frame)
+                        import channel_levels
+                        channel_levels.ChannelLevels(sia, remembered_levels(stack.jpx_path, pv[0].shape[2])
+                                                     or auto_levels(pv[0], 2 ** stack.bit_depth - 1),
+                                                     tiles_of=lambda: getattr(self, "frame_tiles", None))
                     sia.previews[sec.frame] = pv
                     sia.frame_previews.add(sec.frame)
                     sia.add([sec])

@@ -11,7 +11,7 @@ import * as THREE from 'three';
 import { $, state, cellsMode } from './state.js';
 import { scene, sections, draw } from './scene3d.js';
 import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
-import { drawTileLayer, drawFrameTiles, showLoading } from './tiles.js';
+import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture } from './tiles.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
 const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 6, max_um: 30, background_um: 40, smooth_um: 1 };
@@ -836,29 +836,81 @@ function measureCellSize() {
   const um = autoCellUm();
   if (um !== autoUm) { autoUm = um; if (cell2dAuto) { showCellSize(); drawCut(); } }
 }
+// ---- the cells' symbols in 2D: each marker drawn in its NeuroInfo symbol, as big as the cell (the 2D toolbar's "Draw
+// markers as circles": all as circles, the size they were found at). The preview's and loaded .csv cells stay circles.
+const CIRCLES_KEY = 'atlas3d.cellCircles';
+let circles2d = false;
+try { circles2d = localStorage.getItem(CIRCLES_KEY) === '1'; } catch (e) {}
+$('dCircles').checked = circles2d;
+$('dCircles').addEventListener('change', () => {
+  circles2d = $('dCircles').checked;
+  try { localStorage.setItem(CIRCLES_KEY, circles2d ? '1' : '0'); } catch (e) {}
+  drawCut();
+});
+const FILLED = new Set(['Dot', 'FilledStar', 'FilledSquare', 'FilledDownTriangle']);
+const LINES = new Set(['Cross', 'Plus', 'SnowFlake']);          // (strokes only: nothing to fill)
+function poly(ctx, cs, ct, rs, rt, pts) {        // a closed outline of unit points [x, y] (y down), scaled to the cell
+  pts.forEach(([x, y], i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, cs + x * rs, ct + y * rt));
+  ctx.closePath();
+}
+const star = [...Array(10)].map((_, i) => { const a = -Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 0.42 : 1; return [r * Math.cos(a), r * Math.sin(a)]; });
+// adds the symbol's path (one cell) to the current path: the circle's ellipse, or the shape inside it
+const symbolOf = m => (circles2d ? 'OpenCircle' : m.symbol || 'OpenCircle');
+function symbolPath(ctx, sym, cs, ct, rs, rt) {
+  const k = Math.SQRT1_2;
+  switch (sym) {
+    case 'Cross':
+      ctx.moveTo(cs - k * rs, ct - k * rt); ctx.lineTo(cs + k * rs, ct + k * rt);
+      ctx.moveTo(cs + k * rs, ct - k * rt); ctx.lineTo(cs - k * rs, ct + k * rt); return;
+    case 'Plus':
+      ctx.moveTo(cs - rs, ct); ctx.lineTo(cs + rs, ct); ctx.moveTo(cs, ct - rt); ctx.lineTo(cs, ct + rt); return;
+    case 'SnowFlake':
+      for (let i = 0; i < 3; i++) {
+        const a = Math.PI / 2 + i * Math.PI / 3, x = Math.cos(a), y = Math.sin(a);
+        ctx.moveTo(cs - x * rs, ct - y * rt); ctx.lineTo(cs + x * rs, ct + y * rt);
+      }
+      return;
+    case 'OpenUpTriangle': poly(ctx, cs, ct, rs, rt, [[0, -1], [0.866, 0.5], [-0.866, 0.5]]); return;
+    case 'OpenDownTriangle': case 'FilledDownTriangle': poly(ctx, cs, ct, rs, rt, [[0, 1], [0.866, -0.5], [-0.866, -0.5]]); return;
+    case 'OpenSquare': case 'FilledSquare': poly(ctx, cs, ct, rs, rt, [[-k, -k], [k, -k], [k, k], [-k, k]]); return;
+    case 'OpenStar': case 'FilledStar': poly(ctx, cs, ct, rs, rt, star); return;
+    case 'Flower':
+      for (let i = 0; i < 6; i++) {
+        const a = i * Math.PI / 3, x = cs + 0.6 * rs * Math.cos(a), y = ct + 0.6 * rt * Math.sin(a);
+        ctx.moveTo(x + 0.4 * rs, y); ctx.ellipse(x, y, 0.4 * rs, 0.4 * rt, 0, 0, 2 * Math.PI);
+      }
+      return;
+    default:                                      // (OpenCircle, Dot, and any other)
+      ctx.moveTo(cs + rs, ct); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
+  }
+}
+
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = channelOnly() || $('dSignal').checked;
   const tiled = pvActive && pv && detail && pv.id === id && pv.dims && pv.gen;
   if (!tiled) hideLevels();                      // (the levels are the detail tiles': shown only with them)
-  if (tiled) drawTiles(ctx, s, v, T, pv);
+  if (tiled) { drawTiles(ctx, s, v, T, pv); drawPixelGrid(ctx, s, v, T, ...pv.dims); }
   else if (pvActive && pv && detail && id !== null && !pv.error) {
     // (the preview is on but this section's channel is still being read: its picture will look different, one channel)
     const ch = dstate.channels[params.channel];
     showLoading(`Loading ${ch ? ch.name : 'the channel'}…`);
-  } else if (id !== null) drawFrameTiles(ctx, s, v, T, id);          // (the normal view: sharper as it zooms in)
+  } else if (id !== null) {
+    drawFrameTiles(ctx, s, v, T, id);                                 // (the normal view: sharper as it zooms in)
+    const wh = finestPicture(s); if (wh) drawPixelGrid(ctx, s, v, T, ...wh);
+  }
   else showLoading('');
   // the cells: loaded .csv sets (in their colours, when shown), then the preview's or the kept ones on top
   const sets = [];
-  if (id !== null) for (const l of loaded) if (l.show && l.bySection && l.bySection[id]) sets.push([l.bySection[id], l.css]);
+  if (id !== null) for (const l of loaded) if (l.show && !l.pending && l.bySection && l.bySection[id]) sets.push([l.bySection[id], l.css, 'OpenCircle']);
   // each shown marker's kept cells in its colour; the preview's (yellow) instead of the selected marker's
   const pvc = id !== null && pvCells.get(id);
   for (const m of markerList()) {
     if (hiddenMarkers.has(m.id) || (pvc && m.id === dstate.active)) continue;
     const c = keptOf(m.id).get(id);
-    if (c && c.st.length) sets.push([c.st, m.color]);
+    if (c && c.st.length) sets.push([c.st, m.color, symbolOf(m)]);
   }
-  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066']);
+  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066', 'OpenCircle']);
   if (sets.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
     ctx.save(); ctx.transform(...T);
@@ -866,13 +918,11 @@ export function drawDetectLayer(ctx, s, v) {
     // (cell2dUm across, or the cell's own size if larger; and never under a pixel on screen)
     const minS = Math.max(cell2dUm / 2 / us, 1 / (v.k * Math.hypot(T[0], T[1]))),
           minT = Math.max(cell2dUm / 2 / ut, 1 / (v.k * Math.hypot(T[2], T[3])));
-    for (const [st, color] of sets) {
+    for (const [st, color, sym] of sets) {
       ctx.strokeStyle = color;
       ctx.beginPath();
-      for (const [cs, ct, d] of st) {
-        const rs = Math.max(d / 2 / us, minS), rt = Math.max(d / 2 / ut, minT);
-        ctx.moveTo(cs + rs, ct); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
-      }
+      for (const [cs, ct, d] of st) symbolPath(ctx, sym, cs, ct, Math.max(d / 2 / us, minS), Math.max(d / 2 / ut, minT));
+      if (FILLED.has(sym)) { ctx.globalAlpha = 0.55; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; }
       ctx.stroke();
     }
     // (C or D open: the selected cells filled in their colour inside a white ring; the one under the pointer brighter)
@@ -882,22 +932,22 @@ export function drawDetectLayer(ctx, s, v) {
         const c = keptOf(mid).get(id), m = markerList().find(x => x.id === mid);
         if (!c || !m || hiddenMarkers.has(mid) || !c.st[i]) return;
         const [cs, ct, d] = c.st[i], rs = Math.max(d / 2 / us, minS), rt = Math.max(d / 2 / ut, minT);
-        f(cs, ct, rs, rt, m.color);
+        f(cs, ct, rs, rt, m.color, symbolOf(m));
       };
       for (const key of selectedCells) {
         const [mid, i] = splitKey(key);
-        one(mid, i, (cs, ct, rs, rt, color) => {
-          ctx.beginPath(); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
-          ctx.globalAlpha = 0.45; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
-          ctx.lineWidth = 2 * px; ctx.strokeStyle = color; ctx.stroke();
+        one(mid, i, (cs, ct, rs, rt, color, sym) => {
+          ctx.beginPath(); symbolPath(ctx, sym, cs, ct, rs, rt);
+          if (!LINES.has(sym)) { ctx.globalAlpha = 0.45; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; }
+          ctx.lineWidth = (LINES.has(sym) ? 3 : 2) * px; ctx.strokeStyle = color; ctx.stroke();
           ctx.beginPath(); ctx.ellipse(cs, ct, rs + 3 * px, rt + 3 * px, 0, 0, 2 * Math.PI);
           ctx.lineWidth = 2 * px; ctx.strokeStyle = '#ffffff'; ctx.stroke();
         });
       }
-      if (hover) one(hover.mid, hover.i, (cs, ct, rs, rt, color) => {
+      if (hover) one(hover.mid, hover.i, (cs, ct, rs, rt, color, sym) => {
         ctx.save(); ctx.globalCompositeOperation = 'lighter';
-        ctx.beginPath(); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
-        ctx.globalAlpha = 0.3; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1;
+        ctx.beginPath(); symbolPath(ctx, sym, cs, ct, rs, rt);
+        if (!LINES.has(sym)) { ctx.globalAlpha = 0.3; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; }
         ctx.lineWidth = 3.5 * px; ctx.strokeStyle = color; ctx.stroke(); ctx.stroke();
         ctx.restore();
       });
@@ -1232,7 +1282,7 @@ function showPoints() {
   const on = $('d3d').checked;
   pvPoints.visible = on;
   for (const [mid, p] of markerPoints) p.visible = on && !hiddenMarkers.has(mid);
-  for (const s of loaded) s.points.visible = on && s.show;
+  for (const s of loaded) s.points.visible = on && s.show && !s.pending;
   measureProjection(); measureCellSize();
   draw();
 }
@@ -1272,12 +1322,16 @@ function addCsv(name, text, opts = {}) {
   }
   if (!groups.size) throw new Error('no cells in it');
   const added = [];
+  // (cells that will become markers, with a detection session: not drawn meanwhile, as a set of their own in its colour
+  // and as circles, only for the markers to replace them a few seconds later; those on no section are shown after)
+  const pending = ex >= 0 && !!dstate && !!dstate.available;
+  if (pending) $('dKeptStatus').textContent = `Adding the cells from ${name}…`;
   for (const [marker, g] of groups) {
     const color = PALETTE[loaded.length % PALETTE.length];
     const points = dots(color);
     setPositions(points, [g.atlas]); scene.add(points);
     const set = { name, marker, points, show: true, color, css: '#' + color.toString(16).padStart(6, '0'),
-                  count: g.atlas.length, bySection: null, g };
+                  count: g.atlas.length, bySection: null, g, pending };
     loaded.push(set); added.push(set);
   }
   listLoaded(); showPoints();
@@ -1290,6 +1344,15 @@ function addCsv(name, text, opts = {}) {
 // the placed cells become markers (one per marker name: kept cells like any others, their colour, symbol and name
 // editable in D, and exported); those on no section stay here as a set shown in 3D only. Without one, the set is drawn.
 async function placeOnSections(name, sets, opts = {}) {
+  try { return await placeOnSectionsNow(name, sets, opts); }
+  finally {                                       // (whatever is left of the sets is shown now: on no section, or not made markers)
+    if (sets.some(s => s.pending)) {
+      for (const s of sets) s.pending = false;
+      listLoaded(); showPoints(); drawCut();
+    }
+  }
+}
+async function placeOnSectionsNow(name, sets, opts = {}) {
   const zmap = dstate && dstate.section_z, f = dstate && dstate.frame;
   if (!zmap || !f) return;
   const zs = Object.entries(zmap).map(([id, z]) => [z, id]).sort((a, b) => a[0] - b[0]);
@@ -1380,13 +1443,14 @@ async function placeOnSections(name, sets, opts = {}) {
 }
 function listLoaded() {
   const box = $('dLoaded'); box.innerHTML = '';
-  loaded.forEach((s, i) => {
+  loaded.forEach(s => {
+    if (s.pending) return;                         // (becoming markers: not shown till then)
     const row = document.createElement('div'); row.className = 'set';
     row.innerHTML = `<input type="checkbox"${s.show ? ' checked' : ''}><span class="swatch" style="background:#${s.color.toString(16).padStart(6, '0')}"></span>` +
       `<span class="name" title="${s.name}: ${s.marker}">${s.marker || '(no marker)'} · ${fmtN(s.count)} <span class="dim">${s.name}</span></span><button title="Remove">✕</button>`;
     row.querySelector('input').addEventListener('change', e => { s.show = e.target.checked; showPoints(); drawCut(); });
     row.querySelector('button').addEventListener('click', () => {
-      scene.remove(s.points); s.points.geometry.dispose(); s.points.material.dispose(); loaded.splice(i, 1); listLoaded(); draw(); drawCut();
+      scene.remove(s.points); s.points.geometry.dispose(); s.points.material.dispose(); loaded.splice(loaded.indexOf(s), 1); listLoaded(); draw(); drawCut();
     });
     box.appendChild(row);
   });

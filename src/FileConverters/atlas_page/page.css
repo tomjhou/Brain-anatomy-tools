@@ -302,3 +302,42 @@ button:disabled { opacity: 0.45; cursor: default; }
 #dMarkers .mrow.active input.mname { border-color: #8a93a8; }
 #dMarkers .mrow .mcount { font-size: 11px; white-space: nowrap; }
 #dMarkers .mrow button { padding: 0 5px; }
+
+/* a checkbox and its label kept on one line when the 2D toolbar wraps (Draw markers as circles) */
+.nowrapPair { display: inline-flex; align-items: center; white-space: nowrap; }
+
+/* the 2D view's Channels window (channels.js): floating anywhere on the page (over 3D too), dragged by its title, see-through until the mouse is on it */
+#chanBtn.on { background: var(--accent); color: #000; }
+#chanBtn .tri { display: inline-block; font-size: 10px; margin-right: 5px; transform: rotate(-90deg); transition: transform .15s; }
+#chanBtn.on .tri { transform: none; }                   /* (like the A-D folds: pointing right closed, down open) */
+#chanWin { position: fixed; z-index: 30; width: 250px; padding: 0 10px 8px; background: rgba(23, 26, 34, 0.94);
+           border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.45); opacity: 0.55;
+           transition: opacity .15s; font-size: 13px; }
+#chanWin:hover, #chanWin.dragging { opacity: 1; }
+body:not(.split) #chanWin { display: none; }    /* (the 2D panel closed: so is this) */
+#chanHead { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 4px; cursor: move;
+            font-weight: 600; user-select: none; }
+#chanHead button { padding: 0 6px; }
+.chanRow { display: grid; grid-template-columns: 1fr auto; gap: 1px 6px; margin: 4px 0 6px; }
+.chanRow .chanName { display: flex; align-items: center; gap: 5px; margin: 0; color: var(--text); white-space: nowrap; overflow: hidden; }
+.chanRow .chanTitle { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.chanRow input[type=checkbox] { margin: 0; flex: none; }
+.chanRow .chanColor { width: 13px; height: 13px; padding: 0; border: 1px solid #888; border-radius: 50%; cursor: pointer; flex: none; }
+.chanRow .chanColor:hover { border-color: #fff; }
+#chanWin.picking { opacity: 1; }
+#chanPick { position: absolute; z-index: 2; display: grid; grid-template-columns: repeat(4, 22px); gap: 5px; padding: 7px;
+            background: #1b1f29; border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.5); }
+#chanPick[hidden] { display: none; }
+#chanPick .chanSwatch { width: 22px; height: 22px; padding: 0; border: 1px solid #666; border-radius: 3px; cursor: pointer; }
+#chanPick .chanSwatch:hover { border-color: #fff; transform: scale(1.1); }
+#chanPick .chanOther { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; margin: 2px 0 0; cursor: pointer;
+                       color: var(--text); font-size: 12px; }
+#chanPick .chanOther input { width: 22px; height: 22px; padding: 0; border: 1px solid #666; border-radius: 3px; cursor: pointer;
+                             background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red); }
+#chanPick .chanOther input::-webkit-color-swatch-wrapper { padding: 0; opacity: 0; }
+.chanRow .chanNums { font-size: 11px; align-self: center; }
+.chanRow canvas { grid-column: 1 / -1; width: 100%; height: 34px; background: #0d0f14; border-radius: 3px; cursor: ew-resize;
+                  touch-action: none; }
+.chanRow.hiddenChan canvas { opacity: 0.35; }
+.chanBtns { display: flex; align-items: center; gap: 6px; }
+#chanWin.off #chanRows, #chanWin.off .chanBtns { opacity: 0.35; pointer-events: none; }

@@ -125,7 +125,7 @@ class FrameTiles:
             return b"", "text/plain", 400
         if not sid.isdigit() or int(sid) >= len(self.boxes) or not 0 <= L <= 12 or x < 0 or y < 0:
             return b"", "text/plain", 404
-        key = (sid, L, x, y)
+        key = (sid, L, x, y, str(query.get("g", "")))      # (g: the Channels window's levels they were coloured by)
         with self.lock:
             png = self.pngs.pop(key, None)
             if png is not None:

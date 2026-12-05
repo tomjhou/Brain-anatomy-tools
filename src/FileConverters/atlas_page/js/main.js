@@ -24,6 +24,7 @@ import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, stopPreview, d
          folderCells } from './detect.js';
 import { startTabs, onPaused } from './tabs.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
+import { startChannels, onLevels } from './channels.js';
 import { onLevelEvent, startLevel } from './level.js';
 
 window.pageStarted = true;                     // (every module arrived: index.html's watchdog need not reload the page)
@@ -126,6 +127,7 @@ events.onmessage = e => {
   if (msg.kind.startsWith('detect')) onDetectEvent(msg);
   else if (msg.kind === 'level') onLevelEvent(msg);
   else if (msg.kind === 'frame_ready') onFrameReady(msg);
+  else if (msg.kind === 'levels') onLevels(msg);
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
     addSections(msg.sections);              // (scene3d: also kept for a loadScene that is under way)
@@ -196,4 +198,5 @@ onPaused(on => { if (on) stopPreview(); });
 startTabs();
 startDetect();
 startFrameTiles();
+startChannels();
 startLevel();

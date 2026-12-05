@@ -12,6 +12,7 @@
 // The mouse: wheel zooms; a drag pans, except in the aligned view where edit.js takes it (startEditDrag: a drag on the
 // section moves it, a drag outside its outline turns it, Shift-drag turns it from anywhere; Ctrl- or right-drag still pans).
 import * as THREE from 'three';
+import { hardPixels, hasFrameTiles, finestPicture, screenPerPixel, MAX_PIXEL_ZOOM } from './tiles.js';
 import { $, state, overlayOpacity, levelOpen, movesAlone, cellsMode } from './state.js';
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
@@ -140,7 +141,12 @@ function paintCut() {
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
   ctx.imageSmoothingEnabled = true;
   if (s.image) {
-    ctx.save(); ctx.transform(...displayTransform(s, state.selected)); ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
+    const T = displayTransform(s, state.selected);
+    // (zoomed far in, with no frame tiles to come: its pixels as hard squares; with them, they take over by then)
+    ctx.save(); ctx.transform(...T);
+    ctx.imageSmoothingEnabled = hasFrameTiles() || !hardPixels(v, T, s.image.width, s.image.height);
+    ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
+    ctx.imageSmoothingEnabled = true;
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
   const prevId = $('showPrev').checked ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
@@ -245,7 +251,14 @@ cut.addEventListener('wheel', e => {
   if (gaugeWheel(e)) return;
   e.preventDefault();
   const v = viewNow(), r = cut.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
-  const f = Math.exp(-e.deltaY * 0.0015);
+  let f = Math.exp(-e.deltaY * 0.0015);
+  // (zoom in stops at MAX_PIXEL_ZOOM screen pixels per pixel of the finest picture shown)
+  const s = sections.get(state.selected), wh = s && finestPicture(s);
+  if (wh && f > 1) {
+    const now = screenPerPixel(v, displayTransform(s, state.selected), ...wh);
+    f = Math.max(1, Math.min(f, MAX_PIXEL_ZOOM / now));
+    if (f === 1) return;
+  }
   if (v.k * f <= fitView().k * 1.0001) fit();      // (a zoom out stops at the starting view, centred again)
   else { v.ox = x - (x - v.ox) * f; v.oy = y - (y - v.oy) * f; v.k *= f; }
   drawCut();

@@ -104,10 +104,10 @@
       <div class="astatus dim">In the 2D view: click a cell to select it, drag a rectangle to select many (Shift: add to the selection; Alt: start the rectangle on a cell), drag a selected cell to move them, Delete removes them. Right-drag pans.</div>
       <div id="dKeptStatus" class="astatus"></div>
       <div id="dSecKept" class="astatus"></div>
-      <div id="dMarkers" title="Each marker: shown or not (2D and 3D), its colour (2D, 3D and NeuroInfo), its NeuroInfo symbol, its name (NeuroInfo's marker name, and the .csv's first column) and its kept cells"></div>
+      <div id="dMarkers" title="Each marker: shown or not (2D and 3D), its colour (2D, 3D and NeuroInfo), its symbol (2D, unless Draw markers as circles, and NeuroInfo), its name (NeuroInfo's marker name, and the .csv's first column) and its kept cells"></div>
       <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
-          <div class="astatus">Export every shown marker with cells: each button opens a Save dialog in the Section Assembler's window (beside the JPX at first, then where you last saved), with a name filled in to change or keep.</div>
+          <div class="astatus">Export every shown marker with cells.</div>
           <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export .csv…</button><button id="dSaveXml" disabled title="A NeuroInfo data file: name.xml (opens in NeuroInfo with the JPX), and beside it name_transforms (the transforms now shown) and name_points.csv">Export for NeuroInfo (.xml)…</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>
@@ -217,10 +217,15 @@
       <span id="secOffset" class="dim"></span></div>
     <div class="group" id="cellSizeGroup" hidden title="How big the cells' circles are drawn here, in µm on the section: they grow and shrink as you zoom. A cell found larger than this is drawn at its own size. Auto: a size from how closely the cells sit (their typical distance to the nearest other cell, over every section: the same size for all), so that neighbours barely overlap; moving the slider turns Auto off. (The 3D view's dots have their own Dot size, in D.)">
       <label for="cellSize">Cells</label><input id="cellSize" type="range" min="5" max="120" step="1"><span id="cellSizeN" class="dim"></span>
-      <input id="cellSizeAuto" type="checkbox"><label for="cellSizeAuto">Auto</label></div>
+      <input id="cellSizeAuto" type="checkbox"><label for="cellSizeAuto">Auto</label>
+      <span class="nowrapPair" title="On: every marker's cells are drawn here as circles the size each cell was found at (to check the detection). Off: each marker in its symbol (chosen in D), drawn as big as the cell."><input id="dCircles" type="checkbox"><label for="dCircles">Draw markers as circles</label></span></div>
+    <div class="group"><button id="chanBtn" title="Open the Channels window: which channels are shown, their colours, and their black and white levels (2D and 3D: all sections)"><span class="tri">▼</span>Channels</button></div>
     <div class="group"><button id="fit" title="Fit the section in the panel">Fit</button></div>
   </div>
-  <div id="cutHost"><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
+  <div id="cutHost"><div id="chanWin" hidden><div id="chanHead"><span>Channels</span><button id="chanClose" title="Close">✕</button></div>
+    <div id="chanOff" class="astatus dim" hidden>C shows its own view of one channel: close C to set these.</div>
+    <div id="chanRows"></div>
+    <div class="chanBtns"><button id="chanAuto" title="Black and white levels from the section in view (every section uses them)">Auto</button><button id="chanReset" title="Back to the levels and colours Step 6 started with">Reset</button><span id="chanNote" class="bad"></span></div></div><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
   <div id="where"><span class="dim">Point at the section to name the region there. Wheel zooms, drag pans.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->

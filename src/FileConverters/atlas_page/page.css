@@ -124,6 +124,16 @@ body.split #status2d { display: block; }
 #secSliderLabel { color: var(--accent); white-space: nowrap; flex: none; width: 11.5em; text-align: right; overflow: hidden;
                   text-overflow: ellipsis; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
+/* "Drawing cells…": a banner across the middle of the 3D view (beside the 2D panel when it is open) */
+#cellsBusy { position: fixed; top: 45%; left: 0; right: 0; transform: translateY(-50%); z-index: 6; pointer-events: none;
+             background: rgba(18, 21, 28, .88); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+             padding: 18px 0; color: var(--text); font-size: 26px; font-weight: 600; letter-spacing: .02em;
+             display: flex; align-items: center; justify-content: center; gap: 16px; }
+#cellsBusy[hidden] { display: none; }
+body.split #cellsBusy { right: var(--twod); }
+#cellsBusy .spin { width: 24px; height: 24px; border: 3px solid var(--accent); border-top-color: transparent; border-radius: 50%;
+                   animation: cellsSpin .8s linear infinite; }
+@keyframes cellsSpin { to { transform: rotate(360deg); } }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
         font-size: 15px; pointer-events: none; }
 #twod { position: fixed; top: 0; right: 0; bottom: var(--dock); width: var(--twod); display: none; flex-direction: column;

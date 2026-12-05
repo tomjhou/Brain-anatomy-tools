@@ -60,6 +60,7 @@ borders.matrixAutoUpdate = false; borders.visible = false; borders.renderOrder =
 scene.add(borders);
 
 async function loadShell(info) {
+  shellTops.clear();                             // (the arrows' heights: from this brain)
   if (shell) { scene.remove(shell); shell.geometry.dispose(); shell = null; }
   if (!info) return;
   const buf = await (await fetch('shell.bin')).arrayBuffer();
@@ -144,7 +145,8 @@ export function addSection(info, order) {
 }
 
 // ---- anchors: an orange arrow above each anchor section, on the atlas's midline in the section's own plane, pointing
-// down (ventral) at the top of its tissue. Placed again whenever the anchors change (edit.js's 'editstate') or a section
+// down (ventral) at the top of the atlas brain in that plane (the highest point of the brain's slice there: not the
+// tissue's, which a tear or a missing edge would pull down; without the brain, the tissue's). Placed again whenever the anchors change (edit.js's 'editstate') or a section
 // moves (main.js calls placeAnchorArrows after 'matrices' and 'add').
 const MIDLINE_X = 5687.5;                        // (um: atlas_alignment.ATLAS_CENTRE_UM's ML)
 const ARROW = { gap: 200, shaft: 330, head: 210, shaftR: 45, headR: 120, color: 0xff8c1a };
@@ -181,6 +183,36 @@ function makeArrow() {                           // (pointing along +y, its tip 
   scene.add(g);
   return g;
 }
+// The most dorsal point (smallest y) where the plane through e's origin, spanned by its s and t axes, cuts the brain
+// shell; Infinity: no shell, or no cut. Kept per plane (the arrows are placed again on every move of any section).
+const shellTops = new Map();
+function shellTop(e) {
+  if (!shell) return Infinity;
+  const n = new THREE.Vector3(e[0], e[1], e[2]).cross(new THREE.Vector3(e[4], e[5], e[6]));
+  if (n.lengthSq() < 1e-18) return Infinity;
+  n.normalize();
+  const c = n.x * e[12] + n.y * e[13] + n.z * e[14];
+  const key = [n.x, n.y, n.z].map(v => v.toFixed(5)).join(',') + '|' + c.toFixed(2);
+  if (shellTops.has(key)) return shellTops.get(key);
+  const v = shell.geometry.attributes.position.array, f = shell.geometry.index.array;
+  const nv = v.length / 3, d = new Float32Array(nv);
+  for (let i = 0; i < nv; i++) d[i] = n.x * v[3 * i] + n.y * v[3 * i + 1] + n.z * v[3 * i + 2] - c;
+  let top = Infinity;
+  const edge = (a, b) => {                       // (the y where the plane crosses edge a-b, if it does)
+    const da = d[a], db = d[b];
+    if ((da > 0) === (db > 0)) return;
+    const y = v[3 * a + 1] + (v[3 * b + 1] - v[3 * a + 1]) * (da / (da - db));
+    if (y < top) top = y;
+  };
+  for (let i = 0; i < f.length; i += 3) {
+    const a = f[i], b = f[i + 1], k = f[i + 2];
+    edge(a, b); edge(b, k); edge(k, a);
+  }
+  if (shellTops.size > 500) shellTops.clear();
+  shellTops.set(key, top);
+  return top;
+}
+
 export function placeAnchorArrows() {
   for (const [id, g] of arrows) if (!anchorIds.has(id) || !sections.has(id)) {
     if (hoverArrow === g) { hoverArrow = null; renderer.domElement.style.cursor = ''; }
@@ -196,10 +228,12 @@ export function placeAnchorArrows() {
     const at = t => { const u = sOf(t); return new THREE.Vector3(e[0] * u + e[4] * t + e[12], e[1] * u + e[5] * t + e[13], e[2] * u + e[6] * t + e[14]); };
     const p0 = at(0), dir = at(1).sub(p0).normalize();
     if (dir.y < 0) dir.negate();                 // (pointing ventral: +y)
-    // the top of the tissue: its outline's most dorsal point (smallest y), as a place along the midline
-    let top = Infinity;
-    const o = s.outline;
-    for (let i = 0; i + 1 < o.length; i += 2) top = Math.min(top, e[1] * o[i] + e[5] * o[i + 1] + e[13]);
+    // the top of the atlas brain in the section's plane (else of the tissue: its outline's most dorsal point, smallest y)
+    let top = shellTop(e);
+    if (!isFinite(top)) {
+      const o = s.outline;
+      for (let i = 0; i + 1 < o.length; i += 2) top = Math.min(top, e[1] * o[i] + e[5] * o[i + 1] + e[13]);
+    }
     if (!isFinite(top)) top = Math.min(p0.y, at(1).y);
     const k = Math.abs(dir.y) > 1e-6 ? (top - ARROW.gap - p0.y) / dir.y : 0;   // (the tip: just above the tissue)
     const tip = p0.clone().addScaledVector(dir, k);
@@ -239,7 +273,7 @@ export async function reloadShell() {
   const data = await (await fetch('scene.json', { cache: 'no-store' })).json();
   await loadShell(data.shell);
   state.planeFrame = data.frame;
-  applyVisibility(); draw();
+  applyVisibility(); placeAnchorArrows(); draw();
 }
 
 export async function loadScene() {

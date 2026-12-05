@@ -574,9 +574,11 @@ export async function folderCells() {
       return;
     }
     ks.textContent = `Loading the cells that came with these transforms (${fc.name})…`;
-    const r = await fetch('detect/folder_cells.csv');
-    if (!r.ok) throw new Error(await r.text() || `${r.status}`);
-    await addCsv(fc.name, await r.text(), { folder: true, replaceAll: true });
+    await cellsBusy(async () => {
+      const r = await fetch('detect/folder_cells.csv');
+      if (!r.ok) throw new Error(await r.text() || `${r.status}`);
+      await addCsv(fc.name, await r.text(), { folder: true, replaceAll: true });
+    });
   } catch (e) {
     ks.textContent = `Couldn\u2019t load the cells that came with these transforms: ${e.message}`;
   } finally { folderCellsBusy = false; }
@@ -596,11 +598,22 @@ function askFolderCells(fc, n, markers) {
 // the run's cells as the Section Assembler has them (also after other transforms were loaded: their atlas places changed)
 export async function reloadRunCells() {
   if (!dstate || !dstate.available) return;
-  const r = await (await fetch('detect/results.json')).json();
-  keptCells.clear();
-  for (const [mid, secs] of Object.entries(r.markers || {}))
-    for (const [id, cells] of Object.entries(secs)) keptOf(mid).set(id, cells);
-  rebuildPoints(); drawCut(); showSectionKept();
+  await cellsBusy(async () => {
+    const r = await (await fetch('detect/results.json')).json();
+    keptCells.clear();
+    for (const [mid, secs] of Object.entries(r.markers || {}))
+      for (const [id, cells] of Object.entries(secs)) keptOf(mid).set(id, cells);
+    rebuildPoints(); drawCut(); showSectionKept();
+    await nextFrame();                                // (gone once they are on screen)
+  });
+}
+// "Drawing cells…" over the 3D view while fn runs (nested: shown until the last one ends); it gets a frame to show first
+let cellsBusyN = 0;
+const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+async function cellsBusy(fn) {
+  if (cellsBusyN++ === 0) { $('cellsBusy').hidden = false; await nextFrame(); }
+  try { return await fn(); }
+  finally { if (--cellsBusyN === 0) $('cellsBusy').hidden = true; }
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----
@@ -1364,7 +1377,7 @@ function addCsv(name, text, opts = {}) {
 // the placed cells become markers (one per marker name: kept cells like any others, their colour, symbol and name
 // editable in D, and exported); those on no section stay here as a set shown in 3D only. Without one, the set is drawn.
 async function placeOnSections(name, sets, opts = {}) {
-  try { return await placeOnSectionsNow(name, sets, opts); }
+  try { return await cellsBusy(() => placeOnSectionsNow(name, sets, opts)); }
   finally {                                       // (whatever is left of the sets is shown now: on no section, or not made markers)
     if (sets.some(s => s.pending)) {
       for (const s of sets) s.pending = false;

@@ -496,6 +496,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   section and run while any is stale are refused (stale_error), C shows #dStale and greys Find; cells found stay.
   Export dialogs from there: _ask_save_in_aligner (Step 4's window). close_atlas_view calls close() on the detector and
   frame_tiles (frees the decoded frames, ends their threads): opened and closed repeatedly from Step 4.
+  #cellsBusy ("Drawing cells…", over the 3D view): detect.js cellsBusy(fn), counted, around reloadRunCells, the folder's
+  cells load and placeOnSections.
   D has one Export… (#dSave): #exportDlg picks ".xml for NeuroInfo + .csv" (op export_xml, which writes the csv too) or
   ".csv only" (op export); last choice in localStorage atlas3d.exportKind (default the .xml).
   Closing with cells at stake: atlas_step5.ok_to_stop_detection(root, sia) asks (default No) when a run is going, or when

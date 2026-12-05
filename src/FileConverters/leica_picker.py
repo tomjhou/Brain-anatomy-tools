@@ -4,12 +4,14 @@
 
 The tree is the project's own (sequences, then a folder per brain, its images), each line with a tick box: ticking a folder ticks
 every image under it that can be used (a click on a line ticks or unticks it; a folder's box ticks all its images, or unticks them
-all when all are ticked). Columns: size, channels, pixel size; images the assembler can't take (not stitched, a z-stack, unreadable)
+all when all are ticked). "Tick all" (or Ctrl+A) ticks every usable image in the project, folders or not (a project with no
+folders has no folder box to do it); with all ticked it is "Untick all". Shift+click on an image: every image from the one
+clicked before to this one (as shown: not those in closed folders) is ticked, or unticked, as that one was left. Columns: size, channels, pixel size; images the assembler can't take (not stitched, a z-stack, unreadable)
 are greyed out with the reason, and can't be ticked. Clicking an image shows its thumbnail (thumb(xlif) -> RGB uint8 array, made in
 the background). Order: as listed in the project (LAS X's order), or by the number in each image's name (where the project lists
 them in the order they were scanned, e.g. two slides scanned in turn: section 1, 8, 2, 9, ...).
 
-No Tk in the functions above choose_images (rows, order_selection, check_selection): they are what the tests exercise.
+No Tk in the functions above choose_images (rows, order_selection, check_selection, ids_between): they are what the tests exercise.
 """
 import os
 import re
@@ -87,6 +89,15 @@ def check_selection(all_rows, ticked):
     return problems
 
 
+def ids_between(all_rows, a, b, shown=lambda r: True):
+    """The usable images from image a to image b (either way round, both included), in the listed order, of those shown."""
+    order = [r["id"] for r in all_rows if r["kind"] == "image" and r["usable"] and shown(r)]
+    if a not in order or b not in order:
+        return [b] if b in order else []
+    i, j = sorted((order.index(a), order.index(b)))
+    return order[i:j + 1]
+
+
 def folders_of(all_rows, ticked):
     names = {r["id"]: r["name"] for r in all_rows if r["kind"] == "folder"}
     return sorted({names.get(r["parent"], "(top)") for r in all_rows if r["kind"] == "image" and r["id"] in ticked and r["usable"]})
@@ -109,8 +120,8 @@ def choose_images(parent, xlef_path, thumb=None):
     f = ttk.Frame(dlg, padding=12)
     f.pack(fill=tk.BOTH, expand=True)
     n_img = sum(1 for r in all_rows if r["kind"] == "image")
-    ttk.Label(f, text=f"{os.path.basename(xlef_path)}: {n_img} images. Tick the ones to add (a folder's box ticks all its images; "
-                      "a project is usually one brain, one folder).", wraplength=820, justify="left").pack(anchor="w")
+    ttk.Label(f, text=f"{os.path.basename(xlef_path)}: {n_img} images. Tick the ones to add (a folder's box ticks all its images, "
+                      "Tick all every image; a project is usually one brain, one folder).", wraplength=820, justify="left").pack(anchor="w")
     body = ttk.Frame(f)
     body.pack(fill=tk.BOTH, expand=True, pady=(8, 0))
     left = ttk.Frame(body)
@@ -160,13 +171,29 @@ def choose_images(parent, xlef_path, thumb=None):
         fs = folders_of(all_rows, ticked)
         var_count.set(f"{n} image{'s' if n != 1 else ''} ticked" + (f", in {len(fs)} folders" if len(fs) > 1 else ""))
         add_btn.state(["!disabled"] if n else ["disabled"])
+        all_btn.config(text="Untick all" if usable_ids and all(i in ticked for i in usable_ids) else "Tick all")
 
-    def toggle(rid):
+    last = {"id": None}                           # (the image clicked last: where a Shift+click's range starts)
+
+    def shown(r):                                 # (not inside a closed folder)
+        p = r["parent"]
+        while p:
+            if not tree.item(p, "open"):
+                return False
+            p = by_id[p]["parent"]
+        return True
+
+    def toggle(rid, shift=False):
         r = by_id[rid]
         if r["kind"] == "image":
             if not r["usable"]:
                 return
-            ticked.symmetric_difference_update({rid})
+            if shift and last["id"] is not None:
+                span = ids_between(all_rows, last["id"], rid, shown)
+                (ticked.update if last["id"] in ticked else ticked.difference_update)(span)
+            else:
+                ticked.symmetric_difference_update({rid})
+            last["id"] = rid
         else:
             imgs = [i for i in images_under(rid) if by_id[i]["usable"]]
             if imgs and all(i in ticked for i in imgs):
@@ -181,7 +208,7 @@ def choose_images(parent, xlef_path, thumb=None):
             # (a click on the little open/close arrow of a folder only opens or closes it)
             if tree.identify_element(event.x, event.y).endswith("indicator"):
                 return
-            toggle(rid)
+            toggle(rid, shift=bool(event.state & 0x0001))
 
     tree.bind("<Button-1>", on_click, add="+")
     tree.bind("<space>", lambda e: tree.focus() and toggle(tree.focus()))
@@ -233,6 +260,20 @@ def choose_images(parent, xlef_path, thumb=None):
     buttons = ttk.Frame(f)
     buttons.pack(fill=tk.X, pady=(10, 0))
     var_count = tk.StringVar()
+    usable_ids = [r["id"] for r in all_rows if r["kind"] == "image" and r["usable"]]
+
+    def tick_all(_event=None):
+        if usable_ids and all(i in ticked for i in usable_ids):
+            ticked.difference_update(usable_ids)
+        else:
+            ticked.update(usable_ids)
+        redraw()
+        return "break"
+
+    all_btn = ttk.Button(buttons, text="Tick all", command=tick_all)
+    all_btn.pack(side=tk.LEFT, padx=(0, 10))
+    if not usable_ids:
+        all_btn.state(["disabled"])
     ttk.Label(buttons, textvariable=var_count).pack(side=tk.LEFT)
     result = {"paths": None}
 
@@ -254,6 +295,8 @@ def choose_images(parent, xlef_path, thumb=None):
     add_btn.pack(side=tk.RIGHT, padx=(0, 6))
     redraw()
     dlg.bind("<Escape>", lambda e: dlg.destroy())
+    dlg.bind("<Control-a>", tick_all)
+    dlg.bind("<Control-A>", tick_all)
     place_on_parent_monitor(dlg, parent)
     dlg.deiconify()
     dlg.grab_set()

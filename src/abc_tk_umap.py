@@ -84,6 +84,9 @@ DEFAULT_LABEL_INDEX = 1
 TRANSLUCENT = 0.3                                  # how opaque one cell's dot is with the Translucent box ticked (overlapping dots add up)
 OPACITIES = (0.15, 0.25, 0.35, 0.5, 0.75, 1.0)      # the Opacity slider's stops, low to high: how opaque one cell's dot is (overlapping dots add up)
 DEFAULT_OPACITY_INDEX = 5                          # (fully opaque: the dots on top hide the ones below)
+# The CCF atlas slider: how opaque the atlas outlines are, 0-100% in steps of 10% (the cells are always drawn in full)
+CCF_MIX_STOPS = tuple(range(0, 101, 10))
+CCF_MIX_DEFAULT = 10                               # (fully opaque)
 LABEL_ZOOM_CAP = 5.0               # the group numbers grow with the zoom up to this, then stay the same size
 LAYOUT_SETTLE_MS = 150             # dragging the divider (or the window's edge) changes the section pane's width many times a second: the panels are laid out and drawn again this long after it stops
 HOVER_LABEL_PX = 170               # the cell tip's table (CellTip): its first column wraps here
@@ -1090,7 +1093,8 @@ class PointCanvas:
         self.compose_pending = None
         self.outlines = None                        # closed outlines (arrays of (x, y) in data units) drawn over the points: the CCF's regions
         self.outline_px = 1                         # how wide the outlines are (pixels): twice as wide at the largest section map size
-        self.cell_alpha = 1.0                       # how opaque the cells are: lowered by the CCF atlas slider, so the outlines (always opaque) stand out
+        self.cell_alpha = 1.0                       # how opaque the cells are (always full now; kept for the drawing and the export)
+        self.outline_alpha = 1.0                    # how opaque the CCF outlines are: the CCF atlas slider
         c = self.canvas
         c.bind("<Configure>", lambda e: self.on_resize())
         c.bind("<MouseWheel>", lambda e: self.zoom_at(e.x, e.y, 1.25 if e.delta > 0 else 0.8))
@@ -1298,7 +1302,7 @@ class PointCanvas:
         first, usually the whole view) and the last three."""
         if self.vsize is not None or self.moving or self.base is None:
             return
-        look = (id(self.layers), self.dot_factor, self.opacity, tuple(self.bgcolor), id(self.outlines), self.cell_alpha, self.panel_zoom, self.size())
+        look = (id(self.layers), self.dot_factor, self.opacity, tuple(self.bgcolor), id(self.outlines), self.cell_alpha, self.outline_alpha, self.panel_zoom, self.size())
         if look != self.cache_look:
             self.cache_look, self.view_cache = look, []
         self.view_cache = [e for e in self.view_cache if abs(e[3] / self.scale - 1.0) > 0.02]
@@ -1585,9 +1589,15 @@ class PointCanvas:
             dy = (p[:, 1] - cy) * scale
             py = (-dy if self.flip_y else dy) + h / 2 - oy
             shown.append(np.round(np.column_stack([px, py])).astype(np.int32))
-        if shown:
+        a = self.outline_alpha
+        if shown and a > 0.001:
             ink = (215, 215, 215) if sum(self.bgcolor) < 300 else (90, 90, 90)
-            cv2.polylines(img, shown, True, ink, self.outline_px, cv2.LINE_AA)
+            if a >= 0.999:
+                cv2.polylines(img, shown, True, ink, self.outline_px, cv2.LINE_AA)
+            else:                                   # (see-through: drawn on a copy, then blended in)
+                over = img.copy()
+                cv2.polylines(over, shown, True, ink, self.outline_px, cv2.LINE_AA)
+                cv2.addWeighted(over, a, img, 1.0 - a, 0, dst=img)
 
     def marker_kernel(self, code, d):
         """The kernel with which a maximum filter makes a marker of this code and diameter d out of a point (cached)."""
@@ -2208,15 +2218,15 @@ class UmapWindow(ExportsMixin):
                                   "cells: a minute or so).")
         ccf_row = ttk.Frame(bars)                                                              # (its slider, under it)
         ccf_row.grid(row=2, column=5, sticky="w", padx=(22, 6))
-        self.var_ccf_opacity = tk.IntVar(bars, DEFAULT_OPACITY_INDEX)                          # (full: the cells as they are)
+        self.var_ccf_opacity = tk.IntVar(bars, CCF_MIX_DEFAULT)                               # (a stop of CCF_MIX_STOPS: the outlines' %)
         ccf_shown = ttk.Label(ccf_row, width=5)
-        self.ccf_scale = self.stop_slider(ccf_row, ccf_shown, self.var_ccf_opacity, len(OPACITIES), self.apply_ccf_opacity, lambda i: f"{OPACITIES[i] * 100:g}%",
-                                          length=90)            # (shorter than the others, so that the values of the sliders on the left have room)
+        self.ccf_scale = self.stop_slider(ccf_row, ccf_shown, self.var_ccf_opacity, len(CCF_MIX_STOPS), self.apply_ccf_opacity,
+                                          lambda i: f"{CCF_MIX_STOPS[i]}%", length=90)   # (shorter than the others: the values on the left need room)
         self.ccf_scale.pack(side=tk.LEFT)
         ccf_shown.pack(side=tk.LEFT, padx=(4, 0))
         self.ccf_scale.state(["disabled"])                                                      # (until the atlas is shown)
-        HoverTip(self.ccf_scale, lambda: "How opaque the cells are while the CCF atlas is shown: lower it to see the outlines better. "
-                                         "The outlines stay fully opaque.")
+        HoverTip(self.ccf_scale, lambda: "How opaque the CCF atlas outlines are: 0% hides them, 100% draws them in full. The cells are "
+                                         "always drawn in full.")
         self.ccf_outlines = None
         self.panel_zoom = 1.0                                                                  # (the whole-panel zoom: see set_panel_zoom)
         self.zoom_burst = None                                                                 # (a run of wheel steps being shown on a snapshot: see zoom_step)
@@ -2729,31 +2739,35 @@ class UmapWindow(ExportsMixin):
             pass                                                # (the window is gone)
 
     def apply_ccf_opacity(self):
-        """The CCF atlas slider: the cells of the section maps are drawn again, more or less see-through (the outlines are not)."""
+        """The CCF atlas slider: the section maps drawn again, the outlines more or less see-through (the cells in full)."""
         if not self.var_ccf.get():
             return
-        a = OPACITIES[self.var_ccf_opacity.get()]
+        a = self.ccf_mix()
         for t in self.tiles:
-            t["pc"].cell_alpha = a
+            t["pc"].cell_alpha, t["pc"].outline_alpha = 1.0, a
             if self.frame_visible(t["frame"]):
                 t["pc"].request_draw()
             else:
                 t["pc"].stale = True
+
+    def ccf_mix(self):
+        """How opaque the outlines are at the CCF atlas slider's stop."""
+        return CCF_MIX_STOPS[self.var_ccf_opacity.get()] / 100.0
 
     def apply_ccf(self):
         """The CCF atlas checkbox: show or hide the regions' outlines on the section maps (made the first time it is ticked)."""
         self.ccf_scale.state(["!disabled"] if self.var_ccf.get() else ["disabled"])
         if not self.var_ccf.get():
             for t in self.tiles:
-                t["pc"].cell_alpha = 1.0                                   # (the cells as they are again)
+                t["pc"].cell_alpha = t["pc"].outline_alpha = 1.0           # (the cells as they are again)
                 t["pc"].set_outlines(None)
             return
         if self.ccf_outlines is None and not self.load_ccf():
             self.var_ccf.set(False)
             return
-        a = OPACITIES[self.var_ccf_opacity.get()]
+        a = self.ccf_mix()
         for t in self.tiles:
-            t["pc"].cell_alpha = a
+            t["pc"].cell_alpha, t["pc"].outline_alpha = 1.0, a
             t["pc"].set_outlines(self.ccf_outlines.get(t["label"]))
 
     def load_ccf(self):

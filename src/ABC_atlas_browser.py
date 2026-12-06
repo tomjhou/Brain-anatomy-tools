@@ -1063,37 +1063,84 @@ def choose_atlas_cache_location():
     return chosen
 
 
+def release_label(manifest_name):
+    """'releases/20261201/manifest.json' -> '2026-12-01' (else the name as it is)."""
+    m = re.search(r'(\d{4})(\d{2})(\d{2})', str(manifest_name or ''))
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else str(manifest_name)
+
+
 def offer_atlas_release_update(cache):
-    """If a newer ABC atlas release exists online than the one this cache last
-    used, ask (dialog, or console if no GUI) whether to switch to it. Switching
-    is remembered by the library itself (_manifest_last_used.txt in the cache),
-    so later runs load the new release without asking. Declining isn't
-    remembered: the question comes back every startup until they switch."""
+    """If a newer ABC atlas release exists online than the one this cache last used: its manifest (the list of the atlas's files, a few
+    hundred KB) is fetched and compared with the one in use, for the atlas files on this computer (abc_core.release_changes_in_use). None of
+    them changes (the usual case: a release mostly adds or revises other projects of the atlas): switched to it, and said so. Some do: asked
+    first, listing them (switching downloads their new versions, the raw expression data's by-gene copy is then made again); declining is
+    not remembered, so it is asked again at the next start. Switching is remembered by the library (_manifest_last_used.txt in the cache)."""
     current = cache.current_manifest
     latest = cache.latest_manifest_file
     if not current or current == latest:
         return
-
-    message = "\n".join([
-        "A newer ABC atlas release is available online:",
-        f"    in use:  {current}",
-        f"    newest:  {latest}",
-        "",
-        "Switching may re-download any data files that changed between releases (already-downloaded files are kept), "
-        "and results saved from the older release may no longer match new runs.",
-        "",
-        "Switch to the newest release?",
-    ])
-    print("\n" + message + "\n")
+    import centered_dialog
+    import abc_core
+    inner = cache.cache
+    changes = None
     try:
-        import centered_dialog
-        switch = centered_dialog.ask_yes_no("Newer ABC atlas release", message)
-    except Exception:
-        # No GUI available: fall back to the console.
+        if not (inner._cache_dir / latest).exists():
+            inner._download_manifest(latest)
+        with open(inner._cache_dir / current, encoding='utf-8') as f:
+            old_data = json.load(f)
+        with open(inner._cache_dir / latest, encoding='utf-8') as f:
+            new_data = json.load(f)
+        changes = abc_core.release_changes_in_use(old_data, new_data, inner._cache_dir)
+    except Exception as e:
+        print(f"Could not compare the atlas releases ({type(e).__name__}: {e}).")
+    old_label, new_label = release_label(current), release_label(latest)
+
+    if changes == []:
+        switch = True
+        message = (f"The Allen atlas has a new release ({new_label}; this browser was using {old_label}), and the browser now uses it.\n\n"
+                   "None of the atlas files on this computer change with it (it adds or revises other datasets of the Allen atlas), "
+                   "so nothing is downloaded again.")
+        print("\n" + message + "\n")
         try:
-            switch = input("Switch? [y/N] ").strip().lower() in ('y', 'yes')
-        except EOFError:
-            switch = False
+            centered_dialog.info("New atlas release", message)
+        except Exception:
+            pass
+    else:
+        if changes:
+            def ver(v):
+                return release_label(v) if v else "removed"
+            shown = changes[:12]
+            lines = [f"    {c['name']}:  {release_label(c['old_version'])} \u2192 {ver(c['new_version'])}" for c in shown]
+            if len(changes) > len(shown):
+                lines.append(f"    ...and {len(changes) - len(shown)} more")
+            gb = sum(c['size'] for c in changes) / 1e9
+            raw = ATLAS_CORE_FILES[1]
+            raw_changes = any(c['name'] == f"{raw[1]}: {raw[2]}" for c in changes)
+            removed = any(c['new_version'] is None for c in changes)
+            parts = [f"The Allen atlas has a new release ({new_label}; this browser uses {old_label}). It changes "
+                     f"{len(changes)} of the atlas file{'s' if len(changes) != 1 else ''} on this computer:", "", *lines, "",
+                     f"Switching downloads the new versions ({gb:.1f} GB) as they are needed (the core files at once, in the background). "
+                     "The old files are kept. Results saved with the older release may not match new runs exactly."]
+            if raw_changes:
+                parts += ["", "The by-gene copy of the raw expression data (which makes genes show quickly) is made again for the new version "
+                             "once it has downloaded, in the background."]
+            if removed:
+                parts += ["", "A file marked \"removed\" is not in the new release: what uses it may stop working."]
+            parts += ["", "Switch to the new release? (If not, you are asked again the next time the program starts.)"]
+        else:                                           # (the comparison failed: asked as before)
+            parts = ["A newer ABC atlas release is available online:", f"    in use:  {old_label}", f"    newest:  {new_label}", "",
+                     "Switching may re-download any data files that changed between releases (already-downloaded files are kept), "
+                     "and results saved from the older release may no longer match new runs.", "", "Switch to the newest release?"]
+        message = "\n".join(parts)
+        print("\n" + message + "\n")
+        try:
+            switch = centered_dialog.ask_yes_no("New atlas release", message)
+        except Exception:
+            # No GUI available: fall back to the console.
+            try:
+                switch = input("Switch? [y/N] ").strip().lower() in ('y', 'yes')
+            except EOFError:
+                switch = False
 
     if switch:
         print(f"Switching ABC atlas release to {latest}.")
@@ -1441,6 +1488,72 @@ if atlas_is_online:
         start_atlas_prefetch(abc_cache)
     except Exception as e:
         print(f"Could not check whether the atlas data needs downloading ({e}).")
+
+
+def start_by_gene_build(cache):
+    """Builds the by-gene copy of the raw MERFISH expression data in the background if it is missing (see abc_core.BY_GENE_VERSION): so that
+    showing a gene reads a few MB instead of looking through 2.5 GB of the raw file. Checked at every start, so it is made on a new installation
+    once the raw file has downloaded (waited for here, if the start-up download is fetching it), on an existing one the first time it starts with
+    this, and again if it is deleted or was cut short. It runs at background priority (the disk is left to the browser first), takes a few
+    minutes, and only one copy of the apps builds it at a time. Genes are read from the raw file, as before, until it is done."""
+    import abc_core
+    directory, file_name = ATLAS_CORE_FILES[1][1], ATLAS_CORE_FILES[1][2]
+
+    def work():
+        try:
+            path, _size, present = metadata_file_status(cache, directory, file_name)
+            while not present and atlas_prefetch['thread'] is not None and atlas_prefetch['thread'].is_alive():
+                time.sleep(15)                                   # (the start-up download is still fetching it)
+                path, _size, present = metadata_file_status(cache, directory, file_name)
+            if not present or path is None or abc_core.by_gene_info(path) is not None:
+                return
+            need = abc_core.by_gene_size_needed(path)
+            if need is None:
+                return                                           # (a raw file this reader can't take: genes read through anndata, as before)
+            free = shutil.disk_usage(path.parent).free
+            if free < need + 2e9:
+                print(f"Not making the by-gene copy of the raw expression data (it needs {need / 1e9:.1f} GB, and {free / 1e9:.1f} GB is free beside "
+                      "the atlas): genes are read from the raw file, which is slower the first time in a while. It is tried again at the next start.")
+                return
+            import instance_lock
+            lock = instance_lock.Lock("by_gene")
+            if not lock.acquire("making the by-gene copy of the raw expression data"):
+                return                                           # (another copy of the app is making it)
+            try:
+                if abc_core.by_gene_info(path) is not None:
+                    return
+                if sys.platform == 'win32':
+                    try:                                         # (background priority, the disk's included: the browser's own reads go first)
+                        import ctypes
+                        ctypes.windll.kernel32.SetThreadPriority(ctypes.windll.kernel32.GetCurrentThread(), 0x00010000)
+                    except Exception:
+                        pass
+                print(f"Making a by-gene copy of the raw expression data in the background ({need / 1e9:.1f} GB, a few minutes, one time only), so "
+                      f"that genes show quickly: {abc_core.by_gene_folder(path).parent}", flush=True)
+                shown = [0]
+
+                def progress(fraction):
+                    pct = int(fraction * 10) * 10
+                    if pct > shown[0] and pct < 100:
+                        shown[0] = pct
+                        print(f"By-gene copy: {pct}%", flush=True)
+                started = time.time()
+                import keep_awake
+                with keep_awake.keep_awake("making the by-gene copy of the expression data"):
+                    abc_core.build_by_gene_copy(path, progress=progress)
+                print(f"By-gene copy of the raw expression data done ({(time.time() - started) / 60:.1f} minutes): genes now show quickly.", flush=True)
+            finally:
+                lock.release()
+        except Exception as e:
+            print(f"Could not make the by-gene copy of the raw expression data ({type(e).__name__}: {e}); genes are read from the raw file, as "
+                  "before. It is tried again at the next start.", flush=True)
+    threading.Thread(target=work, daemon=True, name="by-gene copy").start()
+
+
+try:
+    start_by_gene_build(abc_cache)
+except Exception as e:
+    print(f"Could not check for the by-gene copy of the expression data ({e}).")
 startup_note("Atlas manifest ready.")
 
 CELL_TYPE_OPTIONS = {'1': 'Neurons', '2': 'NonNeurons', '3': 'All'}

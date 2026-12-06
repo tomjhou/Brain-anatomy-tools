@@ -891,6 +891,46 @@ def metadata_file_status(abc_cache, directory, file_name):
         return None, None, None
 
 
+def manifest_files(manifest_data):
+    """Every file an atlas release manifest (its JSON, as a dict) lists: {"directory: name[/kind]": {url, version, size, relative_path,
+    file_hash}}. (The manifest nests them as file_listing -> directory -> kind of data -> name [-> kind of file] -> "files" -> file type.)"""
+    out = {}
+
+    def walk(node, names):
+        if not isinstance(node, dict):
+            return
+        files = node.get("files")
+        if isinstance(files, dict) and files:
+            info = next(iter(files.values()))
+            if isinstance(info, dict) and "relative_path" in info:
+                out[names[0] + ": " + "/".join(names[2:])] = info
+                return
+        for k, v in node.items():
+            walk(v, names + [k])
+    for directory, node in (manifest_data.get("file_listing") or {}).items():
+        walk(node, [directory])
+    return out
+
+
+def release_changes_in_use(old_data, new_data, cache_dir):
+    """What switching from the release manifest old_data to new_data (JSON dicts) changes among the atlas files on this computer (those of the
+    old release that are downloaded, under cache_dir): [{"name", "old_version", "new_version" (None: the new release no longer has it),
+    "size" (bytes to download, 0 if none)}], sorted by name. Empty: none of them changes, so switching downloads nothing again."""
+    cache_dir = Path(cache_dir)
+    old, new = manifest_files(old_data), manifest_files(new_data)
+    changes = []
+    for name, o in old.items():
+        if not (cache_dir / o["relative_path"]).exists():
+            continue                                    # (not on this computer: nothing to lose or download again)
+        n = new.get(name)
+        if n is None:
+            changes.append({"name": name, "old_version": o.get("version"), "new_version": None, "size": 0})
+        elif n.get("relative_path") != o["relative_path"] or n.get("file_hash") != o.get("file_hash"):
+            changes.append({"name": name, "old_version": o.get("version"), "new_version": n.get("version"),
+                            "size": 0 if (cache_dir / n["relative_path"]).exists() else int(n.get("size") or 0)})
+    return sorted(changes, key=lambda c: c["name"])
+
+
 def file_complete(abc_cache, attributes):
     """Whether an atlas file is in the local cache whole. abc_atlas_access writes a download straight to its final name, so a download cut
     short (the program closed partway) leaves a file that is there but not whole; it records the ones that finished, and when the file is next
@@ -1627,6 +1667,17 @@ class _CsrColumnReader:
             runs.append((first, int(addrs[run[0]] // dt.itemsize), min(int(starts[run[-1]]) + size, n) - first))
         return dt, runs
 
+    def read(self, which, a, b):
+        """Elements a..b-1 of `which` (self.indices or self.data), as an array."""
+        dt, runs = which
+        m = self.maps[dt.str]
+        out = np.empty(b - a, dt)
+        for first, at, count in runs:
+            lo, hi = max(a, first), min(b, first + count)
+            if lo < hi:
+                out[lo - a:hi - a] = m[at + lo - first:at + hi - first]
+        return out
+
     def column(self, col):
         dt_i, runs_i = self.indices
         m = self.maps[dt_i.str]
@@ -1647,6 +1698,150 @@ class _CsrColumnReader:
         out = np.zeros(self.n_rows)
         out[np.searchsorted(self.indptr, pos, side="right") - 1] = vals
         return out
+
+
+# ---- The by-gene copy of the raw counts. The raw counts file keeps each cell's values together, so one gene's values for all the cells means
+# looking through every gene number in the file (2.5 GB: _CsrColumnReader), which is slow when the file is not in the computer's file cache (the
+# first gene shown in a while, on a hard drive tens of seconds). The copy keeps each gene's values together instead (a column-ordered matrix,
+# ~5 GB: the cells' numbers as int32, the counts as float32), so a gene is one read of a few MB. It is built once, in the background, beside
+# the raw file (name.by_gene/<group>/: colptr.npy, rows.npy, vals.npy, info.json), by the browser at start-up when it is missing
+# (start_by_gene_build in ABC_atlas_browser.py): right after the first download, and on an existing installation the first time it starts with
+# this. Until it is there, genes are read from the raw file as before. info.json is written last, and the folder is built under another name
+# and renamed when complete, so a copy cut short (the program closed) is never used: it is built again at the next start.
+
+BY_GENE_VERSION = 1
+
+
+def by_gene_folder(path, group="X"):
+    """Where the by-gene copy of `group` of the .h5ad file `path` is (or would be)."""
+    path = Path(path)
+    return path.with_name(path.stem + ".by_gene") / group.replace("/", "_")
+
+
+def by_gene_info(path, group="X"):
+    """The by-gene copy's info.json if the copy is there, complete and made from this file as it is now; else None."""
+    folder = by_gene_folder(path, group)
+    try:
+        with open(folder / "info.json", encoding="utf-8") as f:
+            info = json.load(f)
+        if info.get("version") != BY_GENE_VERSION or info.get("source_size") != os.path.getsize(path):
+            return None
+        return info
+    except (OSError, ValueError):
+        return None
+
+
+class _ByGeneReader:
+    """One gene's column from the by-gene copy (see BY_GENE_VERSION): the gene's own stretch of rows.npy and vals.npy."""
+
+    _readers = {}           # (file, group) -> reader (only ones that opened: a copy still being built is looked for again next time)
+
+    @classmethod
+    def reader_for(cls, path, group):
+        key = (str(path), group)
+        r = cls._readers.get(key)
+        if r is None:
+            info = by_gene_info(path, group)
+            if info is None:
+                return None
+            try:
+                r = cls._readers[key] = cls(by_gene_folder(path, group), info)
+            except Exception as e:
+                print(f"Could not open the by-gene copy of {Path(path).name} ({e}); reading genes from the file itself.", flush=True)
+                return None
+        return r
+
+    def __init__(self, folder, info):
+        self.n_rows, self.n_cols = int(info["shape"][0]), int(info["shape"][1])
+        self.colptr = np.load(folder / "colptr.npy")
+        self.rows = np.load(folder / "rows.npy", mmap_mode="r")
+        self.vals = np.load(folder / "vals.npy", mmap_mode="r")
+        if len(self.colptr) != self.n_cols + 1 or int(self.colptr[-1]) != len(self.rows) or len(self.rows) != len(self.vals):
+            raise ValueError("its pieces do not fit together")
+
+    def column(self, col):
+        a, b = int(self.colptr[col]), int(self.colptr[col + 1])
+        out = np.zeros(self.n_rows)
+        out[np.asarray(self.rows[a:b])] = self.vals[a:b]
+        return out
+
+
+def by_gene_size_needed(path, group="X"):
+    """Bytes the by-gene copy takes (8 per stored value), from the file's own description; None if it is not a CSR matrix that can be read."""
+    try:
+        r = _CsrColumnReader(path, group)
+    except Exception:
+        return None
+    return r.nnz * 8 + 1_000_000
+
+
+def build_by_gene_copy(path, group="X", progress=None, chunk=16_000_000):
+    """Builds the by-gene copy of `group` of the .h5ad file `path` (see BY_GENE_VERSION). `progress(fraction)` is called as it goes.
+    Two passes through the file: how many values each gene has (so where each gene's stretch starts), then the values, a block of cells at
+    a time, each block's values sorted by gene (stably: the cells stay in order) and written to their genes' stretches. Returns the folder.
+    Raises if the file can't be read this way (_CsrColumnReader). The caller makes sure only one copy of the app builds it at a time."""
+    import shutil
+    path = Path(path)
+    src = _CsrColumnReader(path, group)
+    n_rows, nnz = src.n_rows, src.nnz
+    with __import__("h5py").File(path, "r") as f:
+        n_cols = int(f[group].attrs["shape"][1])
+    final = by_gene_folder(path, group)
+    work = final.with_name(final.name + ".building")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    indptr = src.indptr
+    # blocks of whole cells, about `chunk` values each
+    edges = [0]
+    while edges[-1] < n_rows:
+        edges.append(int(min(n_rows, max(edges[-1] + 1, np.searchsorted(indptr, indptr[edges[-1]] + chunk, side="right") - 1))))
+    steps = 2 * (len(edges) - 1)
+    done = 0
+
+    counts = np.zeros(n_cols, np.int64)
+    for r0, r1 in zip(edges[:-1], edges[1:]):
+        cols = src.read(src.indices, int(indptr[r0]), int(indptr[r1]))
+        counts += np.bincount(cols, minlength=n_cols)[:n_cols]
+        done += 1
+        if progress:
+            progress(done / steps)
+    colptr = np.zeros(n_cols + 1, np.int64)
+    np.cumsum(counts, out=colptr[1:])
+    if colptr[-1] != nnz:
+        raise ValueError("the gene numbers do not add up")
+    np.save(work / "colptr.npy", colptr)
+
+    rows_out = np.lib.format.open_memmap(work / "rows.npy", mode="w+", dtype=np.int32, shape=(nnz,))
+    vals_out = np.lib.format.open_memmap(work / "vals.npy", mode="w+", dtype=np.float32, shape=(nnz,))
+    filled = colptr[:-1].copy()                         # (where each gene's next value goes)
+    for r0, r1 in zip(edges[:-1], edges[1:]):
+        a, b = int(indptr[r0]), int(indptr[r1])
+        cols = src.read(src.indices, a, b)
+        vals = src.read(src.data, a, b)
+        rows = np.repeat(np.arange(r0, r1, dtype=np.int32), np.diff(indptr[r0:r1 + 1]))
+        order = np.argsort(cols, kind="stable")
+        cols, rows, vals = cols[order], rows[order], vals[order]
+        per = np.bincount(cols, minlength=n_cols)[:n_cols]
+        at = 0
+        for g in np.flatnonzero(per):
+            n = int(per[g])
+            s = int(filled[g])
+            rows_out[s:s + n] = rows[at:at + n]
+            vals_out[s:s + n] = vals[at:at + n]
+            filled[g] += n
+            at += n
+        done += 1
+        if progress:
+            progress(done / steps)
+    rows_out.flush()
+    vals_out.flush()
+    del rows_out, vals_out
+    with open(work / "info.json", "w", encoding="utf-8") as f:
+        json.dump({"version": BY_GENE_VERSION, "source": path.name, "source_size": os.path.getsize(path), "group": group,
+                   "shape": [n_rows, n_cols], "nnz": nnz}, f)
+    shutil.rmtree(final, ignore_errors=True)
+    os.replace(work, final)
+    return final
 
 
 def _get_full_gene_column(expr_adata, gene_col, layer=None):
@@ -1672,10 +1867,15 @@ def _get_full_gene_column(expr_adata, gene_col, layer=None):
         return cached
     reader = None
     if getattr(expr_adata, "isbacked", False) and not expr_adata.is_view and expr_adata.filename is not None:
-        reader = _CsrColumnReader.reader_for(expr_adata.filename, "X" if layer is None else f"layers/{layer}")
+        group = "X" if layer is None else f"layers/{layer}"
+        reader = _ByGeneReader.reader_for(expr_adata.filename, group)           # (the by-gene copy, once built: a few MB per gene)
+        if reader is not None and (reader.n_rows != expr_adata.n_obs or reader.n_cols != expr_adata.n_vars):
+            reader = None
+        if reader is None:
+            reader = _CsrColumnReader.reader_for(expr_adata.filename, group)
         if reader is not None and reader.n_rows != expr_adata.n_obs:
             reader = None
-    if reader is not None:                  # (the raw counts: straight from the file, see _CsrColumnReader)
+    if reader is not None:                  # (the raw counts: from the by-gene copy, or straight from the file, see _CsrColumnReader)
         col = reader.column(int(gene_col))
         _expr_column_cache[key] = col
         return col

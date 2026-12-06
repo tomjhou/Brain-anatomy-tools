@@ -710,12 +710,13 @@ class ExportsMixin:
                                 else:
                                     ax.scatter(x[sub], y[sub], c=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2, linewidths=0,
                                                rasterized=raster)
-                    if pc.outlines:                                      # (the CCF atlas box: the regions' outlines, as on the screen)
+                    if pc.outlines and getattr(pc, "outline_alpha", 1.0) > 0.001:     # (the CCF atlas box: the regions' outlines, as on the screen)
                         from matplotlib.collections import LineCollection
                         seen = [np.vstack([p, p[:1]]) for p in pc.outlines
                                 if p[:, 0].max() >= xl[0] and p[:, 0].min() <= xl[1] and p[:, 1].max() >= yl[0] and p[:, 1].min() <= yl[1]]
                         ink = "#d7d7d7" if sum(pc.bgcolor) < 300 else "#5a5a5a"
-                        ax.add_collection(LineCollection(seen, colors=ink, linewidths=0.4 * pc.outline_px))        # (as wide as on the screen)
+                        ax.add_collection(LineCollection(seen, colors=ink, linewidths=0.4 * pc.outline_px,       # (as wide as on the screen,
+                                                     alpha=min(1.0, getattr(pc, "outline_alpha", 1.0))))     #  and as see-through)
                     for _it, a, b, c2, d in pc.rects:
                         ax.add_patch(Rectangle((a, b), c2 - a, d - b, fill=False, edgecolor="#ff8c00", linestyle=(0, (4, 2)), linewidth=1.2))
                     if pc.scalebar:

@@ -10403,6 +10403,69 @@ class XlefViewer:
                 return only
             only |= more
 
+    def _busy_file_jobs(self):
+        """The background jobs that may hold image files open for a long while (minutes): [(what, how to stop it)]."""
+        jobs = []
+        if self.download_thread is not None or self.download_queue:
+            jobs.append(("a download of full resolution from OneDrive (the file being downloaded finishes first)", self.stop_downloads))
+        if getattr(self, "export_job", None) is not None:
+            jobs.append(("an export (what it has written is deleted)", self.export_job.set))
+        if self.pyramid_job is not None:
+            jobs.append(("making pyramids (what it has written is taken back)", self.pyramid_job.cancel.set))
+        return jobs
+
+    def _files_free_for_moving(self):
+        """Before Save moves or renames files on disk (a rename with "Also rename the files and folders on disk", dragged images,
+        deleted ones): a file another job is reading can't be renamed on Windows. The quick readers (the image on screen, previews,
+        thumbnails) are stopped by Save itself, and a rename that finds a file still in use waits a little (see carry_out); these
+        longer jobs are asked about: True once none is left (stopped, and waited for), False to save nothing for now."""
+        jobs = self._busy_file_jobs()
+        if not jobs:
+            return True
+        what = "\n".join(f"• {w[0].upper()}{w[1:]}" for w, _ in jobs)
+        if ask_choice(self.root, "Files in use",
+                      f"Saving renames or moves files on disk, which can't be done while they are being read by:\n\n{what}\n\n"
+                      "Stop that, then save? (Nothing is saved until it has stopped.)",
+                      [("Stop it, then save", "stop"), ("Cancel", None)]) != "stop":
+            self.status.config(text="Not saved: files are in use (try again when the download, export or pyramids are done)")
+            return False
+        for _, stop in jobs:
+            stop()
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Waiting")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        label = ttk.Label(body, text="Waiting for it to stop ...", width=56)
+        label.pack(anchor=tk.W)
+        outcome = tk.StringVar(dlg, "")
+        ttk.Button(body, text="Cancel (save nothing)", command=lambda: outcome.set("cancel")).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: outcome.set("cancel"))
+        dlg.geometry(f"+{self.root.winfo_rootx() + 220}+{self.root.winfo_rooty() + 160}")
+        self.files_wait_dialog = dlg            # (for tests)
+        started = time.monotonic()
+
+        def poll():
+            if outcome.get():
+                return
+            left = self._busy_file_jobs()
+            if not left:
+                outcome.set("done")
+                return
+            seconds = int(time.monotonic() - started)
+            label.configure(text=f"Waiting for {left[0][0].split(' (')[0]} to stop ...   ({seconds // 60}:{seconds % 60:02d})")
+            dlg.after(200, poll)
+        poll()
+        if not outcome.get():
+            dlg.wait_variable(outcome)
+        result = outcome.get()
+        dlg.destroy()
+        self.files_wait_dialog = None
+        if result != "done":
+            self.status.config(text="Not saved: files are in use")
+        return result == "done"
+
     def save_annotations(self, pids=None, closing=()):
         """The Save all button (or, with `pids`, "Save project" in a project's right-click menu, or closing a project: just those
         projects, and any linked to them, see _linked_projects): write every change not saved yet into LAS X's files (only ever when it
@@ -10456,6 +10519,8 @@ class XlefViewer:
             if not messagebox.askokcancel("Save changes", text, parent=self.root):
                 return
             self.save_warned = True
+        if (structure or (renames and on_disk)) and not self._files_free_for_moving():
+            return                      # (nothing written yet: the jobs that hold files open weren't stopped)
         failed = []
         by_vsi = {}
         for item, e in side:

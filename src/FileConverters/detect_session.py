@@ -663,7 +663,8 @@ class DetectionSession:
                     return dict(self.state(), error="No file chosen.")
                 # (the Save dialog asked already about writing over the chosen file itself)
                 overwrite = bool(data.get("overwrite")) or (bool(data.get("confirmed")) and path.exists())
-                f(path.name, overwrite=overwrite, skip=data.get("skip") or (), folder=path.parent)
+                f(path.name, overwrite=overwrite, skip=data.get("skip") or (), folder=path.parent,
+                  summary=bool(data.get("summary")))
                 self.export_folder = path.parent
                 self.last_export["csv" if op == "export" else "xml"] = path.name
             except FileExistsError as e:
@@ -1261,26 +1262,34 @@ class DetectionSession:
             raise ValueError("no cells to export: no shown marker has kept cells")
         return groups
 
-    def export(self, file_name, overwrite=False, skip=(), folder=None):
+    def export(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
+        """The cells as a _points.csv; summary: and <stem>_summary.csv beside it (cells per region: summary_csv)."""
         name = os.path.basename(str(file_name).strip())
         if not name:
             raise ValueError("no file name")
         if not name.lower().endswith(".csv"):
             name += ".csv"
         path = Path(folder or self.export_folder) / name
-        if path.exists() and not overwrite:
-            raise FileExistsError(str(path))
-        _check_not_open([path])
-        text = points_csv(self._export_groups(skip), self.sections, self.reg, self.stack)
+        sum_path = path.with_name(name[:-4].removesuffix("_points") + "_summary.csv") if summary else None
+        if not overwrite:
+            there = [p for p in (path, sum_path) if p is not None and p.exists()]
+            if there:
+                raise FileExistsError("\n".join(str(p) for p in there))
+        _check_not_open([p for p in (path, sum_path) if p is not None])
+        groups = self._export_groups(skip)
+        text = points_csv(groups, self.sections, self.reg, self.stack)
+        if sum_path is not None:
+            _write_replacing(sum_path, summary_csv(groups, self.sections, self.reg, self.stack))
         _write_replacing(path, text)
         with self.lock:
             self.saved_to, self.saved_loaded = str(path), False
             self.unexported = False
 
-    def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None):
+    def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
         '<name>.xml' (the JPX named in its images, a marker of points each: experiment um, d = strength), '<name>_transforms'
-        (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv'.
+        (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv';
+        summary: and '<name>_summary.csv' (cells per region, as NeuroInfo's Map Experiment to Atlas: summary_csv).
         Returns the XML's path."""
         name = os.path.basename(str(file_name).strip())
         for ext in (".xml", ".csv"):
@@ -1291,22 +1300,24 @@ class DetectionSession:
             raise ValueError("no file name")
         folder = Path(folder or self.export_folder)
         xml_path, tf_folder, csv_path = folder / f"{name}.xml", folder / f"{name}_transforms", folder / f"{name}_points.csv"
+        sum_path = folder / f"{name}_summary.csv" if summary else None
         # NeuroInfo's own files are never written over (as Step 6's Save): a name that is a NeuroInfo data file's, or whose
         # _transforms folder holds transforms not written here, is refused even with overwrite
         foreign = _foreign_neuroinfo(xml_path, tf_folder)
         if foreign:
             raise ValueError(f"{foreign} is NeuroInfo's own, not an export from here: it is never written over. Choose another name.")
         if not overwrite:                    # (says each one there already, one per line: the page lists them)
-            there = [p for p in (xml_path, tf_folder, csv_path) if p.exists()]
+            there = [p for p in (xml_path, tf_folder, csv_path, sum_path) if p is not None and p.exists()]
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
         jpx = Path(self.jpx)
         # (nothing is written while one of them is open in another program: NeuroInfo has its data file open)
-        _check_not_open([xml_path, csv_path] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
+        _check_not_open([p for p in (xml_path, csv_path, sum_path) if p is not None] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
         groups = self._export_groups(skip)
         reg = self.reg
         xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
         csv_text = points_csv(groups, self.sections, reg, self.stack)
+        sum_text = summary_csv(groups, self.sections, reg, self.stack) if sum_path is not None else None
         import atlas_alignment as aa
         import atlas_edit as ae
         aa.write_transforms(reg, tf_folder, stack_name=jpx.stem)
@@ -1319,8 +1330,9 @@ class DetectionSession:
         elif anchors_file.is_file():
             anchors_file.unlink()
         ae._add_saved_folder(tf_folder)       # (ours from now on: a later export under this name may write over it)
-        for path, text in ((csv_path, csv_text), (xml_path, xml)):        # (the XML last: it is what NeuroInfo opens)
-            _write_replacing(path, text)
+        for path, text in ((sum_path, sum_text), (csv_path, csv_text), (xml_path, xml)):   # (the XML last: NeuroInfo opens it)
+            if path is not None:
+                _write_replacing(path, text)
         with self.lock:
             self.saved_to, self.saved_loaded = str(xml_path), False
             self.unexported = False
@@ -1498,20 +1510,122 @@ def points_csv(groups, sections, reg, stack):
         labels = _labels_at(atlas, A) if atlas is not None else np.zeros(len(A), int)
         for i in range(len(r["u"])):
             u, v = r["u"][i] + 0.5, r["v"][i] + 0.5
-            lab = int(labels[i])
-            nm = atlas.names.get(lab) if atlas is not None and lab else None
-            if nm:
-                acr, full = nm["substructure"]
-                if acr in ("", "unassigned") or acr.endswith("-unassigned"):     # (the ABC's "no finer region": its structure)
-                    acr, full = nm["structure"]
-                if acr.endswith("-unassigned"):                                   # (VL-unassigned: the lateral ventricle, VL)
-                    acr, full = acr[:-len("-unassigned")], full.removesuffix("-unassigned")
-            else:
-                acr, full = "", "Outside"
+            acr, full = _region_of(atlas, int(labels[i]))
             chans = [str(int(round(c))) for c in r["channels"][i]] if "channels" in r else [""] * nch
             w.writerow([marker, g(px * u), g(-px * v), g(z), g(float(r["strength"][i]))] + chans +
                        [g(A[i, 0]), g(A[i, 1]), g(A[i, 2]), full, acr, str(ids.get(acr, 0) if acr else 0),
                         "left" if A[i, 0] > MIDLINE_UM else "right"])
+    return out.getvalue()
+
+
+def _region_of(atlas, lab):
+    """(acronym, name) of an atlas label as the _points.csv lists it: its substructure, or its structure where the ABC has
+    no finer region; ("", "Outside") outside the brain."""
+    nm = atlas.names.get(lab) if atlas is not None and lab else None
+    if not nm:
+        return "", "Outside"
+    acr, full = nm["substructure"]
+    if acr in ("", "unassigned") or acr.endswith("-unassigned"):     # (the ABC's "no finer region": its structure)
+        acr, full = nm["structure"]
+    if acr.endswith("-unassigned"):                                   # (VL-unassigned: the lateral ventricle, VL)
+        acr, full = acr[:-len("-unassigned")], full.removesuffix("-unassigned")
+    return acr, full
+
+
+def summary_csv(groups, sections, reg, stack):
+    """NeuroInfo's _summary.csv text, as its Map Experiment to Atlas writes it (checked on G3's files): two header rows
+    (Region; Experiment; a block per marker, then Total: count, strength, every channel), then a row per region and
+    hemisphere (left first; section "all"): Outside, then every region of the ontology that the atlas has or is an
+    ancestor of one it has, in the ontology's graph order. A region counts its own cells and those of every region under
+    it; strength and channels are means over them (0 with none). Commas in names become "/" (as NeuroInfo's). Without an
+    ontology (ontology_rows), only the regions with cells, as the _points.csv names them."""
+    import atlas_slice
+    names = [c.name for c in stack.channel_info] or [f"{i + 1}" for i in range(stack.channels)]
+    nch = len(names)
+    try:
+        atlas = atlas_slice.atlas()
+    except Exception:
+        atlas = None
+    rows = ontology_rows()
+    by_acr = {}
+    for o in rows:
+        by_acr.setdefault(o["acronym"], o["id"])
+    parent = {o["id"]: o["parent"] for o in rows}
+
+    def chain(sid):                    # (the region and every region above it)
+        out, seen = [], set()
+        while sid is not None and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+            sid = parent.get(sid)
+        return out
+
+    # the regions listed: those the atlas has (as the _points.csv names them), with their ancestors
+    listed = set()
+    if atlas is not None and rows:
+        for lab in atlas.names:
+            acr, _full = _region_of(atlas, lab)
+            if acr in by_acr:
+                listed.update(chain(by_acr[acr]))
+    G = len(groups)
+    # sums[(key, hemisphere)] = per group [count, strength sum, channel sums...]; key = ontology id, "Outside", or an acronym
+    sums, extra = {}, {}
+    def add(key, hemi, g, s, ch):
+        a = sums.setdefault((key, hemi), np.zeros((G, 2 + nch)))
+        a[g, 0] += 1
+        a[g, 1] += s
+        if ch is not None:
+            a[g, 2:] += ch
+    for g, (m, items) in enumerate(groups):
+        for sid, r in items:
+            A = r["atlas"]
+            labels = _labels_at(atlas, A) if atlas is not None else np.zeros(len(A), int)
+            chans = np.asarray(r["channels"], float) if "channels" in r else None
+            for i in range(len(r["u"])):
+                acr, full = _region_of(atlas, int(labels[i]))
+                hemi = "left" if A[i, 0] > MIDLINE_UM else "right"
+                ch = chans[i] if chans is not None and chans.ndim == 2 and chans.shape[1] == nch else None
+                s = float(r["strength"][i])
+                if not acr:
+                    add("Outside", hemi, g, s, ch)
+                elif acr in by_acr:
+                    for k in chain(by_acr[acr]):
+                        add(k, hemi, g, s, ch)
+                        listed.add(k)
+                else:                                     # (a region the ontology doesn't have: listed by itself, and under root)
+                    add(acr, hemi, g, s, ch)
+                    extra[acr] = full
+                    if rows:
+                        add(rows[0]["id"], hemi, g, s, ch)
+
+    out = io.StringIO()
+    w = csv.writer(out, lineterminator="\r\n")
+    block = 2 + nch
+    head = ["Region", "", "", "", "Experiment"]
+    for m, _items in groups:
+        head += [m["name"]] + [""] * (block - 1)
+    w.writerow(head + ["Total"] + [""] * (block - 1))
+    cols = ["count", "strength"] + [f"channel {c}" for c in names]
+    w.writerow(["name", "acronym", "id", "hemisphere", "section"] + cols * (G + 1))
+    g6 = lambda x: f"{x:.6g}"
+
+    def values(key, hemi):
+        a = sums.get((key, hemi))
+        if a is None:
+            a = np.zeros((G, block))
+        tot = a.sum(axis=0)
+        out_ = []
+        for v in list(a) + [tot]:
+            n = int(v[0])
+            out_ += [str(n)] + ([g6(x / n) for x in v[1:]] if n else ["0"] * (block - 1))
+        return out_
+    clean = lambda s: str(s).replace(",", "/")
+    regions = [("Outside", "", 0, "Outside")]
+    regions += [(o["name"], o["acronym"], o["id"], o["id"]) for o in rows if o["id"] in listed]
+    regions += [(full, acr, 0, acr) for acr, full in sorted(extra.items())]
+    for name, acr, sid, key in regions:
+        for hemi in ("left", "right"):
+            w.writerow([clean(name), acr, str(sid), hemi, "all"] + values(key, hemi))
     return out.getvalue()
 
 
@@ -1525,14 +1639,27 @@ def _labels_at(atlas, A):
 
 
 _ONTOLOGY = None
+_ONTOLOGY_ROWS = None
 
 
 def ontology_ids():
     """{acronym: Allen structure id} from an Allen ontology CSV (as NeuroInfo's atlases have: ontology*.csv beside the
     atlas the CCF browser was last given), or {} (the id column is then 0)."""
     global _ONTOLOGY
-    if _ONTOLOGY is not None:
-        return _ONTOLOGY
+    if _ONTOLOGY is None:
+        found = {}
+        for o in ontology_rows():
+            found.setdefault(o["acronym"], o["id"])
+        _ONTOLOGY = found
+    return _ONTOLOGY
+
+
+def ontology_rows():
+    """The Allen ontology CSV's structures (ontology_ids says which file), in its graph order: [{id, name, acronym, parent
+    (id or None)}], or [] without one."""
+    global _ONTOLOGY_ROWS
+    if _ONTOLOGY_ROWS is not None:
+        return _ONTOLOGY_ROWS
     import json
     found = {}
     here = Path(__file__).resolve().parent.parent
@@ -1546,13 +1673,19 @@ def ontology_ids():
         pass
     for path in candidates:
         try:
+            got = []
             with open(path, encoding="utf-8-sig", newline="") as f:
                 for row in csv.DictReader(f):
                     if row.get("acronym") and str(row.get("id", "")).isdigit():
-                        found.setdefault(row["acronym"], int(row["id"]))
-            if found:
+                        par = str(row.get("parent_structure_id") or "").strip()
+                        order = str(row.get("graph_order") or "").strip()
+                        got.append({"id": int(row["id"]), "name": row.get("name", "").strip(), "acronym": row["acronym"].strip(),
+                                    "parent": int(par) if par.isdigit() else None,
+                                    "order": int(order) if order.lstrip("-").isdigit() else len(got)})
+            if got:
+                found = sorted(got, key=lambda o: o["order"])
                 break
         except (OSError, ValueError):
             continue
-    _ONTOLOGY = found
-    return found
+    _ONTOLOGY_ROWS = found if isinstance(found, list) else []
+    return _ONTOLOGY_ROWS

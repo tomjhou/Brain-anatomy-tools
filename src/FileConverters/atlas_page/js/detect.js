@@ -277,16 +277,19 @@ async function exportCells(op) {
   } finally { exporting = false; }
 }
 async function exportTo(op, path) {
-  const body = { op, path, confirmed: true, skip: [...hiddenMarkers] };      // (hidden markers are not exported)
+  const body = { op, path, confirmed: true, skip: [...hiddenMarkers],       // (hidden markers are not exported)
+                 summary: localStorage.getItem(EXPORT_SUMMARY_KEY) === '1' };
   let st = await post(body);
   if (st && st.exists) {
     // (the NeuroInfo export writes three things; the server lists just those there already, one per line)
     const there = st.exists.split('\n'), names = there.map(p => p.split(/[\\/]/).pop());
     const folder = there[0].slice(0, there[0].length - names[0].length);
+    const many = there.length > 1;
     const ask = op === 'export_xml'
       ? `Already in ${folder}:\n\n${names.map(n => '   ' + n).join('\n')}\n\n` +
-        `Exporting for NeuroInfo writes the .xml, its _transforms folder and its _points.csv. Replace ${there.length > 1 ? 'these' : 'it'}?`
-      : `${st.exists}\n\nThis file exists already. Replace it?`;
+        `Exporting for NeuroInfo writes the .xml, its _transforms folder and its _points.csv` +
+        `${body.summary ? ' and _summary.csv' : ''}. Replace ${there.length > 1 ? 'these' : 'it'}?`
+      : `${st.exists}\n\n${many ? 'These files exist' : 'This file exists'} already. Replace ${many ? 'them' : 'it'}?`;
     if (confirm(ask)) st = await post(Object.assign(body, { overwrite: true }));
     else { $('dSaveStatus').textContent = 'Not saved.'; }
   }
@@ -296,18 +299,22 @@ async function exportTo(op, path) {
 }
 // (one Export…: a dialog picks .xml for NeuroInfo + .csv (the .xml export writes the .csv too) or .csv only; the last
 // choice is remembered)
-const EXPORT_KIND_KEY = 'atlas3d.exportKind';
+const EXPORT_KIND_KEY = 'atlas3d.exportKind', EXPORT_SUMMARY_KEY = 'atlas3d.exportSummary';
 $('dSave').addEventListener('click', () => {
   if (exporting) return;
   const kind = localStorage.getItem(EXPORT_KIND_KEY) === 'export' ? 'export' : 'export_xml';
   $(kind === 'export' ? 'exportCsv' : 'exportXml').checked = true;
+  $('exportSummary').checked = localStorage.getItem(EXPORT_SUMMARY_KEY) === '1';
   $('exportDlg').showModal();
 });
 $('exportCancel').addEventListener('click', () => $('exportDlg').close());
 $('exportForm').addEventListener('submit', e => {
   e.preventDefault();
   const kind = $('exportCsv').checked ? 'export' : 'export_xml';
-  try { localStorage.setItem(EXPORT_KIND_KEY, kind); } catch (_) { /* (not kept) */ }
+  try {
+    localStorage.setItem(EXPORT_KIND_KEY, kind);
+    localStorage.setItem(EXPORT_SUMMARY_KEY, $('exportSummary').checked ? '1' : '0');
+  } catch (_) { /* (not kept) */ }
   $('exportDlg').close();
   exportCells(kind);
 });

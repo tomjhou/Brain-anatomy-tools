@@ -190,6 +190,7 @@
       (the transforms now shown)</div>
     <label class="exportOpt"><input type="radio" name="exportKind" value="export" id="exportCsv"> <b>.csv only</b></label>
     <div class="dim exportNote">name_points.csv: the cells, NeuroInfo-style (Load cells from a .csv… reads it back)</div>
+    <label class="exportOpt" title="Cells per atlas region and hemisphere, each region counting those of the regions under it, with their mean strength and channel brightness: the same layout as NeuroInfo's Map Experiment to Atlas writes"><input type="checkbox" id="exportSummary"> Also write name_summary.csv: cells per brain region</label>
     <div class="row dlgButtons"><button type="button" id="exportCancel">Cancel</button><button type="submit" id="exportOk">Export…</button></div>
   </form>
 </dialog>

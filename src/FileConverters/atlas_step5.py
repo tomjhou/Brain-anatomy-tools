@@ -775,6 +775,7 @@ def open_atlas_view(app):
     if state is not None and state.get("sia") is not None:
         if state["sia"].stack is app.stack:
             state["sia"].view.start(open_browser=True)      # (already made: show it again)
+            _minimize_aligner(app)
             return
         close_atlas_view(app)                               # (made for a stack that was closed since)
     elif state is not None:
@@ -869,6 +870,27 @@ def _with_folder(app, stack, folder, n_found, read=None):
                                parent=app.root)
     if boxes is None:
         app.timer("atlas3d", REBUILD_CHECK_MS, lambda: _check_rebuild(app))
+    _minimize_aligner(app)
+
+
+def _minimize_aligner(app):
+    """Step 6 is open (its page in the browser): Step 4's window is minimized out of the way (user, 2026-12-06: rarely
+    goes back). It can't close: Step 6 runs inside it. Its dialogs for Step 6 bring it up while they ask (the Save dialog,
+    closing with unsaved work, Load transforms), as the start window's Step 6 does with its own window; closing Step 6
+    brings it back."""
+    try:
+        app.root.iconify()
+    except Exception:
+        pass
+
+
+def _restore_aligner(app):
+    try:
+        if app.root.state() in ("iconic", "withdrawn"):
+            app.root.deiconify()
+        app.root.lift()
+    except Exception:
+        pass
 
 
 def _frames_as_exported(app, stack):
@@ -913,8 +935,10 @@ def _ask_save_in_aligner(app, title, folder, name, filetypes, ext):
         try:
             from tkinter import filedialog
             root = app.root
+            was_minimized = False
             try:
-                if root.state() == "iconic":
+                was_minimized = root.state() == "iconic"
+                if was_minimized:
                     root.deiconify()
                 root.lift()
                 root.attributes("-topmost", True)                 # (over the browser, which has the focus)
@@ -924,6 +948,8 @@ def _ask_save_in_aligner(app, title, folder, name, filetypes, ext):
                 pass
             out["path"] = filedialog.asksaveasfilename(parent=root, title=title, initialdir=folder, initialfile=name,
                                                        filetypes=filetypes + [("All files", "*.*")], defaultextension=ext)
+            if was_minimized:                               # (out of the way again: Step 6 is still open)
+                root.iconify()
         finally:
             done.set()
     app.msgs.put(("call", ask))
@@ -1223,6 +1249,7 @@ def _close_from_page(app, sia):
             return
     close_atlas_view(app)
     app.var_status.set("Step 6: the 3D view is closed.")
+    _restore_aligner(app)                                   # (Step 4's window was minimized while Step 6 was open)
 
 
 # ---- step 6 on its own, from the start window: a JPX as it is ------------------------------------------------------

@@ -578,6 +578,7 @@ class Channel:
         self.black, self.white = black, white        # display range, in pixel values: LAS X's, or as changed in the viewer
         self.saved_black, self.saved_white = black, white    # (as in the file)
         self.dye = None          # its fluorochrome, from LAS X's dye list, when that differs from its name (e.g. "Cy5" for "Foxp1")
+        self.setting = None      # which of LAS X's settings it was taken with (0: the first), when the file says (see channel_settings)
 
     @property
     def color(self):
@@ -596,6 +597,7 @@ class ImageEntry:
         self.channels = []
         self.files = {}          # (z, c) -> TIFF path
         self.problem = None      # why it can't be shown, if it can't
+        self.warning = None      # something to check in what was read from its metadata (see las_x_settings), shown when it opens
         self.pyramid = None      # .xlif of LAS X's first reduced copy (_pmd_0), if it made a pyramid; each level names the next
         self.full_bytes = None   # its channel TIFFs' size on disk (bytes), once measured (see XlefViewer._measure_sizes)
         self.pages = {}          # (z, c) -> page of its file, when the channels are the pages of one OME-TIFF (see _ome_pages), or a
@@ -904,21 +906,34 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
                                           + ", ".join(sorted(dims)))
 
     # Channel names as typed in LAS X (widefield: WideFieldChannelInfo UserDefName; confocal: the dye name), and LAS X's display range.
-    names = {}
-    for info in element.iter("WideFieldChannelInfo"):
-        names.setdefault(info.get("Channel"), info.get("UserDefName") or "")     # (FluoCubeName is the filter cube, e.g. "MICA_WF")
-    # In the order of their numbers (2000, 2001, ...), not as listed: LAS X lists the active channel's info first, again.
-    names = [names[k] for k in sorted(names, key=lambda k: int(k) if (k or "").isdigit() else 1 << 30)]
+    # Each channel is one of LAS X's settings (see channel_settings): usually channel k is setting k, but a setting left out of the
+    # scan (DAPI, in some) shifts the rest, and the name and dye are the setting's.
+    infos, entry.warning = las_x_settings(element)
+    names = [(info.get("UserDefName") or "") if info is not None else "" for info in infos]  # (FluoCubeName is the filter cube, "MICA_WF")
+    # LAS X's dye list (<Name>Foxp1</Name> <Fluochrome>Cy5</Fluochrome> <LutName>Red</LutName>), one per setting, in their order. A
+    # channel LAS X left unnamed (UserDefName="", as in some experiments) takes its setting's name from it. (Not by colour: the list's
+    # colours are the settings' first ones, and changed in LAS X they no longer match: "TH | Red" went to a channel shown red, CTB's.)
+    dyes, listed = {}, []
+    for d in element.iter():
+        name, fluo = d.findtext("Name"), d.findtext("Fluochrome")
+        if name and name.strip() and fluo is not None and d.find("LutName") is not None:
+            if name.strip() not in dyes:            # (once each, should the list be there twice)
+                listed.append(name.strip())
+            dyes.setdefault(name.strip(), (fluo or "").strip())
     scaling = list(element.iter("ChannelScalingInfo"))
     descs = list(desc.iter("ChannelDescription")) if desc is not None else []
+    settings = channel_settings(descs)
     for i, cd in enumerate(descs):
         bits = int(cd.get("Resolution") or 16)
         top = 2 ** bits - 1
-        nm = names[i] if i < len(names) and names[i] else ""
+        k = settings[i] if settings else i
+        nm = names[k] if k < len(names) and names[k] else ""
         if not nm:
             for prop in cd.iter("ChannelProperty"):
                 if prop.findtext("Key") == "DyeName" and prop.findtext("Value"):
                     nm = prop.findtext("Value")
+        if not nm and (settings or len(listed) == len(descs)):     # (without the settings, only when there is one dye per channel)
+            nm = listed[k] if k < len(listed) else ""
         lut = (cd.get("LUTName") or "Gray")
         named = bool(nm)
         nm = nm or f"Channel {i + 1} ({lut})"
@@ -932,27 +947,12 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
                         white = black + 1
             except (TypeError, ValueError):
                 pass
-        entry.channels.append(Channel(nm, lut, top, black, white, named))
-    # The dye of each channel, from LAS X's dye list (<Name>Foxp1</Name> <Fluochrome>Cy5</Fluochrome> <LutName>Red</LutName>): only
-    # when it says more than the name does (not "EGFP" for "EGFP"). A channel LAS X left unnamed (UserDefName="", as in some
-    # experiments) takes its name from that list too: the entry of its colour, if only one has it.
-    dyes, by_lut = {}, {}
-    for d in element.iter():
-        name, fluo, dlut = d.findtext("Name"), d.findtext("Fluochrome"), d.findtext("LutName")
-        if name and name.strip() and fluo is not None and dlut is not None:
-            dyes.setdefault(name.strip(), (fluo or "").strip())
-            by_lut.setdefault(dlut.strip().lower(), set()).add(name.strip())
-    taken = {ch.name for ch in entry.channels if ch.named}
-    for ch in entry.channels:
-        if not ch.named:
-            names = by_lut.get(ch.lut.lower(), set())
-            if len(names) == 1 and not names & taken and sum(c.lut.lower() == ch.lut.lower() for c in entry.channels) == 1:
-                ch.name, ch.named = names.pop(), True
-                ch.saved_name = ch.name     # (read from the file, not a rename: nothing to save)
-                taken.add(ch.name)
-        dye = dyes.get(ch.name) if ch.named else None
-        if dye and dye.lower() != ch.name.lower():
+        ch = Channel(nm, lut, top, black, white, named)
+        ch.setting = settings[i] if settings else None
+        dye = dyes.get(nm) if named else None      # (only when it says more than the name does: not "EGFP" for "EGFP")
+        if dye and dye.lower() != nm.lower():
             ch.dye = dye
+        entry.channels.append(ch)
 
     # The TIFFs: one <Frame File=...> per channel (and z plane). File names carry --cNN (and --zNN); otherwise channels vary fastest.
     frames = [f.get("File") for f in element.iter("Frame") if f.get("File")]
@@ -1982,12 +1982,18 @@ def image_properties(entry, experiment_path):
         if na and "/" not in obj:               # (the name usually has the aperture and immersion already: "... 10x/0.32 DRY")
             obj += f"/{float(na):.2f}" + (f" {immersion}" if immersion else "")
         sections.append(("Objective", [obj]))
-    # Fluorescence settings: one per channel (the first WideFieldChannelInfo of each channel number)
-    infos = {}
-    for info in el.iter("WideFieldChannelInfo"):
-        infos.setdefault(info.get("Channel"), info)
-    for k, info in enumerate(list(infos.values())[:n]):
-        nm, fl = dyes[k] if k < len(dyes) else (info.get("UserDefName") or entry.channels[k].name, "")
+    # Fluorescence settings: one per channel, the one it was taken with (as LAS X numbers them: "Setting 2", ..., when the first was left
+    # out), from LAS X's list of them (see las_x_settings).
+    if entry.warning:
+        header.append(("Warning", entry.warning))
+    infos, _ = las_x_settings(el)
+    for i, ch in enumerate(entry.channels):
+        k = ch.setting if ch.setting is not None else i
+        if k >= len(infos) or infos[k] is None:
+            continue
+        info = infos[k]
+        nm, fl = (dyes[k] if k < len(dyes) and (ch.setting is not None or len(dyes) == n)
+                  else (info.get("UserDefName") or ch.name, ch.dye or ""))
         lines = ["Dyes:", "    " + (nm if nm == fl or not fl else f"{nm} | {fl}")]
         leds = [f"    LED {info.get(f'ILLEDWavelength{j}')}: {_dec(info.get(f'ILLEDIntensity{j}', 0))}%"
                 for j in range(int(info.get("ILLEDMaxWavelengths") or info.get("ILLEDMaxUsedChannels") or 0))
@@ -3848,6 +3854,55 @@ def pyramid_to_original(small, max_value, entry=None):
 _PYRAMID_LEVELS = {}      # normcase(.xlif path) -> its ImageEntry (None: no such file)
 
 
+def _channel_number(k):
+    """Sort key of a WideFieldChannelInfo's Channel ("2000", "2001", ...)."""
+    return int(k) if (k or "").isdigit() else 1 << 30
+
+
+def las_x_settings(element):
+    """LAS X's settings of an image, in the order of its list of them (LDM_Block_Sequential_List: the order the channels'
+    SequentialSettingIndex counts in): the WideFieldChannelInfo of each (None for one without), less the autofocus setting LAS X adds
+    at the end. And a warning (None if none): each setting's Channel number is 2000 + its place in the list in every file seen so far,
+    and a file numbered otherwise may be one whose settings this viewer reads wrongly. Without such a list (overview scans, colour
+    scans), the infos in the order of their numbers instead, the first of each (LAS X lists the active one first, again)."""
+    lists = list(element.iter("LDM_Block_Sequential_List"))
+    if not lists:
+        infos = {}
+        for info in element.iter("WideFieldChannelInfo"):
+            infos.setdefault(info.get("Channel"), info)
+        return [infos[c] for c in sorted(infos, key=_channel_number)], None
+    out = []
+    for d in lists[0].findall("ATLCameraSettingDefinition"):
+        cfg = d.find("WideFieldChannelConfigurator")
+        if cfg is not None and cfg.get("ThisIsHSAutofocusInstance") == "1":
+            continue
+        out.append(next(d.iter("WideFieldChannelInfo"), None))
+    odd = [(k, info.get("Channel")) for k, info in enumerate(out) if info is not None and info.get("Channel") != str(2000 + k)]
+    warning = None
+    if odd:
+        k, number = odd[0]
+        warning = (f"LAS X numbered this image's settings in an unusual way (setting {k + 1} in its list is numbered {number}, not "
+                   f"{2000 + k}). The channels' names, dyes and settings are taken from the settings' order in the list, which "
+                   f"may not be right for this file: check them against LAS X's Properties.")
+    return out, warning
+
+
+def channel_settings(descs):
+    """Which of LAS X's settings each channel (ChannelDescription) was taken with: its SequentialSettingIndex (0 for the first
+    setting). Setting k's name, dye, light and exposure are the k-th (WideFieldChannelInfo Channel 2000 + k, the k-th dye in the dye
+    list). None when not every channel says, or they don't make sense: then channel k is taken to be setting k."""
+    out = []
+    for cd in descs:
+        v = next((p.findtext("Value") for p in cd.iter("ChannelProperty") if p.findtext("Key") == "SequentialSettingIndex"), None)
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            return None
+    if not out or min(out) < 0 or len(set(out)) != len(out):
+        return None
+    return out
+
+
 def _pyramid_entry(path):
     """A pyramid level's .xlif, read once and then remembered: opening an image, its quick picture, its thumbnail and the background
     loader each walk the levels, and on a network drive each read is a round trip to the server. (LAS X's levels don't change.)"""
@@ -4644,6 +4699,7 @@ class XlefViewer:
             except (TypeError, ValueError, KeyError, AttributeError):
                 pass
         self.gamma_checking = False  # (a check of the pyramid gamma is running: see _check_pyramid_gamma)
+        self.warned_folders = set()  # (normcase) folders whose images' warning was shown in a box this session (see _warn_about)
         self.gamma_tries = {}        # bit depth (its max value) -> how many images this session couldn't tell it from
         self.settings.pop("drive_choices", None)          # (kept by an earlier version: the answers are for one session now)
         self.drive_choices = {}      # this session's answers about slow drives: location -> "optimize" or "normal" (see _ask_about_slow_drives)
@@ -7102,11 +7158,23 @@ class XlefViewer:
         files = entry.all_files()
         return [f for f in files if is_online_only(f)] if needs_asking_all(files) else []
 
+    def _warn_about(self, entry):
+        """An image's warning (see ImageEntry.warning): in the log each time it opens; in a box once a session for its folder (the
+        images of one scan are alike: one box is enough)."""
+        print(f"{entry.name}: {entry.warning}", flush=True)
+        where = os.path.normcase(os.path.dirname(entry.xlif_path or ""))
+        if where in self.warned_folders:
+            return
+        self.warned_folders.add(where)
+        messagebox.showwarning("Check the channel names", f"{entry.name}:\n\n{entry.warning}", parent=self.root)
+
     def show_entry(self, entry, full_res_ok=None):
         """Show `entry`. full_res_ok: may its large online-only full-resolution files be downloaded when zooming in needs them (True:
         agreed to already; None: ask then; False: no)."""
         self.full_res_ok = full_res_ok
         entry.full_res_declined = False        # (Cancel in the download question lasts until the section is opened again)
+        if entry.warning:
+            self.root.after_idle(lambda: self._warn_about(entry))
         self._probe_speed(entry)
         names = tuple(c.name for c in entry.channels)
         shown = list(self.channels_on.get(names, ())) or [True] * len(entry.channels)

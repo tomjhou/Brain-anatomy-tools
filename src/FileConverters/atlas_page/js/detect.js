@@ -448,6 +448,14 @@ function show(st) {
   $('dThrN').title = lowest > st.min_threshold ?
     `No lower than ${fmtN(lowest)}: the ${ordinal(100 - st.floor_pct)} percentile of this section's tissue pixels, by brightness above surround. ` +
     'Lower thresholds can be allowed in More settings.' : '';
+  // (the allow-lower box: its tip and label from the session's floor percentile and the stack's lowest threshold)
+  const pctl = ordinal(100 - st.floor_pct), bits = st.pic_bits;
+  $('dAllowLowLabel').textContent = `Allow thresholds below the ${pctl} percentile`;
+  $('dAllowLowRow').title = `Unchecked: the minimum detection threshold is at the ${pctl} percentile of pixel brightness above ` +
+    `surround for this section. Checked: it goes down to ${fmtN(st.min_threshold)}` +
+    (bits ? `, the lowest for this stack's ${bits}-bit pictures` : '') + (st.min_known === false ? ' (until a section is read)' : '') +
+    '; below that, nearly all tissue would count as cells. Going below the lowest threshold already prepared for a section ' +
+    'recalculates it, which is slower the lower it goes.';
   // (raised to the floor only once the floor is known: before a frame is decoded it is the 16-bit one, and a 12-bit stack's
   // saved lower threshold would be lost to it)
   // (the preview, asked with the lower one, answered for the floor and was set aside as outdated: asked again)

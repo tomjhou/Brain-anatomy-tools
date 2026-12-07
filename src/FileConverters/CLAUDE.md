@@ -356,6 +356,14 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   jp2 overview geo (0, 0, 2**r)) is already right: don't add it there. Cache keys were bumped (frame2, atlas3d2, jpxcrop3).
   The aligner remembers each stack's brightness/channels in settings "display_levels" (normcase JPX or planned JPX path;
   save_display, 1.5 s after the last change); standalone Step 6 uses them (atlas_step5.remembered_levels), else auto.
+  The aligner's Auto1 / Auto2 / first-picture levels (1st / 99.7th percentile) count only each section's tissue
+  (tissue_mask, cached in level_hist per picture + outline): inside its outline (outline_mask), else the tissue found in
+  the preview (step4_pieces.found_tissue: channels scaled by their own percentiles, Otsu, refused below MIN_SEPARATION 0.75
+  (sections 0.84-0.94, blank noise ~0.65) or outside 5-98 % cover; holes filled), else every non-empty pixel: a Leica
+  scan's slide background is never 0. Full and the sliders' top = max_level from the bits the pictures use
+  (update_level_top: brightest value so far / 1.1, no more than the stack's bit depth): 4095 for 12-bit in 16 bits.
+  Step 6's channel Auto (atlas_step5.auto_levels) stays on non-empty pixels on purpose (user, 2026-12-06: adjusts by hand
+  there); Step 6's Channels window always opens at the start (not remembered).
   tiles.js: frame tiles are read whenever the screen is finer than the section's picture (the starting view too: a 512 px
   picture of a 21504 px canvas looked pixelated), clipped to the section's outline (the canvas background's noise showed).
   Chart layout: #levelChart and #sectionBar span the page (z-index over the 2D panel); the 2D panel and divider end at
@@ -525,7 +533,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   frame, signal, peaks and their pixels (prepare_basins with floor = the signal FLOOR_TISSUE_PCT = 10 % (the 90th percentile) of the tissue's
   pixels pass (levels.prepare_floor, from the measuring step's sample), or the threshold if lower. The page's threshold
   (slider, box, histogram line) stops at that level for the selected section (detect.js lowestThreshold; More settings
-  "Allow thresholds below the 90th percentile", localStorage atlas3d.detectAllowLow, lets it go lower); a lower threshold
+  "Allow thresholds below the 90th percentile", localStorage atlas3d.detectAllowLow, lets it go lower; its label and tip are set in show() from state floor_pct, min_threshold and pic_bits); a lower threshold
   prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bits the pictures use (the JPX's bit depth, or fewer
   once a decoded frame's brightest value shows them, with PEAK_SLACK for lossy overshoot: Leica's 12-bit values in 16 bits
   -> 62; peak_seen; a preview's threshold is held to it only after its frame is decoded, and the page raises a saved one only

@@ -802,7 +802,10 @@ class Aligner:
         self.level_window = None    # "Level the sections..." (step4_level.LevelWindow), while open
         self.level_preview = None   # {frame: its correction row}: sections drawn as the leveling's Apply would place them
         self.levels = []            # per channel [lo, hi] (display only)
-        self.max_level = 65535.0    # the top of the brightness range (set from the stack's bit depth when it is shown)
+        self.max_level = 65535.0    # the top of the brightness range (set from the stack's bit depth when it is shown, then from
+                                    # the bits its pictures use: see update_level_top)
+        self.peak_seen = 0          # the brightest value of the pictures loaded so far (update_level_top)
+        self.level_scales = []      # the channels' black / white sliders (their top follows max_level)
         self.levels_set = False
         self.auto2_pending = False  # opened with the loader's Auto: Auto2 is applied once all the pictures have loaded
         self.level_cache = {}       # id(picture) -> (weak reference to it, its brightness histograms), see level_hist
@@ -1152,6 +1155,7 @@ class Aligner:
         for w in self.chan_frame.winfo_children():
             w.destroy()
         self.chan_vars = []
+        self.level_scales = []
         self.chan_frame.columnconfigure(2, weight=1)
         # buttons above the sliders that set the black and white points of all the channels at once
         bar = ttk.Frame(self.chan_frame)
@@ -1210,8 +1214,9 @@ class Aligner:
             for r, (text, var) in enumerate((("black", vlo), ("white", vhi))):
                 pad = (4 if i and r == 0 else 0, 0)
                 ttk.Label(row, text=text).grid(row=1 + 2 * i + r, column=1, sticky="w", padx=(0, 4), pady=pad)
-                ttk.Scale(row, from_=0, to=self.max_level, variable=var,
-                          command=lambda v: self.redraw()).grid(row=1 + 2 * i + r, column=2, sticky="ew", pady=pad)
+                sc = ttk.Scale(row, from_=0, to=self.max_level, variable=var, command=lambda v: self.redraw())
+                sc.grid(row=1 + 2 * i + r, column=2, sticky="ew", pady=pad)
+                self.level_scales.append(sc)
 
     # ---------------------------------------------------------------- busy cursor
 
@@ -1700,6 +1705,7 @@ class Aligner:
         self.cur = 0
         self.view = None
         self.max_level = float((1 << min(max(stack.bit_depth, 1), 16)) - 1)      # the top of the brightness range: 255 for an 8-bit JPX, 65535 for 16
+        self.peak_seen = 0                                                        # (until a picture shows fewer bits: update_level_top)
         self.levels = [[0.0, self.max_level] for _ in range(stack.channels)]
         self.levels_set = False
         self.auto2_pending = False
@@ -1817,7 +1823,7 @@ class Aligner:
                     print(f"[aligner load] first section ready {first[0]:.1f} s after the start "
                           f"({'its own frame in the JPX' if is_frame else 'rendered from ' + os.path.basename(s.source_path)})", flush=True)
             try:
-                self.level_hist(pv[0])      # (ready for the Auto buttons of the display levels, which then need no time)
+                self.level_hist(pv[0], s, pv)   # (ready for the Auto buttons of the display levels, which then need no time)
             except Exception:
                 pass
             self.msgs.put(("preview", (stack, s.frame, pv, n, is_frame)))
@@ -2065,8 +2071,9 @@ class Aligner:
                         if is_frame:
                             self.frame_previews.add(idx)
                         self.progress.config(value=n)
+                        self.update_level_top(pv[0])
                         if not self.levels_set:
-                            self.auto_levels(pv[0])
+                            self.auto_levels(pv[0], self.by_frame(idx), pv)
                         self.update_sections_title()
                         sec = self.by_frame(idx)
                         if sec is not None:
@@ -2093,9 +2100,75 @@ class Aligner:
             pass
         self.timer("poll", 100, self.poll)
 
-    def auto_levels(self, img):
+    def update_level_top(self, img):
+        """The top of the brightness range (Full, the sliders) from the bits the pictures use: a JPX or a Leica scan keeps a 12-bit
+        camera's values (0..4095) in 16 bits, and 65535 left them in the bottom 6 %. The bits the brightest value so far needs (with
+        a little slack, as a JPX's lossy coding overshoots: 4104 is still 12 bits), no more than the stack's own; it only rises."""
+        try:
+            peak = int(np.asarray(img).max())
+        except ValueError:
+            return
+        if peak <= self.peak_seen:
+            return
+        self.peak_seen = peak
+        bits = min(max(self.stack.bit_depth, 1), 16) if self.stack else 16
+        if bits > 8:
+            bits = min(bits, max(8, int(peak / 1.1).bit_length()))
+        top = float((1 << bits) - 1)
+        if top != self.max_level:
+            self.max_level = top
+            for sc in self.level_scales:
+                try:
+                    sc.configure(to=top)
+                except tk.TclError:
+                    pass
+
+    def tissue_mask(self, sec, pv):
+        """The section's tissue in its preview (H x W bool), or None: the Auto levels count only these pixels, so a slide's
+        background that isn't 0 (a Leica scan's isn't) doesn't set them. The pixels inside its outline; without one (or one that
+        covers under 2 % of the picture), the tissue found in the picture (step4_pieces.found_tissue: Otsu); None if neither."""
+        if pv is None:
+            return None
+        m = self.outline_mask(sec, pv)
+        if m is None:
+            try:
+                m = step4_pieces.found_tissue(pv[0])
+            except Exception:
+                m = None
+        return m
+
+    def outline_mask(self, sec, pv):
+        """The preview pixels inside the section's outline (H x W bool), or None (no outline, or one under 2 % of the picture)."""
+        if sec is None or self.stack is None or len(sec.case_points) < 3:
+            return None
+        img, kx, ky = pv
+        ph, pw = img.shape[:2]
+        try:
+            px = self.stack.pixel_um
+            if sec.frame in self.frame_previews:
+                M = np.eye(3)
+            else:
+                R, t = sec.effective()
+                M = np.vstack([ns.canvas_to_source_matrix(R, t, px), [0, 0, 1]])        # canvas px -> source px
+                M[:2, 2] += ns.section_source_offset(sec, self.stack)
+            P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])   # source px -> preview px
+            pts = sec.stack_points
+            cvp = np.column_stack([pts[:, 0] / px, -pts[:, 1] / px, np.ones(len(pts))])  # stack um -> canvas px
+            pp = (P @ M @ cvp.T).T[:, :2]
+        except Exception:
+            return None
+        mask = np.zeros((ph, pw), np.uint8)
+        cv2.fillPoly(mask, [np.round(pp * 16).astype(np.int32)], 1, shift=4)
+        mask = mask.astype(bool)
+        return mask if mask.sum() >= 0.02 * mask.size else None
+
+    def auto_levels(self, img, sec=None, pv=None):
+        mask = self.tissue_mask(sec, pv)
         for c in range(min(img.shape[2], len(self.levels))):
-            v = img[..., c][img[..., c] > 0]
+            keep = img[..., c] > 0
+            if mask is not None:
+                keep &= mask
+            v = img[..., c][keep]
             if v.size:
                 # (the white point is raised by half, so that the brightest 0.3 % are at two thirds: the first section alone tends to show
                 # brighter than the stack as a whole, which the Auto2 button, once everything has loaded, gets right)
@@ -2106,17 +2179,19 @@ class Aligner:
 
     def set_levels(self, how):
         """The Auto1 / Auto2 / Full buttons: "current" = percentiles (1 and 99.7) of the current section's picture, "all" = of all
-        the pictures loaded so far, "full" = 0 and 65535 with no analysis. Empty pixels (0) don't count. View only."""
+        the pictures loaded so far, "full" = 0 and the top of the range the pictures use (max_level: 4095 for 12-bit values held in 16 bits), with no analysis.
+        Only the pixels inside each section's outline count (else those that aren't empty, 0): see level_hist. View only."""
         self.auto2_pending = False                # (a choice made here, by the user or by the start setting, ends any waiting for Auto2)
         if not self.stack or not self.stack.sections:
             return
         if how == "full":
             pvs = []
         elif how == "current":
-            pvs = [self.previews.get(self.stack.sections[self.cur].frame)]
+            f = self.stack.sections[self.cur].frame
+            pvs = [(f, self.previews.get(f))]
         else:
-            pvs = list(self.previews.values())
-        pvs = [pv for pv in pvs if pv is not None]
+            pvs = list(self.previews.items())
+        pvs = [(self.by_frame(f), pv) for f, pv in pvs if pv is not None]
         if how != "full" and not pvs:
             self.var_status.set("The picture isn't loaded yet.")
             return
@@ -2124,7 +2199,7 @@ class Aligner:
             if how == "full":
                 lo, hi = 0.0, self.max_level
             else:
-                hs = [self.level_hist(img)[c] for img, _, _ in pvs if c < img.shape[2]]
+                hs = [self.level_hist(pv[0], sec, pv)[c] for sec, pv in pvs if c < pv[0].shape[2]]
                 if not hs:
                     continue
                 h = np.sum(hs, axis=0)
@@ -2148,23 +2223,26 @@ class Aligner:
             if not self.loading_previews:
                 self.set_levels("all")
 
-    def level_hist(self, img):
+    def level_hist(self, img, sec=None, pv=None):
         """The brightness histograms of a section picture, one per channel (channels x LEVEL_BINS counts; empty pixels, 0, are left
-        out). Made once per picture: the loading thread asks for it as each picture arrives, so that the Auto buttons only have to
-        add up what is there."""
+        out, and with the section's outline (sec, pv: see tissue_mask) those outside it). Made once per picture and outline: the
+        loading thread asks for it as each picture arrives, so that the Auto buttons only have to add up what is there."""
+        sig = ((len(sec.case_points), round(float(sec.case_points.sum()), 3), sec.edit, sec.frame in self.frame_previews)
+               if sec is not None else ("no section",)) if pv is not None else None
         hit = self.level_cache.get(id(img))
-        if hit is not None and hit[0]() is img:
+        if hit is not None and hit[0]() is img and hit[2] == sig:
             return hit[1]
+        mask = self.tissue_mask(sec, pv)
         h = np.zeros((img.shape[2], LEVEL_BINS), np.float64)
         for c in range(img.shape[2]):
-            v = img[..., c]
+            v = img[..., c] if mask is None else img[..., c][mask]
             if v.dtype != np.uint16:
                 v = np.clip(v, 0, 65535).astype(np.uint16)
             counts = np.bincount(v.ravel(), minlength=65536).astype(np.float64)
             counts[0] = 0
             h[c] = np.bincount(LEVEL_BIN_OF, weights=counts, minlength=LEVEL_BINS)
         try:
-            self.level_cache[id(img)] = (weakref.ref(img), h)
+            self.level_cache[id(img)] = (weakref.ref(img), h, sig)
         except TypeError:
             pass
         if len(self.level_cache) > 4 * max(len(self.previews), 64):       # (forget those of pictures that are gone)

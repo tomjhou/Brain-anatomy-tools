@@ -245,6 +245,7 @@ class LevelWindow:
                         self.var_status.set(self.summary())
                     self.update_buttons()
                     self.preview_changed()
+                    self.draw()                         # (the charts: nothing else redraws them when an estimate ends)
         except queue.Empty:
             pass
         if self.app.cur != self.shown_cur:              # (the current section's marker follows the aligner)

@@ -9,7 +9,7 @@ import { drawCut } from './view2d.js';
 import { setFramesGen } from './tiles.js';
 
 const OTHER_SETTLE_MS = 600;           // ("Other…" colour: the sections re-coloured once the dot rests this long)
-const POS_KEY = 'atlas3d.chanWinPagePos', OPEN_KEY = 'atlas3d.chanWinOpen', SEND_EVERY_MS = 150;
+const POS_KEY = 'atlas3d.chanWinPagePos', SEND_EVERY_MS = 150;
 const win = $('chanWin'), rows = $('chanRows'), host = $('cutHost');
 document.body.appendChild(win);                 // (out of the 2D panel: free to go over the 3D view)
 let info = null;                      // GET channels: {channels [{name, color}], levels [[shown, low, high]], max, gen}
@@ -182,7 +182,6 @@ function placeWin(pos) {                         // (page coordinates, kept insi
 async function setOpen(open) {
   if (!open) closePicker();
   win.hidden = !open; $('chanBtn').classList.toggle('on', open);
-  try { localStorage.setItem(OPEN_KEY, open ? '1' : '0'); } catch (e) {}
   if (!open) return;
   const got = await getInfo();
   if (got) { info = got; setFramesGen(got.gen); }
@@ -230,7 +229,5 @@ export function onLevels(msg) {
 export async function startChannels() {
   const got = await getInfo();
   if (got) { info = got; setFramesGen(got.gen); }
-  let open = false;
-  try { open = localStorage.getItem(OPEN_KEY) === '1'; } catch (e) {}
-  if (open) setOpen(true);
+  setOpen(true);                       // (always open at the start: user, 2026-12-06)
 }

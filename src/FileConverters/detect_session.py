@@ -275,6 +275,7 @@ class DetectionSession:
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
                 "min_threshold": self.min_threshold(),
+                "pic_bits": self.pic_bits(),                # (the bits min_threshold was scaled to: the allow-lower box's tip)
                 "floor_pct": FLOOR_TISSUE_PCT,              # (the threshold slider stops at levels.prepare_floor, unless allowed lower)
                 "min_known": self.peak_seen is not None,    # (until a frame is decoded the floor may still drop: 12-bit)
                 "peak_seen": self.peak_seen,
@@ -579,10 +580,15 @@ class DetectionSession:
         a frame has been decoded, the bits its brightest value needs count instead (4095 -> 12 bits -> 62; with PEAK_SLACK, as
         the JPX's lossy coding overshoots a little: sox-98H's 12-bit frames peak at 4104). (A 16-bit stack whose
         first frames are dim gets a lower floor until a brighter one comes: the floor only rises after that.)"""
+        return max(1, round(MIN_THRESHOLD_16BIT * 2 ** (self.pic_bits() - 16)))
+
+    def pic_bits(self):
+        """The bits the pictures use: the JPX's bit depth, or once a frame is decoded the bits its brightest value needs
+        (see min_threshold)."""
         bits = int(getattr(self.stack, "bit_depth", 16) or 16)
         if self.peak_seen is not None and bits > 8:
             bits = min(bits, max(8, int(self.peak_seen / PEAK_SLACK).bit_length()))
-        return max(1, round(MIN_THRESHOLD_16BIT * 2 ** (bits - 16)))
+        return bits
 
     def params_of(self, data, clamp=True):
         """The page's settings, the threshold no lower than min_threshold (a preview's is held to it only once its frame is

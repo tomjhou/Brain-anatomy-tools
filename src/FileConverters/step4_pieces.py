@@ -36,6 +36,59 @@ NUDGE_UM, NUDGE_BIG_UM = 5.0, 50.0
 ROT_STEP, ROT_BIG_STEP = 0.1, 1.0
 
 
+MIN_SEPARATION = 0.75            # (found_tissue: below it, the picture has no tissue to tell from its background)
+
+
+def tissue_side(lum):
+    """Tissue in a greyscale picture (uint8): H x W uint8 0/1, the pixels on the other side of an Otsu threshold from the
+    background (the picture's edge says which side: a brightfield scan's background is bright), specks taken out."""
+    thr, _ = cv2.threshold(lum, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    edge = np.concatenate([lum[0], lum[-1], lum[:, 0], lum[:, -1]])
+    tissue = (lum < thr) if np.median(edge) > thr else (lum > thr)
+    return cv2.morphologyEx(tissue.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+
+def found_tissue(img, min_frac=0.05, max_frac=0.98):
+    """The tissue of a section picture with no outline (H x W x C, any bit depth), for the display's Auto levels: H x W bool,
+    or None when what is found can't be tissue (under min_frac or over max_frac of the picture: a blank section's noise, or
+    no background to tell it from). Each channel scaled by its own 1st-99.5th percentiles of the non-empty pixels (so any
+    brightness scale), averaged, smoothed, then tissue_side (if Otsu's split is a real one: MIN_SEPARATION); pieces under
+    0.5 % of the picture dropped, holes filled."""
+    img = np.asarray(img)
+    if img.ndim == 2:
+        img = img[..., None]
+    h, w = img.shape[:2]
+    lum = np.zeros((h, w), np.float32)
+    for c in range(img.shape[2]):
+        v = img[..., c].astype(np.float32)
+        nz = v[v > 0]
+        if nz.size < 100:
+            continue
+        lo, hi = np.percentile(nz[:: max(1, nz.size // 200_000)], (1, 99.5))
+        if hi > lo:
+            lum += np.clip((v - lo) / (hi - lo), 0, 1)
+    if not lum.any():
+        return None
+    lum = np.round(cv2.GaussianBlur(lum / lum.max(), (0, 0), 2.0) * 255).astype(np.uint8)
+    # (two real populations, or one split in two? Otsu's separation, between-class / total variance: 0.84-0.94 for sections,
+    # about 0.65 for a blank picture's noise or shading; measured on SVGF-56f, 2026-12-06)
+    thr, _ = cv2.threshold(lum, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    x = lum.ravel()[:: max(1, lum.size // 500_000)].astype(np.float64)
+    a, b = x[x <= thr], x[x > thr]
+    if not a.size or not b.size or x.var() <= 0:
+        return None
+    if a.size * b.size / x.size ** 2 * (a.mean() - b.mean()) ** 2 / x.var() < MIN_SEPARATION:
+        return None
+    tissue = tissue_side(lum)
+    found, _ = cv2.findContours(tissue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    big = [c for c in found if cv2.contourArea(c) >= 0.005 * h * w]
+    mask = np.zeros((h, w), np.uint8)
+    cv2.drawContours(mask, big, -1, 1, cv2.FILLED)            # (holes filled: ventricles count, as inside an outline)
+    mask = mask.astype(bool)
+    frac = mask.mean()
+    return mask if min_frac <= frac <= max_frac else None
+
+
 def blob_outline(lum, x, y, max_vertices=600):
     """The outline (n, 2, in lum's pixels) of the separate piece of tissue at (x, y) in a greyscale picture (uint8), or None
     where there is no tissue. Tissue: on the other side of an Otsu threshold from the background (the picture's edge says
@@ -44,11 +97,7 @@ def blob_outline(lum, x, y, max_vertices=600):
     xi, yi = int(round(x)), int(round(y))
     if not (0 <= xi < w and 0 <= yi < h):
         return None
-    thr, _ = cv2.threshold(lum, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    edge = np.concatenate([lum[0], lum[-1], lum[:, 0], lum[:, -1]])
-    tissue = (lum < thr) if np.median(edge) > thr else (lum > thr)
-    tissue = cv2.morphologyEx(tissue.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))   # (specks out)
-    n, lab = cv2.connectedComponents(tissue, connectivity=8)
+    n, lab = cv2.connectedComponents(tissue_side(lum), connectivity=8)
     k = lab[yi, xi]
     if k == 0:                                   # (just off it: the nearest tissue within 4 px)
         y0, y1, x0, x1 = max(yi - 4, 0), min(yi + 5, h), max(xi - 4, 0), min(xi + 5, w)

@@ -12056,7 +12056,10 @@ def read_plane_whole(entry, z, c):
     try:
         a = memmap_plane(path, page)
     except (ValueError, OSError):
-        a = read_whole(path, page)
+        try:
+            a = read_whole(path, page)
+        except (ValueError, OSError) as e:      # (name the file: a damaged one is otherwise only "not a TIFF file: header=...")
+            raise ValueError(f"{path}: {e}") from e
     while a.ndim > 2:
         a = a[z if a.shape[0] == entry.nz else 0]
     return a

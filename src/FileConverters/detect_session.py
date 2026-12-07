@@ -43,9 +43,11 @@ on the same channel). Each has its own detection settings (the last previewed or
 and the export) and a NeuroInfo symbol; one is selected (active), and Keep and the run fill it, leaving the others be.
 
 Preview: the section is read and decoded once per size (kept: about 1.1 GB at full size), its signal once per channel
-and surroundings, its peaks and their pixels (cell_detect.prepare_basins) once per smallest-cell size, for thresholds
-down to FLOOR_FRACTION of the one asked for; a threshold or size change then takes milliseconds (cells_at). A
-threshold below that floor prepares again, once. The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
+and surroundings, its peaks and their pixels (cell_detect.prepare_basins) once, for a 5 um smallest cell (cd.BASE_MIN_UM: a larger one
+regroups them to its own peaks in about 2 s, cd.regroup; a smaller one is its own base), for thresholds
+down to the one that FLOOR_TISSUE_PCT % of the tissue's pixels pass (lower than any real cell's), or to the one asked
+for if lower still; a threshold or size change then takes milliseconds (cells_at). A threshold below that floor prepares
+again. The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
 the slowest step rather than their sum (FINDERS sections are searched at once: that step is the slowest).
 """
 import csv
@@ -72,7 +74,10 @@ HIST_BINS = 128             # the black / white sliders' histogram: bars
 # M pixels to prepare; at 300, 83 M pixels, 40 s, 0.8 GB), while real cells take 3000 or more
 MIN_THRESHOLD_16BIT = 1000
 PEAK_SLACK = 1.1             # a frame's brightest value may overshoot its bits' top by this much (lossy coding): 4104 is 12 bits
-FLOOR_FRACTION = 0.4         # a preview prepares the cells of thresholds down to this fraction of the one asked for
+# a preview prepares the cells of every threshold down to the one this % of the tissue's pixels pass (measured on the
+# signal: 5 % kept ~80-100 MB per full-size section and took ~15 s on Sox83A, 2026-12-06; 10 % (the 90th percentile) since
+# then, for the dense FoxP1 of cortex), or the one asked for if lower
+FLOOR_TISSUE_PCT = 10.0
 # sections whose decoded frame (and its signal, peaks, basins) are kept after moving on: as many as memory allows, keeping
 # free two more frames plus this share of the computer's memory (at least the minimum); see _trim_frames
 FRAME_CACHE_RESERVE = 0.10
@@ -126,7 +131,8 @@ class DetectionSession:
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
                    "cells": None, "busy": False, "error": "", "levels": None, "gen": 0, "dims": None, "display": {},
-                   "basins": None, "stage": None, "stage_t": 0.0, "sig_gen": 0}
+                   "basins": None, "basins0": None, "key_pm": None, "peaks_m": None,
+                   "stage": None, "stage_t": 0.0, "sig_gen": 0}
         self.tile_cache = {}                   # (id, gen, channel, level, x, y, ...) -> PNG bytes, oldest first
         self.gen_count = 0                     # numbers each decoded frame and signal (pv gen, sig_gen)
         self.peak_seen = None                  # the brightest value in the frames decoded so far (min_threshold)
@@ -179,7 +185,7 @@ class DetectionSession:
             self.frames.clear()
             self.cell_cache.clear()
             self.tile_cache.clear()
-            self.pv.update(img=None, sig=None, peaks=None, basins=None, cells=None)
+            self.pv.update(img=None, sig=None, peaks=None, basins=None, basins0=None, peaks_m=None, cells=None)
         self.pv_event.set()
 
     def stale(self):
@@ -250,6 +256,8 @@ class DetectionSession:
                             "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"],
                             "gen": pv["gen"], "dims": pv["dims"], "tile": TILE,
                             "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
+                            "bgen": pv.get("bgen", 0) if pv["basins"] is not None else 0,  # (the over-threshold tiles: show=over)
+                            "basins_um": pv.get("basins_um") if pv["basins"] is not None else None,
                             "sig_channel": pv["key_sig"][0] if pv["key_sig"] else None},
                 "run": run,
                 # the selected marker's kept cells (C's Keep and run); every marker's below
@@ -267,6 +275,7 @@ class DetectionSession:
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
                 "min_threshold": self.min_threshold(),
+                "floor_pct": FLOOR_TISSUE_PCT,              # (the threshold slider stops at levels.prepare_floor, unless allowed lower)
                 "min_known": self.peak_seen is not None,    # (until a frame is decoded the floor may still drop: 12-bit)
                 "peak_seen": self.peak_seen,
             }
@@ -599,6 +608,8 @@ class DetectionSession:
             self.pv_event.set()
         elif op == "histogram":
             return self.histogram(data)
+        elif op == "value":
+            return self.value_at(data)
         elif op == "run":
             err = self.stale_error()
             if err:
@@ -745,7 +756,8 @@ class DetectionSession:
         early = self._cached_cells(sid, q)
         if early is not None:
             self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(early, n),
-                                  "params": {"channel": q.channel, "threshold": q.threshold, "min_um": q.min_um, "max_um": q.max_um}})
+                                  "params": {"channel": q.channel, "threshold": q.threshold, "min_um": q.min_um, "max_um": q.max_um,
+                                             "mode": q.mode}})
         size = "full" if p.skip == 0 else "half"
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             self._stash_frame()
@@ -757,8 +769,8 @@ class DetectionSession:
                 self._tell()
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             with self.lock:
-                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, cells=None, cells_p=None, key_sig=None,
-                          key_pk=None, levels=None, dims=None, display={})
+                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, basins0=None, peaks_m=None, key_pm=None,
+                          cells=None, cells_p=None, key_sig=None, key_pk=None, levels=None, dims=None, display={})
             self._trim_frames(_frame_bytes(pv) or (self.W * self.H * 2 * max(1, self.stack.channels) >> 2 * p.skip))
             self._stage("Reading the section's picture from the JPX (the whole frame: slow over a network drive)")
             t0 = time.time()
@@ -794,31 +806,51 @@ class DetectionSession:
             s_t = s_t[s_t > 0]
             with self.lock:
                 self.gen_count += 1
-                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, sig_gen=self.gen_count,
+                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, basins0=None, key_pm=None, peaks_m=None,
+                          sig_gen=self.gen_count,
                           levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0,
+                                  "prepare_floor": float(np.percentile(in_tissue, 100 - FLOOR_TISSUE_PCT)) if in_tissue.size else 0.0,
                                   "signal_white": max(1.0, float(np.percentile(in_tissue, 99.5))) if in_tissue.size else 65535.0})
             if self._superseded():
                 return
-        if pv["key_pk"] != p.min_um:
-            self._stage("Finding the bright spots (done again only when the smallest cell size changes)")
-            peaks = cd.find_peaks(pv["sig"], px, p.min_um)
+        # the basins: prepared once with the peaks of a cd.BASE_MIN_UM smallest cell (basins0), and for a larger smallest
+        # cell regrouped to its own peaks (peaks_m: about 2 s), never prepared again for it (cd.regroup)
+        base = cd.base_um(p.min_um)
+        if pv["key_pk"] != base:
+            self._stage("Finding the bright spots (done again only when the channel, surroundings or smoothing change)")
+            peaks = cd.find_peaks(pv["sig"], px, base)
             with self.lock:
-                pv.update(peaks=peaks, key_pk=p.min_um, basins=None)
+                pv.update(peaks=peaks, key_pk=base, basins=None, basins0=None)
             if self._superseded():
                 return
-        B = pv.get("basins")
-        if B is None or p.threshold < B.floor:            # (prepared once, for thresholds down to a floor below this one)
+        if p.min_um > base and pv["key_pm"] != p.min_um:
+            self._stage("Finding the bright spots for this smallest cell size (a few seconds)")
+            peaks_m = cd.find_peaks(pv["sig"], px, p.min_um)
+            with self.lock:
+                pv.update(peaks_m=peaks_m, key_pm=p.min_um, basins=None)
+            if self._superseded():
+                return
+        B = pv.get("basins0")
+        # (prepared once, for every threshold down to the floor: FLOOR_TISSUE_PCT % of the tissue, or this one if lower)
+        floor = max(float(self.min_threshold()), min(p.threshold, (pv["levels"] or {}).get("prepare_floor", p.threshold)))
+        if B is None or p.threshold < B.floor:
             self._stage("Preparing the cells for this brightness and lower ones (after this, brightness and diameter "
                         "changes show at once)")
             try:                                          # (stops as soon as a newer request is waiting: see _superseded)
-                B = cd.prepare_basins(pv["sig"], px, p.min_um, max(self.min_threshold(), p.threshold * FLOOR_FRACTION), pv["peaks"],
+                B = cd.prepare_basins(pv["sig"], px, base, floor, pv["peaks"],
                                       should_stop=self._superseded)
             except cd.Stopped:
                 return
             with self.lock:
-                pv["basins"] = B
+                pv.update(basins0=B, basins=None)
             if self._superseded():
                 return
+        if pv["basins"] is None or pv.get("basins_src") is not B or pv.get("basins_um") != p.min_um:
+            Bm = B if p.min_um <= base else cd.regroup(B, pv["peaks_m"], px, p.min_um)
+            with self.lock:
+                self.gen_count += 1
+                pv.update(basins=Bm, basins_um=p.min_um, basins_src=B, bgen=self.gen_count)
+        B = pv["basins"]
         cells = cd.cells_at(B, px, p, scale=2 ** p.skip)     # (milliseconds: any threshold or size above the floor)
         if self._superseded():                            # (outdated already: a low threshold's many cells are not sent)
             return
@@ -832,13 +864,14 @@ class DetectionSession:
             while len(self.cell_cache) > CELL_CACHE_MAX:
                 self.cell_cache.popitem(last=False)
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n),
-                              "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um}})
+                              "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um,
+                                         "mode": p.mode}})
         self._tell()
 
     def _cells_message(self, cells, n):
-        """[[s, t, diameter um], ...] in the section's texture units, and their atlas positions (rounded)."""
+        """[[s, t, diameter um, strength], ...] in the section's texture units, and their atlas positions (rounded)."""
         u, v = cells["u"] + 0.5, cells["v"] + 0.5
-        st = np.column_stack([u / self.W, v / self.H, cells["diameter_um"]])
+        st = np.column_stack([u / self.W, v / self.H, cells["diameter_um"], cells["strength"]])
         atlas = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         return {"st": np.round(st, 6).tolist(), "atlas": np.round(atlas, 1).tolist()}
 
@@ -858,6 +891,8 @@ class DetectionSession:
             return b"", "text/plain", 404
         # show=signal: the brightness above the surroundings (what the threshold is compared with), as the preview has it
         # for its channel and settings; `sg` names that signal (a tile of an older one is refused)
+        if query.get("show") == "over":
+            return self._over_tile(pv, query, channel, L, x, y)
         signal = query.get("show") == "signal"
         if signal and (pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel
                        or str(pv["sig_gen"]) != query.get("sg")):
@@ -906,6 +941,106 @@ class DetectionSession:
                     while len(self.tile_cache) > TILE_CACHE:
                         self.tile_cache.pop(next(iter(self.tile_cache)))
         return png, "image/png", 200
+
+    def _pieces(self, pv, thr, mode, min_um, max_um):
+        """The previewed section's pixels over threshold thr (row order: linear indices in the decoded frame) and, for
+        each, its piece (a cell candidate: as cells_at makes them, per `mode`) and whether that piece passed the size
+        limits. The last one asked for is kept (the over-threshold tiles of one view all ask the same)."""
+        key = (pv["id"], pv.get("bgen"), thr, mode, min_um, max_um)
+        got = getattr(self, "_pieces_cache", None)
+        if got is not None and got[0] == key:
+            return got[1]
+        B = pv["basins"]
+        m = B.pix_v > thr
+        if mode != "cytoplasmic" and B.unit_group is not None:
+            comp, n = cd._units_at(B, thr)
+            lab = comp[B.unit_pix[m]]
+        else:
+            lab, n = B.pix_b[m].astype(np.int64), len(B.peak_x)
+        cnt = np.bincount(lab, minlength=n)
+        px = self.px * 2 ** (pv["skip"] or 0)
+        ok = (cnt >= math.pi * (min_um / px / 2) ** 2) & (cnt <= math.pi * (max_um / px / 2) ** 2)
+        lin = B.pix_y[m].astype(np.int64) * B.shape[1] + B.pix_x[m]
+        out = (lin, lab, ok)
+        self._pieces_cache = (key, out)
+        return out
+
+    def _over_tile(self, pv, query, channel, L, x, y):
+        """show=over: a see-through tile of the pixels over the threshold (pale red), each piece outlined (deeper red;
+        a cell candidate split in two shows its seam), for the preview's current basins (bg = their bgen) and the page's
+        threshold, mode and sizes. Zoomed out (level > 0): the share of each shown pixel over the threshold, no outlines."""
+        import cv2
+        try:
+            bg, thr = int(query.get("bg", -1)), int(math.floor(float(query["thr"])))
+            min_um, max_um, mode = float(query["min"]), float(query["max"]), query.get("mode", "nuclear")
+        except (KeyError, TypeError, ValueError):
+            return b"", "text/plain", 400
+        B = pv["basins"]
+        if B is None or bg != pv.get("bgen") or pv.get("basins_um") != min_um or thr < B.floor:
+            return b"", "text/plain", 404
+        key = ("over", pv["id"], pv["gen"], bg, thr, mode, min_um, max_um, L, x, y)
+        with self.lock:
+            png = self.tile_cache.pop(key, None)
+            if png is not None:
+                self.tile_cache[key] = png
+                return png, "image/png", 200
+        h, w = B.shape
+        f = 2 ** L
+        x0, y0 = x * TILE * f, y * TILE * f
+        x1, y1 = min(w, x0 + TILE * f), min(h, y0 + TILE * f)
+        if x1 <= x0 or y1 <= y0:
+            return b"", "text/plain", 404
+        lin, lab, ok = self._pieces(pv, thr, mode, min_um, max_um)
+        a, b = np.searchsorted(lin, y0 * w), np.searchsorted(lin, y1 * w)
+        py, px_ = np.divmod(lin[a:b], w)
+        inx = (px_ >= x0) & (px_ < x1)
+        py, px_, lb = py[inx] - y0, px_[inx] - x0, lab[a:b][inx]
+        tw, th = -(-(x1 - x0) // f), -(-(y1 - y0) // f)
+        rgba = np.zeros((th, tw, 4), np.uint8)
+        if f == 1:
+            labels = np.full((th, tw), -1, np.int64)
+            labels[py, px_] = lb
+            on = labels >= 0
+            edge = np.zeros_like(on)                # (a piece's own pixel next to one not of it: its outline)
+            edge[1:] |= on[1:] & (labels[1:] != labels[:-1]); edge[:-1] |= on[:-1] & (labels[:-1] != labels[1:])
+            edge[:, 1:] |= on[:, 1:] & (labels[:, 1:] != labels[:, :-1]); edge[:, :-1] |= on[:, :-1] & (labels[:, :-1] != labels[:, 1:])
+            rgba[on] = (255, 70, 70, 80)
+            rgba[edge] = (255, 40, 40, 210)
+        else:
+            share = np.bincount((py // f) * tw + px_ // f, minlength=tw * th).reshape(th, tw) / float(f * f)
+            rgba[..., 0], rgba[..., 1], rgba[..., 2] = 255, 70, 70
+            rgba[..., 3] = np.clip(share * 110, 0, 110).astype(np.uint8)
+        ok_, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        png = enc.tobytes()
+        with self.lock:
+            if pv["gen"] == self.pv["gen"]:
+                self.tile_cache[key] = png
+                while len(self.tile_cache) > TILE_CACHE:
+                    self.tile_cache.pop(next(iter(self.tile_cache)))
+        return png, "image/png", 200
+
+    def value_at(self, data):
+        """The previewed section's value at one point, for the 2D status line: {id, gen, channel, s, t (texture units),
+        show: picture | signal} -> {"value"}: the channel there, or its brightness above the surroundings (as the preview
+        measured it). {"error"} if the section, frame or signal is not the one held now, or the point is outside it."""
+        with self.lock:
+            pv = dict(self.pv)
+        try:
+            gen, channel, s, t = int(data.get("gen", -1)), int(data.get("channel", -1)), float(data["s"]), float(data["t"])
+        except (KeyError, TypeError, ValueError):
+            return {"error": "bad request"}
+        if pv["img"] is None or pv["id"] != str(data.get("id")) or gen != pv["gen"]:
+            return {"error": "not this section"}
+        k = 2 ** (pv["skip"] or 0)                    # (full-size frame pixels -> the decoded ones)
+        x, y = int(round((s * self.W) / k - 0.5)), int(round((t * self.H) / k - 0.5))
+        img = pv["img"]
+        if not (0 <= y < img.shape[0] and 0 <= x < img.shape[1]):
+            return {"error": "outside"}
+        if data.get("show") == "signal":
+            if pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel:
+                return {"error": "not measured yet"}
+            return {"value": int(pv["sig"][y, x])}
+        return {"value": int(cd.channel_of(img, channel)[y, x])}
 
     def histogram(self, data):
         """The previewed section's brightness histogram over its tissue, for the page's black / white sliders:
@@ -1256,7 +1391,7 @@ def _foreign_neuroinfo(xml_path, tf_folder):
     return ""
 
 
-FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
+FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "basins0", "basins_um", "basins_src", "key_pm", "peaks_m", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
 
 
 def _pkey(q):
@@ -1267,12 +1402,16 @@ def _pkey(q):
 def _frame_bytes(pv):
     """Memory a previewed section holds: its decoded frame, signal, peaks and basins."""
     total = 0
-    for k in ("img", "sig", "peaks"):
+    for k in ("img", "sig"):
         a = pv.get(k)
         total += getattr(a, "nbytes", 0) if a is not None else 0
-    B = pv.get("basins")
-    if B is not None:
-        total += sum(getattr(B, f).nbytes for f in ("peak_x", "peak_y", "peak_s", "pix_b", "pix_x", "pix_y", "pix_v"))
+    for k in ("peaks", "peaks_m"):
+        total += sum(a.nbytes for a in pv.get(k) or ())
+    B0, B = pv.get("basins0"), pv.get("basins")
+    if B0 is not None:
+        total += sum(getattr(B0, f).nbytes for f in ("peak_x", "peak_y", "peak_s", "pix_b", "pix_x", "pix_y", "pix_v"))
+    if B is not None and B is not B0:                   # (a regrouped one shares B0's pixels: only its own groups count)
+        total += sum(getattr(B, f).nbytes for f in ("peak_x", "peak_y", "peak_s", "pix_b"))
     return total
 
 

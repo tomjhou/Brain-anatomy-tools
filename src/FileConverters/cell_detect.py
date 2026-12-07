@@ -17,6 +17,12 @@ How a cell is found, in the frame decoded at full size (0.65 um/px for G3) or ha
      (cells_at), kept when its size, as the diameter of a circle of the same area, is between min_um and max_um: smaller
      ones are speckles, larger ones blood vessels or bright tissue.
 
+Step 2 is done with the peaks of a BASE_MIN_UM (5 um) smallest cell, whatever the size asked for; a larger smallest
+cell then regroups those peaks' pixels to its own peaks (regroup: each base peak's pixels to the nearest), so lumps
+closer than its radius still make one cell. Measured on Sox83A, the cells came out as when step 2 was made with the
+larger size's own peaks to within a percent at 6 um; at 8-10 um they differed only in how tangles of labelled
+processes were cut up (2026-12-06). A smaller smallest cell than BASE_MIN_UM is its own base.
+
 Steps 1 and 2 do not depend on the threshold or the sizes: a preview prepares them once (with a floor below the
 threshold) and then finds the cells for any threshold or size in milliseconds.
 
@@ -49,6 +55,12 @@ class Params:
     max_um: float = 30.0        # largest cell kept
     background_um: float = 40.0 # the surroundings: rolling-ball (opening) disk this wide (um); wider than the largest cell
     smooth_um: float = 1.0      # noise smoothing before the threshold: Gaussian sigma (um)
+    mode: str = "nuclear"       # nuclear / both: a cell's pixels must be connected (above the threshold); cytoplasmic: not
+                                # (a cell body labelled around an unlabelled nucleus is in pieces). See MODES, cells_at
+
+    @property
+    def connected(self):
+        return self.mode != "cytoplasmic"
 
     def as_dict(self):
         return asdict(self)
@@ -159,6 +171,13 @@ class Basins:
     pix_x: np.ndarray
     pix_y: np.ndarray
     pix_v: np.ndarray
+    # regrouped (regroup) for a larger smallest cell: per pixel its unit (the base peak it was prepared with), and per unit
+    # its group (the larger size's peak) and strength; None when the units are the groups (pix_b)
+    unit_pix: np.ndarray = None
+    unit_group: np.ndarray = None
+    unit_s: np.ndarray = None
+    edges: tuple = None         # (a, b, saddle): neighbouring units and the brightest link between them (unit_edges)
+    tree: tuple = None          # (connected cells) the units' merge tree within their groups (merge_tree)
 
 
 def prepare_basins(signal, px_um, min_um, floor, peaks=None, should_stop=None):
@@ -247,13 +266,23 @@ def prepare_basins(signal, px_um, min_um, floor, peaks=None, should_stop=None):
 
 def cells_at(B, px_um, p, img=None, scale=1.0):
     """The cells at threshold p.threshold (>= B.floor) and sizes p.min_um..p.max_um: each peak's pixels above the
-    threshold are its cell. Same dict as find_cells."""
+    threshold are its cell; with p.connected (nuclear, both) only the ones connected above the threshold: a regrouped
+    peak's base parts that do not touch above it are cells of their own (each judged by size alone). Same dict as
+    find_cells."""
     if p.threshold < B.floor:
         raise ValueError(f"threshold {p.threshold} is below the prepared floor {B.floor}")
     thr = min(65535, max(0, int(math.floor(p.threshold))))
     m = B.pix_v > thr
-    b = B.pix_b[m]
-    n = len(B.peak_x)
+    peak_s = B.peak_s
+    if getattr(p, "connected", False) and B.unit_group is not None:
+        comp, n = _units_at(B, thr)                         # (unit -> its connected part)
+        b = comp[B.unit_pix[m]]
+        live = merge_tree(B)[2]
+        peak_s = np.zeros(n, np.float32)
+        np.maximum.at(peak_s, comp[live], B.unit_s[live])
+    else:
+        b = B.pix_b[m]
+        n = len(B.peak_x)
     cnt = np.bincount(b, minlength=n).astype(np.float64)
     min_area = math.pi * (p.min_um / px_um / 2) ** 2
     max_area = math.pi * (p.max_um / px_um / 2) ** 2
@@ -269,7 +298,7 @@ def cells_at(B, px_um, p, img=None, scale=1.0):
     cells = {"u": (np.bincount(b, weights=x, minlength=n)[keep] / c + 0.5) * scale - 0.5,
              "v": (np.bincount(b, weights=y, minlength=n)[keep] / c + 0.5) * scale - 0.5,
              "diameter_um": 2 * np.sqrt(c / math.pi) * px_um, "area_um2": c * px_um ** 2,
-             "strength": B.peak_s[keep]}
+             "strength": peak_s[keep]}
     if nch:
         xi, yi = B.pix_x[m].astype(np.intp), B.pix_y[m].astype(np.intp)
         block = img if img.ndim == 3 else img[..., None]
@@ -278,13 +307,188 @@ def cells_at(B, px_um, p, img=None, scale=1.0):
     return cells
 
 
+BASE_MIN_UM = 5.0           # the smallest cell step 2 (prepare_basins) is made for; larger ones regroup (see the top)
+
+
+def base_um(min_um):
+    """The smallest cell size the basins are prepared for: BASE_MIN_UM, or min_um if smaller."""
+    return min(BASE_MIN_UM, float(min_um))
+
+
+def nearest_peak(qx, qy, px_, py_, cell):
+    """For each point (qx, qy): the index of the nearest of the points (px_, py_), exactly (ties: the lower index). On a
+    grid of `cell` pixels: rings of grid squares are searched outwards until no nearer point can lie beyond them."""
+    qx, qy = np.asarray(qx, np.float64), np.asarray(qy, np.float64)
+    px_, py_ = np.asarray(px_, np.float64), np.asarray(py_, np.float64)
+    out = np.full(len(qx), -1, np.int64)
+    if not len(px_) or not len(qx):
+        return out
+    cell = max(1.0, float(cell))
+    gx, gy = np.floor(px_ / cell).astype(np.int64), np.floor(py_ / cell).astype(np.int64)
+    gw = int(gx.max()) + 3
+    key = (gy + 1) * gw + (gx + 1)
+    order = np.argsort(key, kind="stable")
+    skey = key[order]
+    best_d = np.full(len(qx), np.inf)
+    qgx, qgy = np.floor(qx / cell).astype(np.int64), np.floor(qy / cell).astype(np.int64)
+    todo = np.arange(len(qx))
+    R, done_R = 1, -1
+    gh = int(gy.max()) + 3
+    while len(todo):
+        for dy in range(-R, R + 1):
+            for dx in range(-R, R + 1):
+                if max(abs(dx), abs(dy)) <= done_R:
+                    continue                                   # (that square was searched in an earlier ring)
+                cx, cy = qgx[todo] + dx, qgy[todo] + dy
+                ok = (cx >= -1) & (cx <= gw - 2) & (cy >= -1) & (cy <= gh - 2)
+                k = (cy + 1) * gw + (cx + 1)
+                lo = np.where(ok, np.searchsorted(skey, k, "left"), 0)
+                hi = np.where(ok, np.searchsorted(skey, k, "right"), 0)
+                for j in range(int((hi - lo).max()) if len(lo) else 0):
+                    has = lo + j < hi
+                    t, cand = todo[has], order[(lo + j)[has]]
+                    d = (px_[cand] - qx[t]) ** 2 + (py_[cand] - qy[t]) ** 2
+                    better = (d < best_d[t]) | ((d == best_d[t]) & (cand < out[t]))
+                    best_d[t[better]] = d[better]
+                    out[t[better]] = cand[better]
+        # settled: the nearest found lies within R squares, so nothing beyond them is nearer
+        todo = todo[~(best_d[todo] <= (R * cell) ** 2)]
+        done_R, R = R, 2 * R
+        if R * cell > 4 * max(gw, gh) * cell:                  # (every square searched)
+            break
+    return out
+
+
+def regroup(B, peaks, px_um, min_um):
+    """B (prepared for the base size's peaks) as the basins of `peaks` (find_peaks' for the larger min_um): each base
+    peak's pixels go to the nearest of them. Shares B's pixel arrays; milliseconds to a second."""
+    pk_x, pk_y, _ = peaks
+    r = max(1, int(round(min_um / 2 / px_um)))               # (find_peaks keeps these at least r apart)
+    near = nearest_peak(B.peak_x, B.peak_y, pk_x, pk_y, 2 * r)
+    if not len(pk_x):
+        e = np.zeros(0, np.int32)
+        return Basins(floor=B.floor, shape=B.shape, peak_x=pk_x, peak_y=pk_y, peak_s=np.zeros(0, np.float32),
+                      pix_b=e, pix_x=B.pix_x[:0], pix_y=B.pix_y[:0], pix_v=B.pix_v[:0])
+    peak_s = np.zeros(len(pk_x), np.float32)
+    np.maximum.at(peak_s, near, B.peak_s)                    # (a cell's strength: its brightest pixel, as before)
+    return Basins(floor=B.floor, shape=B.shape, peak_x=pk_x, peak_y=pk_y, peak_s=peak_s,
+                  pix_b=near[B.pix_b].astype(np.int32), pix_x=B.pix_x, pix_y=B.pix_y, pix_v=B.pix_v,
+                  unit_pix=B.pix_b, unit_group=near, unit_s=B.peak_s, edges=unit_edges(B))
+
+
+def unit_edges(B):
+    """The neighbouring units (base peaks) of B and, for each pair, its saddle: the brightest link between them, the most
+    over every pair of touching pixels (8 neighbours) of min(their signals). Two units' pixels above a threshold touch
+    exactly when their saddle is above it. Kept on B (B.edges). Seconds: the pixels are in row order, neighbours found by
+    binary search."""
+    if B.edges is not None:
+        return B.edges
+    h, w = B.shape
+    lin = B.pix_y.astype(np.int64) * w + B.pix_x
+    a_all, b_all, s_all = [], [], []
+    for off, need_x in ((1, "right"), (w, None), (w + 1, "right"), (w - 1, "left")):
+        tgt = lin + off
+        j = np.searchsorted(lin, tgt)
+        j[j >= len(lin)] = 0
+        ok = lin[j] == tgt
+        if need_x == "right":
+            ok &= B.pix_x < w - 1
+        elif need_x == "left":
+            ok &= B.pix_x > 0
+        i = np.flatnonzero(ok)
+        j = j[i]
+        ua, ub = B.pix_b[i], B.pix_b[j]
+        d = ua != ub
+        i, j, ua, ub = i[d], j[d], ua[d], ub[d]
+        a_all.append(np.minimum(ua, ub)); b_all.append(np.maximum(ua, ub))
+        s_all.append(np.minimum(B.pix_v[i], B.pix_v[j]))
+    a, b, s = np.concatenate(a_all), np.concatenate(b_all), np.concatenate(s_all)
+    if len(a):
+        key = a.astype(np.int64) * (len(B.peak_x) + 1) + b
+        order = np.lexsort((-s.astype(np.int64), key))      # (each pair's brightest link first)
+        key, a, b, s = key[order], a[order], b[order], s[order]
+        first = np.r_[True, key[1:] != key[:-1]]
+        a, b, s = a[first], b[first], s[first]
+    B.edges = (a.astype(np.int32), b.astype(np.int32), s)
+    return B.edges
+
+
+def merge_tree(B):
+    """The units' merge tree within their groups (kept on B.tree): the units are its leaves; joining two parts of a group
+    at saddle s makes a node of height s, its parent. Made by joining the brightest links first (Kruskal), so heights fall
+    going up, and the parts of a group connected above a threshold t are the subtrees hanging from nodes above t.
+    Returned as binary-lifting tables (up[k]: the 2**k-th ancestor; a root its own) and the nodes' heights."""
+    if B.tree is not None:
+        return B.tree
+    U = len(B.unit_group)
+    a, b, s = B.edges
+    same = B.unit_group[a] == B.unit_group[b]
+    a, b, s = a[same], b[same], s[same]
+    order = np.argsort(-s.astype(np.int64), kind="stable")
+    a, b, s = a[order].tolist(), b[order].tolist(), s[order].tolist()
+    uf = list(range(U))                                      # (union-find over units; node: each set's tree node)
+    node = list(range(U))
+    parent = list(range(U))
+    height = [math.inf] * U
+
+    def find(x):
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+    for x, y, sv in zip(a, b, s):
+        rx, ry = find(x), find(y)
+        if rx == ry:
+            continue
+        k = len(parent)
+        parent.append(k); height.append(float(sv))
+        parent[node[rx]] = k; parent[node[ry]] = k
+        uf[ry] = rx
+        node[rx] = k
+    up = [np.asarray(parent, np.int64)]
+    while True:
+        nxt = up[-1][up[-1]]
+        if np.array_equal(nxt, up[-1]):
+            break
+        up.append(nxt)
+    live = np.flatnonzero(np.bincount(B.unit_pix, minlength=U))   # (the units with pixels: the only ones asked about)
+    B.tree = (up, np.asarray(height), live)
+    return B.tree
+
+
+def _units_at(B, thr):
+    """Per unit: its connected part's number at threshold thr (its highest ancestor above it, numbered 0..n-1 over the
+    units with pixels; 0 for the others, never looked up), and n."""
+    up, height, live = merge_tree(B)
+    cur = live
+    for k in range(len(up) - 1, -1, -1):
+        nxt = up[k][cur]
+        cur = np.where(height[nxt] > thr, nxt, cur)
+    nodes, idx = np.unique(cur, return_inverse=True)
+    comp = np.zeros(len(B.unit_group), np.int64)
+    comp[live] = idx
+    return comp, len(nodes)
+
+
+def basins_for(signal, px_um, min_um, floor, base_peaks=None, peaks=None, should_stop=None):
+    """The basins for smallest cell min_um: prepared for base_um(min_um), regrouped when min_um is larger. base_peaks /
+    peaks: find_peaks' for the base size / min_um (found if not given)."""
+    b = base_um(min_um)
+    if base_peaks is None:
+        base_peaks = find_peaks(signal, px_um, b)
+    B = prepare_basins(signal, px_um, b, floor, base_peaks, should_stop=should_stop)
+    if float(min_um) <= b:
+        return B
+    return regroup(B, peaks if peaks is not None else find_peaks(signal, px_um, min_um), px_um, min_um)
+
+
 def find_cells(signal, px_um, p, img=None, scale=1.0, peaks=None):
     """The cells in a signal image (signal_image), as a dict of arrays: u, v (centre, in full-size frame pixels: detection
     pixels times `scale` = 2**skip), diameter_um, area_um2, strength (peak signal), and channels (n x C: each channel's
-    mean over the cell's pixels; only when `img`, the decoded frame, is given). peaks: find_peaks' (found for p.min_um).
+    mean over the cell's pixels; only when `img`, the decoded frame, is given). peaks: find_peaks' for base_um(p.min_um).
     One threshold: the basins of just the pixels above it (a preview keeps a Basins with a lower floor instead, and
     tries thresholds with cells_at)."""
-    return cells_at(prepare_basins(signal, px_um, p.min_um, p.threshold, peaks), px_um, p, img=img, scale=scale)
+    return cells_at(basins_for(signal, px_um, p.min_um, p.threshold, base_peaks=peaks), px_um, p, img=img, scale=scale)
 
 
 def detect_frame(jpx_path, frame_box, px_full_um, p, timings=None):

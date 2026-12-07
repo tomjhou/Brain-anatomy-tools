@@ -222,11 +222,12 @@ def run_aligner(stack=None, path=None, open_dialog=False, back_to_start=False):
     return app.back_to_ordering
 
 
-def detect_and_align():
+def detect_and_align(add=None):
     """Steps 1-3 (the loader), then step 4 (the alignment tool). The alignment tool's "Back to step 3" hides its window and shows the loader
     at the ordering tab with the same project; the loader's Next then brings the same alignment window back, as it was (zoom, brightness,
     the pictures loaded, loading carrying on meanwhile), with the sections in the new order. Only if the project changed in a way that
-    needs it (outlines redrawn, another JPX) is a new alignment window made, from the project (its saved alignment is kept)."""
+    needs it (outlines redrawn, another JPX) is a new alignment window made, from the project (its saved alignment is kept).
+    `add`: files to add to the first loader's new project, as if chosen in its Add images (e.g. a Leica .xlef from Explorer's Open with)."""
     import jpx_aligner
     import section_loader
     import section_project as sp
@@ -238,6 +239,9 @@ def detect_and_align():
                 lo.root, (getattr(a, "atlas", None) or {}).get("sia")))
         if resume:
             loader.resume(resume, 2)
+        elif add:
+            loader.root.after(300, lambda lo=loader, p=os.path.normpath(add): lo.add_slides([p]))
+            add = None
         stack = loader.run()
         if stack is None:                        # (the loader was closed: the hidden alignment window goes too)
             if aligner is not None:
@@ -290,7 +294,12 @@ def main(argv=None):
         pass
     if not warn_if_h5py_missing():
         return
-    if argv:                                  # a file named: straight to the alignment tool
+    if argv and argv[0].lower().endswith(".xlef"):   # a Leica project (Explorer's Open with): steps 1-3, its images chosen as in Add images
+        detect_and_align(add=argv[0])
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+    if argv:                                  # another file named: straight to the alignment tool
         run_aligner(path=argv[0])
         return
     while True:                               # (the start window comes back whenever a tool is closed)

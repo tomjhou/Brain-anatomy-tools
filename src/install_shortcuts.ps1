@@ -114,6 +114,15 @@ foreach ($app in $apps) {
 
 # Right-click a Leica file (.xlef, .xlif, .lif) > Open with > Leica xlef viewer
 & (Join-Path $here "register_file_types.ps1") -Bat (Join-Path $top "run-xlef-viewer.bat") -Icon $apps[0].IconCopy -Classes $Classes
+# Right-click a Leica project (.xlef) > Open in section assembler (steps 1-3): an item of its own, not under Open with, where it would hide
+# behind the xlef viewer's entry (both run cmd.exe) and take its place as what a double-click opens. The same as open_with.py makes at
+# start-up (keep the two in step); uninstall_apps.ps1 removes it.
+$verb = Join-Path $Classes "SystemFileAssociations\.xlef\shell\JhouLab.SectionAssembler"
+New-Item -Path "$verb\command" -Force | Out-Null
+Set-Item -Path $verb -Value "Open in section assembler"
+New-ItemProperty -Path $verb -Name Icon -Value ($apps[3].IconCopy + ",0") -PropertyType String -Force | Out-Null
+Set-Item -Path "$verb\command" -Value ('"' + (Join-Path $env:SystemRoot "System32\cmd.exe") + '" /c call "' + (Join-Path $top "run-assembler.bat") + '" "%1"')
+Write-Host "Leica projects (.xlef) can be opened in the section assembler: right-click one (Windows 11: Show more options)"
 
 # An entry in Settings > Apps (for this user; no administrator needed), whose Uninstall runs uninstall_apps.ps1. It runs a copy kept
 # outside the repository, so that it still removes the shortcuts and the entry itself if the repository folder was deleted first.

@@ -17,7 +17,8 @@ import { $, state, overlayOpacity, levelOpen, movesAlone, cellsMode } from './st
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
-import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway } from './detect.js';
+import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway,
+         valueText } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { previewTransform } from './level.js';
 
@@ -202,7 +203,7 @@ function showMode() {
   }
 }
 // The help strip's 2D half: what the mouse does in the 2D view now (C or D open: the cells; atlas-aligned and editable: the
-// section; otherwise just the view)
+// section; otherwise just the view), and the keys (main.js). The 3D half's text is set in main.js (events.onopen).
 function hint2d() {
   const el = $('status2d');
   let t;
@@ -212,8 +213,8 @@ function hint2d() {
         ' · Delete removes · right-drag pans · wheel zooms';
   else if (aligned() && state.editOK !== false)
     t = (levelling() ? 'Drag section to move only it' : 'Drag the section to move it') +
-        ' · drag outside it (or Shift-drag) to rotate · right-drag or Ctrl-drag pans · wheel zooms';
-  else t = 'Drag to pan · wheel zooms';
+        ' · drag outside it (or Shift-drag) to rotate · right-drag or Ctrl-drag pans · wheel zooms · arrows nudge · PgUp/PgDn: section';
+  else t = 'Drag to pan · wheel zooms · PgUp/PgDn: section';
   if (el.textContent !== t) { el.textContent = t; el.title = t; }
 }
 
@@ -325,7 +326,7 @@ function askWhere() {                            // (the newest pointer position
 function showWhere(info) {
   if (info.error) { $('where').textContent = info.error; return; }
   const lv = info.levels || {}, a = info.atlas || [0, 0, 0];
-  const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span>`;
+  const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span><span id="whereVal">${valueText()}</span>`;
   const esc = t => String(t).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
   $('where').innerHTML = lv.substructure
     ? `<span class="acr">${esc(lv.substructure[0])}</span> ${esc(lv.substructure[1])}<br>` +

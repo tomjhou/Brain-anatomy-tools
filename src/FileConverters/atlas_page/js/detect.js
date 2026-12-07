@@ -14,7 +14,12 @@ import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js'
 import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture } from './tiles.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
-const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 6, max_um: 30, background_um: 40, smooth_um: 1 };
+const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, mode: 'nuclear' };
+// Detection modes (cell_detect Params.mode): nuclear and both need a cell's pixels connected above the threshold (two blobs
+// with a dark gap between are two cells); cytoplasmic does not (a cell body labelled around an unlabelled nucleus comes in
+// pieces). Choosing one sets its cell diameters, which can then be changed.
+const MODES = { nuclear: { min_um: 7, max_um: 20 }, cytoplasmic: { min_um: 15, max_um: 30 }, both: { min_um: 15, max_um: 30 } };
+const modeOf = q => (q && MODES[q.mode]) ? q.mode : 'nuclear';
 let params = Object.assign({}, DEFAULTS);
 try { Object.assign(params, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) {}
 let dstate = null;                    // the session's state (null: none here)
@@ -58,12 +63,30 @@ const thrToSlider = v => Math.round(SQ * Math.sqrt(Math.min(1, Math.max(0, (v - 
 const thrFromSlider = k => Math.min(thrHi, thrLo + Math.round((thrHi - thrLo) * (k / SQ) ** 2 / thrStep) * thrStep);
 function fillControls() {
   $('dThr').value = thrToSlider(params.threshold); $('dThrN').value = params.threshold;
+  $('dMode').value = modeOf(params);
   $('dMin').value = params.min_um; $('dMax').value = params.max_um;
   $('dBg').value = params.background_um; $('dSm').value = params.smooth_um;
 }
+// The threshold's lowest: the one FLOOR_TISSUE_PCT (10) % of the selected section's tissue pixels pass (no real signal is that
+// common, and the preview has every threshold down to it prepared: moving the threshold never prepares again), unless More
+// settings allows lower (then down to min_threshold: each step below it prepares the section again). Only what is typed,
+// dragged or slid is held to it: a threshold already lower (saved, or from a section whose level is lower) stays as it is.
+const LOW_KEY = 'atlas3d.detectAllowLow';
+const ordinal = n => { n = Math.round(n); const t = n % 100, u = n % 10;
+  return n + (t >= 11 && t <= 13 ? 'th' : u === 1 ? 'st' : u === 2 ? 'nd' : u === 3 ? 'rd' : 'th'); };
+$('dAllowLow').checked = localStorage.getItem(LOW_KEY) === '1';
+function lowestThreshold() {
+  const lo = minThreshold(), pv = dstate && dstate.preview, f = pv && pv.levels && pv.levels.prepare_floor;
+  if ($('dAllowLow').checked || !pv || pv.id !== state.selected || !Number.isFinite(f)) return lo;
+  return Math.max(lo, Math.ceil(f));
+}
+$('dAllowLow').addEventListener('change', () => {
+  try { localStorage.setItem(LOW_KEY, $('dAllowLow').checked ? '1' : '0'); } catch (e) {}
+  if (dstate) show(dstate);
+});
 function setParam(key, value) {
   if (!Number.isFinite(value)) return;
-  if (key === 'threshold' && dstate?.min_known !== false) value = Math.max(minThreshold(), value);   // (lower would count nearly all tissue as cells)
+  if (key === 'threshold' && dstate?.min_known !== false) value = Math.max(lowestThreshold(), value);   // (see lowestThreshold)
   params[key] = value; saveParams(); fillControls();
   if (key === 'threshold' && hist && hist.kind === 'signal') drawHist();     // (its line on the histogram)
   if (pvActive) preview();
@@ -75,6 +98,12 @@ $('dThr').addEventListener('input', () => {
 });
 $('dThr').addEventListener('change', () => { clearTimeout(thrTimer); thrTimer = null; setParam('threshold', thrFromSlider(+$('dThr').value)); });
 $('dThrN').addEventListener('change', () => setParam('threshold', +$('dThrN').value));
+$('dMode').addEventListener('change', () => {
+  const mode = modeOf({ mode: $('dMode').value });
+  Object.assign(params, { mode }, MODES[mode]);
+  saveParams(); fillControls();
+  if (pvActive) preview();
+});
 $('dMin').addEventListener('change', () => setParam('min_um', +$('dMin').value));
 $('dMax').addEventListener('change', () => setParam('max_um', +$('dMax').value));
 $('dBg').addEventListener('change', () => setParam('background_um', +$('dBg').value));
@@ -121,12 +150,13 @@ const channelOnly = () => document.querySelector('input[name=d2d]:checked')?.val
 for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener('change', () => {
   $('d2dNote').hidden = channelOnly(); drawCut();
 });
-$('dSignal').addEventListener('change', () => { showSignalKey(); drawCut(); });
+$('dSignal').addEventListener('change', () => { showSignalKey(); $('dOver').disabled = !$('dSignal').checked; drawCut(); });
+$('dOver').disabled = !$('dSignal').checked;
 // settings the server would treat as the same (its threshold no lower than the floor)
-const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um'];
+const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'mode'];
 function sameParams(a, b) {
   const thr = x => Math.max(minThreshold(), +x.threshold);
-  return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : +a[k] === +b[k]);
+  return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : k === 'mode' ? modeOf(a) === modeOf(b) : +a[k] === +b[k]);
 }
 // ---- markers: C's picker (each marker's own settings), D's rows (name, colour, symbol, shown, delete) ----------------
 async function markerOp(body) {
@@ -209,15 +239,6 @@ function showMarkers(st) {
     if (p.material.color.getHex() !== hex(m.color)) { p.material.color.setHex(hex(m.color)); draw(); }
   }
 }
-$('dKeep').addEventListener('click', async () => {
-  const m = markerList().find(x => x.id === dstate.active);
-  if (m && m.imported && keptOf(m.id).get(String(state.selected))?.st.length &&
-      !confirm(`${m.name}\u2019s cells in this section came from ${m.imported}. Replace them with the preview\u2019s?`)) return;
-  const st = await post({ op: 'keep' });
-  if (!st) return;
-  if (st.error) { $('dPvStatus').textContent = st.error; $('dPvStatus').className = 'astatus bad'; }
-  show(st);
-});
 $('dRun').addEventListener('click', () => {
   if (!dstate) return;
   const size = dstate.sizes.find(z => z.skip === params.skip);
@@ -418,10 +439,15 @@ function show(st) {
     pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells`;
   }
   showSignalKey();
-  if (thrLo !== st.min_threshold) {                    // (lower once a frame shows 12-bit values: steps finer to match)
-    thrLo = st.min_threshold; thrStep = Math.max(1, Math.round(50 * st.min_threshold / 1000));
+  // the slider's bottom: lowestThreshold (finer steps once a frame shows 12-bit values)
+  const lowest = lowestThreshold();
+  if (thrLo !== lowest) {
+    thrLo = lowest; thrStep = Math.max(1, Math.round(50 * st.min_threshold / 1000));
     $('dThrN').min = thrLo; $('dThrN').step = thrStep; $('dThr').value = thrToSlider(params.threshold);
   }
+  $('dThrN').title = lowest > st.min_threshold ?
+    `No lower than ${fmtN(lowest)}: the ${ordinal(100 - st.floor_pct)} percentile of this section's tissue pixels, by brightness above surround. ` +
+    'Lower thresholds can be allowed in More settings.' : '';
   // (raised to the floor only once the floor is known: before a frame is decoded it is the 16-bit one, and a 12-bit stack's
   // saved lower threshold would be lost to it)
   // (the preview, asked with the lower one, answered for the floor and was set aside as outdated: asked again)
@@ -454,26 +480,21 @@ function show(st) {
   else rs.textContent = '';
   if (run.total && run.reused) rs.textContent += ` (${run.reused} kept from before)`;
   if (run.error) rs.textContent += ' ' + run.error;
-  // (greyed until a shown marker has cells: by Keep, a run, or a loaded .csv)
+  // (greyed until a shown marker has cells: by a run, or a loaded .csv)
   const none = !st.markers.some(m => m.sections && !hiddenMarkers.has(m.id));
   $('dSave').disabled = none;
   $('dSaveRow').title = none ? (st.markers.some(m => m.sections) ? 'Every marker with cells is hidden: show one to export it.' :
-    'Nothing to export yet: keep at least one section\u2019s cells ("Keep this section\u2019s cells", or "Find cells in all ' +
-    'sections"), or load a .csv. The export has the sections kept so far.') : '';
+    'Nothing to export yet: find the cells first ("Find cells in all sections"), or load a .csv.') : '';
   // D: the kept cells, all markers' and the selected section's (the page's own copy: keptCells)
   const total = st.markers.reduce((n, m) => n + m.cells, 0), withCells = st.markers.filter(m => m.sections).length;
   $('dKeptStatus').textContent = withCells ?
     `${fmtN(total)} cells kept${st.markers.length > 1 ? ` in ${withCells} of ${st.markers.length} markers` : ''}.` :
-    'No cells kept yet: find them in C (Keep this section\u2019s cells, or Find cells in all sections).';
+    'No cells kept yet: find them in C (Find cells in all sections).';
   showSectionKept();
   const mixed = st.markers.filter(m => (m.by_params || []).length > 1);
   $('dMixed').hidden = !mixed.length;
   $('dMixed').textContent = mixed.map(m =>
     `Note: ${m.name}\u2019s ${m.sections} kept sections were found with ${m.by_params.length} different settings.`).join(' ');
-  // Keep: the preview's cells, once they are there, for the section shown (greyed while a run goes, or kept already)
-  const pvReady = pvActive && st.preview.cells !== null && !st.preview.busy && st.preview.id === state.selected;
-  $('dKeep').disabled = !pvReady || st.run.running || st.kept;
-  $('dKeep').textContent = pvReady && st.kept ? 'Cells kept' : 'Keep this section\u2019s cells';
   window.dispatchEvent(new Event('celledits'));        // (edit.js: the cells' Undo / Redo, while C or D is open)
   if (st.saved_to) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
                      $('dSaveStatus').className = 'astatus'; }
@@ -504,7 +525,7 @@ export function onDetectEvent(msg) {
     if (msg.preview && !pvActive) return;     // (an answer that arrived after the preview was turned off)
     const q = msg.params;                     // (an answer for settings the slider has already left: not drawn)
     if (msg.preview && q && (q.threshold !== params.threshold || q.channel !== params.channel ||
-                             q.min_um !== params.min_um || q.max_um !== params.max_um)) return;
+                             q.min_um !== params.min_um || q.max_um !== params.max_um || modeOf(q) !== modeOf(params))) return;
     (msg.preview ? pvCells : keptOf(msg.marker || 'm1')).set(String(msg.id), msg.cells);
     if (!msg.preview) showSectionKept();
     if (!msg.preview && msg.edit !== 'move' && String(msg.id) === String(state.selected)) forgetCellSelection(msg.marker || 'm1');
@@ -627,6 +648,13 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
 // measured for this channel; until then the picture, with a note.
 const signalReady = pv => !!pv && !!pv.sig_gen && pv.sig_channel === params.channel;
 let lastDone = null;                  // the last layer whose tiles were all in: shown under a new one (new levels) while it comes
+let lastOver = null;                               // (the over-threshold layer last drawn complete)
+const OVER_KEY = 'atlas3d.detectOver';
+$('dOver').checked = localStorage.getItem(OVER_KEY) === '1';
+$('dOver').addEventListener('change', () => {
+  try { localStorage.setItem(OVER_KEY, $('dOver').checked ? '1' : '0'); } catch (e) {}
+  drawCut();
+});
 function drawTiles(ctx, s, v, T, pv) {
   const [W, H] = pv.dims, sig = $('dSignal').checked && signalReady(pv);
   const own = ownLevels(sig ? 'signal' : 'picture');
@@ -641,6 +669,25 @@ function drawTiles(ctx, s, v, T, pv) {
     drawTileLayer(ctx, s, v, T, Object.assign({}, lastDone, { ask: false }));
   const got = drawTileLayer(ctx, s, v, T, layer);
   if (!got.missing) lastDone = layer;
+  // over it (brightness above surround, "Mark pixels over the threshold"): those pixels pale red, each piece outlined; for
+  // the preview's basins as they are (bgen) at this threshold, mode and sizes. Asked for once the picture's own tiles are
+  // in (one queue of tiles: drawTileLayer); the last complete one stays under while new ones come
+  if (sig && $('dOver').checked && pv.bgen && pv.basins_um === params.min_um) {
+    const q = `${Math.floor(Math.max(params.threshold, minThreshold()))}|${modeOf(params)}|${params.min_um}|${params.max_um}`;
+    const obase = `det|over|${pv.id}|${pv.gen}|${pv.bgen}|`;
+    const over = {
+      prefix: `${obase}${q}|`, base: obase, W, H, tile: pv.tile || 512, top: false, ask: !got.missing,
+      url: (L, x, y) => `detect/tile?id=${pv.id}&gen=${pv.gen}&channel=${params.channel}&level=${L}&x=${x}&y=${y}&show=over` +
+                        `&bg=${pv.bgen}&thr=${Math.max(params.threshold, minThreshold())}&mode=${modeOf(params)}` +
+                        `&min=${params.min_um}&max=${params.max_um}` };
+    // (see-through: the old layer and the new one drawn together would show both sets of outlines, so while the new
+    // one's tiles come only the old one is drawn, and then only the new one)
+    const g2 = drawTileLayer(ctx, s, v, T, Object.assign({}, over, { draw: false }));
+    const old = lastOver && lastOver.base === obase && lastOver.prefix !== over.prefix;
+    if (g2.missing && old) drawTileLayer(ctx, s, v, T, Object.assign({}, lastOver, { ask: false }));
+    else drawTileLayer(ctx, s, v, T, Object.assign({}, over, { ask: false }));
+    if (!got.missing && !g2.missing) lastOver = over;
+  }
   if ($('dSignal').checked && !sig) showLoading('Measuring the brightness above the surroundings…');
   else showLoading(!got.missing ? '' : got.bare ? 'Loading…' : 'Loading sharper image…');
   showLevels(pv, sig);
@@ -756,7 +803,7 @@ function histLineNear(e) {
 function dragHistLine(e, final) {
   const x = histValueAt(e);
   if (histDrag === 'threshold') {                   // (as the threshold slider: shown at once, previewed ten times a second)
-    const v = Math.max(minThreshold(), Math.round(x));
+    const v = Math.max(lowestThreshold(), Math.round(x));
     $('dThrN').value = v; $('dThr').value = thrToSlider(v);
     params.threshold = v; drawHist();               // (the line follows the pointer; the preview catches up)
     if (final) { clearTimeout(thrTimer); thrTimer = null; setParam('threshold', v); }
@@ -798,7 +845,8 @@ function showSignalKey() {
 }
 
 // the 2D cell circles' diameter in um on the section (the 2D toolbar's Cells slider, 20-120, kept in localStorage): they
-// scale with the zoom; a cell found larger is drawn at its own size
+// scale with the zoom; a cell found larger is drawn at its own size. Kept cells only: the preview's are drawn at the size
+// found (drawDetectLayer)
 // Auto (the default): from how closely the kept cells sit, over every section together (one size for all: autoCellUm)
 const CELL2D_KEY = 'atlas3d.cell2dUm', CELL2D_AUTO_KEY = 'atlas3d.cell2dAuto';
 let cell2dManual = 60, cell2dAuto = true, autoUm = 60, cell2dUm = 60;
@@ -943,20 +991,28 @@ export function drawDetectLayer(ctx, s, v) {
     const c = keptOf(m.id).get(id);
     if (c && c.st.length) sets.push([c.st, m.color, symbolOf(m)]);
   }
-  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066', 'OpenCircle']);
+  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066', 'OpenCircle', true]);   // (true: at the size found, see below)
   if (sets.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
     ctx.save(); ctx.transform(...T);
     ctx.lineWidth = 1.5 / (v.k * Math.sqrt(det));
-    // (cell2dUm across, or the cell's own size if larger; and never under a pixel on screen)
-    const minS = Math.max(cell2dUm / 2 / us, 1 / (v.k * Math.hypot(T[0], T[1]))),
-          minT = Math.max(cell2dUm / 2 / ut, 1 / (v.k * Math.hypot(T[2], T[3])));
-    for (const [st, color, sym] of sets) {
+    // (cell2dUm across, or the cell's own size if larger; and never under a pixel on screen. The preview's: exactly the
+    // size found, the diameter of a circle of its area, to judge the size limits by)
+    const pxS = 1 / (v.k * Math.hypot(T[0], T[1])), pxT = 1 / (v.k * Math.hypot(T[2], T[3]));
+    const minS = Math.max(cell2dUm / 2 / us, pxS), minT = Math.max(cell2dUm / 2 / ut, pxT);
+    for (const [st, color, sym, own] of sets) {
+      const ms = own ? pxS : minS, mt = own ? pxT : minT;
       ctx.strokeStyle = color;
       ctx.beginPath();
-      for (const [cs, ct, d] of st) symbolPath(ctx, sym, cs, ct, Math.max(d / 2 / us, minS), Math.max(d / 2 / ut, minT));
+      for (const [cs, ct, d] of st) symbolPath(ctx, sym, cs, ct, Math.max(d / 2 / us, ms), Math.max(d / 2 / ut, mt));
       if (FILLED.has(sym)) { ctx.globalAlpha = 0.55; ctx.fillStyle = color; ctx.fill(); ctx.globalAlpha = 1; }
       ctx.stroke();
+    }
+    // (the preview cell under the pointer: a white ring; its size in the label beside the pointer, pvHoverAt)
+    if (pvc && pvHover >= 0 && pvc.st[pvHover]) {
+      const [cs, ct, d] = pvc.st[pvHover];
+      ctx.beginPath(); ctx.ellipse(cs, ct, Math.max(d / 2 / us, pxS), Math.max(d / 2 / ut, pxT), 0, 0, 2 * Math.PI);
+      ctx.lineWidth = 3 / (v.k * Math.sqrt(det)); ctx.strokeStyle = '#ffffff'; ctx.stroke();
     }
     // (C or D open: the selected cells filled in their colour inside a white ring; the one under the pointer brighter)
     if (cellsMode() && (selectedCells.size || hover)) {
@@ -1044,11 +1100,72 @@ function cellAt(e) {                               // the cell whose circle (as 
 export function cellHover(e) {                     // (view2d.js, on every move without a button down): true over a cell
   const h = cellsMode() ? cellAt(e) : null;
   if ((h && h.mid) !== (hover && hover.mid) || (h && h.i) !== (hover && hover.i)) { hover = h; drawCut(); }
+  pvHoverAt(h ? null : e);
+  valueAt(e);
   return !!h;
 }
-export function clearCellHover() { if (hover) { hover = null; drawCut(); } }
+export function clearCellHover() { pvHoverAt(null); valueAt(null); if (hover) { hover = null; drawCut(); } }
+// The 2D status line's value under the pointer, while the preview's detail picture is shown: the channel's own value, or
+// with "Show brightness above surround" that brightness (what the threshold is compared with). Asked of the Section
+// Assembler (op value): the newest point only, one request at a time; shown after ML / DV / AP (view2d showWhere, valueText).
+let valNow = '', valNext = null, valBusy = false;
+export const valueText = () => valNow ? ` · <span class="val">${valNow}</span>` : '';
+function showValue(text) {
+  valNow = text;
+  const el = document.getElementById('whereVal');
+  if (el) el.innerHTML = valueText();
+}
+function valueAt(e) {
+  const id = state.selected, s = id !== null && sections.get(id), pv = dstate && dstate.preview;
+  const detail = channelOnly() || $('dSignal').checked;
+  if (!e || !s || !pvActive || !pv || !detail || pv.id !== id || !pv.dims || !pv.gen) { valNext = null; if (valNow) showValue(''); return; }
+  const [ps, pt] = texAt(e, displayTransform(s, id));
+  if (ps < 0 || ps > 1 || pt < 0 || pt > 1) { valNext = null; if (valNow) showValue(''); return; }
+  valNext = { op: 'value', id, gen: pv.gen, channel: params.channel, s: ps, t: pt, show: $('dSignal').checked ? 'signal' : 'picture' };
+  if (!valBusy) askValue();
+}
+function askValue() {
+  const q = valNext; valNext = null;
+  if (!q) return;
+  valBusy = true;
+  post(q).then(r => {
+    if (!r || r.error) { showValue(''); return; }
+    const ch = dstate && dstate.channels[q.channel];
+    showValue(q.show === 'signal' ? `${fmtN(r.value)} above surround` : `${ch ? escHtml(ch.name) : 'channel'} ${fmtN(r.value)}`);
+  }).catch(() => {}).finally(() => { valBusy = false; if (valNext) askValue(); });
+}
+// The preview cell under the pointer (its circle as drawn, at least PV_HIT_PX across): ringed white, and a label beside
+// the pointer with its size and brightness, to set the size limits and the threshold by
+const PV_HIT_PX = 5;
+let pvHover = -1;
+const pvTip = document.createElement('div');
+pvTip.id = 'pvCellTip'; pvTip.hidden = true;
+document.body.appendChild(pvTip);
+function pvCellAt(e) {
+  const id = state.selected, s = id !== null && sections.get(id), c = pvActive && s && pvCells.get(id);
+  if (!c || !c.st.length) return -1;
+  const T = displayTransform(s, id), [ps, pt] = texAt(e, T), [us, ut] = sectionUm(s), v = viewNow();
+  const minR = PV_HIT_PX * us / (v.k * Math.hypot(T[0], T[1]));
+  let best = -1, bd = Infinity;
+  for (let i = 0; i < c.st.length; i++) {
+    const dx = (ps - c.st[i][0]) * us, dy = (pt - c.st[i][1]) * ut, q = dx * dx + dy * dy, r = Math.max(c.st[i][2] / 2, minR);
+    if (q <= r * r && q < bd) { bd = q; best = i; }
+  }
+  return best;
+}
+function pvHoverAt(e) {                            // (e null: none)
+  const i = e ? pvCellAt(e) : -1;
+  if (i !== pvHover) { pvHover = i; drawCut(); }
+  if (i < 0) { pvTip.hidden = true; return; }
+  const [, , d, strength] = pvCells.get(state.selected).st[i];
+  const big = d > params.max_um ? ' (over the largest)' : d < params.min_um ? ' (under the smallest)' : '';
+  pvTip.textContent = `Ø ${d.toFixed(1)} µm${big}` + (strength != null ? ` · ${fmtN(Math.round(strength))} above surroundings` : '');
+  pvTip.style.left = `${e.clientX + 14}px`; pvTip.style.top = `${e.clientY + 16}px`;
+  pvTip.hidden = false;
+}
 export const cellDragging = () => cellDrag !== null;
 export function cellDown(e) {                      // true: a left press while C or D is open (a cell, or a rectangle)
+  pvHoverAt(null);
   if (!cellsMode() || e.button !== 0 || e.ctrlKey || e.metaKey || state.selected === null) return false;
   const h = e.altKey ? null : cellAt(e);
   if (!h) {                                        // (no cell under it, or Alt: a rectangle)

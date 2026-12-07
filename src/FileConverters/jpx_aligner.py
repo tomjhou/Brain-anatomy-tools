@@ -963,6 +963,8 @@ class Aligner:
         self.listbox.bind("<<ListboxSelect>>", self.on_list_select)
         self.listbox.bind("<Up>", lambda e: self.step_section(-1, e))         # (paced: see step_section; instead of the list's own)
         self.listbox.bind("<Down>", lambda e: self.step_section(1, e))
+        self.listbox.bind("<Prior>", lambda e: self.step_section(-1, e))      # (one section, as everywhere else in the window)
+        self.listbox.bind("<Next>", lambda e: self.step_section(1, e))
         # drag a section to a new place in the order
         self.list_drag = None
         self.listbox.bind("<ButtonPress-1>", self.list_press, add="+")
@@ -1014,7 +1016,8 @@ class Aligner:
         probe.destroy()
         status_box.pack_propagate(False)
         self.status_label = ttk.Label(status_box, textvariable=self.var_status, anchor="w")
-        self.hint_label = ttk.Label(status_box, textvariable=self.var_hint, anchor="w", foreground="#0050a0")
+        # (the mouse hint is centred, under the picture it is about; the status text, about the program, stays at the left)
+        self.hint_label = ttk.Label(status_box, textvariable=self.var_hint, anchor="center", foreground="#0050a0")
         self.status_label.pack(side=tk.TOP, fill=tk.X)
 
         for seq, fn in (("<Control-o>", self.open_dialog), ("<Control-s>", self.export_dialog),
@@ -1277,6 +1280,10 @@ class Aligner:
             self.canvas_cursor_now = name
             self.canvas.config(cursor=name)
 
+    # The mouse hints in the status bar while the pointer is over the image (hint_text below: edit the wording there), each
+    # followed by this (the keys that work wherever the pointer is). The panel at the right lists all the keys (help_text).
+    HINT_KEYS = "Arrows: nudge  ·  PgUp/PgDn: previous/next section"
+
     def hint_text(self):
         """What the pointer is over on the image and what can be done there ("" when not over the image or no stack)."""
         if not self.stack or not self.pointer_in_canvas or self.busy:
@@ -1284,20 +1291,23 @@ class Aligner:
         if self.pieces.active():
             return self.pieces.hint()
         if self.mod_shift:
-            return "Drag to rotate the section"
-        if self.mod_ctrl:
-            return "Drag to pan the view"
-        if self.hover is not None:
+            text = "Drag to rotate the section"
+        elif self.mod_ctrl:
+            text = "Drag to pan the view"
+        elif self.hover is not None:
             if self.hover[0] == "vertex":
-                return ("Drag point to move, DEL key to delete" if self.sel_outline else
+                text = ("Drag point to move, DEL key to delete" if self.sel_outline else
                         "Click to select the outline and this point")
-            return ("Drag line to move it; double-click on line to add point" if self.sel_outline else
-                    "Click to select the outline; drag line to move it; double-click to add point")
-        if self.sel_outline:
-            return "Drag to select several points; click elsewhere to deselect"
-        if self.outside:
-            return "Drag to rotate the section (outside its outline)"
-        return ""
+            else:
+                text = ("Drag line to move it; double-click on line to add point" if self.sel_outline else
+                        "Click to select the outline; drag line to move it; double-click to add point")
+        elif self.sel_outline:
+            text = "Drag to select several points; click elsewhere to deselect"
+        elif self.outside:
+            text = "Drag to rotate the section (outside its outline)"
+        else:
+            text = "Drag to move the section"
+        return f"{text}    ·    {self.HINT_KEYS}"
 
     def update_hint(self):
         """Show the hint in the status bar in place of the status text (and bring the status text back when there is none)."""
@@ -2831,7 +2841,7 @@ class Aligner:
                 return "break"
         # The arrow keys nudge the image only while the focus is on the image itself; anywhere else (the section list, say)
         # they are left to the widget that has the focus, so in the list they just change the selection. The list's own
-        # Page Up / Page Down / Home / End do the same there, so they must not also move the section from here.
+        # Home / End do the same there, so they must not also act from here (its Page Up / Down are bound to step_section).
         if k in ("Left", "Right", "Up", "Down") and event.widget is not self.canvas:
             return
         if event.widget is self.listbox and k in ("Prior", "Next", "Home", "End"):

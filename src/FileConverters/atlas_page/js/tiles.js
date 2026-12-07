@@ -69,7 +69,8 @@ export function viewedPart(s, v, T, W, H) {
 // missing ones (with layer.top: the coarsest level's too, first). Returns {missing, bare}: tiles still to come, and of
 // those how many have no coarser tile in hand to stand in for them.
 //   layer = {prefix, url(L, x, y), W, H, tile, coarsest (level), top (bool), ask (false: only draw what is in hand,
-//            e.g. the tiles of the levels just left, under the new ones while those come)}
+//            e.g. the tiles of the levels just left, under the new ones while those come), draw (false: only ask for the
+//            missing ones and count them, drawing nothing: a see-through layer shown in full or not at all)}
 export function drawTileLayer(ctx, s, v, T, layer) {
   const { W, H } = layer, TS = layer.tile || 512;
   const Lmax = Math.max(0, Math.ceil(Math.log2(Math.max(W, H) / TS)));
@@ -83,7 +84,7 @@ export function drawTileLayer(ctx, s, v, T, layer) {
                         Math.floor(t0 * H / span(lev)), Math.floor((t1 * H - 1e-6) / span(lev))];
   const pad = 0.6 / (Math.sqrt(Math.abs(seen.det)) * v.k);           // (a hair of overlap: no seams between tiles)
   ctx.save(); ctx.transform(...T); ctx.imageSmoothingEnabled = !hardPixels(v, T, W, H);
-  for (let lev = coarsest; lev >= L; lev--) {
+  for (let lev = coarsest; lev >= L && layer.draw !== false; lev--) {
     const [x0, x1, y0, y1] = range(lev);
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
       const t = tileAt(key(lev, x, y));

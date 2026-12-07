@@ -69,6 +69,7 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 #exportDlg .dlgButtons { justify-content: flex-end; margin-top: 14px; }
 #respaceDlg .respaceOpt { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; }
 #respaceDlg input[type=number] { width: 80px; background: #12141a; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+#respaceDlg #respaceText { white-space: pre-line; overflow-wrap: anywhere; }
 #respaceDlg #respaceWarn { margin-top: 10px; font-size: 12px; white-space: pre-line; }
 #respaceDlg #respaceMsg { margin-top: 8px; min-height: 1.2em; font-size: 12px; white-space: pre-line; }
 #respaceDlg #respaceMsg.bad { color: #ff8a80; }
@@ -91,7 +92,8 @@ button:hover { background: #38405a; }
 /* the help strip (#status: the 3D view's, #status2d: the 2D view's), between the panels and the section bar: split where the
    panels are, so it follows the divider; one line each (the whole text in its tooltip) */
 #status, #status2d { position: fixed; bottom: 40px; height: 26px; line-height: 26px; padding: 0 10px; box-sizing: border-box;
-                     color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+                     color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                     text-align: center; }
 #status { left: 12px; right: 12px; }
 body.split #status { right: var(--twod); }
 #status2d { right: 0; width: var(--twod); display: none; background: #171a22; border-top: 1px solid var(--line); }
@@ -182,6 +184,7 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #where { padding: 6px 10px; border-top: 1px solid var(--line); min-height: 2.8em; color: var(--text); background: #171a22; }
 #where .acr { color: var(--accent); font-weight: 600; }
 #where .dim { color: var(--muted); }
+#where .val { color: #ffe066; }               /* (the preview picture's value under the pointer: detect.js valueAt) */
 .warn { color: #ff8a8a; font-weight: 600; cursor: help; white-space: nowrap; }
 .warn b { display: inline-block; width: 16px; height: 16px; line-height: 16px; border-radius: 50%; background: #e5484d;
           color: #fff; text-align: center; margin-right: 5px; font-size: 12px; }
@@ -200,7 +203,10 @@ body.split #scale3d { right: calc(var(--twod) + 16px); }      /* (the 2D panel o
 .pair input[type=number], #secEdit input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
 .astatus { margin-top: 6px; color: var(--muted); }
-#secAnchor.on { background: var(--accent); color: #000; }
+/* ☆ Anchor: dull orange while this section isn't one (easy to find in the 2D bar, whose buttons move about as the window
+   changes size); bright when it is */
+#secAnchor { border-color: #b06a22; }    /* (grey like the rest, a dark orange outline: easy to find, not lit up) */
+#secAnchor.on { background: var(--accent); color: #000; border-color: var(--accent); }
 /* Adjust alone (an anchor moved on its own) and Level sections… while on: green, as the 2D bar's "this section only" badge */
 #secAlone.on, #levelBtn.on { background: #1f4d2b; color: #9be3ad; border-color: #3f8f55; }
 /* C: the anchors, one row each (section, AP, remove), with the spacing between them */
@@ -243,6 +249,13 @@ button:disabled { opacity: 0.45; cursor: default; }
 .arow.scaleAnchor input[type=range] { accent-color: #e8942e; }
 .arow.scaleLocked label { color: var(--muted); }
 .arow.scaleLocked input { pointer-events: none; opacity: 0.55; }
+/* the Cutting angle sliders while neighbouring sections cross (edit.js showAngleMode; the row's tooltip says which) */
+/* the preview cell under the pointer in 2D: its size and brightness (detect.js pvHoverAt) */
+#pvCellTip { position: fixed; z-index: 50; pointer-events: none; background: rgba(15,17,23,0.92); color: #ffe066;
+             border: 1px solid #8a7a30; border-radius: 4px; padding: 2px 6px; font-size: 12px; white-space: nowrap; }
+.arow.crossing label { color: #ff7b72; }
+.arow.crossing input[type=range] { accent-color: #e5534b; }
+.arow.crossing input[type=number] { border-color: #e5534b; }
 .subhead { margin-top: 10px; padding-top: 6px; border-top: 1px dashed var(--line); font-weight: 600; }
 #levelChart { position: fixed; left: 12px; right: 12px; bottom: 66px; z-index: 6; padding: 6px 10px 6px; background: rgb(28, 31, 40);   /* (opaque: the left panel may reach down behind it) */
               border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); z-index: 4; }

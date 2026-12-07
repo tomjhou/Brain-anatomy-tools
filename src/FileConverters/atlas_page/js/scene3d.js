@@ -490,8 +490,22 @@ export function setView(kind) {
 
 // The view glides on after a drag (damping). A click while it glides stops it where it is, and does nothing else (the
 // section under the pointer, passing by, is not selected); a click on a still view picks a section, as before.
-let lastMove = 0, dragging = false, stopClick = false;
-controls.addEventListener('change', () => { lastMove = performance.now(); });
+// Gliding means moving visibly: OrbitControls goes on reporting changes for seconds after the view looks still (it stops
+// only below 0.001 um a frame, and the camera is tens of thousands of um away), and a click then, taken for one stopping the
+// glide, did nothing. So only motion of the picture over GLIDE_PX a frame counts, and below it the glide is ended there
+// (setting: frame), which also spares those seconds of redrawing.
+const GLIDE_PX = 0.02;
+let lastMove = 0, dragging = false, stopClick = false, settle = false;
+const lastPos = camera.position.clone();
+controls.addEventListener('change', () => {
+  // (how far the picture moved, in pixels at the orbit centre: the camera's own movement covers turning, panning and zoom)
+  const d = camera.position.distanceTo(controls.target);
+  const umPerPx = 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / Math.max(1, host.clientHeight);
+  const px = camera.position.distanceTo(lastPos) / Math.max(1e-9, umPerPx);
+  lastPos.copy(camera.position);
+  if (dragging || px > GLIDE_PX) lastMove = performance.now();
+  else settle = true;
+});
 controls.addEventListener('start', () => { dragging = true; });
 controls.addEventListener('end', () => { dragging = false; });
 function stopGlide() {
@@ -578,7 +592,14 @@ function alphaAt(texture, uv) {                  // (a click on the transparent 
 // drawing: at most once per animation frame, only when something changed
 let pending = false;
 export function draw() { if (!pending) { pending = true; requestAnimationFrame(frame); } }
-function frame() { pending = false; if (controls.update()) draw(); renderer.render(scene, camera); updateScale(); }
+function frame() {
+  pending = false;
+  if (controls.update()) {
+    if (settle && !dragging) { settle = false; stopGlide(); return; }   // (the glide no longer shows: ended; stopGlide draws)
+    draw();
+  } else settle = false;
+  renderer.render(scene, camera); updateScale();
+}
 function updateScale() {                         // um per pixel where the camera looks (the orbit centre): a perspective view has no one scale
   const h = host.clientHeight, d = camera.position.distanceTo(controls.target);
   setScaleBar($('scale3d'), h > 0 ? 2 * d * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / h : 0);

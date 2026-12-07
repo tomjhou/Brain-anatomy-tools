@@ -17,6 +17,8 @@ const GLOBALS = [
 let editState = null, gestureId = 0;
 const SCALE_KEYS = new Set(['scale_x', 'scale_y']);
 const SCALE_NAMES = { scale_x: 'left-right', scale_y: 'dorsal-ventral' };
+const ANGLE_KEYS = new Set(['altitude', 'azimuth']);
+const ANGLE_NAMES = { altitude: 'up-down', azimuth: 'left-right' };
 const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
 (function buildAlignBox() {
   const box = $('alignRows');
@@ -32,12 +34,14 @@ const fmt = (v, step) => (+v).toFixed(step < 0.1 ? 2 : step < 1 ? 1 : 0);
     range.addEventListener('input', () => {
       num.value = fmt(range.value, step);
       if (SCALE_KEYS.has(key) && scaleMode() === 'anchor') sendAnchorScale(key, +range.value, slideGesture, slideAll);
+      else if (ANGLE_KEYS.has(key) && angleMode() === 'anchor') sendAnchorAngle(key, +range.value, slideGesture, slideAll);
       else sendGlobal(key, +range.value, slideGesture);
     });
     range.addEventListener('change', () => { slideGesture = null; slideAll = false; });
     num.addEventListener('change', () => {
       if (num.value === '') return;
       if (SCALE_KEYS.has(key) && scaleMode() === 'anchor') sendAnchorScale(key, +num.value, null, false);
+      else if (ANGLE_KEYS.has(key) && angleMode() === 'anchor') sendAnchorAngle(key, +num.value, null, false);
       else sendGlobal(key, +num.value, null);
     });
   }
@@ -110,6 +114,54 @@ function showScaleMode(st) {
     if (document.activeElement !== num) num.value = fmt(v, 0.1);
   }
 }
+// The Cutting angle sliders, the same way (Same cutting angle for all anchors): 'global', 'anchor' (orange, the selected
+// anchor's own angle; Shift-drag turns every anchor by as much) or 'locked' (grey: a section between anchors, its angle in a
+// straight line between theirs). Red, whatever the mode, while neighbouring sections cross (atlas_edit crossing()).
+function angleMode(st = editState) {
+  if (!st || !(st.anchors || []).length || $('sameAngle').checked) return 'global';
+  return st.section && st.section.anchor ? 'anchor' : 'locked';
+}
+const sendAnchorAngle = (key, value, gesture, all) =>
+  sendEdit({ op: 'anchor_angle', number: editState.section.number, key, value, all, gesture, id: state.selected },
+           (last, op) => last.op === 'anchor_angle' && last.key === op.key && last.gesture === op.gesture && op.gesture &&
+                         last.all === op.all && last.number === op.number ? (last.value = op.value, true) : false);
+function crossingText(pairs) {
+  // (runs of neighbours: 6-7, 7-8, 8-9 -> "6 to 9")
+  const runs = [];
+  for (const [a, b] of pairs) {
+    const last = runs[runs.length - 1];
+    if (last && last[1] === a) last[1] = b; else runs.push([a, b]);
+  }
+  const where = runs.map(([a, b]) => b === a + 1 ? `${a} and ${b}` : `${a} to ${b}`).join(', ');
+  return `⚠ Sections cross: ${where}. At different cutting angles, neighbouring sections are no longer parallel, and ` +
+         'these meet inside the tissue. Bring the anchors\' angles closer together, or put the anchors further apart.';
+}
+function showAngleMode(st) {
+  const mode = angleMode(st), sec = st && st.section, n = sec && sec.number;
+  const cross = (st && st.crossing) || [], warn = cross.length ? crossingText(cross) : '';
+  for (const key of ANGLE_KEYS) {
+    const range = $('g_' + key), num = $('n_' + key), row = range.closest('.arow'), label = row.querySelector('label');
+    const name = ANGLE_NAMES[key];
+    row.classList.toggle('scaleAnchor', mode === 'anchor');
+    row.classList.toggle('scaleLocked', mode === 'locked');
+    row.classList.toggle('crossing', cross.length > 0);
+    range.disabled = num.disabled = mode === 'locked';
+    label.textContent = mode === 'anchor' ? `Cutting angle of anchor ${n}, ${name} (°)` :
+                        mode === 'locked' ? (sec ? `Cutting angle of section ${n}, ${name} (°), from the anchors` :
+                                             `Cutting angle, ${name} (°)`) : `Cutting angle, ${name} (°)`;
+    const tip = mode === 'anchor' ? `Anchor ${n}'s own cutting angle ${name}. The sections up to the next anchors follow in ` +
+                  'a straight line (beyond an end anchor: as it), each turned about its own centre. Shift-drag: every anchor ' +
+                  'turns by the same amount. One Undo step for the whole slide.' :
+                mode === 'locked' ? 'Only anchors can be set: with "Same cutting angle for all anchors" off, each anchor has ' +
+                  'its own angle, and the sections between them follow in a straight line (this shows the one this section ' +
+                  'gets). Select an anchor, or make this section one, to change it.' : '';
+    row.title = [warn, tip].filter(Boolean).join('\n\n');
+    const v = mode === 'global' || !sec || !sec.angle ? (st && st.globals[key]) : sec.angle[key === 'altitude' ? 0 : 1];
+    if (v === undefined || v === null) continue;
+    if (document.activeElement !== range) range.value = v;
+    if (document.activeElement !== num) num.value = fmt(v, 0.05);
+  }
+}
 export const askState = () => sendEdit({ op: 'state', id: state.selected },     // (stepping fast: only the newest is asked)
   (last, op) => last.op === 'state' ? (last.id = op.id, true) : false);
 // Undo and Redo: the sections' edits (atlas_edit's stacks) and Level's hand adjustments (level.js's) in the order they were
@@ -142,8 +194,12 @@ function showEditState(st, forId) {
   editState = st;
   window.dispatchEvent(new CustomEvent('editstate', { detail: st }));     // (level.js: is its estimate still current?)
   for (const [key, , , , step] of GLOBALS) {
-    if (SCALE_KEYS.has(key)) continue;                 // (showScaleMode, from showAnchors: the anchors decide what they show)
+    if (SCALE_KEYS.has(key) || ANGLE_KEYS.has(key)) continue;   // (showScaleMode, showAngleMode, from showAnchors: the anchors decide)
     const v = st.globals[key], range = $('g_' + key), num = $('n_' + key);
+    // (Move all along AP: as far as the whole atlas, front to back, from where the transforms put the stack; not while dragged)
+    if (key === 'ap_shift' && st.globals.ap_range && document.activeElement !== range) {
+      range.min = Math.floor(st.globals.ap_range[0] / 50) * 50; range.max = Math.ceil(st.globals.ap_range[1] / 50) * 50;
+    }
     if (document.activeElement !== range) range.value = v;
     if (document.activeElement !== num) num.value = fmt(v, step);
   }
@@ -329,6 +385,11 @@ function showAnchors(st) {
   if (differ) $('sameScale').checked = false;
   $('sameScaleRow').hidden = !list.length;
   showScaleMode(st);
+  // Same cutting angle for all anchors: likewise, unchecked by itself whenever an anchor's angle differs from the setting
+  const tilts = st.anchor_angle || {};
+  if (list.some(([n]) => (tilts[String(n)] || [0, 0]).some(v => Math.abs(v) > 1e-6))) $('sameAngle').checked = false;
+  $('sameAngleRow').hidden = !list.length;
+  showAngleMode(st);
   // along AP the anchors decide once there are any (Move all along AP gives way to their own places; the spacing, to
   // the anchors' own, once there are two)
   const row = key => $('g_' + key).closest('.arow');
@@ -362,6 +423,20 @@ $('sameScale').addEventListener('change', () => {
     sendEdit({ op: 'anchors_same_scale', id: state.selected });
   }
   showScaleMode(editState);
+});
+$('sameAngle').addEventListener('change', () => {
+  const box = $('sameAngle'), tilts = (editState && editState.anchor_angle) || {};
+  const ids = Object.keys(tilts);
+  if (box.checked && Object.values(tilts).some(v => v.some(x => Math.abs(x) > 1e-6))) {
+    // (one cutting angle for every section again: the average of the anchors' own)
+    const g = editState.globals;
+    const avg = i => ids.reduce((t, a) => t + g[i ? 'azimuth' : 'altitude'] + tilts[a][i], 0) / ids.length;
+    if (!confirm(`One cutting angle for every section again: the average of the anchors', ${avg(0).toFixed(2)}° up-down and ` +
+                 `${avg(1).toFixed(2)}° left-right?\n\nThe sections are turned about their own centres (Undo brings the ` +
+                 'anchors\' own angles back).')) { box.checked = false; return; }
+    sendEdit({ op: 'anchors_same_angle', id: state.selected });
+  }
+  showAngleMode(editState);
 });
 $('secAnchor').addEventListener('click', () => {
   const on = !(editState && editState.section && editState.section.anchor);
@@ -476,7 +551,7 @@ $('saveForm').addEventListener('submit', async e => {
   $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
   sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });
 });
-// Distance between sections… (atlas_step5.attach_respace): the JPX's distance changed in place, every section staying where it
+// Set distance between sections (atlas_step5.attach_respace): the JPX's distance changed in place, every section staying where it
 // is in the atlas; offered: the average distance as the sections are placed now, or a value typed
 let respaceInfo = null;
 async function getRespace() {
@@ -495,14 +570,15 @@ $('respaceBtn').addEventListener('click', async () => {
   respaceInfo = await getRespace();
   const i = respaceInfo;
   if (!i || !i.available) { alert('Not connected to the Section Assembler, or it is not editing these transforms.'); return; }
-  $('respaceText').textContent = `${i.jpx || 'The JPX'} records ${um(i.now)} µm between neighbouring sections.`;
+  $('respaceText').textContent = `Filename: ${i.jpx || 'the JPX'}\nCurrent setting: ${um(i.now)} µm between sections`;
   const hasAvg = i.average !== null && i.average !== undefined;
-  $('respaceAvgLabel').textContent = hasAvg ? `The average as the sections are placed now: ${um(i.average)} µm` : 'The average (needs two sections)';
+  $('respaceAvgLabel').textContent = hasAvg ? `Set new value to current average distance ${um(i.average)} µm` :
+                                              'Set new value to current average distance (needs two sections)';
   $('respaceAvg').disabled = !hasAvg;
   $('respaceAvg').checked = hasAvg; $('respaceTyped').checked = !hasAvg;
   $('respaceValue').value = hasAvg ? Math.round(i.average * 10) / 10 : i.now;
   $('respaceWarn').textContent = i.error ? '' :
-    `${i.jpx} will be MODIFIED IN PLACE: only the distance it records (a few bytes; its pictures are not touched). Every section ` +
+    'File will be modified IN PLACE: only the distance is altered, images are not touched. Every section ' +
     'stays where it is in the atlas: Step 6\'s saved transforms and unsaved edits are changed to fit, and so is the project.' +
     (i.theirs && i.theirs.length ? `\n\nNeuroInfo's own transforms are not changed, and won't fit the new distance: ${i.theirs.join(', ')}.` : '') +
     '\n\nCells exported before keep the old distance: export them again.';
@@ -547,6 +623,23 @@ export function startEditDrag(e) {              // true: this press edits the se
   return true;
 }
 export const editDragging = () => editDrag !== null;
+// The arrow keys: the selected section nudged by du, dv (view units: um when aligned; v is down the screen), as a drag would move
+// it (Level's preview showing it: its correction). A key held down is one Undo step. False: nothing to nudge (not aligned, not
+// editable, no section, or C / D open).
+let nudgeGesture = null;
+export function nudgeSection(du, dv, repeat) {
+  if (!aligned() || !state.editOK || state.selected === null || cellsMode()) return false;
+  const row = levelRowToEdit(state.selected);
+  if (row) {
+    if (!repeat) beginLevelTweak(row);
+    tweakLevel(row, 0, du, dv);
+    return true;
+  }
+  if (!repeat || !nudgeGesture) nudgeGesture = 'k' + (++gestureId);
+  sendEdit({ op: 'move', id: state.selected, du, dv, gesture: nudgeGesture },
+           (last, op) => last.op === 'move' && last.gesture === op.gesture ? (last.du += op.du, last.dv += op.dv, true) : false);
+  return true;
+}
 export function endEditDrag() { editDrag = null; }
 export function moveEditDrag(e) {
   const p = viewPoint(e), d = editDrag;

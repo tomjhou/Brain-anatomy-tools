@@ -46,6 +46,13 @@ Every section is its baseline plus its own offset, which is never stored: it is 
     factor changes about their own centres (each stays where it is in the 2D view). A new anchor takes the factor it has
     there (nothing changes); without a removed one, the sections around it follow the anchors left; Clear anchors puts
     every section back at the scale setting. Saved in ANCHOR_FILE ("scale") and with unsaved edits.
+  - Per-anchor cutting angle: the same, for the angle: each anchor has its own altitude and azimuth, as offsets from the
+    cutting angle setting (anchor_angle, degrees; 0 = the setting), and a section's angle is the setting plus an offset
+    taken in a straight line between the anchors either side of it. A section whose angle changes turns about its own
+    centre (it stays where it is in the 2D view; an anchor stays where it is along AP too). Sections at different angles
+    are no longer parallel: where two neighbours' planes meet inside the sections, they cross (crossing(): the page shows
+    the Cutting angle sliders red). Saved in ANCHOR_FILE ("angle") and with unsaved edits; each section's file holds its
+    own angle, as it always has (NeuroInfo itself sets one angle for all).
 What is saved is still NeuroInfo's files, each with its section's whole values, so NeuroInfo reads them as before; the anchors
 are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone).
 
@@ -102,6 +109,9 @@ AUTOSAVE_DELAY_S = 1.0
 GLOBAL_KEYS = ("altitude", "azimuth", "scale_x", "scale_y", "ap_shift", "spacing")
 HOLD_KEYS = ("altitude", "azimuth", "scale_x", "scale_y")      # (what "anchors hold" undoes at the anchors)
 ANCHOR_FILE = "step6_anchors.json"
+ATLAS_AP_UM = 13200.0          # (the CCF's length front to back: Move all along AP's range covers it)
+ANGLE_OFFSET_MAX = 20.0         # (an anchor's cutting angle: at most this many degrees from the setting)
+CROSS_HALF_UM = 3000.0          # (crossing(): a section's half width where its extent isn't known)
 
 
 def read_anchor_file(folder, stack_name=""):
@@ -115,15 +125,24 @@ def read_anchor_file(folder, stack_name=""):
         return [], True
 
 
-def read_anchor_scales(folder, stack_name=""):
-    """{anchor number: [x factor, y factor]} saved with a transforms folder (per-anchor scale), or {} if there are none."""
+def _read_anchor_pairs(folder, key, stack_name):
     try:
         doc = json.loads((Path(folder) / ANCHOR_FILE).read_text(encoding="utf-8"))
         if stack_name and doc.get("stack") not in (None, "", stack_name):
             return {}
-        return {int(n): [float(v[0]), float(v[1])] for n, v in (doc.get("scale") or {}).items()}
+        return {int(n): [float(v[0]), float(v[1])] for n, v in (doc.get(key) or {}).items()}
     except (OSError, ValueError, TypeError, AttributeError, IndexError):
         return {}
+
+
+def read_anchor_scales(folder, stack_name=""):
+    """{anchor number: [x factor, y factor]} saved with a transforms folder (per-anchor scale), or {} if there are none."""
+    return _read_anchor_pairs(folder, "scale", stack_name)
+
+
+def read_anchor_angles(folder, stack_name=""):
+    """{anchor number: [altitude, azimuth offset, degrees]} saved with a transforms folder (per-anchor cutting angle), or {}."""
+    return _read_anchor_pairs(folder, "angle", stack_name)
 
 
 AUTO_FRACTIONS = (1 / 6, 1 / 2, 5 / 6)       # (three anchors: no section is more than ~1/6 of the stack from one)
@@ -189,10 +208,13 @@ def _rot_z(theta):
 class RegistrationEditor:
     """Edits `reg` (an atlas_alignment.Registration) in place. `pivots` {section number: experiment um (x, y, z)}: each
     section's centre (it stays put when the section is rotated). `frame` (4x4, atlas -> u, v, w): the 2D view's plane frame,
-    in which moves arrive. `key`: what the autosave belongs to (the JPX and the folder the transforms came from)."""
+    in which moves arrive. `key`: what the autosave belongs to (the JPX and the folder the transforms came from).
+    `extents` {section number: (x0, y0, x1, y1) experiment um}: what each section covers (for crossing(); without one,
+    CROSS_HALF_UM about its centre)."""
 
-    def __init__(self, reg, pivots, frame, jpx_path, base_folder, cache_dir, on_saved=None):
+    def __init__(self, reg, pivots, frame, jpx_path, base_folder, cache_dir, on_saved=None, extents=None):
         self.reg = reg
+        self.extents = dict(extents or {})
         self.original = {n: _copy(s) for n, s in reg.sections.items()}
         self.pivots = pivots
         self.frame = np.asarray(frame, float).reshape(4, 4)
@@ -212,6 +234,10 @@ class RegistrationEditor:
         mid = reg.sections[self.middle] if self.middle in reg.sections else None    # (the scale setting: the middle's, less its factor)
         self.scale_global = (np.asarray(mid.scale[:2], float) / self._scale_factor(self.middle) if mid is not None
                              else np.ones(2))
+        known = read_anchor_angles(base_folder, reg.stack_name)
+        self.anchor_angle = {a: np.array(known.get(a, [0.0, 0.0]), float) for a in self.anchors}   # (per-anchor angle offset)
+        self.angle_global = (self._section_angles(self.middle) - self._angle_offset(self.middle) if mid is not None
+                             else np.zeros(2))       # (the cutting angle setting: the middle's, less its offset)
         self.original_anchors, self.original_hold = list(self.anchors), self.anchors_hold
         self.undo, self.gesture = [], None
         self.redo = []                 # (what Undo took back, newest last: Redo puts it back; any new edit forgets it)
@@ -237,11 +263,17 @@ class RegistrationEditor:
 
     # ---- reading the numbers -------------------------------------------------------------------------------------
     def globals(self):
-        s = self.reg.sections[self.middle]
-        return {"altitude": -math.degrees(2 * math.asin(max(-1.0, min(1.0, s.versor[0])))),
-                "azimuth": -math.degrees(2 * math.asin(max(-1.0, min(1.0, s.versor[1])))),
+        return {"altitude": float(self.angle_global[0]), "azimuth": float(self.angle_global[1]),
                 "scale_x": 100 * float(self.scale_global[0]), "scale_y": 100 * float(self.scale_global[1]),
-                "ap_shift": self.ap_shift, "spacing": self.spacing}
+                "ap_shift": self.ap_shift, "spacing": self.spacing, "ap_range": self.ap_shift_range()}
+
+    def ap_shift_range(self):
+        """[lo, hi] um: the Move all along AP values that put the middle section's centre anywhere from the atlas's front to
+        its back (ATLAS_AP_UM), wherever the transforms placed the stack."""
+        if self.middle not in self.reg.sections:
+            return [-ATLAS_AP_UM / 2, ATLAS_AP_UM / 2]
+        base = self.ap_position(self.middle) - self.ap_shift          # (where it is with no shift)
+        return [-base, ATLAS_AP_UM - base]
 
     def section_state(self, n):
         if n not in self.reg.sections:
@@ -251,7 +283,8 @@ class RegistrationEditor:
         return {"number": n, "rotation": s.in_plane_deg, "shift_x": float(s.shift[0]), "shift_y": float(s.shift[1]),
                 "changed": not self._same_section(n), "pivot": [float(pivot[0]), float(pivot[1])] if pivot is not None else None,
                 "anchor": n in self.anchors, "offset": self.offset(n) if n not in self.anchors else None,
-                "ap": self.ap_position(n), "scale": [100 * float(v) for v in s.scale[:2]]}
+                "ap": self.ap_position(n), "scale": [100 * float(v) for v in s.scale[:2]],
+                "angle": [float(v) for v in self._section_angles(n)]}
 
     def state(self, n=None):
         with self.lock:
@@ -259,6 +292,8 @@ class RegistrationEditor:
                     "anchors": list(self.anchors), "anchors_hold": self.anchors_hold, "from_scratch": self.from_scratch,
                     "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors},
                     "anchor_scale": {str(a): [100 * float(v) for v in self.anchor_scale.get(a, (1.0, 1.0))] for a in self.anchors},
+                    "anchor_angle": {str(a): [float(v) for v in self.anchor_angle.get(a, (0.0, 0.0))] for a in self.anchors},
+                    "crossing": self.crossing(),
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
                     "pending_restore": self.pending_restore,
@@ -317,7 +352,8 @@ class RegistrationEditor:
                 self.restore_path, self.pending_restore = None, ""
                 return self.state(n)
             if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all", "anchor", "anchors_hold",
-                        "anchor_ap", "anchor_scale", "level", "auto_anchors", "clear_anchors", "anchors_same_scale"):
+                        "anchor_ap", "anchor_scale", "level", "auto_anchors", "clear_anchors", "anchors_same_scale",
+                        "anchor_angle", "anchors_same_angle"):
                 g = op.get("gesture")
                 if g is None or g != self.gesture:            # (a whole drag is one undo step)
                     self.undo.append(self._snapshot())
@@ -359,13 +395,29 @@ class RegistrationEditor:
                             self._set_anchor_scale(a, i, target / g)
                     elif a in self.anchors:
                         self._set_anchor_scale(a, i, float(op.get("value")) / 100)
+                elif kind == "anchor_angle":
+                    # ({number, key: altitude | azimuth, value: the anchor's own angle in degrees, as the Cutting angle slider
+                    # shows it while on an anchor; with "all" too (Shift-drag), every anchor turns by the same amount as this one)
+                    a = int(op.get("number", n if n is not None else -1))
+                    i = 0 if op.get("key") == "altitude" else 1
+                    if a in self.anchors:
+                        d = float(op.get("value")) - float(self.angle_global[i] + self._angle_offset(a)[i])
+                        which = self.anchors if op.get("all") else [a]
+                        self._set_anchor_angles(i, {b: float(self._angle_offset(b)[i]) + d for b in which})
+                elif kind == "anchors_same_angle":
+                    # (every anchor at one cutting angle again: the average of theirs, which becomes the setting; each section
+                    # turned about its centre)
+                    if self.anchors:
+                        self.angle_global = np.mean([self.angle_global + self._angle_offset(a) for a in self.anchors], axis=0)
+                    self.anchor_angle = {a: np.zeros(2) for a in self.anchors}
+                    self._set_angles()
                 elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
                     new = default_anchors(self.reg.sections)
-                    factors = {a: self._scale_factor(a) for a in new}      # (each takes the size it has there)
+                    factors = {a: self._scale_factor(a) for a in new}      # (each takes the size and angle it has there)
+                    tilts = {a: self._angle_offset(a) for a in new}
                     self._bake_depths()
+                    self.anchor_scale, self.anchor_angle = factors, tilts
                     self._set_anchors(new)
-                    self.anchor_scale = factors
-                    self._set_scales()
                 elif kind == "clear_anchors":            # (even spacing again; the in-plane places stay)
                     self._clear_to_uniform()
                 elif kind == "anchors_same_scale":
@@ -453,18 +505,28 @@ class RegistrationEditor:
         self.anchor_scale = {a: self.anchor_scale[a] if a in self.anchor_scale else sizes[a] for a in anchors}
         varies = any(not np.allclose(f, 1.0) for f in self.anchor_scale.values()) or any(
             not np.allclose(s.scale[:2], self.scale_global) for s in self.reg.sections.values())
+        tilts = {a: self._angle_offset(a) for a in anchors if a not in self.anchor_angle}  # (and the angle it has there)
+        self.anchor_angle = {a: self.anchor_angle[a] if a in self.anchor_angle else tilts[a] for a in anchors}
+        tilted = any(np.any(np.abs(o) > 1e-9) for o in self.anchor_angle.values()) or any(
+            not np.allclose(self._section_angles(n), self.angle_global, atol=1e-7) for n in self.reg.sections)
         self.anchors = anchors
         if varies:                          # (uniform and staying so: the loaded scales are left exactly as they are)
             self._set_scales()
+        if tilted:                          # (likewise the angles)
+            self._set_angles()
         self._set_depths()
 
     def _scale_factor(self, n):
         """Section n's size factor [x, y] (1 = the scale setting): in a straight line between the anchors either side,
         beyond the first or last anchor that anchor's; no anchors (or none with a factor yet): 1."""
-        f = getattr(self, "anchor_scale", None) or {}
+        return self._along_anchors(getattr(self, "anchor_scale", None) or {}, n, 1.0)
+
+    def _along_anchors(self, f, n, default):
+        """A per-anchor pair ({anchor: [x, y]}) at section n: in a straight line between the anchors either side, beyond the
+        first or last anchor that anchor's; no anchors (or none in f): [default, default]."""
         nums = sorted(a for a in f if a in self.anchors) if hasattr(self, "anchors") else sorted(f)
         if not nums:
-            return np.ones(2)
+            return np.full(2, float(default))
         if n <= nums[0]:
             return np.asarray(f[nums[0]], float)
         if n >= nums[-1]:
@@ -473,6 +535,77 @@ class RegistrationEditor:
         a, b = nums[i - 1], nums[i]
         w = (n - a) / (b - a)
         return (1 - w) * np.asarray(f[a], float) + w * np.asarray(f[b], float)
+
+    def _angle_offset(self, n):
+        """Section n's cutting angle offset [altitude, azimuth] (degrees from the setting), as _scale_factor."""
+        return self._along_anchors(getattr(self, "anchor_angle", None) or {}, n, 0.0)
+
+    def _section_angles(self, n):
+        """Section n's own cutting angle [altitude, azimuth] (degrees), from its file's versor."""
+        v = self.reg.sections[n].versor
+        return np.array([-math.degrees(2 * math.asin(max(-1.0, min(1.0, float(v[i]))))) for i in (0, 1)])
+
+    def _set_angles(self, keep_centres=True):
+        """Every section's cutting angle: the setting plus its offset (_angle_offset). keep_centres: a section whose angle
+        changes turns about its own centre (it stays where it is in the 2D view, and an anchor along AP); else about the
+        transform's centre, as the Cutting angle setting does (and "anchors hold" puts the anchors back)."""
+        held = ({n: (self._frame_point(n, self._pivot(n))[:2], self.ap_position(n)) for n in self.reg.sections}
+                if keep_centres else {})
+        changed = []
+        for n, s in self.reg.sections.items():
+            alt, azi = self.angle_global + self._angle_offset(n)
+            v = np.array([math.sin(math.radians(-alt) / 2), math.sin(math.radians(-azi) / 2)])
+            if not np.allclose(s.versor[:2], v, atol=1e-15, rtol=0):
+                s.versor[:2] = v
+                changed.append(n)
+        if not keep_centres:
+            return
+        for _ in range(3):                  # (the tilt couples the in-plane place and AP a little: a few rounds put both back)
+            for n in changed:
+                now = self._frame_point(n, self._pivot(n))
+                self._move(n, held[n][0][0] - now[0], held[n][0][1] - now[1])
+                k = self._ap_gain(n)
+                if n in self.anchor_depth and abs(k) > 1e-9:
+                    self.anchor_depth[n] += (held[n][1] - self.ap_position(n)) / k
+            self._set_depths()
+
+    def _set_anchor_angles(self, i, offsets):
+        """Anchors' angle offset i (0: altitude, 1: azimuth) at once ({anchor: degrees from the setting}); the sections whose
+        angle changes turn about their own centres (_set_angles)."""
+        for a, d in offsets.items():
+            self.anchor_angle[a] = np.array(self.anchor_angle.get(a, np.zeros(2)), float)
+            self.anchor_angle[a][i] = min(max(d, -ANGLE_OFFSET_MAX), ANGLE_OFFSET_MAX)
+        self._set_angles()
+
+    def crossing(self):
+        """[[n, next], ...]: neighbouring sections that cross. Sections at different cutting angles are not parallel; two
+        neighbours cross where their planes meet inside them (each section's extent: `extents`, else CROSS_HALF_UM about its
+        centre), i.e. where the next one is no longer on its own side of this one. (Also two whose centres have changed
+        places along the stack.)"""
+        nums = sorted(self.reg.sections)
+        if len(nums) < 2:
+            return []
+        centre = {n: self.reg.experiment_to_atlas(n, self._pivot(n))[0] for n in nums}
+        ahead = centre[nums[-1]] - centre[nums[0]]          # (the way the stack runs: front section to back)
+
+        def corners(n):
+            p = self._pivot(n)
+            x0, y0, x1, y1 = self.extents.get(n) or (p[0] - CROSS_HALF_UM, p[1] - CROSS_HALF_UM,
+                                                    p[0] + CROSS_HALF_UM, p[1] + CROSS_HALF_UM)
+            return self.reg.experiment_to_atlas(n, [[x0, y0, p[2]], [x1, y0, p[2]], [x0, y1, p[2]], [x1, y1, p[2]]])
+
+        def normal(n):
+            v = np.linalg.inv(self.reg.matrix(n)[:3, :3]).T @ np.array([0.0, 0.0, 1.0])
+            v /= np.linalg.norm(v)
+            return v if v @ ahead >= 0 else -v
+
+        box = {n: corners(n) for n in nums}
+        out = []
+        for a, b in zip(nums, nums[1:]):
+            na, nb = normal(a), normal(b)
+            if min((box[b] - centre[a]) @ na) <= 0 or max((box[a] - centre[b]) @ nb) >= 0:
+                out.append([a, b])
+        return out
 
     def _set_scales(self, keep_centres=True):
         """Every section's scale x, y: the scale setting times its factor (_scale_factor). keep_centres: a section whose
@@ -561,6 +694,10 @@ class RegistrationEditor:
         self.anchor_scale = {}
         if varies:                          # (every section back at the scale setting, each about its own centre)
             self._set_scales()
+        tilted = any(np.any(np.abs(o) > 1e-9) for o in self.anchor_angle.values())
+        self.anchor_angle = {}
+        if tilted:                          # (and at the cutting angle setting)
+            self._set_angles()
         self._set_depths()
 
     def average_spacing(self):
@@ -615,11 +752,12 @@ class RegistrationEditor:
             self.spacing0 = new
 
             def moved(snap):
-                sections, ap_shift, spacing, anchors, hold, depth, tz0, scales, scale_global = snap
-                for n, s in sections.items():
+                snap = list(snap)                        # (see _snapshot: 0 sections, 5 anchor depths, 6 tz0)
+                for n, s in snap[0].items():
                     fit(n, s)
-                return (sections, ap_shift, spacing, anchors, hold, {a: v - D(a) + D(self.middle) for a, v in depth.items()},
-                        {n: v - base for n, v in tz0.items()}, scales, scale_global)
+                snap[5] = {a: v - D(a) + D(self.middle) for a, v in snap[5].items()}
+                snap[6] = {n: v - base for n, v in snap[6].items()}
+                return tuple(snap)
             self.undo = [moved(s) for s in self.undo]
             self.redo = [moved(s) for s in self.redo]
             self._changed()
@@ -722,10 +860,8 @@ class RegistrationEditor:
 
     def _set_global_values(self, key, value):
         if key in ("altitude", "azimuth"):
-            i = 0 if key == "altitude" else 1
-            v = math.sin(math.radians(-value) / 2)
-            for s in self.reg.sections.values():
-                s.versor[i] = v
+            self.angle_global[0 if key == "altitude" else 1] = value
+            self._set_angles(keep_centres=False)
         elif key in ("scale_x", "scale_y"):
             self.scale_global[0 if key == "scale_x" else 1] = max(value, 1.0) / 100
             self._set_scales(keep_centres=False)
@@ -768,13 +904,17 @@ class RegistrationEditor:
     def _snapshot(self):
         return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing, list(self.anchors),
                 self.anchors_hold, dict(self.anchor_depth), dict(self.tz0),
-                {a: np.array(v, float) for a, v in self.anchor_scale.items()}, np.array(self.scale_global, float))
+                {a: np.array(v, float) for a, v in self.anchor_scale.items()}, np.array(self.scale_global, float),
+                {a: np.array(v, float) for a, v in self.anchor_angle.items()}, np.array(self.angle_global, float))
 
     def _restore_snapshot(self, snap):
-        sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0, scales, scale_global = snap
+        (sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0, scales, scale_global,
+         angles, angle_global) = snap
         self.anchors, self.anchor_depth, self.tz0 = list(anchors), dict(depth), dict(tz0)
         self.anchor_scale = {a: np.array(v, float) for a, v in scales.items()}
         self.scale_global = np.array(scale_global, float)
+        self.anchor_angle = {a: np.array(v, float) for a, v in angles.items()}
+        self.angle_global = np.array(angle_global, float)
         for n, s in sections.items():
             self.reg.sections[n] = _copy(s)
 
@@ -820,6 +960,8 @@ class RegistrationEditor:
                    "anchor_depth": {str(a): v for a, v in self.anchor_depth.items()},
                    "anchor_scale": {str(a): [float(x) for x in v] for a, v in self.anchor_scale.items()},
                    "scale_global": [float(x) for x in self.scale_global],
+                   "anchor_angle": {str(a): [float(x) for x in v] for a, v in self.anchor_angle.items()},
+                   "angle_global": [float(x) for x in self.angle_global],
                    "sections": {str(n): {"versor": s.versor.tolist(), "shift": s.shift.tolist(), "scale": s.scale.tolist()}
                                 for n, s in self.reg.sections.items()}}
         try:
@@ -854,10 +996,16 @@ class RegistrationEditor:
             self.anchor_depth = {a: depth.get(a, 0.0) for a in self.anchors}
             sizes = {int(a): v for a, v in (doc.get("anchor_scale") or {}).items()}
             self.anchor_scale = {a: np.array(sizes.get(a, [1.0, 1.0]), float) for a in self.anchors}
+            tilts = {int(a): v for a, v in (doc.get("anchor_angle") or {}).items()}
+            self.anchor_angle = {a: np.array(tilts.get(a, [0.0, 0.0]), float) for a in self.anchors}
         if "scale_global" in doc:
             self.scale_global = np.array(doc["scale_global"], float)
         else:                              # (edits kept before per-anchor scale: the middle's scale is the setting)
             self.scale_global = np.asarray(self.reg.sections[self.middle].scale[:2], float) / self._scale_factor(self.middle)
+        if "angle_global" in doc:
+            self.angle_global = np.array(doc["angle_global"], float)
+        else:                              # (edits kept before per-anchor angles: the middle's angle is the setting)
+            self.angle_global = self._section_angles(self.middle) - self._angle_offset(self.middle)
         for key, v in (doc.get("tz0") or {}).items():          # (Clear anchors keeps places by moving this baseline: see _bake_depths)
             if int(key) in self.tz0:
                 self.tz0[int(key)] = float(v)
@@ -881,12 +1029,16 @@ class RegistrationEditor:
 
     def default_save_name(self):
         """The Save transforms as dialog's name (without SUFFIX): where these were saved last, or the folder they came from if
-        Step 6 saved it, else '<stack>_edited'."""
+        Step 6 saved it; from scratch, the stack's name; else '<stack>_edited'."""
         for folder in (self.saved_to, self.base_folder):
             if folder and is_ours(folder) and Path(folder).name.endswith(SUFFIX):
                 return Path(folder).name[:-len(SUFFIX)]
-        if self.from_scratch:                           # (not '<stack>_edited': that may hold edits of NeuroInfo's registration)
-            return f"{self.reg.stack_name or Path(self.jpx_path).stem}_scratch"
+        if self.from_scratch:   # (the stack's name, not '<stack>_edited', which may hold edits of NeuroInfo's registration;
+            if getattr(self, "_scratch_name", None) is None:            # if that is one of NeuroInfo's folders, '<stack> 2', ...;
+                stem = self.reg.stack_name or Path(self.jpx_path).stem  # looked for once: every state() asks)
+                self._scratch_name = next((m for m in [stem] + [f"{stem} {i}" for i in range(2, 100)]
+                                           if not self.save_check(m)["error"]), stem)
+            return self._scratch_name
         return self.output_folder().name[:-len(SUFFIX)]
 
     @property
@@ -925,6 +1077,7 @@ class RegistrationEditor:
             anchors = list(self.anchors)
             return json.dumps({"stack": stack_name or self.reg.stack_name, "anchors": anchors, "anchors_hold": self.anchors_hold,
                                "scale": {str(a): [float(x) for x in self.anchor_scale.get(a, (1.0, 1.0))] for a in anchors},
+                               "angle": {str(a): [float(x) for x in self.anchor_angle.get(a, (0.0, 0.0))] for a in anchors},
                                "note": "Step 6 of the section assembler: which sections are anchors. NeuroInfo does not use this file."},
                               indent=1)
 

@@ -177,6 +177,7 @@ async function apply() {
   blankAfterApply = true;                         // (leveling still open: a flat chart again, once the Apply is done: editstate)
   $('lvStatus').textContent = 'Applied (Undo takes it back, and brings the estimate back with your adjustments).';
   $('lvStatus').className = 'astatus changed';
+  $('levelChart').hidden = true;                  // (done: leveling closes; Level sections… opens it again, this message shown)
 }
 $('lcApply').addEventListener('click', apply);
 

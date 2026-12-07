@@ -50,11 +50,12 @@
         <button id="anchClear" disabled title="Deletes all anchors (this reverts AP spacing to uniform spacing)">Clear all</button></div>
       <div id="anchorTable"></div>
       <div class="check" id="sameScaleRow" hidden title="Checked: one scale for every section (the Scale sliders below, blue). Unchecked: each anchor has its own: with an anchor selected, the Scale sliders (orange) set its scale (Shift-drag: every anchor by the same amount); the sections between follow in a straight line, each resized about its own centre, and show theirs greyed."><input id="sameScale" type="checkbox" checked><label for="sameScale">Same scale for all anchors</label></div>
+      <div class="check" id="sameAngleRow" hidden title="Checked: one cutting angle for every section (the Cutting angle sliders below, blue). Unchecked: each anchor has its own: with an anchor selected, the Cutting angle sliders (orange) set its angle (Shift-drag: every anchor by the same amount); the sections between follow in a straight line, each turned about its own centre, and show theirs greyed. Sections at different angles are not parallel: if neighbours cross, the sliders turn red (their tooltip says which)."><input id="sameAngle" type="checkbox" checked><label for="sameAngle">Same cutting angle for all anchors</label></div>
       <div class="subhead">Atlas alignment (all sections)</div>
       <div id="alignRows"></div>
       <div id="apNote" class="astatus" hidden>Along AP, the anchors decide: their places are set above.</div>
       <div class="check" title="Changing the cutting angle or the scale turns and stretches the whole stack about its middle, so sections far from it move most. Checked: each anchor is put back where it was (in the 2D view and along AP), and the sections between them follow."><input id="anchorsHold" type="checkbox" checked><label for="anchorsHold">Anchors hold when the cutting angle or scale changes</label></div>
-      <div class="row"><button id="respaceBtn" title="Change the distance between sections recorded in the JPX (for NeuroInfo too), every section staying where it is in the atlas">Distance between sections…</button><span id="respaceNow" class="dim"></span></div>
+      <div class="row"><button id="respaceBtn" title="Change the distance between sections recorded in the JPX (for NeuroInfo too), every section staying where it is in the atlas">Set distance between sections</button><span id="respaceNow" class="dim"></span></div>
     </div>
   </details>
   <details class="fold" id="detectBox">
@@ -76,12 +77,16 @@
       <label for="dThrN" title="How much brighter than the tissue around it a pixel must be to belong to a cell (in the channel's own units)">Detection threshold</label>
       <div class="pair"><input id="dThr" type="range" min="0" max="1000" step="1"><input id="dThrN" type="number" step="50" min="1000"></div>
       <div class="check" title="The 2D view shows, instead of the picture, how much brighter each pixel is than its surroundings (the rolling-ball background): what the detection threshold is compared with; black where the tissue is no brighter than its surroundings."><input id="dSignal" type="checkbox"><label for="dSignal">Show brightness above surround</label></div>
+      <div class="check" title="With the brightness above surround shown: the pixels over the detection threshold in pale red, each cell candidate outlined in deeper red, so you can see what the detector works with (a nucleus cut in two shows its seam; a candidate without a yellow circle failed the size limits). Zoomed out, without outlines."><input id="dOver" type="checkbox"><label for="dOver">Mark pixels over the threshold</label></div>
+      <label for="dMode" title="Nuclear: a label in the nucleus (e.g. FoxP1): a cell's pixels must be connected above the threshold, so two nuclei with a dark gap between are two cells; 7-20 µm. Cytoplasmic: a label in the cell body around an unlabelled nucleus: its pieces need not be connected; 15-30 µm. Nuclear + cytoplasmic: the whole cell labelled: connected, 15-30 µm. Choosing one sets its cell diameters, which you can then change.">Detection mode</label>
+      <select id="dMode"><option value="nuclear">Nuclear</option><option value="cytoplasmic">Cytoplasmic</option><option value="both">Nuclear + cytoplasmic</option></select>
       <label title="A cell's size: the diameter of a circle of the same area. Smaller ones are speckles; larger ones blood vessels or clumps">Cell diameter (µm), smallest and largest</label>
       <div class="pair"><input id="dMin" type="number" step="0.5" min="0.5"><button id="dMinG" class="gauge" title="Measure the smallest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button>
         <span class="dim">to</span><input id="dMax" type="number" step="1" min="1"><button id="dMaxG" class="gauge" title="Measure the largest cell with a round cursor: the mouse wheel sizes it, a click sets it, Esc cancels">◯</button></div>
       <details class="sub"><summary>More settings<span id="dHalfNote" class="dim" hidden> (half size on)</span></summary>
-        <label for="dBg" title="The tissue around a cell: a blur this wide (sigma, µm). Wider: dim cells next to bright tissue are kept">Surroundings (µm)</label><input id="dBg" type="number" step="5" min="5">
-        <label for="dSm" title="Smoothing against pixel noise before the threshold (sigma, µm); 0: none">Smoothing (µm)</label><input id="dSm" type="number" step="0.25" min="0">
+        <label for="dBg" title="The surroundings each pixel is compared with (µm): at every point, the brightest level that a disk this wide fits under (a rolling-ball background). Its brightness above that is what the threshold is compared with. Make it wider than the largest cell: a narrower disk fits inside a cell, and the cell's own middle counts as background (dim, or missed). Wider: bright tissue nearby lifts the background less locally, so dim cells beside bright tissue are kept, but broad bright patches count as signal more.">Surroundings (µm)</label><input id="dBg" type="number" step="5" min="5" title="The surroundings each pixel is compared with (µm): at every point, the brightest level that a disk this wide fits under (a rolling-ball background). Its brightness above that is what the threshold is compared with. Make it wider than the largest cell: a narrower disk fits inside a cell, and the cell's own middle counts as background (dim, or missed). Wider: bright tissue nearby lifts the background less locally, so dim cells beside bright tissue are kept, but broad bright patches count as signal more.">
+        <label for="dSm" title="Smoothing against pixel noise before the threshold: a Gaussian blur of this sigma (µm); 0: none. More: single bright noisy pixels no longer pass the threshold, and a cell's speckled label reads as one blob, but small cells fade and cell edges soften. The default 1 µm suits full-size pictures (about 2 pixels).">Smoothing (µm)</label><input id="dSm" type="number" step="0.25" min="0" title="Smoothing against pixel noise before the threshold: a Gaussian blur of this sigma (µm); 0: none. More: single bright noisy pixels no longer pass the threshold, and a cell's speckled label reads as one blob, but small cells fade and cell edges soften. The default 1 µm suits full-size pictures (about 2 pixels).">
+        <div class="check" title="Unchecked: the minimum detection threshold is at the 90th percentile of pixel brightness above surround for this section. Checked: it goes down to the lowest the pictures allow; each reduction recalculates, which is slower the lower it goes."><input id="dAllowLow" type="checkbox"><label for="dAllowLow">Allow thresholds below the 90th percentile</label></div>
         <label title="Full size finds cells in the JPX's own pixels. Half size decodes and searches at half the resolution: about 3 times faster, for a first look; small cells may be missed">Image size</label><div id="dSizes"></div>
         <label title="Which picture the 2D view shows while the preview is on">2D picture</label>
         <div id="d2dPick">
@@ -90,7 +95,7 @@
           <div id="d2dNote" class="dim" hidden>The histogram and black / white levels apply to the full-resolution channel only: hidden while all channels are shown.</div>
         </div>
       </details>
-      <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button><button id="dKeep" disabled title="Keep the cells the preview shows for this section, with these settings, as a run would: they are exported, and a run with the same settings does not find them again">Keep this section's cells</button></div>
+      <div class="row"><button id="dPreview" class="toggle" title="On: the selected section's cells with these settings, updated at once whenever the section or a setting changes (a section is read in full when first shown: a few seconds)">Preview: off</button></div>
       <div id="dSignalKey" class="astatus" hidden></div>
       <div id="dPvStatus" class="astatus"></div>
       <div class="row"><button id="dRun">Find cells in all sections</button><button id="dCancel" hidden>Stop</button></div>
@@ -109,7 +114,7 @@
       <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
           <div class="astatus">Export every shown marker with cells.</div>
-          <div id="dSaveRow" class="row" title="Nothing to export yet: keep at least one section's cells (&quot;Keep this section's cells&quot;, or &quot;Find cells in all sections&quot;). The export has the sections kept so far."><button id="dSave" disabled>Export…</button></div>
+          <div id="dSaveRow" class="row" title="Nothing to export yet: find the cells first (&quot;Find cells in all sections&quot;), or load a .csv."><button id="dSave" disabled>Export…</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>
         </div>
@@ -175,7 +180,7 @@
     <div class="row dlgButtons"><button value="keep">Keep mine</button><button value="export" title="Export the .xml for NeuroInfo + .csv first (a Save dialog in the Section Assembler's window), then load the folder's cells">Export mine first…</button><button value="replace">Replace mine</button></div>
   </form>
 </dialog>
-<!-- Distance between sections… (stage B; edit.js): the JPX's distance changed in place, every section staying where it is -->
+<!-- Set distance between sections (stage B; edit.js): the JPX's distance changed in place, every section staying where it is -->
 <!-- D's Export…: what to write (the Save dialog then comes up in the Section Assembler's window). detect.js -->
 <dialog id="exportDlg">
   <form method="dialog" id="exportForm">
@@ -261,7 +266,7 @@
 <div id="scale3d" class="scaleBar" hidden title="The scale at the centre of the view (the 3D view is in perspective: nearer things are larger, farther ones smaller)"></div>
 <!-- the mouse's help, in a strip above the section bar: the 3D view's under it (also its news: main.js), the 2D view's under
      the 2D panel (view2d.js hint2d: what a drag does there now), split where the panels are -->
-<div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it.</div>
+<div id="status">Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; PgUp/PgDn step through them.</div>
 <div id="status2d"></div>
 <!-- The Section Assembler closed (or the connection lost): the page greyed out and blocked, so that no edits are made that
      would go nowhere (main.js). It goes by itself if the connection comes back. -->

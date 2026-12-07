@@ -975,7 +975,7 @@ class StackInAtlas:
         import atlas_edit
         self.transforms_folder, self._on_saved = Path(base_folder), on_saved
         self._level.update(result=None, version=None, applied=None)   # (an estimate of the transforms before: not for these)
-        pivots = {}
+        pivots, extents = {}, {}        # (extents: what each section covers, stack um (x0, y0, x1, y1): for the crossing check)
         for sec in self.stack.sections:
             n = self.section_number(sec)
             if n not in self.reg.sections:
@@ -985,12 +985,15 @@ class StackInAtlas:
                 # an area centroid that an outline drawn as a figure eight throws far off the section)
                 import neuroinfo_stack as ns
                 cx, cy = ns.filled_centroid(sec.stack_points)
-            else:
+                pts = np.asarray(sec.stack_points, float).reshape(-1, 2)
+                extents[n] = (*pts.min(axis=0), *pts.max(axis=0))
+            else:                       # (no outline: the whole canvas, x 0 to its width, y down from 0)
                 cx, cy = self.stack.canvas_w * self.stack.pixel_um / 2, -self.stack.canvas_h * self.stack.pixel_um / 2
+                extents[n] = (0.0, 2 * cy, 2 * cx, 0.0)
             pivots[n] = np.array([cx, cy, self.reg.section_z(n)])
         frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
         self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, stack_jpx(self.stack), base_folder,
-                                                    CACHE_DIR, on_saved=on_saved)
+                                                    CACHE_DIR, on_saved=on_saved, extents=extents)
         if restore and self.editor.pending_restore:
             when = self.editor.pending_restore
             self.editor.apply({"op": "restore"})

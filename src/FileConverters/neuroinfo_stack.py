@@ -2662,9 +2662,13 @@ def effective_quality_db(image, quality_db):
     return min(quality_db + 20 * math.log10(top / max(peak, top / 256)), QUALITY_MAX_DB)
 
 
-def encode_frame(image, quality_db=DEFAULT_QUALITY_DB, threads=None):
-    cs = imagecodecs.jpeg2k_encode(image, effective_quality_db(image, quality_db), codecformat="j2k", mct=False,
-                                   resolutions=7, numthreads=threads or os.cpu_count() or 1)
+def encode_frame(image, quality_db=DEFAULT_QUALITY_DB, threads=None, pool=None):
+    """The section's codestream. `pool` (an encode_pool.EncodePool): encoded in one of its helper processes (see there why), else here."""
+    level, threads = effective_quality_db(image, quality_db), threads or os.cpu_count() or 1
+    if pool is not None:
+        cs = pool.encode(image, level, threads)
+    else:
+        cs = imagecodecs.jpeg2k_encode(image, level, codecformat="j2k", mct=False, resolutions=7, numthreads=threads)
     return add_com_markers(cs, ["MBF Bioscience"])
 
 
@@ -2955,6 +2959,34 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             + (f"; {parallel} chosen in Settings, fewer for lack of memory"
                if avail and parallel and workers < min(parallel, len(todo)) else ""))
 
+    # The encoding is done in helper processes, one per section at once (encode_pool.py: in threads of this process the encodes slow
+    # each other down several times over); where they can't be started, here as before.
+    pool = None
+    if todo:
+        try:
+            import encode_pool
+            pool = encode_pool.EncodePool(workers)
+            log(f"  encoding in {workers} helper process{'es' if workers > 1 else ''}")
+        except Exception as e:
+            log(f"  encoding in this process ({type(e).__name__}: {e})")
+    pool_lock = threading.Lock()
+
+    def encode(img):
+        nonlocal pool
+        p = pool
+        if p is not None:
+            try:
+                return encode_frame(img, quality_db, threads, p)
+            except Exception as e:
+                if stop_event is not None and stop_event.is_set():
+                    raise UserCanceled
+                with pool_lock:
+                    if pool is p:
+                        log(f"  the helper processes failed ({type(e).__name__}: {e}); encoding in this process from here on")
+                        pool = None
+                        p.close(cancel=True)
+        return encode_frame(img, quality_db, threads)
+
     def render(s):
         """Render and encode one section (in a worker thread: several sections go at once, and the single-threaded parts of one
         overlap with the encoding of another)."""
@@ -2966,7 +2998,7 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         timings = {}
         img = render_section(s, stack, timings=timings)
         t_enc = time.time()
-        cs = encode_frame(img, quality_db, threads)
+        cs = encode(img)
         shape = img.shape
         del img
         log(f"  {describe(s)}: re-rendered ({len(cs) / 1e6:.1f} MB, {time.time() - t0:.0f} s: reading the source {timings.get('read', 0):.1f} s, "
@@ -3016,9 +3048,10 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             return data
         return take
 
+    ok = False
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            jobs = {id(s): pool.submit(render, s) for s in todo}
+        with ThreadPoolExecutor(max_workers=workers) as threads_pool:
+            jobs = {id(s): threads_pool.submit(render, s) for s in todo}
             try:
                 for s in stack.sections:
                     if stop_event is not None and stop_event.is_set():
@@ -3034,7 +3067,10 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             except BaseException:
                 for j in jobs.values():
                     j.cancel()
+                if pool is not None:        # (the encodes under way are dropped, so that the threads waiting for them end now)
+                    pool.close(cancel=True)
                 raise
+        ok = True
         doc = stack_json(stack, out_path)
         for k, d in enumerate(doc["sections"]):
             d["frame"] = k          # (in the file written the frames are the sections in order, whatever frames of the opened file they came from)
@@ -3053,6 +3089,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
     finally:
         if prefetch is not None:
             prefetch.close()
+        if pool is not None:
+            pool.close(cancel=not ok)
     elapsed = time.time() - t_export
     log(f"Wrote {out_path} ({os.path.getsize(out_path) / 1e6:.0f} MB; {n_render} re-rendered, "
         f"{len(stack.sections) - n_render} copied)")

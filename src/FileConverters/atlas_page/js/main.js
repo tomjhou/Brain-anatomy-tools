@@ -19,7 +19,7 @@ import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatr
          setView, draw, resize, loadScene, reloadShell, updateSectionBar, placeAnchorArrows, selectFromServer, sliderSteps } from './scene3d.js';
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
-import { askState, undo, redo, startTransforms, onTransforms } from './edit.js';
+import { askState, undo, redo, startTransforms, onTransforms, nudgeSection } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, stopPreview, deleteSelectedCells, forgetCellSelection,
          folderCells } from './detect.js';
 import { startTabs, onPaused } from './tabs.js';
@@ -77,9 +77,17 @@ window.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && k === 'z' && can) { undo(); e.preventDefault(); return; }
   if ((e.key === 'Delete' || e.key === 'Backspace') && cellsMode()) { deleteSelectedCells(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { step(-1); e.preventDefault(); }
-  else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { step(1); e.preventDefault(); }
+  // Page Up / Down: the previous / next section. The arrows nudge the selected section, 5 um (Shift: 50 um), as in step 4
+  // (jpx_aligner.py's NUDGE_UM); where there is nothing to nudge (not aligned or not editable, or C / D open) they step instead.
+  if (e.key === 'PageUp') { step(-1); e.preventDefault(); return; }
+  if (e.key === 'PageDown') { step(1); e.preventDefault(); return; }
+  const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!arrow) return;
+  const um = e.shiftKey ? NUDGE_BIG_UM : NUDGE_UM;
+  if (!nudgeSection(arrow[0] * um, arrow[1] * um, e.repeat)) step(arrow[0] + arrow[1] < 0 ? -1 : 1);
+  e.preventDefault();
 });
+const NUDGE_UM = 5, NUDGE_BIG_UM = 50;
 
 window.addEventListener('resize', () => {
   try { const saved = parseFloat(localStorage.getItem(DIVIDER_KEY)); if (Number.isFinite(saved)) setTwodWidth(saved); } catch (e) {}
@@ -188,7 +196,7 @@ events.onopen = () => {
   clearTimeout(lostTimer); lostTimer = 0;
   if (state.disconnected) { showDisconnected(false); askState(); startLevel(); }   // (back: the editor's state afresh)
   everConnected = true;
-  $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; ← → step through them.';
+  $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; PgUp/PgDn step through them.';
   loadScene();
 };
 loadGpu();

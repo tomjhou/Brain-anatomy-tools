@@ -1000,6 +1000,26 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
     return entry
 
 
+def drive_root(path):
+    """The drive, network share or mounted volume a path is on, for telling a deleted file from one whose drive isn't there right now:
+    on Windows "D:\\" or "\\\\server\\share\\"; on a Mac, a volume other than the start-up disk, "/Volumes/<name>"; otherwise None (the
+    start-up disk, always there)."""
+    path = os.path.abspath(path)
+    drive = os.path.splitdrive(path)[0]
+    if drive:
+        return drive + os.sep
+    parts = path.split(os.sep)
+    if len(parts) > 2 and parts[1] == "Volumes":
+        return os.sep.join(parts[:3])
+    return None
+
+
+def drive_missing(path):
+    """The drive, share or volume `path` is on, if it can't be reached (unplugged, not mounted, the network or VPN down); else None."""
+    root = drive_root(path)
+    return root if root is not None and not os.path.isdir(root) else None
+
+
 def count_images(path, _seen=None):
     """How many images an .xlef holds, counting those inside its folders (.xlcf, or a nested .xlef). Reads only those container files,
     not the images' own .xlif files."""
@@ -5665,6 +5685,8 @@ class XlefViewer:
         """Open an experiment: one from the list of recently opened ones, or an .xlef browsed for, typed or dragged in (open_file_dialog's
         dialog)."""
         def details(path):
+            if not os.path.exists(path) and drive_missing(path):
+                return {"images": "", "pyramid": "", "when": "(drive not found)"}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
             n = count_images(path)
             return {"images": str(n), "pyramid": pyramid_note(path, n), "when": when}
@@ -5676,7 +5698,14 @@ class XlefViewer:
         if result:
             path, from_list = result
             if from_list and not os.path.isfile(path):
-                messagebox.showerror("Can't open", f"This experiment no longer exists:\n{path}", parent=self.root)
+                root = drive_missing(path)
+                if root:                        # (the drive isn't there right now: the experiment may well be, so it stays on the list)
+                    messagebox.showerror("Can't open", f"Can't reach {root}, so this experiment can't be opened now:\n{path}\n\n"
+                                         "The drive may be unplugged, or the network or VPN down. It stays on the recent list: "
+                                         "try again once the drive is back.", parent=self.root)
+                    return
+                messagebox.showerror("Can't open", f"This experiment no longer exists:\n{path}\n\n"
+                                     "It has been taken off the recent list.", parent=self.root)
                 self.remove_recent(path)
                 return
             self.open_xlef(path)

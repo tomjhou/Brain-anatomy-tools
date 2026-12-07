@@ -164,8 +164,7 @@ const channelOnly = () => document.querySelector('input[name=d2d]:checked')?.val
 for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener('change', () => {
   $('d2dNote').hidden = channelOnly(); drawCut();
 });
-$('dSignal').addEventListener('change', () => { showSignalKey(); $('dOver').disabled = !$('dSignal').checked; drawCut(); });
-$('dOver').disabled = !$('dSignal').checked;
+$('dSignal').addEventListener('change', () => { showSignalKey(); drawCut(); });
 // settings the server would treat as the same (its threshold no lower than the floor)
 const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'mode'];
 function sameParams(a, b) {
@@ -275,14 +274,13 @@ $('dRun').addEventListener('click', () => {
   if (!dstate) return;
   const size = dstate.sizes.find(z => z.skip === params.skip);
   const same = (dstate.results.by_params || []).filter(g => sameParams(g.params, params)).reduce((n, g) => n + g.sections, 0);
-  const other = dstate.results.sections - same;
   const todo = dstate.sections - same;
   const est = Math.round(size.estimate_s * todo / Math.max(1, dstate.sections));
   if (!todo) { alert('Every section\u2019s cells are kept already with these settings: there is nothing to find.'); return; }
   const m = markerList().find(x => x.id === dstate.active), mname = (m || {}).name || 'this marker';
   if (!confirm(`Find ${mname}’s cells in ${same ? `the other ${todo} of ` : 'all '}${dstate.sections} sections at ${size.label.toLowerCase()}, in ${dstate.channels[params.channel].name}?` +
-               (same ? `\n\n${same} section(s) already kept with these settings are used as they are.` : '') +
-               (other ? `\n\n${other} section(s) kept with other settings are found again with these.` : '') +
+               `\n\nThis erases all of ${mname}\u2019s cells first, including points placed by hand and hand edits.` +
+               (same ? `\n\n(${same} section(s) found with exactly these settings and not edited since are kept: they would come out the same.)` : '') +
                (m && m.imported && dstate.results.sections ? `\n\nIts cells loaded from ${m.imported} are replaced by the ones found.` : '') +
                '\n\nThe other markers\u2019 cells stay as they are.' +
                `\n\nThis takes about ${fmtDur(est)}. Keep the Step 6 window open while it runs.`)) return;
@@ -711,12 +709,8 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
 const signalReady = pv => !!pv && !!pv.sig_gen && pv.sig_channel === params.channel;
 let lastDone = null;                  // the last layer whose tiles were all in: shown under a new one (new levels) while it comes
 let lastOver = null;                               // (the over-threshold layer last drawn complete)
-const OVER_KEY = 'atlas3d.detectOver';
-$('dOver').checked = localStorage.getItem(OVER_KEY) === '1';
-$('dOver').addEventListener('change', () => {
-  try { localStorage.setItem(OVER_KEY, $('dOver').checked ? '1' : '0'); } catch (e) {}
-  drawCut();
-});
+// (the pixels over the threshold are always marked over the brightness above surround: its "Mark pixels over the
+// threshold" checkbox went, 2026-12-07)
 function drawTiles(ctx, s, v, T, pv) {
   const [W, H] = pv.dims, sig = $('dSignal').checked && signalReady(pv);
   const own = ownLevels(sig ? 'signal' : 'picture');
@@ -731,10 +725,10 @@ function drawTiles(ctx, s, v, T, pv) {
     drawTileLayer(ctx, s, v, T, Object.assign({}, lastDone, { ask: false }));
   const got = drawTileLayer(ctx, s, v, T, layer);
   if (!got.missing) lastDone = layer;
-  // over it (brightness above surround, "Mark pixels over the threshold"): those pixels pale red, each piece outlined; for
+  // over it (with brightness above surround, always): those pixels pale red, each piece outlined; for
   // the preview's basins as they are (bgen) at this threshold, mode and sizes. Asked for once the picture's own tiles are
   // in (one queue of tiles: drawTileLayer); the last complete one stays under while new ones come
-  if (sig && $('dOver').checked && pv.bgen && pv.basins_um === params.min_um) {
+  if (sig && pv.bgen && pv.basins_um === params.min_um) {
     const q = `${Math.floor(Math.max(params.threshold, minThreshold()))}|${modeOf(params)}|${params.min_um}|${params.max_um}`;
     const obase = `det|over|${pv.id}|${pv.gen}|${pv.bgen}|`;
     const over = {

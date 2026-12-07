@@ -341,7 +341,7 @@ class DetectionSession:
         groups = {}
         for sid in self.results[mid]:
             q = self.result_params[mid].get(sid) or {}
-            if q.get("manual"):                       # (only points placed by hand there: no settings to compare)
+            if q.get("manual") or q.get("edited"):    # (points placed by hand, or edited: a run finds it again)
                 continue
             groups.setdefault(_pkey(q), [q, 0])[1] += 1
         return [{"params": q, "sections": k} for q, k in groups.values()]
@@ -522,6 +522,10 @@ class DetectionSession:
             self.unexported = True
             self.change_gen += 1             # (an export under way leaves it unexported: export)
             mid, sid = e["mid"], e["sid"]
+            # (edited by hand: a run finds this section again, rather than keeping it as found with the same settings)
+            q = self.result_params[mid].get(sid)
+            if isinstance(q, dict) and not q.get("manual") and not q.get("edited"):
+                self.result_params[mid][sid] = dict(q, edited=True)
             msg = self._cells_message(self.results[mid][sid], self.sections[sid][1])
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg,
                               "edit": e["kind"] if kind not in ("undo", "redo") else kind})
@@ -529,9 +533,8 @@ class DetectionSession:
 
     def _add_points(self, mid, sid, data):
         """(lock held) cell_edit "add": points placed by hand (s, t: texture units) put in a marker's cells on a section
-        (made if it has none): no size, strength 0, no channel values, flagged "manual", so that a run or Keep on that
-        section keeps them (_with_manual). Returns the edit, for cell_edit to do (undoable like the others), or an error
-        text."""
+        (made if it has none): no size, strength 0, no channel values. A run or Keep on that marker erases them with the
+        rest. Returns the edit, for cell_edit to do (undoable like the others), or an error text."""
         if self._marker(mid) is None:
             return "No such marker."
         if sid not in self.sections:
@@ -550,7 +553,6 @@ class DetectionSession:
             self.result_params[mid][sid] = {"manual": True}
         u, v = s_ * self.W - 0.5, t_ * self.H - 0.5
         rows = {"u": u, "v": v, "diameter_um": np.zeros(len(u)), "area_um2": np.zeros(len(u)), "strength": np.zeros(len(u)),
-                "manual": np.ones(len(u), bool),
                 "atlas": self.reg.frame_to_atlas(self.sections[sid][1], np.column_stack([u + 0.5, v + 0.5]))}
         return {"mid": mid, "sid": sid, "kind": "add", "idx": list(range(k, k + len(u))), "rows": rows}
 
@@ -1152,7 +1154,7 @@ class DetectionSession:
         cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         with self.lock:
             mid = self.active
-            self.results[mid][sid] = _with_manual(cells, self.results[mid].get(sid))
+            self.results[mid][sid] = cells
             self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
             self.saved_to = ""
@@ -1175,18 +1177,14 @@ class DetectionSession:
             mid = self.active
             self._marker(mid)["params"] = q
             res, rq = self.results[mid], self.result_params[mid]
+            # (a run erases the marker's cells, hand-placed points and hand edits too (user, 2026-12-07): only sections found
+            # with exactly these settings and not edited by hand since are kept, as finding them again gives the same cells)
             keep = [sid for sid in self.order if sid in res and rq.get(sid) == q]
-            # (the points placed by hand on the others stay, alone, until the run comes to their section: _with_manual)
-            manual = {sid: _manual_only(res[sid]) for sid in res if sid not in keep}
-            manual = {sid: c for sid, c in manual.items() if c is not None}
             self.results[mid] = {sid: res[sid] for sid in keep}
-            self.results[mid].update(manual)
             self.result_params[mid] = {sid: q for sid in keep}
-            self.result_params[mid].update({sid: {"manual": True} for sid in manual})
             for sid in set(res) - set(keep):
                 self._forget_cell_edits(mid, sid)
             todo = [sid for sid in self.order if sid not in keep]
-            manual_msgs = {sid: self._cells_message(c, self.sections[sid][1]) for sid, c in manual.items()}
             self.saved_to = ""
             self.unexported = True
             self.change_gen += 1             # (an export under way leaves it unexported: export)
@@ -1195,8 +1193,6 @@ class DetectionSession:
                         "error": "", "params": q, "finished": False, "eta": None, "marker": mid}
         self.clear_frames()                    # (the run needs the memory: a few frames at once)
         self.view._broadcast({"kind": "detect_clear", "marker": mid, "keep": keep})
-        for sid, msg in manual_msgs.items():
-            self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg})
         threading.Thread(target=self._run, args=(p, todo, mid), daemon=True, name="detect-run").start()
         self._tell()
 
@@ -1260,7 +1256,7 @@ class DetectionSession:
                         timing["find"].append(time.time() - t)
                         with self.lock:
                             if mid in self.results:               # (not if the marker was deleted meanwhile)
-                                self.results[mid][sid] = _with_manual(cells, self.results[mid].get(sid))
+                                self.results[mid][sid] = cells
                                 self._forget_cell_edits(mid, sid)
                                 self.result_params[mid][sid] = p.as_dict()
                         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
@@ -1475,7 +1471,7 @@ def _per_cell(cells):
 
 def _no_cells():
     return {"u": np.zeros(0), "v": np.zeros(0), "diameter_um": np.zeros(0), "area_um2": np.zeros(0),
-            "strength": np.zeros(0), "manual": np.zeros(0, bool), "atlas": np.zeros((0, 3))}
+            "strength": np.zeros(0), "atlas": np.zeros((0, 3))}
 
 
 def _blank(key, n, like):
@@ -1507,23 +1503,6 @@ def _insert_rows(cells, idx, rows):
         for j, i in enumerate(idx):
             a = np.insert(a, i, r[j], axis=0)
         cells[key] = a
-
-
-def _manual_only(cells):
-    """The points placed by hand among a section's cells ({key: rows}), or None."""
-    if cells is None or "manual" not in cells or not np.asarray(cells["manual"]).any():
-        return None
-    m = np.flatnonzero(cells["manual"])
-    return {key: cells[key][m] for key in _per_cell(cells)}
-
-
-def _with_manual(new, old):
-    """A section's cells found again (a run, Keep), with the points placed by hand in its old ones after them."""
-    new["manual"] = np.zeros(len(new["u"]), bool)
-    keep = _manual_only(old)
-    if keep is not None:
-        _insert_rows(new, list(range(len(new["u"]), len(new["u"]) + len(keep["u"]))), keep)
-    return new
 
 
 def _pkey(q):

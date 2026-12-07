@@ -1311,10 +1311,43 @@ def outline_edges(labels):
     return edge
 
 
+EXTENSION_ALPHA = 0.35        # how strongly a cell's AP extension line shows (sagittal and horizontal views)
+
+
+def layer_parts(layer):
+    """(u_um, v_um, codes, styles, extension) of a cells layer; extension None, or ('u' | 'v', half length in um): the
+    line drawn through each cell along that screen axis (AP), as long as the slab is thick (user, 2026-12-07)."""
+    u_um, v_um, codes, styles = layer[:4]
+    return u_um, v_um, codes, styles, (layer[4] if len(layer) > 4 else None)
+
+
+def stamp_extensions(canvas, px, py, codes, styles, along, half_px):
+    """Translucent lines, in each group's colour, from half_px before to half_px after each cell along screen axis
+    `along` ('u': across, 'v': down). Overlapping lines don't add up."""
+    n = int(np.ceil(half_px))
+    if n < 1 or not len(px):
+        return
+    height, width = canvas.shape[:2]
+    offsets = np.arange(-n, n + 1)
+    for group in np.unique(codes):
+        selected = codes == group
+        color = np.array(styles[int(group) % len(styles)][0][:3], dtype=np.float32)
+        gx, gy = px[selected], py[selected]
+        if along == 'u':
+            xx, yy = (gx[:, None] + offsets).ravel(), np.repeat(gy, len(offsets))
+        else:
+            xx, yy = np.repeat(gx, len(offsets)), (gy[:, None] + offsets).ravel()
+        inside = (xx >= 0) & (xx < width) & (yy >= 0) & (yy < height)
+        mask = np.zeros((height, width), dtype=bool)
+        mask[yy[inside], xx[inside]] = True
+        canvas[mask] = (canvas[mask] * (1.0 - EXTENSION_ALPHA) + color * EXTENSION_ALPHA).astype(np.uint8)
+
+
 def render_frame(labels, lut, mode, view, size, layers=(), radius=3, overlay=None, base_rgb=None, outlines=None):
     """The picture of one slice as an (H, W, 3) uint8 array. `view` = (scale, ox, oy) maps image coordinates (voxel
-    edges) to canvas pixels as ox + u * scale. `layers` = [(u_um, v_um, group_codes, styles)], one
-    per CSV, of the cells to stamp on it (later layers on top); `styles` = [(colour, shape)] per group."""
+    edges) to canvas pixels as ox + u * scale. `layers` = [(u_um, v_um, group_codes, styles[, extension])], one
+    per CSV, of the cells to stamp on it (later layers on top); `styles` = [(colour, shape)] per group; extension: see
+    layer_parts (every layer's lines go under every layer's markers)."""
     width, height = size
     scale, ox, oy = view
     canvas = np.empty((height, width, 3), dtype=np.uint8)
@@ -1343,9 +1376,15 @@ def render_frame(labels, lut, mode, view, size, layers=(), radius=3, overlay=Non
         x1, y1 = min(width, dest_x + dest_w), min(height, dest_y + dest_h)
         if x1 > x0 and y1 > y0:
             canvas[y0:y1, x0:x1] = piece[y0 - dest_y:y1 - dest_y, x0 - dest_x:x1 - dest_x]
-    for u_um, v_um, codes, styles in layers:
+    placed = []
+    for layer in layers:
+        u_um, v_um, codes, styles, extension = layer_parts(layer)
         px = np.rint(ox + (u_um / VOXEL_UM + 0.5) * scale).astype(np.int64)
         py = np.rint(oy + (v_um / VOXEL_UM + 0.5) * scale).astype(np.int64)
+        placed.append((px, py, codes, styles))
+        if extension is not None:
+            stamp_extensions(canvas, px, py, codes, styles, extension[0], extension[1] / VOXEL_UM * scale)
+    for px, py, codes, styles in placed:
         for group in np.unique(codes):
             selected = codes == group
             color, shape = styles[int(group) % len(styles)]
@@ -1662,22 +1701,23 @@ class CCFBrowser:
         self.view_var = tk.StringVar(value=self.view_name)
         for name in VIEWS:
             ttk.Radiobutton(views, text=name, value=name, variable=self.view_var,
-                            command=self.change_view).pack(side='left', padx=(6, 0))
+                            command=self.change_view).pack(side='left', padx=(4, 0))
         ttk.Button(views, text="\u2699 Settings", command=self.open_settings).pack(side='right')
-        ttk.Button(views, text="Export .nrrd", command=self.save_volume).pack(side='right', padx=(0, 6))
-        ttk.Button(views, text="Export image", command=self.export_image).pack(side='right', padx=(0, 6))
+        ttk.Button(views, text="Export .nrrd", command=self.save_volume).pack(side='right', padx=(0, 4))
+        ttk.Button(views, text="Export image", command=self.export_image).pack(side='right', padx=(0, 4))
         self.last_scene = None         # (how to draw the picture with other cells, the cells, dot radius, view, pane origins) as last drawn
         self.last_frame = None         # the picture as last drawn (without the labels and marks on top of it), for Export image
         self.image_format = 'png'
-        ttk.Label(views, text="Color saturation").pack(side='left', padx=(24, 4))
+        # (the row's spacing and the slider kept short so that Crosshair fits beside Grid at the starting window size: measured 1090 of 1100 px)
+        ttk.Label(views, text="Color saturation").pack(side='left', padx=(12, 4))
         self.sat_var = tk.IntVar(value=int(self.settings.get('saturation', 100)))
         self.sat_label = ttk.Label(views, text="", width=5)
-        ttk.Scale(views, from_=0, to=100, orient='horizontal', length=107, variable=self.sat_var,
+        ttk.Scale(views, from_=0, to=100, orient='horizontal', length=70, variable=self.sat_var,
                   command=lambda v: self.change_saturation()).pack(side='left')
         self.sat_label.pack(side='left', padx=(4, 0))
-        ttk.Label(views, text="Search ID or name").pack(side='left', padx=(16, 4))
+        ttk.Label(views, text="Search ID or name").pack(side='left', padx=(10, 4))
         self.find_var = tk.StringVar()
-        self.find_entry = find_entry = ttk.Entry(views, textvariable=self.find_var, width=16)
+        self.find_entry = find_entry = ttk.Entry(views, textvariable=self.find_var, width=14)
         find_entry.pack(side='left')
         self.find_popup = self.find_list = None   # the matches listed under Search ID (see show_find_matches)
         self.find_matches = []                     # [(region value, text, name)] as listed (see region_matches)
@@ -1690,7 +1730,11 @@ class CCFBrowser:
         find_entry.bind('<FocusOut>', lambda e: self.root.after(150, self.hide_find_if_unfocused))
         root.bind('<Configure>', lambda e: self.hide_find_matches() if e.widget is root else None, add='+')
         self.grid_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(views, text="Grid (1 mm)", variable=self.grid_var, command=self.draw_grid).pack(side='left', padx=(10, 0))
+        ttk.Checkbutton(views, text="Grid (1 mm)", variable=self.grid_var, command=self.draw_grid).pack(side='left', padx=(8, 0))
+        # the planes the other two views are at, as a translucent white crosshair (user, 2026-12-07)
+        self.cross_var = tk.BooleanVar(value=bool(self.settings.get('crosshair', True)))
+        ttk.Checkbutton(views, text="Crosshair", variable=self.cross_var,
+                        command=self.request_render).pack(side='left', padx=(6, 0))
         self.find_marker = None        # (view, slice, u, v): the red ring around a searched region's centre
         self.find_job = None
 
@@ -1738,6 +1782,11 @@ class CCFBrowser:
         self.canvas.bind('<Motion>', self.on_motion)
         self.canvas.bind('<Leave>', lambda e: self.on_leave())
         self.canvas.bind('<ButtonPress-1>', self.on_press)
+        # (a crosshair handle: a hand while over it; back to the view's own cursor after, unless it is being dragged)
+        self.cross_drag = None
+        self.canvas.tag_bind('crosshandle', '<Enter>', lambda e: self.canvas.configure(cursor='hand2'))
+        self.canvas.tag_bind('crosshandle', '<Leave>', lambda e: None if self.cross_drag is not None else
+                             self.canvas.configure(cursor='pencil' if self.tool != 'none' else 'crosshair'))
         self.canvas.bind('<B1-Motion>', self.on_drag)
         self.canvas.bind('<ButtonRelease-1>', self.on_release)
         self.canvas.bind('<MouseWheel>', self.on_wheel)
@@ -3278,7 +3327,23 @@ class CCFBrowser:
                          f'<image width="{width}" height="{height}" xlink:href="data:image/png;base64,{href}"/>']
                 r = max(1, int(radius)) + 0.5
                 for origin, offset in zip(origins, offsets):
-                    for u_um, v_um, codes, styles in layers:
+                    for layer in layers:            # (the AP extension lines first, under every marker)
+                        u_um, v_um, codes, styles, extension = layer_parts(layer)
+                        if extension is None:
+                            continue
+                        xs = offset + ox - x0 + (u_um / VOXEL_UM + 0.5) * scale
+                        ys = oy - y0 + (v_um / VOXEL_UM + 0.5) * scale
+                        h = extension[1] / VOXEL_UM * scale
+                        du, dv = (h, 0.0) if extension[0] == 'u' else (0.0, h)
+                        for group in np.unique(codes):
+                            color = styles[int(group) % len(styles)][0]
+                            stroke = '#%02x%02x%02x' % tuple(int(c) for c in color[:3])
+                            parts.append(f'<g id="extensions_{int(group)}" stroke="{stroke}" stroke-opacity="{EXTENSION_ALPHA}" stroke-width="1">')
+                            for x, y in zip(xs[codes == group], ys[codes == group]):
+                                parts.append(f'<line x1="{x - du:.1f}" y1="{y - dv:.1f}" x2="{x + du:.1f}" y2="{y + dv:.1f}"/>')
+                            parts.append('</g>')
+                    for layer in layers:
+                        u_um, v_um, codes, styles, _extension = layer_parts(layer)
                         xs = offset + ox - x0 + (u_um / VOXEL_UM + 0.5) * scale
                         ys = oy - y0 + (v_um / VOXEL_UM + 0.5) * scale
                         for group in np.unique(codes):
@@ -3662,6 +3727,10 @@ class CCFBrowser:
     def on_press(self, event):
         self.zoom_goal = None
         self.deactivate_tip()
+        handle = self.cross_handle_at(event.x, event.y)
+        if handle is not None:                 # (a crosshair handle: dragging it moves that view's plane)
+            self.cross_drag = handle
+            return
         if self.tool != 'none' and self.volume is not None and self.in_paint_pane(event.x):
             if self.overlay is None:
                 self.overlay = np.zeros(VOLUME_SHAPE, dtype=bool)
@@ -3672,6 +3741,11 @@ class CCFBrowser:
 
     def on_release(self, event):
         self.drag = None
+        if getattr(self, 'cross_drag', None) is not None:
+            self.cross_drag = None
+            self.canvas.configure(cursor='hand2' if self.cross_handle_at(event.x, event.y) else
+                                  'pencil' if self.tool != 'none' else 'crosshair')
+            return
         if self.stroke is not None:
             if self.stroke:
                 self.undo_stack.append(('stroke', np.unique(np.concatenate(self.stroke)), self.tool == 'draw'))
@@ -3680,6 +3754,9 @@ class CCFBrowser:
             self.update_paint_status()
 
     def on_drag(self, event):
+        if getattr(self, 'cross_drag', None) is not None:
+            self.drag_cross(event.x, event.y)
+            return
         if self.stroke is not None:
             if self.in_paint_pane(event.x):
                 self.paint_to(event.x, event.y)
@@ -3752,6 +3829,7 @@ class CCFBrowser:
     def render(self):
         self.render_picture()
         self.draw_grid()
+        self.draw_cross_handles()
         self.draw_find_marker()
         if self.tip_active:
             self.refresh_tip()
@@ -3766,11 +3844,14 @@ class CCFBrowser:
             return
         layers = []
         across, down = VIEW_CELL_AXES[self.view_name]
+        # (sagittal, horizontal: AP is on screen, so each cell gets a translucent line along AP, ± the slab's half width)
+        half = (max(0, int(self.slab_var.get() or 0)) + 0.5) * VOXEL_UM
+        extension = ('u', half) if across == 0 else ('v', half) if down == 0 else None
         for slot in self.slots:
             shown = self.shown_cells(slot)
             if len(shown):
                 layers.append((slot.points.coords[across][shown], slot.points.coords[down][shown],
-                               slot.points.codes[shown], slot.styles))
+                               slot.points.codes[shown], slot.styles, extension))
         overlay = view_slice(self.overlay, self.view_name, self.slice) if self.overlay_count > 0 else None
         labels = view_slice(self.volume, self.view_name, self.slice)
         radius = int(self.dot_var.get() or 1)
@@ -3795,7 +3876,8 @@ class CCFBrowser:
             frame = make(layers)
             self.last_scene = (make, layers, radius, self.view, [0, pane_w + PANE_GAP])
             self.last_frame = frame
-            self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
+            shown = self.with_crosshair(frame, labels.shape, [0, pane_w + PANE_GAP], pane_w)
+            self.photo = ImageTk.PhotoImage(Image.fromarray(shown))
             self.canvas.itemconfigure(self.image_item, image=self.photo)
             for origin, title in ((0, "CCF 2020"), (pane_w + PANE_GAP, Path(self.loaded_atlas_path).name)):
                 self.canvas.create_text(origin + 8, 8, text=title, fill='#d0d0d0', anchor='nw', tags='label',
@@ -3810,9 +3892,115 @@ class CCFBrowser:
         frame = make(layers)
         self.last_scene = (make, layers, radius, self.view, [0])
         self.last_frame = frame
-        self.photo = ImageTk.PhotoImage(Image.fromarray(frame))
+        shown = self.with_crosshair(frame, labels.shape, [0], width)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(shown))
         self.canvas.itemconfigure(self.image_item, image=self.photo)
         self.draw_edge_labels(0, width, height)
+
+    CROSSHAIR_ALPHA = 0.5
+    HANDLE = 7                         # half the width of a crosshair handle's triangle (px); it is 1.5x that long
+
+    def cross_lines(self):
+        """[(view name, 'x' | 'y', canvas position, pane origin, (start, end) along the line)] of the crosshair as drawn
+        (with_crosshair), for its handles; [] when it is off."""
+        if not self.cross_var.get() or self.volume is None:
+            return []
+        scale, ox, oy = self.view
+        across, down = VIEW_CELL_AXES[self.view_name]
+        rows, cols = self.volume.shape[down], self.volume.shape[across]
+        two = self.pane_count() == 2
+        pane_w = self.pane_width() if two else self.canvas.winfo_width()
+        height = self.canvas.winfo_height()
+        lines = []
+        for origin in ([0, pane_w + PANE_GAP] if two else [0]):
+            for name in VIEWS:
+                if name == self.view_name:
+                    continue
+                axis, index = VIEW_AXIS[name], self.slices[name]
+                if axis == across and 0 <= index < cols:
+                    x = int(np.floor(origin + ox + (index + 0.5) * scale))
+                    if origin <= x < origin + pane_w:
+                        lines.append((name, 'x', x, origin, (max(0.0, oy), min(float(height), oy + rows * scale))))
+                elif axis == down and 0 <= index < rows:
+                    y = int(np.floor(oy + (index + 0.5) * scale))
+                    if 0 <= y < height:
+                        lines.append((name, 'y', y, origin, (max(float(origin), origin + ox),
+                                                             min(float(origin + pane_w), origin + ox + cols * scale))))
+        return lines
+
+    def draw_cross_handles(self):
+        """A white triangle at each end of each crosshair line, pointing along it into the slice (outside the atlas where
+        there is room, else just inside the edge of the view): drag one to move that view's plane (user, 2026-12-07)."""
+        self.canvas.delete('crosshandle')
+        h, L = self.HANDLE, int(self.HANDLE * 1.5)
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        for name, kind, at, origin, (a, b) in self.cross_lines():
+            tag = ('crosshandle', 'xh:' + name)
+            if kind == 'x':                    # (a vertical line: handles above and below, pointing down and up)
+                top, bottom = max(a, L), min(b, height - L)
+                self.canvas.create_polygon(at - h, top - L, at + h, top - L, at, top, fill='white', outline='#202020', tags=tag)
+                self.canvas.create_polygon(at - h, bottom + L, at + h, bottom + L, at, bottom, fill='white', outline='#202020', tags=tag)
+            else:                              # (a horizontal line: handles left and right, pointing right and left)
+                left, right = max(a, origin + L), min(b, min(width, origin + (self.pane_width() if self.pane_count() == 2 else width)) - L)
+                self.canvas.create_polygon(left - L, at - h, left - L, at + h, left, at, fill='white', outline='#202020', tags=tag)
+                self.canvas.create_polygon(right + L, at - h, right + L, at + h, right, at, fill='white', outline='#202020', tags=tag)
+
+    def cross_handle_at(self, x, y):
+        """(view name, pane origin) of the crosshair handle under the pointer, or None."""
+        for item in self.canvas.find_overlapping(x - 2, y - 2, x + 2, y + 2):
+            tags = self.canvas.gettags(item)
+            if 'crosshandle' in tags:
+                name = next(t[3:] for t in tags if t.startswith('xh:'))
+                two = self.pane_count() == 2
+                origin = self.pane_width() + PANE_GAP if two and x >= self.pane_width() + PANE_GAP else 0
+                return name, origin
+        return None
+
+    def drag_cross(self, x, y):
+        """A handle dragged: that view's plane follows the pointer (the slice it shows when switched to)."""
+        name, origin = self.cross_drag
+        scale, ox, oy = self.view
+        across, down = VIEW_CELL_AXES[self.view_name]
+        axis = VIEW_AXIS[name]
+        if axis == across:
+            index, count = int(np.floor((x - origin - ox) / scale)), self.volume.shape[across]
+        else:
+            index, count = int(np.floor((y - oy) / scale)), self.volume.shape[down]
+        index = min(max(index, 0), count - 1)
+        if index != self.slices[name]:
+            self.slices[name] = index
+            self.request_render()
+        self.message.configure(text=f"{name} plane: {index + 1} / {count}  ({AXIS_NAMES[axis]} {index * VOXEL_UM / 1000:.3f} mm)")
+
+    def with_crosshair(self, frame, shape, origins, pane_w):
+        """The picture with the crosshair on it (a copy; `frame` itself is kept clean for Export image): a line, one pixel
+        wide, across the slice wherever each of the other two views' planes cuts it (the slice those views would show
+        now), white at CROSSHAIR_ALPHA so the markers under it still show. `shape`: the slice's (rows, columns)."""
+        if not self.cross_var.get():
+            return frame
+        scale, ox, oy = self.view
+        across, down = VIEW_CELL_AXES[self.view_name]
+        rows, cols = shape[:2]
+        height = frame.shape[0]
+        out = frame.copy()
+        a = self.CROSSHAIR_ALPHA
+        for name in VIEWS:
+            if name == self.view_name:
+                continue
+            axis, index = VIEW_AXIS[name], self.slices[name]
+            for origin in origins:
+                if axis == across and 0 <= index < cols:
+                    x = int(np.floor(origin + ox + (index + 0.5) * scale))
+                    y0, y1 = max(0, int(np.floor(oy))), min(height, int(np.ceil(oy + rows * scale)))
+                    if origin <= x < origin + pane_w and y1 > y0:
+                        out[y0:y1, x] = (out[y0:y1, x] * (1.0 - a) + 255 * a).astype(np.uint8)
+                elif axis == down and 0 <= index < rows:
+                    y = int(np.floor(oy + (index + 0.5) * scale))
+                    x0 = max(origin, int(np.floor(origin + ox)))
+                    x1 = min(origin + pane_w, int(np.ceil(origin + ox + cols * scale)))
+                    if 0 <= y < height and x1 > x0:
+                        out[y, x0:x1] = (out[y, x0:x1] * (1.0 - a) + 255 * a).astype(np.uint8)
+        return out
 
     # ---- bregma
     def bregma_mm(self, ap_um, dv_um, ml_um):
@@ -4077,6 +4265,7 @@ class CCFBrowser:
                               'brush_radius': self.brush_radius() + 1, 'paint_value': self.paint_value_var.get().strip(), 'view': self.view_name, 'slices': self.slices,
                               'slices_voxel_um': ccf_grid_um(VOLUME_SHAPE, VOXEL_UM), 'ccf_um': self.ccf_um,
                               'saturation': int(round(float(self.sat_var.get()))), 'slab': int(self.slab_var.get() or 0),
+                              'crosshair': bool(self.cross_var.get()),
                               'dot': int(self.dot_var.get() or 1), 'mode': self.mode_var.get(),
                               'outlines': bool(self.outline_var.get())})
         self.settings['recent_csv'] = self.recent_csv

@@ -226,6 +226,12 @@ export function onLevels(msg) {
   }
   drawCut();
 }
+// the one channel shown, when all the others are turned off here (else null): cell detection starts on it (detect.js)
+export function soleShownChannel() {
+  if (!info || !info.levels) return null;
+  const on = info.levels.map((l, c) => (l[0] ? c : -1)).filter(c => c >= 0);
+  return on.length === 1 ? on[0] : null;
+}
 export async function startChannels() {
   const got = await getInfo();
   if (got) { info = got; setFramesGen(got.gen); }

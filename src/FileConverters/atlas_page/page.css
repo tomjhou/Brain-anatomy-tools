@@ -42,7 +42,8 @@ body.split #view { right: var(--twod); }
 #editBar { position: fixed; top: 12px; right: 12px; max-width: 340px; padding: 6px 10px 8px; background: var(--panel);
            border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
-#editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; }
+#editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; align-items: stretch; }   /* (the buttons all as tall as the tallest) */
+#editBar #saveBtn { white-space: nowrap; }   /* (two lines, as broken in the page: Save / transforms as) */
 #editBar .astatus { text-align: right; }
 /* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
 #editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
@@ -66,6 +67,8 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 #exportDlg { max-width: 420px; }
 #exportDlg .exportOpt { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; cursor: pointer; }
 #exportDlg .exportNote { margin: 2px 0 0 24px; font-size: 12px; }
+#exportDlg .exportSep { border: 0; border-top: 1px solid var(--line); margin: 12px 0 2px; }
+#exportDlg .exportOpt input:disabled + span { opacity: 0.45; }
 #exportDlg .dlgButtons { justify-content: flex-end; margin-top: 14px; }
 #respaceDlg .respaceOpt { display: flex; align-items: center; gap: 6px; margin: 8px 0 0; }
 #respaceDlg input[type=number] { width: 80px; background: #12141a; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
@@ -166,10 +169,6 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #twodBar .group { display: flex; align-items: center; gap: 6px; }
 #twodBar input[type=range] { width: 90px; }
 #twodBar label { margin: 0; }
-/* the atlas overlay's controls: one outlined box, titled Atlas */
-#twodBar .atlasBox { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; padding: 2px 10px 6px;
-                     border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
-#twodBar .atlasBox legend { padding: 0 4px; color: var(--muted); font-size: 12px; }
 #cutHost { position: relative; flex: 1; min-height: 0; }
 #cut { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
 #cutGL { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
@@ -200,7 +199,7 @@ body.split #scale3d { right: calc(var(--twod) + 16px); }      /* (the 2D panel o
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
 .pair input[type=range] { flex: 1; min-width: 0; }
-.pair input[type=number], #secEdit input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
+.pair input[type=number], #posWin input[type=number] { width: 64px; background: #1b1f29; color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
 .astatus { margin-top: 6px; color: var(--muted); }
 /* ☆ Anchor: dull orange while this section isn't one (easy to find in the 2D bar, whose buttons move about as the window
@@ -333,33 +332,45 @@ button:disabled { opacity: 0.45; cursor: default; }
 /* markers: C's picker; D's rows (shown, colour, symbol, name, cells, delete), one line each within the panel's width */
 #dMarkRow select { flex: 1; min-width: 0; }
 #dMarkers { margin: 6px 0 2px; }
-#dMarkers .mrow { display: flex; align-items: center; gap: 4px; margin: 3px 0; }
-#dMarkers .mrow > * { flex: none; }
+/* each marker: checkbox, colour, symbol, name, count; under them, from the colour on, + Add and ✕ (always: a second row) */
+#dMarkers .mrow { display: grid; grid-template-columns: auto auto auto minmax(3em, 1fr) auto; align-items: center; gap: 4px;
+                  margin: 3px 0 8px; }
+#dMarkers .mrow .mbtns { grid-column: 2 / -1; display: flex; gap: 4px; }
 #dMarkers .mrow input[type=checkbox] { margin: 0; }
 #dMarkers .mrow input[type=color] { width: 22px; height: 20px; padding: 0; border: 1px solid var(--line); border-radius: 3px;
   background: none; cursor: pointer; }
 #dMarkers .mrow select { width: 6.6em; padding: 1px 2px; }
-#dMarkers .mrow input.mname { flex: 1 1 auto; width: 0; min-width: 3em; background: #1b1f29; color: var(--text);
+#dMarkers .mrow input.mname { width: 100%; box-sizing: border-box; min-width: 3em; background: #1b1f29; color: var(--text);
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; font: inherit; }
 #dMarkers .mrow.active input.mname { border-color: #8a93a8; }
 #dMarkers .mrow .mcount { font-size: 11px; white-space: nowrap; }
 #dMarkers .mrow button { padding: 0 5px; }
+#dMarkers .mrow button.madd { white-space: nowrap; }
+#dMarkers .mrow button.madd.on { background: #2f6fd6; border-color: #5b9bff; color: #fff; }   /* (adding: clicks in 2D place points) */
 
 /* a checkbox and its label kept on one line when the 2D toolbar wraps (Draw markers as circles) */
-.nowrapPair { display: inline-flex; align-items: center; white-space: nowrap; }
 
 /* the 2D view's Channels window (channels.js): floating anywhere on the page (over 3D too), dragged by its title, see-through until the mouse is on it */
-#chanBtn.on { background: var(--accent); color: #000; }
-#chanBtn .tri { display: inline-block; font-size: 10px; margin-right: 5px; transform: rotate(-90deg); transition: transform .15s; }
-#chanBtn.on .tri { transform: none; }                   /* (like the A-D folds: pointing right closed, down open) */
-#chanWin { position: fixed; z-index: 30; width: 250px; padding: 0 10px 8px; background: rgba(23, 26, 34, 0.94);
+#chanBtn.on, #posBtn.on, #atlasBtn.on { background: var(--accent); color: #000; }
+#chanBtn .tri, #posBtn .tri, #atlasBtn .tri { display: inline-block; font-size: 10px; margin-right: 5px; transform: rotate(-90deg); transition: transform .15s; }
+#chanBtn.on .tri, #posBtn.on .tri, #atlasBtn.on .tri { transform: none; }                   /* (like the A-D folds: pointing right closed, down open) */
+#chanWin, #posWin, #atlasWin { position: fixed; z-index: 30; width: 250px; padding: 0 10px 8px; background: rgba(23, 26, 34, 0.94);
            border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0,0,0,.45); opacity: 0.55;
            transition: opacity .15s; font-size: 13px; }
-#chanWin:hover, #chanWin.dragging { opacity: 1; }
-body:not(.split) #chanWin { display: none; }    /* (the 2D panel closed: so is this) */
-#chanHead { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 4px; cursor: move;
+#chanWin:hover, #chanWin.dragging, #posWin:hover, #posWin.dragging, #atlasWin:hover, #atlasWin.dragging { opacity: 1; }
+body:not(.split) #chanWin, body:not(.split) #posWin, body:not(.split) #atlasWin { display: none; }
+#posWin, #atlasWin { width: auto; }
+#atlasWin .radios { display: flex; flex-direction: column; gap: 3px; margin: 0 0 6px; }
+#atlasWin .check { margin: 0 0 8px; }
+#atlasWin .radios label { display: flex; align-items: center; gap: 5px; margin: 0; cursor: pointer; }
+#atlasWin .radios input { margin: 0; }
+#atlasWin .posGrid, #posWin .posGrid { display: grid; grid-template-columns: auto auto; gap: 6px 8px; align-items: center; margin: 4px 0 8px; }
+#posWin .posGrid label, #atlasWin .posGrid label { margin: 0; }
+#posWin #secOffset { margin: 0 0 8px; font-size: 12px; }
+#posWin #secOffset:empty { display: none; }    /* (the 2D panel closed: so is this) */
+#chanHead, #posHead, #atlasHead { display: flex; align-items: center; justify-content: space-between; padding: 6px 0 4px; cursor: move;
             font-weight: 600; user-select: none; }
-#chanHead button { padding: 0 6px; }
+#chanHead button, #posHead button, #atlasHead button { padding: 0 6px; }
 .chanRow { display: grid; grid-template-columns: 1fr auto; gap: 1px 6px; margin: 4px 0 6px; }
 .chanRow .chanName { display: flex; align-items: center; gap: 5px; margin: 0; color: var(--text); white-space: nowrap; overflow: hidden; }
 .chanRow .chanTitle { display: flex; align-items: center; gap: 5px; min-width: 0; }

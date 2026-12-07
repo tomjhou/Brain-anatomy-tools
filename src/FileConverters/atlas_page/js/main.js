@@ -21,10 +21,11 @@ import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms, nudgeSection } from './edit.js';
 import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, stopPreview, deleteSelectedCells, forgetCellSelection,
-         folderCells } from './detect.js';
+         folderCells, stopAdding } from './detect.js';
 import { startTabs, onPaused } from './tabs.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
 import { startChannels, onLevels } from './channels.js';
+import './poswin.js';                          // (the Position window: Rotation, Shift, Reset)
 import { onLevelEvent, startLevel } from './level.js';
 
 window.pageStarted = true;                     // (every module arrived: index.html's watchdog need not reload the page)
@@ -65,9 +66,8 @@ document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('
 // the keyboard: ← → (and ↑ ↓) step through the sections, Ctrl+Z undoes an atlas edit (with C or D open, a cell edit),
 // Ctrl+Y (or Ctrl+Shift+Z) redoes it; with C or D open Delete removes the selected cells and Esc unselects them
 window.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { cancelGauge(); if (cellsMode()) forgetCellSelection(); }
+  if (e.key === 'Escape') { cancelGauge(); stopAdding(); if (cellsMode()) forgetCellSelection(); }
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
-  if (e.target.id === 'secSlider') return;                           // (its own arrow keys step it, and so the section)
   if (e.target.tagName === 'SELECT') return;
   if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)
   const k = e.key.toLowerCase();
@@ -138,7 +138,7 @@ events.onmessage = e => {
   else if (msg.kind === 'levels') onLevels(msg);
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
-    addSections(msg.sections);              // (scene3d: also kept for a loadScene that is under way)
+    addSections(msg.sections, () => { placeAnchorArrows(); applyVisibility(); updateSectionBar(); });   // (scene3d: also kept for a loadScene that is under way)
     placeAnchorArrows();
     $('busy').style.display = 'none';
     firstViewOnce();

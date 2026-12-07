@@ -32,6 +32,8 @@ if _src not in sys.path:                 # (xlef_viewer lives in src/, beside th
 
 LEICA_SUFFIX = ".xlif"
 PROJECT_SUFFIXES = (".xlef",)
+LEVEL_SLACK = 0.75        # a pyramid level down to this fraction of the size asked for is taken (level_channels): the next
+                          # one up is 4x the download (SVGF-59f: level 2 is 2000 px, Step 2 asks 2400, level 1 is 30 MB a section)
 
 _lock = threading.Lock()
 _entries = {}                            # normcase(.xlif path) -> ImageEntry
@@ -164,10 +166,11 @@ def is_brightfield(entry):
 
 
 def level_channels(entry, size):
-    """Each channel of the smallest pyramid level at least `size` on its longest side (the image itself if there is no pyramid),
-    whole, in the image's own values (LAS X's levels are 8-bit with a gamma: turned back)."""
+    """Each channel of the smallest pyramid level at least LEVEL_SLACK x `size` on its longest side (the image itself if there is
+    no pyramid), whole, in the image's own values (LAS X's levels are 8-bit with a gamma: turned back). So it may be a little
+    smaller than `size`: callers shrink to fit and never enlarge."""
     xv = _xv()
-    level = xv.pyramid_level(entry, size)
+    level = xv.pyramid_level(entry, max(1, int(size * LEVEL_SLACK)))
     source = level if level is not None else entry
     chans = []
     for c in range(len(entry.channels)):

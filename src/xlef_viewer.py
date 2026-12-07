@@ -1653,6 +1653,32 @@ def plan_disk_rename(item, new_name):
     return [("text", own, own_text), ("text", item.parent_file, new_parent_text)] + [("move", a, b) for a, b in moves]
 
 
+IN_USE_WAIT = 5.0          # seconds a rename waits for a file another reader still has open (see _move)
+
+
+def _same_drive(a, b):
+    return os.path.normcase(os.path.splitdrive(os.path.abspath(a))[0]) == os.path.normcase(os.path.splitdrive(os.path.abspath(b))[0])
+
+
+def _move(a, b, wait=IN_USE_WAIT):
+    """Move a file or folder. On the same drive (always so for a rename): a plain rename, never a copy (shutil.move would fall back to
+    copying a file that can't be renamed because it is open, which for an online-only OneDrive file means downloading all of it, and
+    then could not delete the original). A file still open in another reader (Windows: PermissionError) is tried again for up to
+    `wait` seconds, then the error is raised. Between drives: shutil.move (a copy, then the original deleted)."""
+    if not _same_drive(a, b):
+        shutil.move(a, b)
+        return
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.rename(a, b)
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.2)
+
+
 def carry_out(plan):
     """Do a plan_disk_rename() plan; if any step fails, undo the steps done (texts restored, moves reversed) and raise."""
     done = []
@@ -1667,7 +1693,11 @@ def carry_out(plan):
                     os.makedirs(a)
                     done.append(("mkdir", a, None))
             else:
-                shutil.move(a, b)             # (a rename on the same drive; between drives a copy, then the original deleted)
+                try:
+                    _move(a, b)
+                except PermissionError as err:
+                    raise PermissionError(f"{os.path.basename(a)} is in use by another program or reader, so it could not be "
+                                          f"renamed ({err.strerror or err})") from err
                 done.append(("move", a, b))
     except Exception:
         for kind, a, b in reversed(done):
@@ -1678,7 +1708,7 @@ def carry_out(plan):
                 elif kind == "mkdir":
                     os.rmdir(a)
                 else:
-                    shutil.move(b, a)
+                    _move(b, a)
             except OSError:
                 pass
         raise
@@ -10635,6 +10665,9 @@ class XlefViewer:
     def _tree_motion(self, event):
         """The pointer on an image's name (or its cloud): a note with its name, size and resolution, unsaved changes, and what the cloud
         means (see _section_tip_text). On a project's name: its full path, and whether it has unsaved changes."""
+        if self.rename_box is not None:                          # (no notes while a name is being edited: on Windows a new note takes the
+            self._hide_tree_tip()                                 # focus for a moment, and the edit box ends when it loses the focus)
+            return
         item = self.tree.identify_row(event.y)
         if self._unsaved_tip(item, event):
             return
@@ -11048,6 +11081,7 @@ class XlefViewer:
             return
         if self.rename_box is not None:
             self.rename_box.destroy()
+        self._hide_tree_tip()
         x, y, w, h = box
         indent = 20 * (self._tree_depth(item) + 1)          # (the tree's indent per level, and the open/close mark)
         e = self.rename_box = ttk.Entry(self.tree)
@@ -12124,6 +12158,10 @@ def read_plane_whole(entry, z, c):
         try:
             a = read_whole(path, page)
         except (ValueError, OSError) as e:      # (name the file: a damaged one is otherwise only "not a TIFF file: header=...")
+            if isinstance(e, OSError) and (is_online_only(path) or getattr(e, "errno", None) == 22):
+                # (Windows: reading a OneDrive file that isn't on this computer fails with EINVAL when OneDrive can't fetch it)
+                raise OSError(f"{path}: OneDrive couldn't download this file ({e}). Check that OneDrive is running and not "
+                              "paused, or set the folder to \"Always keep on this device\" and let it finish, then try again.") from e
             raise ValueError(f"{path}: {e}") from e
     while a.ndim > 2:
         a = a[z if a.shape[0] == entry.nz else 0]

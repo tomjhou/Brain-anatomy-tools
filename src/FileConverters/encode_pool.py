@@ -58,7 +58,8 @@ class EncodePool:
 
     def close(self, cancel=False):
         if cancel:
-            for p in list(getattr(self.pool, "_processes", {}).values()):   # (ProcessPoolExecutor has no way to stop a task under way)
+            # (ProcessPoolExecutor has no way to stop a task under way; _processes is None once it has shut down)
+            for p in list((getattr(self.pool, "_processes", None) or {}).values()):
                 try:
                     p.terminate()
                 except Exception:

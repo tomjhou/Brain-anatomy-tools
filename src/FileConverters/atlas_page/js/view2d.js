@@ -150,7 +150,7 @@ function paintCut() {
     ctx.imageSmoothingEnabled = true;
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
-  const prevId = $('showPrev').checked ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
+  const prevId = $('showPrev').checked && $('alignBox').open ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
   if (prev && prev.image) {                       // (the previous section half see-through on top, in grey to tell it apart,
     ctx.save(); ctx.globalAlpha = 0.5; ctx.filter = 'grayscale(1)';   //  placed by its own transform)
     ctx.transform(...displayTransform(prev, prevId));
@@ -338,12 +338,13 @@ cut.addEventListener('pointerleave', () => { whereNext = null; clearCellHover();
 // the bar
 $('prev').addEventListener('click', () => step(-1));
 $('next').addEventListener('click', () => step(1));
-$('fit').addEventListener('click', () => { fit(); drawCut(); });
 $('close2d').addEventListener('click', () => select(null, false));   // (the panel shows whenever a section is selected)
 $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('showPrev').addEventListener('change', drawCut);
-$('aligned').addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
+$('alignBox').addEventListener('toggle', () => { if ($('showPrev').checked) drawCut(); });   // (Previous section: in B, and shown only while B is open)
+// (two radio buttons: Images aligned to atlas (#aligned) / Atlas aligned to images (#alignAtlas))
+for (const id of ['aligned', 'alignAtlas']) $(id).addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
 $('cutOp').addEventListener('input', () => {   // (the server's cut: asked for again above the knee, where it makes the opacity itself)
   if (!gpu.ready && (overlayOpacity().boost > 0 || cutBoost > 0)) refreshCut();
   restyleBorders(); drawCut(); draw();

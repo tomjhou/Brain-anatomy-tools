@@ -229,7 +229,7 @@ function showEditState(st, forId) {
     if (!s.anchor && String(state.alone) === String(state.selected)) setAlone(false);    // (no longer an anchor: nothing to hold)
     $('secAlone').hidden = !s.anchor;
     const o = s.offset;                                // (a section that is not an anchor: its own adjustment on top of the anchors')
-    $('secOffset').textContent = o ? `off the anchors' line by ${o[0].toFixed(2)}°, ${Math.hypot(o[1], o[2]).toFixed(0)} µm` : '';
+    $('secOffset').textContent = o ? `Off the anchors' line by ${o[0].toFixed(2)}°, ${Math.hypot(o[1], o[2]).toFixed(0)} µm` : '';
   }
   showAnchors(st);
 }

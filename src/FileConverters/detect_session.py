@@ -30,7 +30,8 @@ frames_stale() (set by the host) names the sections Step 4 has changed since: th
                             {"op": "folder_cells_skip"}             the transforms folder's own cells are not loaded (kept mine)
                             GET /detect/folder_cells.csv            the transforms folder's own _points.csv (folder_cells)
                             {"op": "cell_edit", "kind", ...}        kept cells edited by hand in the 2D view (cell_edit):
-                                                                    "move" / "delete" some of a section's, "undo", "redo"
+                                                                    "move" / "delete" some of a section's, "add" points by
+                                                                    hand (D's Add), "undo", "redo"
   GET  /detect/tile         ?id&gen&channel&level&x&y: a TILE-pixel tile of the previewed section's channel at level L
                             (the decoded frame shrunk 2**L times): the detail the 2D panel shows over the picture
   GET  /detect/results.json every finished section's cells (for a page opened or reloaded during or after a run)
@@ -160,6 +161,7 @@ class DetectionSession:
         # (cells found or changed here since the last export to .csv/.xml, or the last load of a file: closing would lose them.
         # A .csv loaded leaves it as it was, its cells being in that file)
         self.unexported = False
+        self.change_gen = 0              # (counts the changes: an export under way checks it)
         self.export_folder = Path(self.jpx).parent         # (where the Save dialog starts: the JPX's, then the last one chosen)
         self.last_export = {}                              # "csv" / "xml" -> the name last exported as (offered again)
         # the _points.csv that came with the transforms folder shown (transform_chooser.points_file_of): the page loads it
@@ -339,6 +341,8 @@ class DetectionSession:
         groups = {}
         for sid in self.results[mid]:
             q = self.result_params[mid].get(sid) or {}
+            if q.get("manual"):                       # (only points placed by hand there: no settings to compare)
+                continue
             groups.setdefault(_pkey(q), [q, 0])[1] += 1
         return [{"params": q, "sections": k} for q, k in groups.values()]
 
@@ -446,21 +450,16 @@ class DetectionSession:
 
     def _apply_cell_edit(self, e, forward):
         """(lock held) One hand edit done (forward) or undone. delete: the rows at idx (ascending) go, kept in e["rows"];
-        undone, they go back where they were. move: u, v of the cells at idx set to e["new"] (forward) or e["old"]."""
+        undone, they go back where they were. add: e["rows"] (points placed by hand) put in at idx, the end; undone, they
+        go. move: u, v of the cells at idx set to e["new"] (forward) or e["old"]."""
         cells, idx = self.results[e["mid"]][e["sid"]], np.asarray(e["idx"], int)
-        k = len(cells["u"])
-        per_cell = [key for key, a in cells.items() if isinstance(a, np.ndarray) and a.ndim >= 1 and len(a) == k]
-        if e["kind"] == "delete":
-            if forward:
-                e["rows"] = {key: cells[key][idx].copy() for key in per_cell}
-                for key in per_cell:
-                    cells[key] = np.delete(cells[key], idx, axis=0)
+        if e["kind"] == "delete" or e["kind"] == "add":
+            if (e["kind"] == "delete") == forward:
+                rows = _delete_rows(cells, idx)
+                if e["kind"] == "delete":
+                    e["rows"] = rows
             else:
-                for key, rows in e["rows"].items():
-                    a = cells[key]
-                    for j, i in enumerate(idx):              # (ascending: each goes back to its own place)
-                        a = np.insert(a, i, rows[j], axis=0)
-                    cells[key] = a
+                _insert_rows(cells, idx, e["rows"])
         else:
             uv = np.asarray(e["new" if forward else "old"], float)
             cells["u"][idx], cells["v"][idx] = uv[:, 0], uv[:, 1]
@@ -471,7 +470,8 @@ class DetectionSession:
 
     def cell_edit(self, data):
         """Kept cells edited by hand: {"kind": "move", "marker", "id", "count", "idx": [...], "s": [...], "t": [...]} (their
-        new places, texture units), {"kind": "delete", "marker", "id", "count", "idx"}, {"kind": "undo"}, {"kind": "redo"}.
+        new places, texture units), {"kind": "delete", "marker", "id", "count", "idx"}, {"kind": "add", "marker", "id",
+        "count", "s", "t"} (points placed by hand: _add_points), {"kind": "undo"}, {"kind": "redo"}.
         count: how many cells the page has for the section (not what is here: refused, the page is out of date). A moved
         cell keeps its brightness and size as found. Returns an error text, or ""."""
         kind = data.get("kind")
@@ -489,37 +489,70 @@ class DetectionSession:
                 dst.append(e)
             else:
                 mid, sid = str(data.get("marker")), str(data.get("id"))
-                cells = self.results.get(mid, {}).get(sid)
-                if cells is None:
-                    return "These cells are not kept any more."
-                k = len(cells["u"])
-                if int(data.get("count", -1)) != k:
-                    return "The cells changed meanwhile: try again."
-                idx = [int(i) for i in data.get("idx") or []]
-                if not idx or min(idx) < 0 or max(idx) >= k or len(set(idx)) != len(idx):
-                    return "No such cells."
-                order = np.argsort(idx)
-                idx_sorted = [idx[i] for i in order]
-                e = {"mid": mid, "sid": sid, "kind": kind, "idx": idx_sorted}
-                if kind == "move":
-                    s_, t_ = np.asarray(data.get("s"), float), np.asarray(data.get("t"), float)
-                    if len(s_) != len(idx) or len(t_) != len(idx) or not (np.isfinite(s_).all() and np.isfinite(t_).all()):
-                        return "No places for the cells."
-                    s_, t_ = s_[order], t_[order]
-                    e["old"] = np.column_stack([cells["u"][idx_sorted], cells["v"][idx_sorted]])
-                    e["new"] = np.column_stack([s_ * self.W - 0.5, t_ * self.H - 0.5])
-                elif kind != "delete":
-                    return "Not a cell edit."
+                if kind == "add":
+                    e = self._add_points(mid, sid, data)
+                    if isinstance(e, str):
+                        return e
+                else:
+                    cells = self.results.get(mid, {}).get(sid)
+                    if cells is None:
+                        return "These cells are not kept any more."
+                    k = len(cells["u"])
+                    if int(data.get("count", -1)) != k:
+                        return "The cells changed meanwhile: try again."
+                    idx = [int(i) for i in data.get("idx") or []]
+                    if not idx or min(idx) < 0 or max(idx) >= k or len(set(idx)) != len(idx):
+                        return "No such cells."
+                    order = np.argsort(idx)
+                    idx_sorted = [idx[i] for i in order]
+                    e = {"mid": mid, "sid": sid, "kind": kind, "idx": idx_sorted}
+                    if kind == "move":
+                        s_, t_ = np.asarray(data.get("s"), float), np.asarray(data.get("t"), float)
+                        if len(s_) != len(idx) or len(t_) != len(idx) or not (np.isfinite(s_).all() and np.isfinite(t_).all()):
+                            return "No places for the cells."
+                        s_, t_ = s_[order], t_[order]
+                        e["old"] = np.column_stack([cells["u"][idx_sorted], cells["v"][idx_sorted]])
+                        e["new"] = np.column_stack([s_ * self.W - 0.5, t_ * self.H - 0.5])
+                    elif kind != "delete":
+                        return "Not a cell edit."
                 self._apply_cell_edit(e, forward=True)
                 self.cell_undo.append(e)
                 self.cell_redo = []
             self.saved_to = ""
             self.unexported = True
+            self.change_gen += 1             # (an export under way leaves it unexported: export)
             mid, sid = e["mid"], e["sid"]
             msg = self._cells_message(self.results[mid][sid], self.sections[sid][1])
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg,
                               "edit": e["kind"] if kind not in ("undo", "redo") else kind})
         return ""
+
+    def _add_points(self, mid, sid, data):
+        """(lock held) cell_edit "add": points placed by hand (s, t: texture units) put in a marker's cells on a section
+        (made if it has none): no size, strength 0, no channel values, flagged "manual", so that a run or Keep on that
+        section keeps them (_with_manual). Returns the edit, for cell_edit to do (undoable like the others), or an error
+        text."""
+        if self._marker(mid) is None:
+            return "No such marker."
+        if sid not in self.sections:
+            return "No such section."
+        s_, t_ = np.asarray(data.get("s") or [], float), np.asarray(data.get("t") or [], float)
+        if not len(s_) or len(s_) != len(t_) or not (np.isfinite(s_).all() and np.isfinite(t_).all()):
+            return "No places for the points."
+        if (s_ < 0).any() or (s_ > 1).any() or (t_ < 0).any() or (t_ > 1).any():
+            return "A point must be on the section."
+        cells = self.results[mid].get(sid)
+        k = 0 if cells is None else len(cells["u"])
+        if int(data.get("count", -1)) != k:
+            return "The cells changed meanwhile: try again."
+        if cells is None:
+            self.results[mid][sid] = _no_cells()
+            self.result_params[mid][sid] = {"manual": True}
+        u, v = s_ * self.W - 0.5, t_ * self.H - 0.5
+        rows = {"u": u, "v": v, "diameter_um": np.zeros(len(u)), "area_um2": np.zeros(len(u)), "strength": np.zeros(len(u)),
+                "manual": np.ones(len(u), bool),
+                "atlas": self.reg.frame_to_atlas(self.sections[sid][1], np.column_stack([u + 0.5, v + 0.5]))}
+        return {"mid": mid, "sid": sid, "kind": "add", "idx": list(range(k, k + len(u))), "rows": rows}
 
     def _marker_named(self, name):
         return next((m for m in self.markers if m["name"] == name), None)
@@ -533,7 +566,9 @@ class DetectionSession:
                 while f"Marker {k}" in used:
                     k += 1
                 params = data.get("params")
-                self.active = self._new_marker(f"Marker {k}", cd.Params.from_dict(params).as_dict() if params else None)
+                mid = self._new_marker(f"Marker {k}", cd.Params.from_dict(params).as_dict() if params else None)
+                if data.get("select", True):          # (D's + New marker: for points by hand; C's marker stays as it was)
+                    self.active = mid
                 return ""
             m = self._marker(str(data.get("id")))
             if m is None:
@@ -1117,11 +1152,12 @@ class DetectionSession:
         cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         with self.lock:
             mid = self.active
-            self.results[mid][sid] = cells
+            self.results[mid][sid] = _with_manual(cells, self.results[mid].get(sid))
             self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
             self.saved_to = ""
             self.unexported = True
+            self.change_gen += 1             # (an export under way leaves it unexported: export)
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                               "cells": self._cells_message(cells, n)})
         self._tell()
@@ -1140,18 +1176,27 @@ class DetectionSession:
             self._marker(mid)["params"] = q
             res, rq = self.results[mid], self.result_params[mid]
             keep = [sid for sid in self.order if sid in res and rq.get(sid) == q]
+            # (the points placed by hand on the others stay, alone, until the run comes to their section: _with_manual)
+            manual = {sid: _manual_only(res[sid]) for sid in res if sid not in keep}
+            manual = {sid: c for sid, c in manual.items() if c is not None}
             self.results[mid] = {sid: res[sid] for sid in keep}
+            self.results[mid].update(manual)
             self.result_params[mid] = {sid: q for sid in keep}
+            self.result_params[mid].update({sid: {"manual": True} for sid in manual})
             for sid in set(res) - set(keep):
                 self._forget_cell_edits(mid, sid)
-            todo = [sid for sid in self.order if sid not in self.results[mid]]
+            todo = [sid for sid in self.order if sid not in keep]
+            manual_msgs = {sid: self._cells_message(c, self.sections[sid][1]) for sid, c in manual.items()}
             self.saved_to = ""
             self.unexported = True
+            self.change_gen += 1             # (an export under way leaves it unexported: export)
             self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
                         "cells": int(sum(len(r["u"]) for r in self.results[mid].values())), "started": time.time(),
                         "error": "", "params": q, "finished": False, "eta": None, "marker": mid}
         self.clear_frames()                    # (the run needs the memory: a few frames at once)
         self.view._broadcast({"kind": "detect_clear", "marker": mid, "keep": keep})
+        for sid, msg in manual_msgs.items():
+            self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg})
         threading.Thread(target=self._run, args=(p, todo, mid), daemon=True, name="detect-run").start()
         self._tell()
 
@@ -1215,7 +1260,7 @@ class DetectionSession:
                         timing["find"].append(time.time() - t)
                         with self.lock:
                             if mid in self.results:               # (not if the marker was deleted meanwhile)
-                                self.results[mid][sid] = cells
+                                self.results[mid][sid] = _with_manual(cells, self.results[mid].get(sid))
                                 self._forget_cell_edits(mid, sid)
                                 self.result_params[mid][sid] = p.as_dict()
                         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
@@ -1257,10 +1302,23 @@ class DetectionSession:
         with self.lock:
             groups = [(dict(m), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
                       for m in self.markers if m["id"] not in skip]
+            # (copies, as they are now, so that a cell edited while the files are written can't change them half-way; and
+            # the change count then: export_done)
+            groups = [(m, [(sid, {k: (a.copy() if isinstance(a, np.ndarray) else a) for k, a in r.items()}) for sid, r in items])
+                      for m, items in groups]
+            gen = self.change_gen
         groups = [g for g in groups if g[1]]
         if not groups:
             raise ValueError("no cells to export: no shown marker has kept cells")
-        return groups
+        return groups, gen
+
+    def _export_done(self, path, gen):
+        """(after the files are written) Saved; the cells count as exported only if none changed while it wrote (else
+        closing still asks about them)."""
+        with self.lock:
+            self.saved_to, self.saved_loaded = str(path), False
+            if self.change_gen == gen:
+                self.unexported = False
 
     def export(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
         """The cells as a _points.csv; summary: and <stem>_summary.csv beside it (cells per region: summary_csv)."""
@@ -1276,14 +1334,12 @@ class DetectionSession:
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
         _check_not_open([p for p in (path, sum_path) if p is not None])
-        groups = self._export_groups(skip)
+        groups, gen = self._export_groups(skip)
         text = points_csv(groups, self.sections, self.reg, self.stack)
         if sum_path is not None:
             _write_replacing(sum_path, summary_csv(groups, self.sections, self.reg, self.stack))
         _write_replacing(path, text)
-        with self.lock:
-            self.saved_to, self.saved_loaded = str(path), False
-            self.unexported = False
+        self._export_done(path, gen)
 
     def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
@@ -1313,7 +1369,7 @@ class DetectionSession:
         jpx = Path(self.jpx)
         # (nothing is written while one of them is open in another program: NeuroInfo has its data file open)
         _check_not_open([p for p in (xml_path, csv_path, sum_path) if p is not None] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
-        groups = self._export_groups(skip)
+        groups, gen = self._export_groups(skip)
         reg = self.reg
         xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
         csv_text = points_csv(groups, self.sections, reg, self.stack)
@@ -1333,9 +1389,7 @@ class DetectionSession:
         for path, text in ((sum_path, sum_text), (csv_path, csv_text), (xml_path, xml)):   # (the XML last: NeuroInfo opens it)
             if path is not None:
                 _write_replacing(path, text)
-        with self.lock:
-            self.saved_to, self.saved_loaded = str(xml_path), False
-            self.unexported = False
+        self._export_done(xml_path, gen)
         return xml_path
 
 
@@ -1410,6 +1464,66 @@ def _foreign_neuroinfo(xml_path, tf_folder):
 
 
 FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "basins0", "basins_um", "basins_src", "key_pm", "peaks_m", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
+
+
+# ---- a section's cells as rows: hand edits, and the points placed by hand kept through a run or Keep ------------------
+def _per_cell(cells):
+    """The keys of a section's cells that hold one row per cell."""
+    k = len(cells["u"])
+    return [key for key, a in cells.items() if isinstance(a, np.ndarray) and a.ndim >= 1 and len(a) == k]
+
+
+def _no_cells():
+    return {"u": np.zeros(0), "v": np.zeros(0), "diameter_um": np.zeros(0), "area_um2": np.zeros(0),
+            "strength": np.zeros(0), "manual": np.zeros(0, bool), "atlas": np.zeros((0, 3))}
+
+
+def _blank(key, n, like):
+    """n rows for a key the rows put in don't have: no channel values (NaN; the exports leave them out), else 0 / False."""
+    like = np.asarray(like)
+    if key == "channels":
+        return np.full((n,) + like.shape[1:], np.nan)
+    return np.zeros((n,) + like.shape[1:], like.dtype)
+
+
+def _delete_rows(cells, idx):
+    """The rows at idx taken out of cells; returned, {key: rows}."""
+    rows = {}
+    for key in _per_cell(cells):
+        rows[key] = cells[key][idx].copy()
+        cells[key] = np.delete(cells[key], idx, axis=0)
+    return rows
+
+
+def _insert_rows(cells, idx, rows):
+    """rows ({key: rows}) put back into cells at idx (ascending: each at its own place). A key only one side has is
+    filled in on the other (_blank)."""
+    k, n = len(cells["u"]), len(idx)
+    for key in dict.fromkeys(_per_cell(cells) + list(rows)):
+        a = cells[key] if key in cells else _blank(key, k, rows[key])
+        r = rows[key] if key in rows else _blank(key, n, a)
+        if key == "channels":
+            a = a.astype(float)
+        for j, i in enumerate(idx):
+            a = np.insert(a, i, r[j], axis=0)
+        cells[key] = a
+
+
+def _manual_only(cells):
+    """The points placed by hand among a section's cells ({key: rows}), or None."""
+    if cells is None or "manual" not in cells or not np.asarray(cells["manual"]).any():
+        return None
+    m = np.flatnonzero(cells["manual"])
+    return {key: cells[key][m] for key in _per_cell(cells)}
+
+
+def _with_manual(new, old):
+    """A section's cells found again (a run, Keep), with the points placed by hand in its old ones after them."""
+    new["manual"] = np.zeros(len(new["u"]), bool)
+    keep = _manual_only(old)
+    if keep is not None:
+        _insert_rows(new, list(range(len(new["u"]), len(new["u"]) + len(keep["u"]))), keep)
+    return new
 
 
 def _pkey(q):
@@ -1511,7 +1625,8 @@ def points_csv(groups, sections, reg, stack):
         for i in range(len(r["u"])):
             u, v = r["u"][i] + 0.5, r["v"][i] + 0.5
             acr, full = _region_of(atlas, int(labels[i]))
-            chans = [str(int(round(c))) for c in r["channels"][i]] if "channels" in r else [""] * nch
+            chans = ([str(int(round(c))) if np.isfinite(c) else "" for c in r["channels"][i]] if "channels" in r
+                     else [""] * nch)
             w.writerow([marker, g(px * u), g(-px * v), g(z), g(float(r["strength"][i]))] + chans +
                        [g(A[i, 0]), g(A[i, 1]), g(A[i, 2]), full, acr, str(ids.get(acr, 0) if acr else 0),
                         "left" if A[i, 0] > MIDLINE_UM else "right"])
@@ -1574,7 +1689,7 @@ def summary_csv(groups, sections, reg, stack):
         a = sums.setdefault((key, hemi), np.zeros((G, 2 + nch)))
         a[g, 0] += 1
         a[g, 1] += s
-        if ch is not None:
+        if ch is not None and np.isfinite(ch).all():       # (a point placed by hand has no channel values)
             a[g, 2:] += ch
     for g, (m, items) in enumerate(groups):
         for sid, r in items:

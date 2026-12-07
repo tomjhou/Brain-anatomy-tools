@@ -99,7 +99,9 @@ export function disposeSection(s) {
 function clearSections() { for (const s of sections.values()) disposeSection(s); sections.clear(); }
 
 const SELECTED_SHOW = 0.5;           // how much the selected section shows through the sections in front of it (1: on top of them)
-export function addSection(info, order) {
+const texUrl = id => 'tex/' + id + '.png?' + Date.now();
+// (tex: its picture already loaded, as addSections does for a section shown already; else it is loaded here)
+export function addSection(info, order, tex = null) {
   const material = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, transparent: true, alphaTest: 0.5,
                                                  opacity: 1, depthWrite: true });
   const entry = { label: info.label, aspect: info.aspect || 1, image: null, box: [0, 0, 1, 1], outline: info.outline || [] };
@@ -110,14 +112,15 @@ export function addSection(info, order) {
   }
   // (a picture that fails to come is asked for again a few times: once missing, the section stayed a white square for good)
   let tries = 0;
-  const loadTexture = () => loader.load('tex/' + info.id + '.png?' + Date.now(), t => { t.colorSpace = THREE.SRGBColorSpace;
+  const useTexture = t => { t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
-    entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); }, undefined, () => {
+    entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); };
+  const loadTexture = () => loader.load(texUrl(info.id), useTexture, undefined, () => {
     if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
     else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);
   });
-  loadTexture();
+  if (!tex) loadTexture();
   const mesh = new THREE.Mesh(quad, material);
   mesh.matrixAutoUpdate = false;
   setMatrix(mesh, info.m);
@@ -142,6 +145,7 @@ export function addSection(info, order) {
   scene.add(mesh);
   Object.assign(entry, { mesh, edge, over, order });
   sections.set(info.id, entry);
+  if (tex) useTexture(tex);
 }
 
 // ---- anchors: an orange arrow above each anchor section, on the atlas's midline in the section's own plane, pointing
@@ -258,12 +262,30 @@ window.addEventListener('editstate', e => {
 // sections sent (the server's "add") while loadScene waits for scene.json and the brain: newer than its list, so added
 // again after it clears the sections (else one read just then, e.g. early on with the pictures cached, is lost for good)
 let lateAdds = null, loadSeq = 0;
-export function addSections(infos) {
+// A section already shown that comes again (new channel levels re-send every section, and other edits) keeps its old
+// picture until the new one has loaded, then is swapped: replaced at once, it showed as a white square meanwhile (user,
+// 2026-12-07). after(): called once such a late swap is done (main.js: what it does after an 'add').
+const texLoads = new Map();                      // section id -> the number of the newest picture asked for it
+function replaceSection(info, tex = null) {
+  const old = sections.get(info.id);
+  if (old) { disposeSection(old); sections.delete(info.id); }
+  addSection(info, info.order, tex);
+}
+export function addSections(infos, after = null) {
   for (const info of infos) {
     if (lateAdds) lateAdds.set(info.id, info);
     const old = sections.get(info.id);
-    if (old) { disposeSection(old); sections.delete(info.id); }
-    addSection(info, info.order);
+    if (!old || !old.mesh.material.map) { texLoads.delete(info.id); replaceSection(info); continue; }
+    const n = (texLoads.get(info.id) || 0) + 1;
+    texLoads.set(info.id, n);
+    const done = tex => {
+      if (texLoads.get(info.id) !== n) { tex?.dispose(); return; }        // (a newer one asked for since: it does it)
+      texLoads.delete(info.id);
+      replaceSection(info, tex);
+      if (state.waiting === info.id) select(info.id, true);
+      if (after) after();
+    };
+    loader.load(texUrl(info.id), done, undefined, () => done(null));     // (failed: replaced anyway, and retried as before)
   }
   if (state.waiting !== null && infos.some(info => info.id === state.waiting)) select(state.waiting, true);   // (stepped to before it came)
 }
@@ -411,6 +433,10 @@ export function drawSliderTicks() {
   g.stroke();
 }
 window.addEventListener('resize', drawSliderTicks);
+// (the slider is for the mouse only, user 2026-12-07: out of the Tab order, focus handed back once a click or drag ends,
+// and none of its own keys (they jumped several sections, Page Up the other way): keys go on to main.js's, as elsewhere)
+$('secSlider').addEventListener('keydown', e => e.preventDefault());
+for (const ev of ['pointerup', 'change']) $('secSlider').addEventListener(ev, () => $('secSlider').blur());
 $('secSlider').addEventListener('input', () => {
   const list = sliderSteps(), id = list[+$('secSlider').value];
   if (id === undefined || id === (state.waiting ?? state.selected)) return;

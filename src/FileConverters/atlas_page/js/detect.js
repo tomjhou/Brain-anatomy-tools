@@ -12,6 +12,7 @@ import { $, state, cellsMode } from './state.js';
 import { scene, sections, draw } from './scene3d.js';
 import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
 import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture } from './tiles.js';
+import { soleShownChannel } from './channels.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
 const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, mode: 'nuclear' };
@@ -33,6 +34,9 @@ const pvCells = new Map();            // section id -> its preview cells {st, at
 const keptCells = new Map();
 const keptOf = mid => { if (!keptCells.has(mid)) keptCells.set(mid, new Map()); return keptCells.get(mid); };
 const hiddenMarkers = new Set();
+// D's Add: the marker that a click on the section in 2D adds a point to (a missed cell, an injection site...), or null.
+// Placed points are kept cells like the others (move, delete, undo, export); the server keeps them through a run or Keep.
+let addingTo = null;
 const markerList = () => (dstate && dstate.markers) || [];
 let shownActive = null;               // the marker whose settings C shows
 let pvActive = false;                 // the Preview toggle: on, every change of section or setting is previewed
@@ -144,7 +148,17 @@ function setPreview(on) {
 $('dPreview').addEventListener('click', () => setPreview(!pvActive));
 export function stopPreview() { if (pvActive) setPreview(false); }   // (the page paused: tabs.js)
 // opening C turns the preview on; folding C turns it off again
-$('detectBox').addEventListener('toggle', () => { if ($('detectBox').open !== pvActive) setPreview($('detectBox').open); });
+// (opened with every channel but one turned off in the Channels window: that channel is the one searched, user 2026-12-07)
+$('detectBox').addEventListener('toggle', () => {
+  if ($('detectBox').open) {
+    const c = soleShownChannel();
+    if (c !== null && c !== params.channel && dstate && c < dstate.channels.length) {
+      setParam('channel', c);
+      $('dChannel').value = c; fillChannelPicker(dstate.channels);
+    }
+  }
+  if ($('detectBox').open !== pvActive) setPreview($('detectBox').open);
+});
 // the 2D picture (More settings): this channel at full resolution (the decoded tiles), or all channels as elsewhere
 const channelOnly = () => document.querySelector('input[name=d2d]:checked')?.value !== 'all';
 for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener('change', () => {
@@ -169,6 +183,16 @@ async function markerOp(body) {
 }
 $('dMarkSel').addEventListener('change', () => markerOp({ op: 'marker_select', id: $('dMarkSel').value }));
 $('dMarkAdd').addEventListener('click', () => markerOp({ op: 'marker_add', params }));
+// D's + New marker: an empty marker (no detection settings), C's own left as it was; + Add on for it, its name to type
+$('dMarkNew').addEventListener('click', async () => {
+  const before = new Set(markerList().map(m => m.id));
+  const st = await markerOp({ op: 'marker_add', select: false });
+  const m = st && !st.error && st.markers.find(x => !before.has(x.id));
+  if (!m) return;
+  setAdding(m.id);
+  const name = document.querySelector(`#dMarkers .mrow[data-id="${m.id}"] input.mname`);
+  if (name) { name.focus(); name.select(); }
+});
 // a marker newly selected (here, or a page opened again): C shows its settings, and previews them
 function adoptMarker(st) {
   if (st.active === shownActive) return;
@@ -196,33 +220,41 @@ function showMarkers(st) {
   // D's rows: built again only when a marker comes, goes or changes (not while one of its boxes is being typed in)
   const key = ms.map(m => [m.id, m.name, m.color, m.symbol].join('|')).join(',') + '#' + st.active;
   const rows = $('dMarkers');
-  if (key !== markerRowsKey && !rows.contains(document.activeElement)) {
+  // (held back only while a still-existing marker's name or symbol has the focus: a button clicked keeps the focus too,
+  // and a ✕ clicked left its deleted row on the page)
+  const f = document.activeElement, fr = rows.contains(f) && f.closest && f.closest('.mrow');
+  const typing = !!fr && f.matches('input.mname, select') && ms.some(m => m.id === fr.dataset.id);
+  if (key !== markerRowsKey && !typing) {
     markerRowsKey = key;
     rows.innerHTML = '';
     for (const m of ms) {
       const r = document.createElement('div');
       r.className = 'mrow' + (m.id === st.active ? ' active' : ''); r.dataset.id = m.id;
-      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of the export."${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
+      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of Export shown markers."${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
         `<input type="color" value="${m.color.toLowerCase()}" title="Its colour: the circles in 2D, the dots in 3D, and in NeuroInfo">` +
         `<select title="Its symbol in NeuroInfo">${st.symbols.map(s => `<option${s === m.symbol ? ' selected' : ''}>${s}</option>`).join('')}</select>` +
         `<input class="mname" type="text" value="${escHtml(m.name)}" title="Its name: NeuroInfo's marker name, and the .csv's first column">` +
-        `<span class="mcount dim"></span><button title="Delete this marker and its kept cells">✕</button>`;
+        `<span class="mcount dim"></span><div class="mbtns">` +
+        `<button class="madd${addingTo === m.id ? ' on' : ''}" title="Add points to this marker by hand: while on, each click on the section in 2D places one (a missed cell, an injection site…). They are kept like found cells (drag to move, Delete, Ctrl+Z), and a run or Keep leaves them in place. Click again or press Esc to stop.">+ Add point(s)</button>` +
+        `<button class="mdel" title="Delete this marker and its kept cells">✕</button></div>`;
       const [chk, col, sym, name] = r.querySelectorAll('input, select');
+      r.querySelector('.madd').addEventListener('click', () => setAdding(addingTo === m.id ? null : m.id));
       chk.addEventListener('change', () => {
         if (chk.checked) hiddenMarkers.delete(m.id); else hiddenMarkers.add(m.id);
-        rebuildPoints(); drawCut(); if (dstate) show(dstate);          // (and the export: a hidden marker is left out)
+        rebuildPoints(); drawCut(); if (dstate) show(dstate);
       });
       col.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, color: col.value }));
       sym.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, symbol: sym.value }));
       name.addEventListener('change', () => markerOp({ op: 'marker_edit', id: m.id, name: name.value }));
       name.addEventListener('keydown', e => { if (e.key === 'Enter') name.blur(); });
-      r.querySelector('button').addEventListener('click', () => {
+      r.querySelector('.mdel').addEventListener('click', () => {
         if (m.cells && !confirm(`Delete ${m.name} and its ${fmtN(m.cells)} kept cells?`)) return;
         markerOp({ op: 'marker_delete', id: m.id });
       });
       rows.appendChild(r);
     }
   }
+  if (addingTo !== null && !ms.some(m => m.id === addingTo)) setAdding(null);     // (its marker deleted)
   for (const m of ms) {
     const r = rows.querySelector(`.mrow[data-id="${m.id}"]`);
     if (!r) continue;
@@ -259,7 +291,8 @@ $('dRun').addEventListener('click', () => {
 $('dCancel').addEventListener('click', () => post({ op: 'cancel' }));
 // Export: the Section Assembler asks where (a Save dialog in its window, the name filled in: export_ask), then writes there.
 // The dialog asks about writing over the chosen file; for NeuroInfo's three, the others there already are asked about here.
-let exporting = false;
+let exporting = false, saving = false;   // (saving: the files are being written)
+let exportSkip = [];                      // (the markers left out: the hidden ones, with Export shown markers; else none)
 async function exportCells(op) {
   if (exporting) return;
   exporting = true;
@@ -272,12 +305,14 @@ async function exportCells(op) {
       if (asked) show(asked);
       return;
     }
-    ss.textContent = 'Saving\u2026';
+    // (red: closing the Section Assembler now would stop the files half-written)
+    ss.textContent = 'Saving\u2026 don\u2019t close the Section Assembler until this says Saved.'; ss.className = 'astatus bad';
+    saving = true;                       // (show() leaves the note be till then: no older "Saved:" over it)
     await exportTo(op, asked.chosen);
-  } finally { exporting = false; }
+  } finally { exporting = saving = false; }
 }
 async function exportTo(op, path) {
-  const body = { op, path, confirmed: true, skip: [...hiddenMarkers],       // (hidden markers are not exported)
+  const body = { op, path, confirmed: true, skip: exportSkip,             // (Export shown markers: the hidden ones are left out)
                  summary: localStorage.getItem(EXPORT_SUMMARY_KEY) === '1' };
   let st = await post(body);
   if (st && st.exists) {
@@ -291,19 +326,29 @@ async function exportTo(op, path) {
         `${body.summary ? ' and _summary.csv' : ''}. Replace ${there.length > 1 ? 'these' : 'it'}?`
       : `${st.exists}\n\n${many ? 'These files exist' : 'This file exists'} already. Replace ${many ? 'them' : 'it'}?`;
     if (confirm(ask)) st = await post(Object.assign(body, { overwrite: true }));
-    else { $('dSaveStatus').textContent = 'Not saved.'; }
+    else { $('dSaveStatus').textContent = 'Not saved.'; $('dSaveStatus').className = 'astatus'; }
   }
-  if (!st) return;
+  saving = false;
+  if (!st) { $('dSaveStatus').textContent = 'The Section Assembler did not answer: the files may not be saved.'; return; }
   if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; }
   show(st);
 }
-// (one Export…: a dialog picks .xml for NeuroInfo + .csv (the .xml export writes the .csv too) or .csv only; the last
-// choice is remembered)
-const EXPORT_KIND_KEY = 'atlas3d.exportKind', EXPORT_SUMMARY_KEY = 'atlas3d.exportSummary';
+// (Export markers: a dialog picks all markers or the shown ones, then .xml for NeuroInfo + .csv (the .xml export writes the
+// .csv too) or .csv only; the last choices are remembered)
+const EXPORT_KIND_KEY = 'atlas3d.exportKind', EXPORT_SUMMARY_KEY = 'atlas3d.exportSummary', EXPORT_WHICH_KEY = 'atlas3d.exportWhich';
 $('dSave').addEventListener('click', () => {
   if (exporting) return;
   const kind = localStorage.getItem(EXPORT_KIND_KEY) === 'export' ? 'export' : 'export_xml';
   $(kind === 'export' ? 'exportCsv' : 'exportXml').checked = true;
+  // (each with how many markers it writes: those with cells; none shown with cells: only "all")
+  const withCells = markerList().filter(m => m.sections), shown = withCells.filter(m => !hiddenMarkers.has(m.id));
+  const n = ms => { const k = ms.length, p = ms.reduce((t, m) => t + m.cells, 0);
+                    return `${k} marker type${k === 1 ? '' : 's'}, ${fmtN(p)} point${p === 1 ? '' : 's'}`; };
+  $('exportAllText').textContent = `Export all markers (${n(withCells)})`;
+  $('exportShownText').textContent = `Export shown markers (${n(shown)})`;
+  $('exportShown').disabled = !shown.length;
+  const which = localStorage.getItem(EXPORT_WHICH_KEY) === 'shown' && shown.length ? 'shown' : 'all';
+  $(which === 'shown' ? 'exportShown' : 'exportAll').checked = true;
   $('exportSummary').checked = localStorage.getItem(EXPORT_SUMMARY_KEY) === '1';
   $('exportDlg').showModal();
 });
@@ -311,7 +356,10 @@ $('exportCancel').addEventListener('click', () => $('exportDlg').close());
 $('exportForm').addEventListener('submit', e => {
   e.preventDefault();
   const kind = $('exportCsv').checked ? 'export' : 'export_xml';
+  const shownOnly = $('exportShown').checked;
+  exportSkip = shownOnly ? [...hiddenMarkers] : [];
   try {
+    localStorage.setItem(EXPORT_WHICH_KEY, shownOnly ? 'shown' : 'all');
     localStorage.setItem(EXPORT_KIND_KEY, kind);
     localStorage.setItem(EXPORT_SUMMARY_KEY, $('exportSummary').checked ? '1' : '0');
   } catch (_) { /* (not kept) */ }
@@ -495,11 +543,10 @@ function show(st) {
   else rs.textContent = '';
   if (run.total && run.reused) rs.textContent += ` (${run.reused} kept from before)`;
   if (run.error) rs.textContent += ' ' + run.error;
-  // (greyed until a shown marker has cells: by a run, or a loaded .csv)
-  const none = !st.markers.some(m => m.sections && !hiddenMarkers.has(m.id));
+  // (greyed until a marker has cells: by a run, points added, or a loaded .csv; its dialog then picks all or the shown)
+  const none = !st.markers.some(m => m.sections);
   $('dSave').disabled = none;
-  $('dSaveRow').title = none ? (st.markers.some(m => m.sections) ? 'Every marker with cells is hidden: show one to export it.' :
-    'Nothing to export yet: find the cells first ("Find cells in all sections"), or load a .csv.') : '';
+  $('dSaveRow').title = none ? 'Nothing to export yet: find the cells first ("Find cells in all sections"), add points, or load a .csv.' : '';
   // D: the kept cells, all markers' and the selected section's (the page's own copy: keptCells)
   const total = st.markers.reduce((n, m) => n + m.cells, 0), withCells = st.markers.filter(m => m.sections).length;
   $('dKeptStatus').textContent = withCells ?
@@ -511,7 +558,7 @@ function show(st) {
   $('dMixed').textContent = mixed.map(m =>
     `Note: ${m.name}\u2019s ${m.sections} kept sections were found with ${m.by_params.length} different settings.`).join(' ');
   window.dispatchEvent(new Event('celledits'));        // (edit.js: the cells' Undo / Redo, while C or D is open)
-  if (st.saved_to) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
+  if (st.saved_to && !saving) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
                      $('dSaveStatus').className = 'astatus'; }
 }
 
@@ -859,7 +906,7 @@ function showSignalKey() {
     `Your threshold: ${fmtN(params.threshold)}.`;
 }
 
-// the 2D cell circles' diameter in um on the section (the 2D toolbar's Cells slider, 20-120, kept in localStorage): they
+// the 2D cell circles' diameter in um on the section (the 2D toolbar's Marker size slider, 20-120, kept in localStorage): they
 // scale with the zoom; a cell found larger is drawn at its own size. Kept cells only: the preview's are drawn at the size
 // found (drawDetectLayer)
 // Auto (the default): from how closely the kept cells sit, over every section together (one size for all: autoCellUm)
@@ -932,17 +979,9 @@ function measureCellSize() {
   const um = autoCellUm();
   if (um !== autoUm) { autoUm = um; if (cell2dAuto) { showCellSize(); drawCut(); } }
 }
-// ---- the cells' symbols in 2D: each marker drawn in its NeuroInfo symbol, as big as the cell (the 2D toolbar's "Draw
-// markers as circles": all as circles, the size they were found at). The preview's and loaded .csv cells stay circles.
-const CIRCLES_KEY = 'atlas3d.cellCircles';
-let circles2d = false;
-try { circles2d = localStorage.getItem(CIRCLES_KEY) === '1'; } catch (e) {}
-$('dCircles').checked = circles2d;
-$('dCircles').addEventListener('change', () => {
-  circles2d = $('dCircles').checked;
-  try { localStorage.setItem(CIRCLES_KEY, circles2d ? '1' : '0'); } catch (e) {}
-  drawCut();
-});
+// ---- the cells' symbols in 2D: each marker drawn in its NeuroInfo symbol, as big as the cell (to see them as circles,
+// choose OpenCircle in D: the toolbar's "Draw markers as circles" went, 2026-12-07). The preview's and loaded .csv cells
+// stay circles.
 const FILLED = new Set(['Dot', 'FilledStar', 'FilledSquare', 'FilledDownTriangle']);
 const LINES = new Set(['Cross', 'Plus', 'SnowFlake']);          // (strokes only: nothing to fill)
 function poly(ctx, cs, ct, rs, rt, pts) {        // a closed outline of unit points [x, y] (y down), scaled to the cell
@@ -951,7 +990,7 @@ function poly(ctx, cs, ct, rs, rt, pts) {        // a closed outline of unit poi
 }
 const star = [...Array(10)].map((_, i) => { const a = -Math.PI / 2 + i * Math.PI / 5, r = i % 2 ? 0.42 : 1; return [r * Math.cos(a), r * Math.sin(a)]; });
 // adds the symbol's path (one cell) to the current path: the circle's ellipse, or the shape inside it
-const symbolOf = m => (circles2d ? 'OpenCircle' : m.symbol || 'OpenCircle');
+const symbolOf = m => m.symbol || 'OpenCircle';
 function symbolPath(ctx, sym, cs, ct, rs, rt) {
   const k = Math.SQRT1_2;
   switch (sym) {
@@ -1113,7 +1152,7 @@ function cellAt(e) {                               // the cell whose circle (as 
   return best;
 }
 export function cellHover(e) {                     // (view2d.js, on every move without a button down): true over a cell
-  const h = cellsMode() ? cellAt(e) : null;
+  const h = cellsMode() && addingTo === null ? cellAt(e) : null;      // (adding: a click places a point, even on a cell)
   if ((h && h.mid) !== (hover && hover.mid) || (h && h.i) !== (hover && hover.i)) { hover = h; drawCut(); }
   pvHoverAt(h ? null : e);
   valueAt(e);
@@ -1182,6 +1221,7 @@ export const cellDragging = () => cellDrag !== null;
 export function cellDown(e) {                      // true: a left press while C or D is open (a cell, or a rectangle)
   pvHoverAt(null);
   if (!cellsMode() || e.button !== 0 || e.ctrlKey || e.metaKey || state.selected === null) return false;
+  if (addingTo !== null) { e.preventDefault(); cellDrag = { items: [] }; addPoint(e); return true; }
   const h = e.altKey ? null : cellAt(e);
   if (!h) {                                        // (no cell under it, or Alt: a rectangle)
     e.preventDefault();
@@ -1285,6 +1325,34 @@ state.cellEdits = {
   counts: () => [dstate && dstate.cell_undo || 0, dstate && dstate.cell_redo || 0],
 };
 for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () => { forgetCellSelection(); drawCut(); });
+
+// ---- D's Add: points placed by hand ---------------------------------------------------------------------------------
+function setAdding(mid) {
+  addingTo = mid;
+  if (mid !== null && hiddenMarkers.has(mid)) {    // (adding to a hidden marker: it is shown, so the points can be seen)
+    hiddenMarkers.delete(mid); rebuildPoints();
+    const box = document.querySelector(`#dMarkers .mrow[data-id="${mid}"] input[type=checkbox]`);
+    if (box) box.checked = true;
+    if (dstate) show(dstate);                      // (and the export: it is no longer left out)
+  }
+  for (const b of document.querySelectorAll('#dMarkers .madd')) b.classList.toggle('on', b.closest('.mrow').dataset.id === mid);
+  if (mid !== null) {
+    forgetCellSelection(); hover = null;
+    const m = markerList().find(x => x.id === mid);
+    $('where').innerHTML = `<span class="dim">Click on the section to add a point to ${escHtml(m ? m.name : 'the marker')}. Esc stops.</span>`;
+  } else $('where').innerHTML = '<span class="dim">Point at the section to name the region there.</span>';
+  drawCut();
+}
+export function stopAdding() { if (addingTo !== null) { setAdding(null); return true; } return false; }   // (main.js: Esc)
+$('cellsBox').addEventListener('toggle', () => { if (!$('cellsBox').open) stopAdding(); });
+async function addPoint(e) {
+  const id = state.selected, s = sections.get(id);
+  if (!s) return;
+  const [ps, pt] = texAt(e, displayTransform(s, id));
+  if (!(ps >= 0 && ps <= 1 && pt >= 0 && pt <= 1)) return;          // (off the section: nothing)
+  const c = keptOf(addingTo).get(id);
+  await cellOp({ kind: 'add', marker: addingTo, id: String(id), count: c ? c.st.length : 0, s: [ps], t: [pt] });
+}
 
 // ---- the round cursor that measures a cell: the wheel sizes it, a click sets the smallest / largest size ----------
 let gauge = null;                     // {which: 'min_um' | 'max_um', d: um, at: [x, y] css px in the panel}

@@ -2826,6 +2826,99 @@ COPY_READERS = 8                # frames of the opened JPX read at the same time
 COPY_AHEAD_BYTES = 1.5e9        # (at most this much of them is read ahead of the part of the file being written)
 
 
+def _online_only(path):
+    """True for a OneDrive file that isn't on this computer (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS): reading it downloads it.
+    Only the file's attributes are looked at (nothing is downloaded)."""
+    try:
+        return bool(os.stat(path).st_file_attributes & 0x400000)
+    except (OSError, AttributeError):
+        return False
+
+
+def section_source_files(section):
+    """The files a section's full-resolution render reads: a Leica image's channel TIFFs, else its source file."""
+    p = section.source_path or ""
+    if not p:
+        return []
+    if p.lower().endswith(LEICA_EXTENSIONS):
+        try:
+            import leica_images
+            return sorted({f for (z, c), f in leica_images.image(p).files.items() if z == 0})   # (read_image reads plane 0)
+        except Exception:
+            return []
+    return [p]
+
+
+class SourcePrefetcher:
+    """An export's source images fetched ahead (OneDrive): while sections are rendered, the files of the next `ahead` not yet
+    started are read through in the background (`threads` at once), so that OneDrive downloads them while the sections before
+    are being encoded, and the render then finds them on this computer (and in Windows' file cache). Only files that are
+    online-only when their turn comes are read; nothing is pinned or changed. started() is called as each section's render
+    begins (they begin in order); close() stops it (a read under way stops at its next chunk)."""
+    CHUNK = 16 << 20
+
+    def __init__(self, sections, ahead, threads=2, log=None, describe=None):
+        self.sections, self.ahead, self.log, self.describe = list(sections), max(1, ahead), log, describe
+        self.cond = threading.Condition()
+        self.n_started, self.closed = 0, False
+        self.seen = set()
+        self.pool = ThreadPoolExecutor(max_workers=max(1, threads), thread_name_prefix="source-prefetch")
+        threading.Thread(target=self._run, daemon=True, name="source-prefetch").start()
+
+    def started(self):
+        with self.cond:
+            self.n_started += 1
+            self.cond.notify_all()
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _run(self):
+        nxt = 0
+        while True:
+            with self.cond:
+                while not self.closed and nxt >= min(len(self.sections), self.n_started + self.ahead):
+                    if nxt >= len(self.sections):
+                        return
+                    self.cond.wait()
+                if self.closed:
+                    return
+                nxt = max(nxt, self.n_started)          # (one already started is read by its render: not fetched here)
+                if nxt >= len(self.sections):
+                    return
+                sec = self.sections[nxt]
+                nxt += 1
+            files = [f for f in section_source_files(sec) if os.path.normcase(f) not in self.seen and _online_only(f)]
+            self.seen.update(os.path.normcase(f) for f in files)
+            if files:
+                try:
+                    self.pool.submit(self._fetch, sec, files)
+                except RuntimeError:                    # (closed meanwhile)
+                    return
+
+    def _fetch(self, sec, files):
+        t0, size = time.time(), 0
+        for f in files:
+            try:
+                with open(f, "rb", buffering=0) as fh:
+                    while not self.closed:
+                        n = len(fh.read(self.CHUNK))
+                        if not n:
+                            break
+                        size += n
+            except OSError:
+                pass                                    # (the render reads it itself, and says why if it can't)
+            if self.closed:
+                return
+        if self.log is not None:
+            name = self.describe(sec) if self.describe else sec.name
+            self.log(f"  fetched ahead: {name}, {len(files)} file{'s' if len(files) != 1 else ''} from OneDrive "
+                     f"({size / 1e9:.1f} GB, {time.time() - t0:.0f} s)")
+
+
 class FramePrefetcher:
     """Reads the frames that are copied unchanged out of the opened JPX, several at a time and ahead of the writing, so that the writing
     does not wait for one read after another. The frames are `taken` in the order given; at most about COPY_AHEAD_BYTES of them are held
@@ -2992,6 +3085,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         overlap with the encoding of another)."""
         if stop_event is not None and stop_event.is_set():
             raise UserCanceled
+        if source_prefetch is not None:
+            source_prefetch.started()
         if progress is not None:
             progress(s.index, len(stack.sections), s.name)
         t0 = time.time()
@@ -3048,6 +3143,11 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             return data
         return take
 
+    # (the sources of the sections after those being rendered, fetched from OneDrive meanwhile: SourcePrefetcher)
+    source_prefetch = None
+    if todo and any(_online_only(f) for s in todo for f in section_source_files(s)):
+        source_prefetch = SourcePrefetcher(todo, ahead=workers, threads=2, log=log, describe=describe)
+        log(f"  fetching the source images of up to {workers} sections ahead from OneDrive")
     ok = False
     try:
         with ThreadPoolExecutor(max_workers=workers) as threads_pool:
@@ -3089,6 +3189,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
     finally:
         if prefetch is not None:
             prefetch.close()
+        if source_prefetch is not None:
+            source_prefetch.close()
         if pool is not None:
             pool.close(cancel=not ok)
     elapsed = time.time() - t_export

@@ -314,8 +314,9 @@ class PiecesTool:
         self.app.redraw()
 
     # ---- drawing on the picture --------------------------------------------------------------------------------------
-    def draw_into(self, sec, layer, out):
-        """The section's pieces on its warped display layer `out` (the view), from `layer` (its preview, coloured)."""
+    def draw_into(self, sec, layer, out, shrink=None):
+        """The section's pieces on its warped display layer `out` (the view), from `layer` (its preview, coloured; shrunk: then
+        `shrink` is the 3x3 map from the preview's pixels to the layer's, Aligner.shrink_map)."""
         app = self.app
         if not sec.pieces or sec.frame in app.frame_previews or app.view is None:
             return out
@@ -324,6 +325,8 @@ class PiecesTool:
             return out
         _img, kx, ky = pv
         P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])   # source px -> preview px
+        if shrink is not None:
+            P = shrink @ P                                                         # (-> the shrunk preview's px)
         return ns.place_pieces(out, layer, sec, app.stack.pixel_um, offset=ns.section_source_offset(sec, app.stack),
                                base=self.base(sec), view=app.view, src_to_image=P)
 

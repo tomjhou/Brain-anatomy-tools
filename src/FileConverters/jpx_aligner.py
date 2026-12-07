@@ -50,7 +50,7 @@ import section_project as sp
 import atlas_step5
 import neuroinfo_dialogs
 from section_order import OrderGrid, THUMB_W, THUMB_H
-from tooltip import Tooltip
+from tooltip import Tooltip, ListItemTips
 import step4_level
 import step4_pieces
 from order_editor import OrderEditor, SIZES, placeholder_image
@@ -119,6 +119,9 @@ ROT_STEP, ROT_BIG_STEP = 0.1, 1.0
 # Up / Down in the section list (step_section): a step that took longer than KEY_STEP_SLOW_MS to draw drops the key repeats
 # that came in meanwhile (plus KEY_STEP_SLACK_MS: from the key to the start of the drawing); quicker ones drop none
 KEY_STEP_SLOW_MS, KEY_STEP_SLACK_MS = 25.0, 15.0
+# Key edits (arrows, [ ], and the arrows on selected outline points) less than this many seconds apart, of the same section (and the
+# same points), are one undo step: a key held down repeats ~30 times a second, and each repeat was a step of its own (key_undo)
+KEY_UNDO_GAP_S = 0.75
 
 
 ##################################################
@@ -964,6 +967,7 @@ class Aligner:
         self.list_scroll.config(command=self.listbox.yview)
         self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_list_select)
+        ListItemTips(self.listbox, self.list_item_tip)              # (a name cut off by the list's width: whole, in a note)
         self.listbox.bind("<Up>", lambda e: self.step_section(-1, e))         # (paced: see step_section; instead of the list's own)
         self.listbox.bind("<Down>", lambda e: self.step_section(1, e))
         self.listbox.bind("<Prior>", lambda e: self.step_section(-1, e))      # (one section, as everywhere else in the window)
@@ -1065,8 +1069,13 @@ class Aligner:
         self.follow_note.grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 4))
         self.follow_note.grid_remove()
         self.var_follow.trace_add("write", lambda *_: self.follow_note.grid() if self.var_follow.get() else self.follow_note.grid_remove())
-        self.label_section = ttk.Label(f, text="-", font=("Segoe UI", 10, "bold"))
-        self.label_section.grid(row=1, column=0, columnspan=4, sticky="w")
+        # (the section's name: asks for no width of its own (width 1), so a long name can't widen the panel as the sections go by;
+        # it is shortened in the middle to the width there is (fit_section_label), the whole name in its tooltip)
+        self.section_full = "-"
+        self.label_section = ttk.Label(f, text="-", font=("Segoe UI", 10, "bold"), width=1)
+        self.label_section.grid(row=1, column=0, columnspan=4, sticky="we")
+        self.label_section.bind("<Configure>", lambda e: self.fit_section_label(), add="+")
+        Tooltip(self.label_section, lambda: self.section_full, wraplength=500)
         for r, (text, var) in enumerate((("Rotation (deg, clockwise)", self.var_rot), ("Shift x (um)", self.var_dx),
                                          ("Shift y (um)", self.var_dy)), start=2):
             ttk.Label(f, text=text).grid(row=r, column=0, sticky="e", pady=1)
@@ -1300,18 +1309,20 @@ class Aligner:
         elif self.mod_ctrl:
             text = "Drag to pan the view"
         elif self.hover is not None:
+            n = len(self.drag_set(self.hover))
+            what = f"the {n} highlighted points" if n > 2 else "this line" if self.hover[0] == "edge" else "this point"
             if self.hover[0] == "vertex":
-                text = ("Drag point to move, DEL key to delete" if self.sel_outline else
-                        "Click to select the outline and this point")
+                text = (f"Drag to move {what}; DEL deletes the selected points" if self.sel_outline else
+                        "Click to select this point, or drag it")
             else:
-                text = ("Drag line to move it; double-click on line to add point" if self.sel_outline else
-                        "Click to select the outline; drag line to move it; double-click to add point")
+                text = (f"Drag to move {what}; double-click to add a point" if self.sel_outline else
+                        "Click to select the outline, or drag this line; double-click to add a point")
         elif self.sel_outline:
-            text = "Drag to select several points; click elsewhere to deselect"
+            text = "Drag a box to select several points, then drag any of them to move them all; click empty space to deselect"
         elif self.outside:
-            text = "Drag to rotate the section (outside its outline)"
+            text = "Drag to rotate the section (outside its outline)  ·  Click the outline to edit it"
         else:
-            text = "Drag to move the section"
+            text = "Drag to move the section  ·  Click the outline to edit it"
         return f"{text}    ·    {self.HINT_KEYS}"
 
     def update_hint(self):
@@ -1350,7 +1361,7 @@ class Aligner:
             return None
         return (len(st.sections), st.z_spacing_um, tuple(
             (s.frame, s.czi_assumed, s.czi_origin, s.name, s.source_path, tuple(asdict(s.edit).values()), len(s.case_points), round(float(s.case_points.sum()), 3),
-             round(float(s.pivot_src.sum()), 3), round(float(s.t.sum()), 3)) for s in st.sections))
+             round(float(s.pivot_src.sum()), 3), round(float(s.t.sum()), 3), ns.pieces_key(s.pieces)) for s in st.sections))
 
     def update_spacing_entry(self):
         """(The field was read-only for a JPX once; it is always editable now: commit_spacing.)"""
@@ -2426,12 +2437,53 @@ class Aligner:
         self.update_controls()
         self.redraw()
 
+    def list_item_tip(self, i):
+        """The note for entry i of the section list: the section's whole name, when the list is too narrow to show all of it."""
+        if not self.stack or not 0 <= i < len(self.stack.sections):
+            return None
+        import tkinter.font as tkfont
+        font = getattr(self, "list_font", None)
+        if font is None:
+            font = self.list_font = tkfont.Font(root=self.root, font=self.listbox.cget("font"))
+        room = self.listbox.winfo_width() - 2 * (int(self.listbox.cget("borderwidth")) + int(self.listbox.cget("highlightthickness"))) - 6
+        if font.measure(self.listbox.get(i)) <= room:
+            return None
+        s = self.stack.sections[i]
+        return f"{i + 1}. {s.name}{self.scene_note(s)}"
+
+    def fit_section_label(self):
+        """The current section's name under "Current section", shortened in the middle ("start…end") to the label's width."""
+        import tkinter.font as tkfont
+        lab, text = self.label_section, self.section_full
+        width = lab.winfo_width()
+        if width <= 1:                                    # (not laid out yet: shown whole, fitted at its first <Configure>)
+            lab.config(text=text)
+            return
+        font = getattr(self, "section_font", None)
+        if font is None:
+            font = self.section_font = tkfont.Font(root=self.root, font=lab.cget("font"))
+        room = width - 4
+        if font.measure(text) <= room:
+            shown = text
+        else:
+            lo, hi = 0, len(text)                         # (the most characters kept, half from each end, that fit with the "…")
+            while lo < hi:
+                k = (lo + hi + 1) // 2
+                if font.measure(text[:(k + 1) // 2] + "\u2026" + text[len(text) - k // 2:]) <= room:
+                    lo = k
+                else:
+                    hi = k - 1
+            shown = text[:(lo + 1) // 2] + "\u2026" + (text[len(text) - lo // 2:] if lo // 2 else "")
+        if str(lab.cget("text")) != shown:
+            lab.config(text=shown)
+
     def update_controls(self):
         if not self.stack:
             return
         self.draw_thumbnail()
         s = self.stack.sections[self.cur]
-        self.label_section.config(text=f"{self.cur + 1}. {s.name}")
+        self.section_full = f"{self.cur + 1}. {s.name}"
+        self.fit_section_label()
         self.pieces.update_box()
         e = s.edit
         self.var_rot.set(f"{-e.rotation_deg:.3f}")   # shown clockwise-positive; the Edit itself stays counterclockwise-positive
@@ -2484,6 +2536,17 @@ class Aligner:
         self.undo.append(step)
         if len(self.undo) > 500:
             self.undo.pop(0)
+
+    def key_undo(self, kind, push):
+        """An undo step for a key edit: `push` makes one, unless the last key edit was of the same `kind` (section, and points),
+        less than KEY_UNDO_GAP_S ago, and its step is still the last one: then the edits so far and this one are one step."""
+        now = time.monotonic()
+        g = getattr(self, "key_group", None)
+        if g is not None and g[0] == kind and now - g[2] < KEY_UNDO_GAP_S and self.undo and self.undo[-1] is g[1]:
+            self.key_group = (kind, g[1], now)
+            return
+        push()
+        self.key_group = (kind, self.undo[-1] if self.undo else None, now)
 
     def start_state(self, s):
         """What the sections look like before an edit of `s` begins: its own and its followers' placements."""
@@ -2539,14 +2602,14 @@ class Aligner:
     def rotate_by(self, deg):
         s = self.editable()
         if s:
-            self.push_undo(s)
+            self.key_undo(("place", s.frame, bool(self.var_follow.get())), lambda: self.push_undo(s))
             self.set_edit(s, ns.Edit(s.edit.rotation_deg + deg, s.edit.dx_um, s.edit.dy_um, s.edit.flip))
             self.changed(s)
 
     def nudge(self, dx, dy):
         s = self.editable()
         if s:
-            self.push_undo(s)
+            self.key_undo(("place", s.frame, bool(self.var_follow.get())), lambda: self.push_undo(s))
             self.set_edit(s, ns.Edit(s.edit.rotation_deg, s.edit.dx_um + dx, s.edit.dy_um + dy, s.edit.flip))
             self.changed(s)
 
@@ -3037,27 +3100,56 @@ class Aligner:
 
     # The view is drawn from each section's preview coloured once (at the brightness set) into 8-bit RGB, plus its luminance for
     # the overlay mode, kept until the brightness changes: a redraw then only warps and blends 8-bit pictures (colouring the
-    # view's raw values at every redraw took ~100 ms a section, which made zooming and dragging lag).
-    DISPLAY_CACHE = 12                     # (coloured or grey previews kept, one per section and kind: the current one, its neighbours, ...)
+    # view's raw values at every redraw took ~100 ms a section, which made zooming and dragging lag). Zoomed out, the preview is
+    # first shrunk to about the view's size and that is coloured (display_factor): colouring the whole 2500 px preview
+    # took ~160 ms a section, whatever the zoom. While a section is looked at, its neighbours are coloured ahead (prefetch_display),
+    # so that Page Up / Down to them only warps.
+    DISPLAY_CACHE = 16                     # (coloured or grey previews kept, one per section, kind and size: the current one, its neighbours, ...)
+    DISPLAY_FACTORS = (1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8)    # (a few steps, so that a zoom does not colour a new size at every notch)
+
+    def display_factor(self, T):
+        """How much the preview is shrunk before it is coloured, for the inverse map T (view -> preview): the largest of
+        DISPLAY_FACTORS that still leaves at least one preview pixel per view pixel."""
+        try:
+            ratio = float(np.sqrt(abs(np.linalg.det(np.asarray(T, float)[:2, :2]))))      # (preview pixels per view pixel)
+        except Exception:
+            return 1
+        return max(f for f in self.DISPLAY_FACTORS if f <= max(ratio, 1))
+
+    @staticmethod
+    def shrink_map(full_shape, small_shape):
+        """3x3: preview pixels -> pixels of the preview shrunk to small_shape (cv2.resize's: pixel centres kept in place)."""
+        fy, fx = full_shape[0] / small_shape[0], full_shape[1] / small_shape[1]
+        return np.array([[1 / fx, 0, 0.5 / fx - 0.5], [0, 1 / fy, 0.5 / fy - 0.5], [0, 0, 1]])
 
     def display_key(self):
         return tuple((bool(vis.get()), float(vlo.get()), float(max(vhi.get(), vlo.get() + 1)), tuple(self.stack.channel_info[c].color))
                      for c, (vis, vlo, vhi) in enumerate(self.chan_vars) if c < len(self.stack.channel_info))
 
-    def display_layer(self, sec, kind):
-        """The section's preview coloured ("rgb": HxWx3 uint8) or as luminance ("lum": HxW uint8), at the brightness set; cached."""
+    def display_layer(self, sec, kind, f=1):
+        """The section's preview, shrunk by f (display_factor), coloured ("rgb": HxWx3 uint8) or as luminance ("lum": HxW uint8), at
+        the brightness set; cached."""
         pv = self.previews.get(sec.frame)
         if pv is None:
             return None
         img = pv[0]
         key = (id(img), img.shape, kind, self.display_key())
         cache = self.__dict__.setdefault("display_cache", {})
-        slot = (sec.frame, kind)                    # (colour and grey kept apart: a section is one when current, the other as the neighbour)
+        slot = (sec.frame, kind, f)                 # (colour and grey kept apart: a section is one when current, the other as the neighbour)
         hit = cache.get(slot)
         if hit is not None and hit[0] == key:
             cache[slot] = cache.pop(slot)                             # (most recently used: last to go)
             return hit[1]
         settings = key[3]
+        if f > 1:                                   # (shrunk first, averaging: fewer pixels to colour, and no shimmer from skipped ones)
+            h, w = img.shape[:2]
+            size = (max(1, round(w / f)), max(1, round(h / f)))
+            if img.ndim == 3 and img.shape[2] > 4:
+                img = np.dstack([cv2.resize(np.ascontiguousarray(img[..., c]), size, interpolation=cv2.INTER_AREA) for c in range(img.shape[2])])
+            else:
+                img = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
+                if img.ndim == 2:
+                    img = img[..., None]
         if img.dtype == np.uint16:
             # (lookup tables over every 16-bit value: one indexing per channel instead of float arithmetic on every pixel)
             v = np.arange(65536, dtype=np.float32)
@@ -3115,12 +3207,59 @@ class Aligner:
 
     def warp_display(self, sec, kind, vw, vh):
         """The section's display layer (display_layer) in the view, outside it black; or None."""
-        layer = self.display_layer(sec, kind)
-        T = self.preview_to_view(sec) if layer is not None else None
+        T = self.preview_to_view(sec)
         if T is None:
             return None
+        f = self.display_factor(T)
+        layer = self.display_layer(sec, kind, f)
+        if layer is None:
+            return None
+        S = None
+        if f > 1:
+            S = self.shrink_map(self.previews[sec.frame][0].shape, layer.shape)
+            T = (S @ np.vstack([T, [0, 0, 1]]))[:2]
         out = cv2.warpAffine(layer, T, (vw, vh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderValue=0)
-        return self.pieces.draw_into(sec, layer, out) if sec.pieces else out
+        return self.pieces.draw_into(sec, layer, out, S) if sec.pieces else out
+
+    def display_kinds(self, i):
+        """[(section, kind)] that drawing section i as the current one needs (itself, and the one it is compared with)."""
+        secs = self.stack.sections
+        overlay = self.var_mode.get() == "overlay"
+        need = [(secs[i], "lum" if overlay else "rgb")]
+        j = i - 1 if self.var_ref.get() == "previous" else i + 1 if self.var_ref.get() == "next" else None
+        if j is not None and 0 <= j < len(secs):
+            need.append((secs[j], "rgb" if self.var_mode.get() not in ("overlay", "color_grey") else "lum"))
+        return need
+
+    def prefetch_display(self):
+        """After a section is drawn: its neighbours (the next first, then the one before) coloured ahead, one at a time when Tk is
+        idle (a key pressed meanwhile is handled in between), so that stepping to them only warps."""
+        old = self.timer_ids.pop("prefetch", None)
+        if old is not None:
+            try:
+                self.root.after_cancel(old)
+            except tk.TclError:
+                pass
+        if not self.stack or not self.view or self.hidden:
+            return
+        n = len(self.stack.sections)
+        todo = [x for i in (self.cur + 1, self.cur - 1) if 0 <= i < n for x in self.display_kinds(i)]
+
+        def one():
+            self.timer_ids.pop("prefetch", None)
+            while todo:
+                sec, kind = todo.pop(0)
+                T = self.preview_to_view(sec)
+                if T is None or not sec.renderable:
+                    continue
+                try:
+                    self.display_layer(sec, kind, self.display_factor(T))
+                except Exception:
+                    return
+                break
+            if todo:
+                self.timer_ids["prefetch"] = self.root.after(15, one)
+        self.timer_ids["prefetch"] = self.root.after(60, one)
 
     def warp_section(self, sec, vw, vh):
         """(image vh x vw x C float32 in raw units, coverage mask) of a section in the view."""
@@ -3211,12 +3350,19 @@ class Aligner:
         rgb = np.ascontiguousarray(rgb)
         if self.var_crosshair.get():
             self.draw_crosshair(rgb)
-        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb), master=self.root)
+        # (one Tk image, the new picture copied into it: making a new one each time, and dropping the old, took ~8 ms more at full
+        # screen; a new one only when the size changes)
+        pic = Image.fromarray(rgb)
+        if self.photo is not None and (self.photo.width(), self.photo.height()) == pic.size:
+            self.photo.paste(pic)
+        else:
+            self.photo = ImageTk.PhotoImage(pic, master=self.root)
         c.create_image(0, 0, image=self.photo, anchor="nw")
         self.note_display()
 
         self.last_ref, self.last_alpha = ref, alpha
         self.draw_overlay()
+        self.prefetch_display()
 
     OUTLINE_EDIT_MIN_OPACITY = 0.9
 
@@ -3340,6 +3486,17 @@ class Aligner:
         self.refresh_list_item(i)
         self.draw_overlay()
 
+    def drag_set(self, hit):
+        """The outline's vertices a drag starting on `hit` (('vertex', i) or ('edge', i, ...)) would move: a point or line that is
+        part of the selection moves the whole selection (with the line's two ends); one that is not moves alone."""
+        sec = self.stack.sections[self.cur] if self.stack else None
+        n = len(sec.case_points) if sec is not None else 0
+        if hit is None or not n or hit[1] >= n:
+            return []
+        ends = {hit[1]} if hit[0] == "vertex" else {hit[1], (hit[1] + 1) % n}
+        sel = self.sel_vertices if self.sel_outline else set()
+        return sorted(sel | ends) if ends & sel else sorted(ends)
+
     def draw_vertex_marks(self, provisional=None):
         """White squares on the current outline's vertices while it is selected or the pointer is within reach of it (the
         preview of what a click would select); selected vertices are red, the one under the pointer is orange and larger.
@@ -3356,12 +3513,15 @@ class Aligner:
         if sec is not None and n and (self.sel_outline or hover is not None):
             selected = self.sel_vertices if provisional is None else provisional
             V = self.outline_view_points(sec)
-            if hover is not None and hover[0] == "edge" and hover[1] < n and n > 1:
-                a, b = V[hover[1]], V[(hover[1] + 1) % n]
-                c.create_line(a[0], a[1], b[0], b[1], fill="white", width=3, tags=("overlay", "vmarks"))
+            # (under the pointer: everything a drag from there would move, highlighted, its lines included)
+            grab = set(self.drag_set(hover)) if hover is not None and provisional is None else set()
+            for k in range(n if n > 1 else 0):
+                if k in grab and (k + 1) % n in grab:
+                    a, b = V[k], V[(k + 1) % n]
+                    c.create_line(a[0], a[1], b[0], b[1], fill="white", width=3, tags=("overlay", "vmarks"))
             for i, (x, y) in enumerate(V):
                 red = i in selected
-                over = hover is not None and hover[0] == "vertex" and hover[1] == i
+                over = i in grab
                 half = 6 if over else 4
                 c.create_rectangle(x - half, y - half, x + half, y + half,
                                    fill="red" if red else "#ff9900" if over else "white", outline="black",
@@ -3443,11 +3603,11 @@ class Aligner:
                 self.sel_vertices = {i}
             ctx.update(kind="vertex", clicked=i, start=sec.case_points.copy(), idx=sorted(self.sel_vertices))
         elif hit is not None and hit[0] == "edge":
-            # (on a line: a click selects the outline; a drag moves the line, its two end points together)
+            # (on a line: a click selects the outline; a drag moves the line, its two end points together, and with them the
+            # selected points when the line is one of theirs: drag_set)
             if not self.sel_outline:
                 self.sel_outline, self.sel_vertices = True, set()
-            n = len(sec.case_points)
-            ctx.update(kind="edge", start=sec.case_points.copy(), idx=sorted({hit[1], (hit[1] + 1) % n}))
+            ctx.update(kind="edge", start=sec.case_points.copy(), idx=self.drag_set(hit))
         elif hit is None:
             ctx.update(kind="rubber")
             self.prov_sel = set()
@@ -3572,7 +3732,7 @@ class Aligner:
 
     def nudge_vertices(self, dx_um, dy_um):
         sec = self.stack.sections[self.cur]
-        self.push_outline_undo(sec)
+        self.key_undo(("points", sec.frame, frozenset(self.sel_vertices)), lambda: self.push_outline_undo(sec))
         pts = sec.case_points.copy()
         pts[sorted(self.sel_vertices)] += self.stack_delta_to_source(sec, dx_um, dy_um)
         sec.case_points = pts
@@ -3906,6 +4066,14 @@ class Aligner:
                             "later exports build on it, and your original is unchanged.")
         # Continue from the exported file, so later exports only re-render later changes
         keep_view, cur = self.view, self.cur
+        # (the canvas fitted to the sections moved them on it by d: the view moved with them, so they stay where they were on the
+        # screen, instead of jumping by that much; a view fitted to the window is fitted again, to the new canvas)
+        if keep_view is not None and getattr(self, "fitted", False):
+            keep_view = None
+        elif keep_view is not None and np.any(np.abs(d) > 1e-6):
+            s, ox, oy = keep_view
+            px = self.stack.pixel_um
+            keep_view = (s, ox - d[0] / px * s, oy + d[1] / px * s)
         # The exported file's frames are the sections in their order now (frame k = place k), whatever frames of the opened file they
         # were: the pictures already loaded are filed under the new numbers. (Kept under the old ones, a section moved since the stack
         # was opened showed another section's picture under its own outline.)
@@ -3926,7 +4094,9 @@ class Aligner:
         self.update_spacing_entry()
         self.refresh_list()
         self.update_controls()
-        self.redraw()
+        if self.view is not None:
+            self.view = self.clamp_view(self.view)        # (the canvas may be smaller now)
+        self.redraw(fit_if_needed=True)
         self.root.after_idle(lambda: self.report_export_time(out, seconds, len(stack.sections)))
 
     def report_export_time(self, out, seconds, n_sections):

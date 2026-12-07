@@ -147,6 +147,48 @@ class Tooltip:
             self.cursor = None
 
 
+class ListItemTips(Tooltip):
+    """A note for the entry of a tk.Listbox under the pointer: text_for(index) gives it, or None/"" for no note (e.g. an entry that
+    is shown whole). The entries are not widgets of their own, so a Tooltip can't be put on each."""
+
+    def __init__(self, listbox, text_for, delay=500, wraplength=500):
+        self.widget, self.text_for, self.delay, self.tip, self.job = listbox, text_for, delay, None, None
+        self.wraplength, self.cursor, self.text, self.index = wraplength, None, "", None
+        listbox.bind("<Motion>", self.moved, add="+")
+        listbox.bind("<Leave>", self.left, add="+")
+        listbox.bind("<ButtonPress>", self.hide, add="+")
+        listbox.bind("<MouseWheel>", self.left, add="+")
+
+    def index_at(self, y):
+        """The entry at height y in the list, or None (below the last one)."""
+        lb = self.widget
+        if not lb.size():
+            return None
+        i = lb.nearest(y)
+        box = lb.bbox(i)
+        return i if box and box[1] <= y < box[1] + box[3] + 1 else None
+
+    def moved(self, event):
+        i = self.index_at(event.y)
+        if i == self.index:
+            return
+        self.index = i
+        self.hide()
+        text = self.text_for(i) if i is not None else None
+        if text:
+            self.text = text
+            self.job = self.widget.after(self.delay, self.show)
+
+    def left(self, event=None):
+        self.index = None
+        self.hide()
+
+    def place(self):
+        """The note just below the pointer, on its monitor."""
+        x, y = pointer_xy(self.widget)
+        place_on_monitor(self.tip, x, y + self.CURSOR_HEIGHT, avoid_y=y)
+
+
 class HeadingTips(Tooltip):
     """Notes for some of a ttk.Treeview's column headings: tips {column key: text}, each shown when the pointer rests on that heading
     (a Treeview's headings are not widgets of their own, so a Tooltip can't be put on one)."""

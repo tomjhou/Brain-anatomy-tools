@@ -157,7 +157,7 @@ class LevelWindow:
                                "does. Grey: held where it is (no source image). Blue: the current section; click to go to one.",
                   foreground="gray30", wraplength=560, justify=tk.LEFT).pack(side=tk.LEFT)
         ttk.Button(bottom, text="Close", command=self.close).pack(side=tk.RIGHT)
-        self.apply_button = ttk.Button(bottom, text="Apply", command=self.apply)
+        self.apply_button = ttk.Button(bottom, text="Apply", command=self.apply_and_close)
         self.apply_button.pack(side=tk.RIGHT, padx=6)
         self.var_preview = tk.BooleanVar(w, True)
         ttk.Checkbutton(bottom, text="Preview in the aligner", variable=self.var_preview,
@@ -282,13 +282,22 @@ class LevelWindow:
         self.app.level_preview = {r["frame"]: r for r in self.result if has_correction(r)} if on else None
         self.app.redraw()
 
+    def apply_and_close(self):
+        """The Apply button: the estimate applied, then the window closed (user, 2026-12-07); it stays open if nothing could
+        be applied (the aligner busy: its status says so here)."""
+        n = self.apply()
+        if n:
+            self.close(ask=False)
+            self.app.var_status.set(f"Leveled {n} sections (Undo takes it back, all at once).")
+
     def apply(self):
+        """The estimate applied to the sections (one Undo step). Returns how many sections it changed (0: none)."""
         app = self.app
         if not self.result or self.running or app.stack is not self.stack:
-            return
+            return 0
         if app.busy or self.stack.read_only:
             self.var_status.set("The aligner is busy: try again in a moment.")
-            return
+            return 0
         by_frame = {s.frame: s for s in self.stack.sections}
         step = []
         for r in self.result:
@@ -298,7 +307,7 @@ class LevelWindow:
             step.append((s.frame, copy.copy(s.edit)))
             s.edit = corrected_edit(s, r)
         if not step:
-            return
+            return 0
         app.undo.append(step)
         self.result = None
         app.level_preview = None
@@ -308,6 +317,7 @@ class LevelWindow:
         self.update_buttons()
         self.draw()
         self.var_status.set(f"Applied to {len(step)} sections (Undo in the aligner takes it back, all at once).")
+        return len(step)
 
     # ---- the charts ------------------------------------------------------------------------------------------------------
     def geometry(self, key, c):

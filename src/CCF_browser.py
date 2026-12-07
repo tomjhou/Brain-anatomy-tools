@@ -7,8 +7,8 @@ choose the 10 um one instead (annotation_10.nii.gz: 27.5 MB, and about 2.4 GB of
 Each coronal slice is shown with its regions coloured as in the atlas; the scroll bar along the bottom (also the mouse
 wheel and the arrow keys) moves through the slices (528 at 25 um), front to back.
 
-Cells come from up to two CSVs, each chosen with its button, pasted as a path into its box, or dragged from Windows
-Explorer into it (dropped anywhere else, a file goes into the next empty slot, else replaces the older of the two). Two layouts are recognised:
+Cells come from up to three CSVs, each chosen with its button, pasted as a path into its box, or dragged from Windows
+Explorer into it (dropped anywhere else, a file goes into the next empty slot, else replaces the one loaded longest ago). Two layouts are recognised:
   * the coordinates_*.csv written by ABC_atlas_browser.py's "Export coordinates" button (CCF positions in mm);
   * the marker export of MBF NeuroInfo (an "Atlas" x/y/z in um, plus the region of each detection).
 Each group of cells (the group_id, or the marker) gets its own colour and marker shape. A floating info window beside
@@ -125,6 +125,10 @@ HIT_RADIUS_PX = 9
 GROUP_COLORS = ((230, 25, 75), (60, 180, 75), (67, 99, 216), (245, 130, 49), (145, 30, 180), (66, 212, 244),
                 (240, 50, 230), (210, 245, 60), (250, 190, 212), (0, 128, 128), (255, 225, 25), (170, 110, 40))
 GROUP_SHAPES = ('circle', 'plus', 'square', 'triangle', 'diamond', 'x')
+# where each CSV slot starts in GROUP_COLORS and GROUP_SHAPES, so that the slots' groups look different (slots 1 and 2 as
+# they were when there were two; slot 3, added 2026-12-07, in between)
+SLOT_COLOR_OFFSETS = (0, 6, 3)
+SLOT_SHAPE_OFFSETS = (0, 3, 4)
 SHAPE_SYMBOLS = {'circle': '●', 'plus': '+', 'square': '■', 'triangle': '▲', 'diamond': '◆',
                  'x': '×'}
 ATLAS_MODES = ('Regions', 'Regions (dim)', 'Boundaries')
@@ -1464,7 +1468,7 @@ def hex_color(color, factor=0.8):
 
 
 class Slot:
-    """One of the two CSV slots: its entry box, grouping, toggles, and the cells loaded into it."""
+    """One of the CSV slots (CCFBrowser.SLOTS): its entry box, grouping, toggles, and the cells loaded into it."""
 
     def __init__(self, index):
         self.index = index
@@ -1473,15 +1477,19 @@ class Slot:
         self.loaded_at = 0.0           # when its file was last loaded, to find the least recent
         self.visible = {}              # group label -> BooleanVar (shown on the slices)
         self.visible_mask = None       # bool per group code
-        shapes = GROUP_SHAPES[3 * index:] + GROUP_SHAPES[:3 * index]   # the two slots use different shape orders
-        self.styles = [(GROUP_COLORS[(i + 6 * index) % len(GROUP_COLORS)], shapes[i % len(shapes)])
+        k = SLOT_SHAPE_OFFSETS[index % len(SLOT_SHAPE_OFFSETS)]          # (each slot its own shape order and colours)
+        shapes = GROUP_SHAPES[k:] + GROUP_SHAPES[:k]
+        c = SLOT_COLOR_OFFSETS[index % len(SLOT_COLOR_OFFSETS)]
+        self.styles = [(GROUP_COLORS[(i + c) % len(GROUP_COLORS)], shapes[i % len(shapes)])
                        for i in range(64)]
         self.path_var = tk.StringVar()
         self.group_var = tk.StringVar()
 
 
 class CCFBrowser:
-    SLOTS = 2
+    # CSV slots. Their settings are per slot index (csv0, csv1, ... and recent_csv {"0": [...], "1": [...]}), so a settings
+    # file from when there were two still loads: the third slot just starts empty, with no recent files.
+    SLOTS = 3
 
     @property
     def on_ccf_grid(self):

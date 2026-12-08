@@ -2,7 +2,7 @@
 
 This repository has several tools for analyzing brain anatomy data.
 
-If you are not familiar with git or github, the fastest way to get started is to click the green "CODE" button above, then click "Download ZIP".
+If you are not familiar with git or github, the fastest way to get started is to click the green "CODE" button, then "Download ZIP".
 
 <p align="center"><img src="src/readme_images/download_zip.png" width="361" alt="The green Code button on GitHub, and Download ZIP in the menu it opens"></p>
 
@@ -23,8 +23,6 @@ The first time each app starts, it will do a lot of setting up: it first install
 **On a Mac**, install Python 3.13 from [python.org](https://www.python.org/downloads/) first. macOS may refuse to open
 `INSTALL_APPS_MAC.command` ("can't verify"): see [README_MAC_INSTALL.md](README_MAC_INSTALL.md) for a workaround.
 
-**Windows may warn** "Windows protected your PC" the first time you run one of the stand-alone `.exe` programs below, because they are not code-signed: choose More info, then Run anyway.
-
 ### Updating and uninstalling
 
 - **Update:** All four installed tools will automatically install updates to themselves (you can turn this off in the settings if you don't want it).
@@ -34,7 +32,7 @@ The first time each app starts, it will do a lot of setting up: it first install
 
 ## 1. XLEF viewer
 
-A fast viewer and organizer for Leica LAS X experiments (`.xlef` projects, and `.lif` files, also views Olympus `.vsi` files):
+A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Olympus `.vsi` files):
 
 - **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only at the resolution needed for the current view.
   It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.
@@ -61,21 +59,9 @@ C57BL6J-638850):
 - Compute a UMAP of the selected cells, and see it beside maps of the sections.
 - Color the cells by cell type (at any level of the atlas' taxonomy) or by the expression of any gene, up to 6 at a time.
 - Export the cells' coordinates in CCF space, e.g. to plot them in the CCF browser.
-- Add injection sites to a 3D display with targets and needle tracks, which shows the page in a panel beside the list (or Export CSV, then double-click `extra-tools/run-add-injections.bat`,
-  `.command` on a Mac, and in its window choose the page and click Show in 3D). The page itself is not copied: the
-  sites go in a small side file in `tmp/injection_sites` here, and the page opens in a new browser tab that reads
-  it (a refresh keeps the same sites; each Show in 3D opens its own tab, so sets can be compared). A page from
-  before this existed is upgraded once, in place (after asking; it looks the same and is stored compressed).
-  (Or from a terminal: `python src/add_injections_3d.py PAGE.html SURGERIES.csv`.)
-  The stereotaxic-to-CCF conversion is approximate; the script's docstring says exactly how each column is used.
+- Show a 3D display of cells/genes.
 
-The first time, it asks where to keep the atlas download. Choose a drive with plenty of room: the download can reach about 80 GB (9 GB for the core atlas, 50 GB for the imputed gene dataset, and room for newer atlas releases).
-The browser shows its progress, and now and then asks a question, in a text window beside its own: keep that window visible.
-
-There is also a stand-alone Windows version, with nothing to install:
-[ABCAtlasBrowser-1.0.0-windows.zip](https://github.com/tomjhou/Brain-anatomy-tools/releases/download/atlas-v1.0.0/ABCAtlasBrowser-1.0.0-windows.zip)
-(about 290 MB; newer versions will be on the [Releases](https://github.com/tomjhou/Brain-anatomy-tools/releases) page). Unzip it
-anywhere and run `ABCAtlasBrowser\ABCAtlasBrowser.exe`.
+The first time, it asks where to keep the atlas download. Choose a drive with plenty of room: the download can reach about 80 GB.
 
 <p align="center"><img src="src/readme_images/abc_atlas_browser.webp" width="800" alt="The ABC atlas browser: maps of the selected sections on the left, a UMAP of their cells colored by subclass in the middle, and the list of subclasses on the right"></p>
 

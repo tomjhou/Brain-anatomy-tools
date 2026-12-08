@@ -616,6 +616,7 @@ class ImageEntry:
         self.width = self.height = 0
         self.nz = 1
         self.pixel_um = None
+        self.z_um = None         # the step between z planes (um), when the metadata says
         self.channels = []
         self.files = {}          # (z, c) -> TIFF path
         self.problem = None      # why it can't be shown, if it can't
@@ -918,6 +919,12 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
             entry.nz = int(dims["3"].get("NumberOfElements"))
         length, unit = float(dims["1"].get("Length")), dims["1"].get("Unit", "m")
         scale = {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0}.get(unit, 1e6)
+        if entry.nz > 1:
+            try:                    # (as for x: from the first plane's centre to the last's, over n - 1 steps)
+                zl = abs(float(dims["3"].get("Length"))) * {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0}.get(dims["3"].get("Unit", "m"), 1e6)
+                entry.z_um = zl / (entry.nz - 1) or None
+            except (TypeError, ValueError):
+                pass
         # (LAS X's Length runs from the first pixel's centre to the last's: n - 1 pixels, as lif_to_xlef works it out too. Over n,
         # images of one scan came out a little apart, 0.57494-0.57497 um for 0.575002, by their widths.)
         entry.pixel_um = length * scale / (entry.width - 1) if entry.width > 1 else None
@@ -5061,6 +5068,10 @@ class XlefViewer:
         self.z_down = ttk.Button(self.z_frame, text="▼", width=3, command=lambda: self.step_z(1))
         self.z_down.pack(side=tk.TOP)
         Tooltip(self.z_down, "Next plane")
+        self.stack_button = ttk.Button(self.z_frame, text="3D...", width=5, command=lambda: self.open_stack_view(self.img.entry if self.img else None))
+        self.stack_button.pack(side=tk.TOP, pady=(4, 0))
+        Tooltip(self.stack_button, "Open this z-stack in a window of its own: the plane with side views through a chosen point, or the "
+                                   "whole stack in 3D, see-through, turned with the mouse")
         self.ch_frame = ttk.LabelFrame(mid, text="Channels")
         self.ch_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
         btns = ttk.Frame(side)
@@ -6018,6 +6029,28 @@ class XlefViewer:
             if not can:
                 return
         self._run_pyramids(pid, can, new_xlef)
+
+    def open_stack_view(self, entry):
+        """A window of its own for z-stack `entry` (see stack_view): its plane with side views, or the stack in 3D. With the channels
+        shown and levels as here when it is the section open, else its own."""
+        if entry is None or entry.nz < 2:
+            return
+        files = entry.all_files()
+        cloud = [f for f in files if is_online_only(f)]
+        if cloud:
+            messagebox.showinfo("Z-stack view", f"{len(cloud)} of the {len(files)} files of {entry.name} are online-only in OneDrive: "
+                                "the z-stack view reads every plane. Download them first (right-click on the section: Download "
+                                "higher resolution images).", parent=self.root)
+            return
+        import stack_view
+        if self.img is not None and self.img.entry is entry and getattr(self, "ch_settings", None):
+            settings = [dict(st) for st in self.ch_settings]
+            z = self.z if self.z_mode == "plane" else self.z_max_plane
+        else:
+            settings = [{"on": True, "lo": c.black, "hi": c.white} for c in entry.channels]
+            z = entry.nz // 2
+        stack_view.StackWindow(self.root, entry, settings, min(z, entry.nz - 1), read_plane_whole, make_luts, composite, lut_ui_color,
+                               self._keep_on_screen)
 
     def _section_pyramid_label(self, entry):
         """The list's right-click entry for making one section's pyramid: (label, usable), or None where it doesn't apply (a .lif's or
@@ -11164,6 +11197,8 @@ class XlefViewer:
                                                                               else " (all on this computer)"), None, usable=False)
             else:
                 menu.add_command(label="Download higher resolution images...", command=lambda: self.download_higher_res(item))
+            if self.entries[item].nz > 1 and not self.entries[item].problem:
+                menu.add_command(label="Z-stack view (side views, 3D)...", command=lambda: self.open_stack_view(self.entries[item]))
             pyramid = self._section_pyramid_label(self.entries[item])
             if pyramid is not None:
                 add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])

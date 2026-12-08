@@ -161,7 +161,7 @@ def load_preview(src):
         np.savez(tmp, img=img, kx=kx, ky=ky)
         os.replace(tmp, path)
         return img, kx, ky
-    full = ns.read_jp2_image(src)
+    full = ns.read_section_image(src)
     if full.ndim == 2:
         full = full[..., None]
     h, w = full.shape[:2]

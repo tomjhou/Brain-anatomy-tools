@@ -28,6 +28,7 @@ PANELS_ACROSS_CHOICES = ("Auto (near-square)", "As on screen", "1", "2", "3", "4
 RESOLUTION_CHOICES = ("Standard", "High (2x)", "Very high (4x)")        # a saved section map's detail: as the Section size slider sets it, or that many times the pixels (or a number of pixels per panel)
 JPG_ARGS = {"quality": 85, "subsampling": 2, "optimize": True}      # a saved JPG: quality 85, colors at half resolution: on a section map, 2 to 4 times smaller than the PNG
 JPG_MAX_SIDE_PX = 65500                       # the JPEG format cannot hold a picture more than 65,535 pixels on a side
+FOLDER_RESOLUTION_FACTOR = 4                  # a folder of separate section images is saved at this many times the chosen resolution: one panel per picture, far from the size limits (user, 2026-12-08)
 SVG_PICTURE_DPI = 200                         # the pictures inside a saved SVG (the blank and gray cells): a picture costs the same however many cells it holds, so a big one loses to vector dots below about 70,000 cells
 UMAP_POINT_SIZE = 10                          # matplotlib's s (an area) of a dot in a saved UMAP
 POINT_ALPHA = 0.75
@@ -149,7 +150,9 @@ class ExportsMixin:
         across = tk.StringVar(dlg, getattr(self, "export_panels_across", PANELS_ACROSS_CHOICES[0]))
         resolution = tk.StringVar(dlg, getattr(self, "export_resolution", RESOLUTION_CHOICES[0]))
         legend_scales = tk.BooleanVar(dlg, bool(getattr(self, "export_legend_scales", False)))
-        note = dict(foreground="gray30", wraplength=380, justify=tk.LEFT)
+        scalebar = tk.BooleanVar(dlg, bool(getattr(self, "export_scalebar", True)))      # (section maps: a scale bar or not; user, 2026-12-08)
+        split = tk.StringVar(dlg, getattr(self, "export_split", "one") if getattr(self, "export_split", "one") in ("one", "folder") else "one")
+        note = dict(foreground="gray30", wraplength=540 if panels_across else 380, justify=tk.LEFT)      # (section maps: wider, so the notes take fewer lines)
         if panels_across:                          # (section maps: the arrangement and the detail, for every format)
             ttk.Label(box, text="Layout and resolution (for every format)", font=("Segoe UI", 9, "bold")).pack(anchor="w")
             line = ttk.Frame(box)
@@ -161,11 +164,13 @@ class ExportsMixin:
             line2.pack(anchor="w", pady=(8, 0))
             ttk.Label(line2, text="Resolution:").pack(side=tk.LEFT)
             ttk.Combobox(line2, textvariable=resolution, values=RESOLUTION_CHOICES, width=18).pack(side=tk.LEFT, padx=(8, 0))
-            ttk.Label(box, text="Standard: based on Section size slider.\nHigh=2x, Very high=4x.\n"
-                                "Or type a pixel width into the box.\nApplies to PNG and JPG only.", **note).pack(anchor="w")
+            ttk.Label(box, text="Standard: based on Section size slider. High=2x, Very high=4x. "
+                                "Or type a pixel width into the box. Applies to PNG and JPG only.", **note).pack(anchor="w")
             ttk.Label(box, textvariable=panel_info, **note).pack(anchor="w")
             ttk.Checkbutton(box, text="Resolution applies to the legend too", variable=legend_scales).pack(anchor="w", pady=(4, 0))
             ttk.Label(box, text="Off: the legend keeps its Standard pixels, so it takes a smaller part of a higher-resolution picture.", **note).pack(anchor="w")
+            ttk.Checkbutton(box, text="Include a scale bar", variable=scalebar).pack(anchor="w", pady=(8, 0))
+            ttk.Label(box, text="On the first section (in a folder of separate images, on every one).", **note).pack(anchor="w")
             ttk.Separator(box).pack(fill=tk.X, pady=(12, 8))
         ttk.Label(box, text="Save as:", font=("Segoe UI", 9, "bold") if panels_across else None).pack(anchor="w")
         ttk.Radiobutton(box, text="PNG: a picture", value="png", variable=var).pack(anchor="w", pady=(6, 0))
@@ -176,7 +181,15 @@ class ExportsMixin:
         ttk.Radiobutton(box, text="SVG: vector graphics, for editing in a drawing program", value="svg", variable=var).pack(anchor="w", pady=(4, 0))
         if svg_note or summary is not None:
             ttk.Label(box, textvariable=svg_info, **note).pack(anchor="w", padx=(22, 0))
-        if panels_across and summary is not None:                     # (what the choices make, updated as they are changed)
+        if panels_across:                          # (section maps: all in one figure, or one file per section in a folder; user, 2026-12-08)
+            ttk.Separator(box).pack(fill=tk.X, pady=(12, 8))
+            ttk.Label(box, text="Files:", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            ttk.Radiobutton(box, text="One large file with all sections", value="one", variable=split).pack(anchor="w", pady=(6, 0))
+            ttk.Radiobutton(box, text="Folder of separate images", value="folder", variable=split).pack(anchor="w", pady=(4, 0))
+            ttk.Label(box, text="One file per section (section01, section02, ...) in the format above, in a new folder you name next; "
+                                f"the legend, if any, goes in its own file (legend). PNG and JPG are saved at {FOLDER_RESOLUTION_FACTOR}x the resolution "
+                                "chosen above; Panels across does not apply.", **note).pack(anchor="w", padx=(22, 0))
+        if panels_across and summary is not None:                    # (what the choices make, updated as they are changed)
             def refresh(*args):
                 try:
                     layout_text, panels_text, picture_text, svg_text, jpg_text = summary(across.get(), resolution.get(), legend_scales.get())
@@ -217,6 +230,8 @@ class ExportsMixin:
                 self.export_panels_across = across.get()
                 self.export_resolution = resolution.get()
                 self.export_legend_scales = bool(legend_scales.get())
+                self.export_split = split.get()
+                self.export_scalebar = bool(scalebar.get())
         return choice
 
     def ask_export_paths(self, fmt, stem, title, parent=None):
@@ -477,7 +492,7 @@ class ExportsMixin:
         w_px, h_px = plan["px"]
         mp = w_px * h_px / 1e6
         layout = f"{plan['cols']} panel{'s' if plan['cols'] > 1 else ''} across and {plan['rows']} down" + (", legend below" if plan["band_h"] else "") + "."
-        panels = (f"Each panel is {plan['panel_px'][0]:,} x {plan['panel_px'][1]:,} pixels\n"
+        panels = (f"Each panel is {plan['panel_px'][0]:,} x {plan['panel_px'][1]:,} pixels. "
                   + f"Overall PNG or JPG is {w_px:,} x {h_px:,} pixels.")
         if mp > 250:
             panels += " That is very large: recommend using more panels across, a smaller Section size, or a lower resolution."
@@ -629,21 +644,25 @@ class ExportsMixin:
             return
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from matplotlib.patches import Rectangle
         h = self.host
         fmt = self.ask_image_format("Save the section maps", "The gray cells, and in a gene view the cells with no expression, are pictures inside it, to keep the file small; the colored cells and the "
                                                               "outlines stay vector graphics.", panels_across=True, summary=self.section_map_summary)
         if fmt is None:
             self.var_status.set("Save section maps cancelled.")
             return
+        folder_mode = getattr(self, "export_split", "one") == "folder"       # (a folder of separate images, one per section)
         if fmt == "jpg":
-            big = max(self.section_map_plan(parse_panels_across(getattr(self, "export_panels_across", "")), getattr(self, "export_resolution", ""), getattr(self, "export_legend_scales", False))["px"])
+            plan = self.section_map_plan(parse_panels_across(getattr(self, "export_panels_across", "")), getattr(self, "export_resolution", ""), getattr(self, "export_legend_scales", False))
+            big = max(round(v * FOLDER_RESOLUTION_FACTOR) for v in plan["panel_px"]) if folder_mode else max(plan["px"])
             if big > JPG_MAX_SIDE_PX:
                 self.var_status.set(f"A JPG can be at most {JPG_MAX_SIDE_PX:,} pixels on a side and this picture would be {big:,}: use more panels across, "
                                     "a smaller Section size, a lower resolution, or a PNG.")
                 return
         roi_only = "_ROI_only" if self.var_roi_only.get() else ""        # (the ROI only box above the panels: the name says what the maps show)
         ccf = "_CCF-overlay" if any(t["pc"].outlines for t in self.tiles) else ""        # (and the CCF atlas box)
+        if folder_mode:
+            self.save_section_folder(fmt)
+            return
         paths = self.ask_export_paths(fmt, f"{self.view_token_safe()}_section_maps{roi_only}{ccf}", "Save the section maps")
         if paths is None:
             self.var_status.set("Save section maps cancelled.")
@@ -663,73 +682,11 @@ class ExportsMixin:
                 FigureCanvasAgg(fig)
                 fw, fh = fig.get_size_inches()
                 for k, t in enumerate(self.tiles):
-                    if t.get("dirty") or not t["pc"].layers:
-                        self.build_tile(t)
-                    pc = t["pc"]
                     r, c = divmod(k, cols)
                     x0 = c * (pw_in + pad) / fw
                     y0 = 1 - (r + 1) * (ph_in + pad + row_extra) / fh
-                    ax = fig.add_axes([x0, y0, pw_in / fw, ph_in / fh])
-                    ax.set_aspect("equal", adjustable="box")
-                    w, hh = pc.size()
-                    xl = (pc.cx - w / (2 * pc.scale), pc.cx + w / (2 * pc.scale))
-                    yl = (pc.cy - hh / (2 * pc.scale), pc.cy + hh / (2 * pc.scale))
-                    ax.set_xlim(xl)
-                    ax.set_ylim(yl[1], yl[0])                            # (a section's y grows downward)
-                    ax.set_xticks([])
-                    ax.set_yticks([])
-                    ax.set_facecolor(tuple(v / 255 for v in pc.bgcolor))
-                    ax.set_title(t["title"].get(), fontsize=9, loc="left", pad=3)
-                    pts_per_mm = 72.0 * pw_in / (xl[1] - xl[0])
-                    from abc_tk_umap import DOT_MM, GREY, LIGHT_GREY, SHAPE_MARKERS
-                    zero_rgb = np.array(self.zero_color()) if self.zero_color() is not None else None
-                    for lay in pc.layers:
-                        dot_mm = lay.get("size_mm", DOT_MM) * pc.dot_factor          # (a dot's width on the tissue, as on the screen: the Cell size slider)
-                        m = (lay["x"] >= xl[0]) & (lay["x"] <= xl[1]) & (lay["y"] >= yl[0]) & (lay["y"] <= yl[1])
-                        x, y, rgb = lay["x"][m], lay["y"][m], lay["rgb"][m]
-                        shown = rgb if pc.cell_alpha >= 0.999 else np.rint(rgb * pc.cell_alpha + np.asarray(pc.bgcolor) * (1.0 - pc.cell_alpha))      # (dimmed, as on the screen)
-                        marks = lay["marks"][m] if lay.get("marks") is not None else None         # (a marker code for each cell: the shape of its group)
-                        # (in an SVG the gray cells, many thousands of them, are pictures: a vector dot apiece would make the file huge. They are told by
-                        # their color, so that the gray ones of a layer that is mostly colored, or the other way round, are found too.)
-                        if fmt == "svg" and not lay.get("gray"):
-                            gray = (rgb == GREY).all(axis=1) | (rgb == LIGHT_GREY).all(axis=1)
-                            if zero_rgb is not None:
-                                gray |= (rgb == zero_rgb).all(axis=1)                  # (and the cells with no expression, in a gene view)
-                            parts = ((gray, True), (~gray, False))
-                        else:
-                            parts = ((np.ones(len(x), bool), fmt == "svg" and bool(lay.get("gray"))),)
-                        for sel, raster in parts:
-                            if not sel.any():
-                                continue
-                            for code in (np.unique(marks[sel]) if marks is not None else [0]):
-                                sub = sel & (marks == code) if marks is not None else sel
-                                marker, is_open = SHAPE_MARKERS[int(code) % 10], int(code) >= 10
-                                if is_open:
-                                    ax.scatter(x[sub], y[sub], facecolors="none", edgecolors=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2,
-                                               linewidths=0.5, rasterized=raster)
-                                else:
-                                    ax.scatter(x[sub], y[sub], c=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2, linewidths=0,
-                                               rasterized=raster)
-                    if pc.outlines and getattr(pc, "outline_alpha", 1.0) > 0.001:     # (the CCF atlas box: the regions' outlines, as on the screen)
-                        from matplotlib.collections import LineCollection
-                        seen = [np.vstack([p, p[:1]]) for p in pc.outlines
-                                if p[:, 0].max() >= xl[0] and p[:, 0].min() <= xl[1] and p[:, 1].max() >= yl[0] and p[:, 1].min() <= yl[1]]
-                        ink = "#d7d7d7" if sum(pc.bgcolor) < 300 else "#5a5a5a"
-                        ax.add_collection(LineCollection(seen, colors=ink, linewidths=0.4 * pc.outline_px,       # (as wide as on the screen,
-                                                     alpha=min(1.0, getattr(pc, "outline_alpha", 1.0))))     #  and as see-through)
-                    for _it, a, b, c2, d in pc.rects:
-                        ax.add_patch(Rectangle((a, b), c2 - a, d - b, fill=False, edgecolor="#ff8c00", linestyle=(0, (4, 2)), linewidth=1.2))
-                    if pc.scalebar:
-                        from abc_tk_umap import SCALEBAR_UM
-                        view_mm = xl[1] - xl[0]
-                        cands = [u for u in SCALEBAR_UM if u <= view_mm * 1000 * 0.22]
-                        um = cands[-1] if cands else SCALEBAR_UM[0]
-                        ink = "white" if sum(pc.bgcolor) < 300 else "black"
-                        bx0 = xl[0] + 0.06 * view_mm
-                        by = yl[1] - 0.06 * (yl[1] - yl[0])
-                        ax.plot([bx0, bx0 + um / 1000], [by, by], color=ink, linewidth=2.5, solid_capstyle="butt")
-                        ax.text(bx0 + um / 2000, by - 0.01 * view_mm, f"{um:g} µm" if um < 1000 else f"{um / 1000:g} mm", color=ink, fontsize=8,
-                                ha="center", va="bottom")
+                    self.draw_section_panel(fig, [x0, y0, pw_in / fw, ph_in / fh], t, fmt,
+                                            scalebar=k == 0 and getattr(self, "export_scalebar", True))     # (on the first panel)
                 if legend is not None:
                     self.draw_legend_band(fig, legend, fw, fh, band_h, legend_k)
                 self.var_status.set(f"Saving {fmt}...")
@@ -743,6 +700,136 @@ class ExportsMixin:
             self.var_status.set(f"Could not save section maps: {e}")
             print(f"Could not save section maps: {e}", flush=True)
         self.end_wait()
+
+    def save_section_folder(self, fmt):
+        """Save section maps as a folder of separate images: the folder is picked in a folder dialog, and gets section01.<fmt>, section02.<fmt>, ...
+        (one panel each, with its title, at the chosen resolution) and legend.<fmt> if the view has a legend (user, 2026-12-08)."""
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        n = len(self.tiles)
+        # (the folder's name, proposed from what is shown, e.g. subclass_sections_1-69, in the data folder; a Save dialog, since a folder dialog
+        # cannot propose a name for a new folder: the name typed is the folder made)
+        token = re.sub(r"^all_", "", getattr(self, "view_token", "view"))
+        proposed = f"{safe_token(token)}_sections_1-{n}" + ("_ROI_only" if self.var_roi_only.get() else "")             + ("_CCF-overlay" if any(t["pc"].outlines for t in self.tiles) else "")
+        chosen = filedialog.asksaveasfilename(parent=self.root, title="Save the section maps: name the folder for the images", initialdir=str(self.target_dir()),
+                                              initialfile=proposed, confirmoverwrite=False, filetypes=[("Folder", "*")])
+        if not chosen:
+            self.var_status.set("Save section maps cancelled.")
+            return
+        out = Path(chosen)
+        if out.exists() and not out.is_dir():
+            self.var_status.set(f"Could not save section maps: {out} is a file, not a folder.")
+            return
+        plan = self.section_map_plan(parse_panels_across(getattr(self, "export_panels_across", "")), getattr(self, "export_resolution", ""), getattr(self, "export_legend_scales", False))
+        digits = max(2, len(str(n)))
+        ext = "." + fmt
+        names = [out / f"section{k + 1:0{digits}d}{ext}" for k in range(n)]
+        legend = plan["legend"]
+        legend_path = out / f"legend{ext}"
+        if not self.confirm_replacing(names + ([legend_path] if legend is not None else [])):
+            self.var_status.set("Save section maps cancelled.")
+            return
+        self.begin_wait("Saving the section maps...")
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+            pw_in, ph_in, pad, row_extra = plan["pw_in"], plan["ph_in"], PANEL_PAD_IN, PANEL_TITLE_IN
+            dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" else plan["dpi"] * FOLDER_RESOLUTION_FACTOR       # (for an SVG the dpi is that of the pictures in it)
+            save_args = {"pil_kwargs": JPG_ARGS} if fmt == "jpg" else {}
+            for k, t in enumerate(self.tiles):
+                self.var_status.set(f"Saving section {k + 1} of {n}...")
+                self.root.update()
+                fw, fh = pw_in + pad, ph_in + pad + row_extra
+                fig = Figure(figsize=(fw, fh))
+                FigureCanvasAgg(fig)
+                self.draw_section_panel(fig, [pad / 2 / fw, pad / 2 / fh, pw_in / fw, ph_in / fh], t, fmt,
+                                        scalebar=getattr(self, "export_scalebar", True))       # (each image stands alone: a bar on every one)
+                fig.savefig(names[k], dpi=dpi, **save_args)
+            written = len(names)
+            if legend is not None:                 # (its own file: as wide as a panel, or 8 inches if that is wider; Standard pixels unless the resolution applies to it)
+                lw = max(pw_in + pad, 8.0)
+                lh = self.legend_band_height(legend, lw)
+                fig = Figure(figsize=(lw, lh))
+                FigureCanvasAgg(fig)
+                self.draw_legend_band(fig, legend, lw, lh, lh, 1.0)
+                legend_dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" or not getattr(self, "export_legend_scales", False) else plan["dpi"] * FOLDER_RESOLUTION_FACTOR
+                fig.savefig(legend_path, dpi=legend_dpi, **save_args)
+                written += 1
+            self.var_status.set(f"Saved {n} section image{'s' if n != 1 else ''}" + (" and the legend" if legend is not None else "")
+                                + f" ({fmt.upper()}) to {out}.")
+        except Exception as e:
+            self.var_status.set(f"Could not save section maps: {e}")
+            print(f"Could not save section maps: {e}", flush=True)
+        self.end_wait()
+
+    def draw_section_panel(self, fig, rect, t, fmt, scalebar=False):
+        """One section panel `t`, as on the screen, in axes at `rect` ([x0, y0, w, h], fractions of `fig`), for the format `fmt` (in an SVG the gray
+        cells are pictures)."""
+        from matplotlib.patches import Rectangle
+        if t.get("dirty") or not t["pc"].layers:
+            self.build_tile(t)
+        pc = t["pc"]
+        ax = fig.add_axes(rect)
+        ax.set_aspect("equal", adjustable="box")
+        w, hh = pc.size()
+        xl = (pc.cx - w / (2 * pc.scale), pc.cx + w / (2 * pc.scale))
+        yl = (pc.cy - hh / (2 * pc.scale), pc.cy + hh / (2 * pc.scale))
+        ax.set_xlim(xl)
+        ax.set_ylim(yl[1], yl[0])                            # (a section's y grows downward)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_facecolor(tuple(v / 255 for v in pc.bgcolor))
+        ax.set_title(t["title"].get(), fontsize=9, loc="left", pad=3)
+        pw_in = rect[2] * fig.get_size_inches()[0]                 # (the panel's width on the page)
+        pts_per_mm = 72.0 * pw_in / (xl[1] - xl[0])
+        from abc_tk_umap import DOT_MM, GREY, LIGHT_GREY, SHAPE_MARKERS
+        zero_rgb = np.array(self.zero_color()) if self.zero_color() is not None else None
+        for lay in pc.layers:
+            dot_mm = lay.get("size_mm", DOT_MM) * pc.dot_factor          # (a dot's width on the tissue, as on the screen: the Cell size slider)
+            m = (lay["x"] >= xl[0]) & (lay["x"] <= xl[1]) & (lay["y"] >= yl[0]) & (lay["y"] <= yl[1])
+            x, y, rgb = lay["x"][m], lay["y"][m], lay["rgb"][m]
+            shown = rgb if pc.cell_alpha >= 0.999 else np.rint(rgb * pc.cell_alpha + np.asarray(pc.bgcolor) * (1.0 - pc.cell_alpha))      # (dimmed, as on the screen)
+            marks = lay["marks"][m] if lay.get("marks") is not None else None         # (a marker code for each cell: the shape of its group)
+            # (in an SVG the gray cells, many thousands of them, are pictures: a vector dot apiece would make the file huge. They are told by
+            # their color, so that the gray ones of a layer that is mostly colored, or the other way round, are found too.)
+            if fmt == "svg" and not lay.get("gray"):
+                gray = (rgb == GREY).all(axis=1) | (rgb == LIGHT_GREY).all(axis=1)
+                if zero_rgb is not None:
+                    gray |= (rgb == zero_rgb).all(axis=1)                  # (and the cells with no expression, in a gene view)
+                parts = ((gray, True), (~gray, False))
+            else:
+                parts = ((np.ones(len(x), bool), fmt == "svg" and bool(lay.get("gray"))),)
+            for sel, raster in parts:
+                if not sel.any():
+                    continue
+                for code in (np.unique(marks[sel]) if marks is not None else [0]):
+                    sub = sel & (marks == code) if marks is not None else sel
+                    marker, is_open = SHAPE_MARKERS[int(code) % 10], int(code) >= 10
+                    if is_open:
+                        ax.scatter(x[sub], y[sub], facecolors="none", edgecolors=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2,
+                                   linewidths=0.5, rasterized=raster)
+                    else:
+                        ax.scatter(x[sub], y[sub], c=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2, linewidths=0,
+                                   rasterized=raster)
+        if pc.outlines and getattr(pc, "outline_alpha", 1.0) > 0.001:     # (the CCF atlas box: the regions' outlines, as on the screen)
+            from matplotlib.collections import LineCollection
+            seen = [np.vstack([p, p[:1]]) for p in pc.outlines
+                    if p[:, 0].max() >= xl[0] and p[:, 0].min() <= xl[1] and p[:, 1].max() >= yl[0] and p[:, 1].min() <= yl[1]]
+            ink = "#d7d7d7" if sum(pc.bgcolor) < 300 else "#5a5a5a"
+            ax.add_collection(LineCollection(seen, colors=ink, linewidths=0.4 * pc.outline_px,       # (as wide as on the screen,
+                                         alpha=min(1.0, getattr(pc, "outline_alpha", 1.0))))     #  and as see-through)
+        for _it, a, b, c2, d in pc.rects:
+            ax.add_patch(Rectangle((a, b), c2 - a, d - b, fill=False, edgecolor="#ff8c00", linestyle=(0, (4, 2)), linewidth=1.2))
+        if scalebar:                               # (the dialog's "Include a scale bar")
+            from abc_tk_umap import SCALEBAR_UM
+            view_mm = xl[1] - xl[0]
+            cands = [u for u in SCALEBAR_UM if u <= view_mm * 1000 * 0.22]
+            um = cands[-1] if cands else SCALEBAR_UM[0]
+            ink = "white" if sum(pc.bgcolor) < 300 else "black"
+            bx0 = xl[0] + 0.06 * view_mm
+            by = yl[1] - 0.06 * (yl[1] - yl[0])
+            ax.plot([bx0, bx0 + um / 1000], [by, by], color=ink, linewidth=2.5, solid_capstyle="butt")
+            ax.text(bx0 + um / 2000, by - 0.01 * view_mm, f"{um:g} µm" if um < 1000 else f"{um / 1000:g} mm", color=ink, fontsize=8,
+                    ha="center", va="bottom")
 
     # ---- Export DEGs / expression
 

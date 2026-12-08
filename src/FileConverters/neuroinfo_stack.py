@@ -226,6 +226,7 @@ DEFAULT_QUALITY_DB = 60.0
 XMP_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 # Private box holding this tool's JSON description of the stack
 JP2_EXTENSIONS = (".jp2", ".j2k", ".j2c", ".jpx")   # the section images this tool can re-render (others, e.g. Zeiss .czi, cannot)
+JPEG_EXTENSIONS = (".jpg", ".jpeg")   # a plain JPEG section image, one section each, re-rendered like a .jp2 (user, 2026-12-08)
 LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_images.py), one section each, re-rendered like a .jp2
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
 SPACING_ROOM = 8          # (spaces before a missing distance (0) in the aligner data: room for one put in later, in place)
@@ -576,7 +577,7 @@ class Section:
         edited). A .czi source counts once its position on the slide is known (czi_origin, found by calibrate_czi). Otherwise the
         section only has its frame in the JPX, which is shown as it is; its outline can still be edited."""
         path = self.source_path.lower()
-        return bool(path) and (path.endswith(JP2_EXTENSIONS + LEICA_EXTENSIONS)
+        return bool(path) and (path.endswith(JP2_EXTENSIONS + JPEG_EXTENSIONS + LEICA_EXTENSIONS)
                                or (path.endswith(".czi") and self.czi_origin is not None))
 
     @property
@@ -2495,6 +2496,25 @@ def read_jp2_image(path):
         return imagecodecs.jpeg2k_decode(f.read(), numthreads=os.cpu_count() or 1)
 
 
+def read_section_image(path):
+    """A single-section image file (.jp2 / .j2k / .j2c, or .jpg / .jpeg) as an array (H x W x C or H x W)."""
+    if path.lower().endswith(JPEG_EXTENSIONS):
+        with open(path, "rb") as f:
+            return imagecodecs.jpeg8_decode(f.read())          # (RGB, or one gray channel)
+    return read_jp2_image(path)
+
+
+def is_brightfield_picture(img):
+    """Whether a picture (H x W x C or H x W, 8-bit) looks like brightfield (dark tissue on a light background, e.g. a thionin
+    JPEG): the median of a thin band round its edge, averaged over the channels, is in the upper half of the range."""
+    a = img if img.ndim == 2 else img.mean(2)
+    h, w = a.shape[:2]
+    b = max(1, min(h, w) // 50)
+    edge = np.concatenate([a[:b].ravel(), a[-b:].ravel(), a[:, :b].ravel(), a[:, -b:].ravel()])
+    top = 255.0 if img.dtype == np.uint8 else float(np.iinfo(img.dtype).max) if np.issubdtype(img.dtype, np.integer) else float(a.max() or 1.0)
+    return float(np.median(edge)) > 0.5 * top
+
+
 def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, use_edit=True, timings=None):
     """Full-resolution section image on the stack canvas (H x W x C). `timings`, a dict, is given the seconds spent reading the source
     ("read") and in placing it on the canvas ("warp") and blanking what is outside the outline ("mask")."""
@@ -2511,7 +2531,7 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
             import leica_images
             source = leica_images.read_image(section.source_path)
         else:
-            source = read_jp2_image(section.source_path)
+            source = read_section_image(section.source_path)
     if source.ndim == 2:
         source = source[..., None]
     t_read = time.time()
@@ -2529,6 +2549,8 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
     if src.endswith(LEICA_EXTENSIONS):          # (a brightfield Leica scan: its white background and the stitching's corners go)
         import leica_images
         masked = leica_images.is_brightfield(leica_images.image(section.source_path))
+    elif src.endswith(JPEG_EXTENSIONS):         # (a brightfield JPEG likewise: its light background would frame the section)
+        masked = is_brightfield_picture(source)
     if masked and len(section.case_points) >= 3:
         # A slide scan holds more than one section (and debris); NeuroInfo's frames keep only what is inside the section's
         # outline, so everything outside the (possibly edited) outline is blanked here too. (So is a brightfield scan's white

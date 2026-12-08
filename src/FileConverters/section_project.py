@@ -289,11 +289,23 @@ class SlideInfo:
 
 
 JP2_SUFFIXES = (".jp2", ".j2k", ".j2c")    # single-image files: one section each (a .czi holds many)
+JPEG_SUFFIXES = (".jpg", ".jpeg")         # plain JPEG section images: one section each, like a .jp2 (user, 2026-12-08)
 JPX_SUFFIXES = (".jpx",)                   # a stack of sections already (NeuroInfo's, or this tool's): a project of its own
 
 
 def is_jp2(path):
     return path.lower().endswith(JP2_SUFFIXES)
+
+
+def is_jpeg(path):
+    return path.lower().endswith(JPEG_SUFFIXES)
+
+
+def jpeg_header(path):
+    """(width, height, channels) of a JPEG, from its header (PIL reads no pixels for it)."""
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.width, im.height, len(im.getbands())
 
 
 def is_jpx(path):
@@ -306,8 +318,8 @@ def is_leica(path):
 
 
 def is_single(path):
-    """A file of one section (a .jp2, or a Leica image): no scenes, its whole picture is the section's."""
-    return is_jp2(path) or is_leica(path)
+    """A file of one section (a .jp2, a .jpg, or a Leica image): no scenes, its whole picture is the section's."""
+    return is_jp2(path) or is_jpeg(path) or is_leica(path)
 
 
 def slide_name(path):
@@ -373,6 +385,9 @@ def scene_boxes(path):
     if is_jp2(path):
         w, h = jp2_header(path)[:2]
         return [(0, 0, w, h)]
+    if is_jpeg(path):
+        w, h = jpeg_header(path)[:2]
+        return [(0, 0, w, h)]
     return ns.czi_scenes(path)
 
 
@@ -393,6 +408,11 @@ def slide_info(path):
         chans = [c for c in ns.read_xmp_channels(path)[:nc]] if not path.lower().endswith((".j2k", ".j2c")) else []
         chans += [ns.ChannelInfo(f"channel {i}", DEFAULT_COLORS[min(i, 3)] if nc > 1 else (255, 255, 255)) for i in range(len(chans), nc)]
         return SlideInfo(path, 1, px, chans, os.path.getsize(path))
+    if is_jpeg(path):            # (a JPEG does not say its pixel size: 0, so step 1 asks for it)
+        nc = jpeg_header(path)[2]
+        chans = ([ns.ChannelInfo(name, rgb) for name, rgb in (("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255)))]
+                 if nc >= 3 else [ns.ChannelInfo("gray", (255, 255, 255))])
+        return SlideInfo(path, 1, 0.0, chans, os.path.getsize(path))
     boxes = ns.czi_scenes(path)
     with ns._czi_lock_for(path):
         cz = ns.czi_file(path)
@@ -450,6 +470,30 @@ def leica_overview(path, max_px):
     return gray, (0.0, 0.0, float(k)), rgb
 
 
+def jpeg_overview(path, max_px):
+    """(gray, (x0, y0, k), RGB) of a JPEG section image, shrunk to at most max_px on a side. A brightfield picture (dark tissue on a
+    light background, ns.is_brightfield_picture) has its gray turned round for outline detection, as a Leica brightfield scan's is;
+    its RGB is as it looks."""
+    img = ns.read_section_image(path)
+    h, w = img.shape[:2]
+    k = max(1.0, max(h, w) / max_px)
+    pw, ph = max(1, round(w / k)), max(1, round(h / k))
+    small = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA) if k > 1 else img
+    if small.ndim == 2:
+        small = small[:, :, None]
+    if ns.is_brightfield_picture(img):
+        mean = small.astype(np.float32).mean(2)
+        bg = float(np.percentile(mean, 95))
+        dark = np.clip((bg - mean) / max(bg, 1.0), 0, 1)
+        hi = max(float(np.percentile(dark[dark > 0], 99.5)) if (dark > 0).any() else 1.0, 1e-6)
+        gray = (np.clip(dark / hi, 0, 1) ** 0.6 * 255).astype(np.uint8)
+        rgb = np.repeat(small, 3, 2) if small.shape[2] == 1 else small[:, :, :3].copy()
+    else:
+        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)] if small.shape[2] >= 3 else [(255, 255, 255)]
+        gray, rgb = compose(small[:, :, :len(colors)].astype(np.float32), colors)
+    return gray, (0.0, 0.0, float(w / pw)), np.ascontiguousarray(rgb)
+
+
 def _overview_cache_file(path, max_px):
     st = os.stat(path)
     key = f"overview1|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{max_px}"
@@ -475,7 +519,8 @@ def overview(path, max_px=OVERVIEW_PX, color=False):
     colors = [c.color for c in info.channels]
     rgb = None
     if gray is not None:             # (the gray picture was cached; only the color is missing)
-        rgb = leica_overview(path, max_px)[2] if is_leica(path) else ns.czi_slide_thumbnail(path, max_px, colors=colors)[2]
+        rgb = (leica_overview(path, max_px)[2] if is_leica(path) else jpeg_overview(path, max_px)[2] if is_jpeg(path)
+               else ns.czi_slide_thumbnail(path, max_px, colors=colors)[2])
     elif is_leica(path):
         gray, geo, rgb = leica_overview(path, max_px)
     elif is_jp2(path):
@@ -486,6 +531,8 @@ def overview(path, max_px=OVERVIEW_PX, color=False):
         chans = (img[:, :, None] if img.ndim == 2 else img).astype(np.float32)
         gray, rgb = compose(chans, colors)
         geo = (0.0, 0.0, float(2 ** r))
+    elif is_jpeg(path):
+        gray, geo, rgb = jpeg_overview(path, max_px)
     elif color:
         gray, geo, rgb = ns.czi_slide_thumbnail(path, max_px, colors=colors)
     else:

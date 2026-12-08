@@ -2,13 +2,16 @@
 
 Slices: the plane at the chosen depth, with a side view along each edge: on the right the stack cut through the chosen point from top to
 bottom (y against z), below it cut from left to right (x against z), each as deep as the stack is in micrometres (planes further apart
-than pixels are stretched). Click or drag in any of the three to move the point; the wheel moves through the planes.
+than pixels are stretched). Click or drag in any of the three to move the point; the wheel moves through the planes. They can show the
+images, the 3D view's surfaces (below) cut through there, solid, or the images with those surfaces outlined.
 
-3D: the whole stack, see-through, turned with the mouse (drag), the wheel zooming, in perspective (nearer parts larger) or not. Drawn here (no graphics card needed): rays cast
+3D: the whole stack, see-through, turned with the mouse (drag), the wheel zooming, in perspective (nearer parts larger). Drawn here (no graphics card needed): rays cast
 through a copy of the stack of at most VOLUME_3D voxels a side, compiled with numba when it is installed (several pictures a second),
-else with numpy (slower). While the mouse moves, a coarser picture; a sharper one once it stops. Two ways of drawing it:
+else with numpy (slower). While the mouse moves, a coarser picture; a sharper one once it stops. Three ways of drawing it:
     translucent        each voxel as bright as it is and as opaque as it is bright: brighter structures hide what is behind them
     maximum intensity  the brightest voxel along each ray, per channel (nothing hides anything)
+    surfaces           solid: each channel's surface where it gets brighter than its threshold (a slider each), in a copy blurred by
+                       Smoothing; shaded by the surface's slant, lit from the eye. Where a surface is cut by the stack's edge, flat.
 
 The window is given what it needs from the viewer (how to read a plane, its colour maps), so that it does not import the viewer.
 The stack is read once, whole, into memory (STACK_BUDGET bytes at most: a bigger one is shrunk in x and y as it is read)."""
@@ -34,6 +37,7 @@ PREVIEW_SCALE = 0.5       # the 3D picture's size while the mouse moves, of the 
 SETTLE_MS = 120           # the sharper 3D picture is drawn this long after the mouse stops
 CROSS = "#ffd040"         # the chosen point's lines
 BOX = "#808080"           # the 3D view's outline of the stack
+BRICK = 8                 # surfaces: rays skip through blocks of this many voxels a side where no channel reaches its threshold
 BG = "#000000"
 
 
@@ -273,6 +277,221 @@ if numba is not None:
         return out
 
 
+# ------------------------------------------------------------------------------------------------------------------------- surfaces
+
+def smoothed(vol, sigma_um, spacing):
+    """vol (nc, nz, h, w uint8) blurred by a Gaussian of sigma_um (the same in um along x, y and z), for smoother surfaces. Without
+    scipy, or sigma 0: vol itself."""
+    if sigma_um <= 0:
+        return vol
+    try:
+        from scipy import ndimage
+    except ImportError:
+        return vol
+    sx, sy, sz = spacing
+    sig = (sigma_um / sz, sigma_um / sy, sigma_um / sx)
+    out = np.zeros_like(vol)
+    for c in range(vol.shape[0]):
+        if vol[c].any():
+            out[c] = np.clip(np.rint(ndimage.gaussian_filter(vol[c].astype(np.float32), sig, mode="nearest")), 0, 255)
+    return out
+
+
+def bricks(vol, b=BRICK):
+    """Per channel, the brightest voxel of each block of b x b x b and of the next block along each axis (a sample between two voxels
+    reads both): (nc, ceil(nz / b), ceil(h / b), ceil(w / b)) uint8. A ray skips a block where no channel reaches its threshold."""
+    nc, nz, h, w = vol.shape
+    pz, py, px = -nz % b, -h % b, -w % b
+    v = np.pad(vol, ((0, 0), (0, pz), (0, py), (0, px)))
+    m = v.reshape(nc, (nz + pz) // b, b, (h + py) // b, b, (w + px) // b, b).max(axis=(2, 4, 6))
+    for ax in (1, 2, 3):
+        a = np.moveaxis(m, ax, 0)
+        a[:-1] = np.maximum(a[:-1], a[1:])
+    return np.ascontiguousarray(m)
+
+
+def _shade(color, lam, entry):
+    """A surface point's colour: lit from the eye, lam the cosine between the surface and the view (entry: a cut face, flat)."""
+    lam = np.where(entry, 0.55, lam)
+    return color[None, :] * (0.2 + 0.8 * lam)[:, None] + (0.3 * np.where(entry, 0.0, lam) ** 24)[:, None]
+
+
+def _surface_numpy(vol, colors, thr, cam, out_w, out_h):
+    """As _surface_numba, with numpy: every ray at once, a step at a time (nearest voxel)."""
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
+    nc, nz, h, w = vol.shape
+    jj, ii = np.meshgrid(np.arange(out_w, dtype=np.float64), np.arange(out_h, dtype=np.float64))
+    p = origin[None, None, :] + jj[..., None] * du + ii[..., None] * dv
+    d = dir0[None, None, :] + jj[..., None] * ddu + ii[..., None] * ddv
+    u = d / np.linalg.norm(d, axis=2, keepdims=True)
+    dt = u * step_um * to_vox
+    hit_c = np.full((out_h, out_w), -1, np.int16)
+    hit_p = np.zeros((out_h, out_w, 3))
+    entry = np.zeros((out_h, out_w), bool)
+    seen = np.zeros((out_h, out_w), bool)
+    flat = vol.reshape(nc, -1)
+    for _ in range(steps):
+        xi, yi, zi = (np.rint(p[..., 0]).astype(np.int32), np.rint(p[..., 1]).astype(np.int32), np.rint(p[..., 2]).astype(np.int32))
+        inside = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h) & (zi >= 0) & (zi < nz)
+        todo = inside & (hit_c < 0)
+        if todo.any():
+            idx = (np.clip(zi, 0, nz - 1) * h + np.clip(yi, 0, h - 1)) * w + np.clip(xi, 0, w - 1)
+            for c in range(nc):
+                if thr[c] > 255:
+                    continue
+                new = todo & (flat[c, idx] >= thr[c])
+                hit_c[new], hit_p[new], entry[new] = c, p[new], ~seen[new]
+                todo &= ~new
+        seen |= inside
+        p += dt
+    out = np.zeros((out_h, out_w, 3), np.float32)
+    for c in range(nc):
+        m = hit_c == c
+        if not m.any():
+            continue
+        q = np.rint(hit_p[m]).astype(np.int64)
+        x, y, z = np.clip(q[:, 0], 0, w - 1), np.clip(q[:, 1], 0, h - 1), np.clip(q[:, 2], 0, nz - 1)
+        v = vol[c].astype(np.float32)
+        g = np.stack([(v[z, y, np.minimum(x + 1, w - 1)] - v[z, y, np.maximum(x - 1, 0)]) * 0.5 * to_vox[0],
+                      (v[z, np.minimum(y + 1, h - 1), x] - v[z, np.maximum(y - 1, 0), x]) * 0.5 * to_vox[1],
+                      (v[np.minimum(z + 1, nz - 1), y, x] - v[np.maximum(z - 1, 0), y, x]) * 0.5 * to_vox[2]], axis=1)
+        gn = np.linalg.norm(g, axis=1)
+        lam = np.abs((g * u[m]).sum(axis=1)) / np.maximum(gn, 1e-9)
+        out[m] = _shade(colors[c], lam, entry[m] | (gn < 1e-9))
+    return np.clip(out * 255, 0, 255).astype(np.uint8)
+
+
+if numba is not None:
+    @numba.njit(fastmath=True, cache=True, nogil=True)
+    def _tri(vol, c, x, y, z):
+        """Channel c of vol (nc, nz, h, w) at voxel coordinates (x, y, z), trilinear, clamped to the stack."""
+        nz, h, w = vol.shape[1], vol.shape[2], vol.shape[3]
+        x = min(max(x, 0.0), w - 1.0)
+        y = min(max(y, 0.0), h - 1.0)
+        z = min(max(z, 0.0), nz - 1.0)
+        x0, y0, z0 = int(x), int(y), int(z)
+        x1, y1, z1 = min(x0 + 1, w - 1), min(y0 + 1, h - 1), min(z0 + 1, nz - 1)
+        fx, fy, fz = x - x0, y - y0, z - z0
+        return (((vol[c, z0, y0, x0] * (1 - fx) + vol[c, z0, y0, x1] * fx) * (1 - fy)
+                 + (vol[c, z0, y1, x0] * (1 - fx) + vol[c, z0, y1, x1] * fx) * fy) * (1 - fz)
+                + ((vol[c, z1, y0, x0] * (1 - fx) + vol[c, z1, y0, x1] * fx) * (1 - fy)
+                   + (vol[c, z1, y1, x0] * (1 - fx) + vol[c, z1, y1, x1] * fx) * fy) * fz)
+
+    @numba.njit(parallel=True, fastmath=True, cache=True, nogil=True)
+    def _surface_numba(vol, brick, colors, thr, origin, du, dv, dir0, ddu, ddv, to_vox, steps, out_w, out_h, step_um):
+        """The surfaces picture (out_h, out_w, 3) uint8: each ray (as _camera gives them) stops where a channel first reaches its
+        threshold (thr: per channel, 0-255; above 255 none), placed between the two samples it lies between; the point is that
+        channel's colour, as lit from the eye: by the cosine between the brightness gradient there and the ray, with a highlight. A ray
+        that starts inside (the stack's edge cuts a surface) is flat. brick: as bricks(vol), to skip empty blocks."""
+        nc, nz, h, w = vol.shape
+        out = np.zeros((out_h, out_w, 3), np.uint8)
+        for i in numba.prange(out_h):
+            prev = np.zeros(nc)
+            dt = np.zeros(3)
+            for j in range(out_w):
+                px = origin[0] + j * du[0] + i * dv[0]
+                py = origin[1] + j * du[1] + i * dv[1]
+                pz = origin[2] + j * du[2] + i * dv[2]
+                ex = dir0[0] + j * ddu[0] + i * ddv[0]
+                ey = dir0[1] + j * ddu[1] + i * ddv[1]
+                ez = dir0[2] + j * ddu[2] + i * ddv[2]
+                n = math.sqrt(ex * ex + ey * ey + ez * ez)
+                ux, uy, uz = ex / n, ey / n, ez / n
+                dt[0] = ux * step_um * to_vox[0]
+                dt[1] = uy * step_um * to_vox[1]
+                dt[2] = uz * step_um * to_vox[2]
+                t0, t1 = 0.0, float(steps)
+                for a in range(3):
+                    p0 = px if a == 0 else (py if a == 1 else pz)
+                    d = dt[a]
+                    hi = (w if a == 0 else (h if a == 1 else nz)) - 1.0
+                    if abs(d) < 1e-12:
+                        if p0 < -0.5 or p0 > hi + 0.5:
+                            t1 = -1.0
+                    else:
+                        ta = (-0.5 - p0) / d
+                        tb = (hi + 0.5 - p0) / d
+                        if ta > tb:
+                            ta, tb = tb, ta
+                        t0 = max(t0, ta)
+                        t1 = min(t1, tb)
+                for c in range(nc):
+                    prev[c] = -1.0          # (-1: no sample before, the ray's first; -2: below, in a skipped block, not read)
+                hit_c, hit_t, entry = -1, 0.0, False
+                k = int(math.ceil(t0))
+                while k <= t1:
+                    x = px + k * dt[0]
+                    y = py + k * dt[1]
+                    z = pz + k * dt[2]
+                    bx = min(max(int(x), 0), w - 1) // BRICK
+                    by = min(max(int(y), 0), h - 1) // BRICK
+                    bz = min(max(int(z), 0), nz - 1) // BRICK
+                    near = False
+                    for c in range(nc):
+                        if brick[c, bz, by, bx] >= thr[c]:
+                            near = True
+                    if not near:
+                        for c in range(nc):
+                            prev[c] = -2.0
+                        k += 1
+                        continue
+                    best_t, best_c, best_entry = 1e30, -1, False
+                    for c in range(nc):
+                        if thr[c] > 255:
+                            continue
+                        v = _tri(vol, c, x, y, z)
+                        if v >= thr[c]:
+                            p = prev[c]
+                            if p == -2.0:
+                                p = _tri(vol, c, x - dt[0], y - dt[1], z - dt[2])
+                            if p < 0:
+                                tt, ent = float(k), True
+                            else:
+                                tt, ent = k - 1 + ((thr[c] - p) / (v - p) if v > p else 1.0), False
+                            if tt < best_t:
+                                best_t, best_c, best_entry = tt, c, ent
+                        prev[c] = v
+                    if best_c >= 0:
+                        hit_c, hit_t, entry = best_c, best_t, best_entry
+                        break
+                    k += 1
+                if hit_c < 0:
+                    continue
+                c = hit_c
+                lam = 0.55
+                if not entry:
+                    x = px + hit_t * dt[0]
+                    y = py + hit_t * dt[1]
+                    z = pz + hit_t * dt[2]
+                    gx = (_tri(vol, c, x + 1, y, z) - _tri(vol, c, x - 1, y, z)) * 0.5 * to_vox[0]
+                    gy = (_tri(vol, c, x, y + 1, z) - _tri(vol, c, x, y - 1, z)) * 0.5 * to_vox[1]
+                    gz = (_tri(vol, c, x, y, z + 1) - _tri(vol, c, x, y, z - 1)) * 0.5 * to_vox[2]
+                    g = math.sqrt(gx * gx + gy * gy + gz * gz)
+                    if g > 1e-9:
+                        lam = abs(gx * ux + gy * uy + gz * uz) / g
+                    else:
+                        entry = True
+                shade = 0.2 + 0.8 * lam
+                spec = 0.0 if entry else 0.3 * lam ** 24
+                out[i, j, 0] = min(255, int((colors[c, 0] * shade + spec) * 255))
+                out[i, j, 1] = min(255, int((colors[c, 1] * shade + spec) * 255))
+                out[i, j, 2] = min(255, int((colors[c, 2] * shade + spec) * 255))
+        return out
+
+
+def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0, perspective=True):
+    """The surfaces picture of vol (as smoothed() gives it), (out_h, out_w, 3) uint8: see _surface_numba. thr: per channel, 0-255."""
+    cam = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
+    colors = np.ascontiguousarray(colors, np.float32)
+    thr = np.ascontiguousarray(thr, np.float32)
+    if numba is not None:
+        origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
+        f8 = lambda a: np.ascontiguousarray(a, np.float64)        # noqa: E731
+        return _surface_numba(vol, brick, colors, thr, f8(origin), f8(du), f8(dv), f8(dir0), f8(ddu), f8(ddv), f8(to_vox), steps,
+                              out_w, out_h, float(step_um))
+    return _surface_numpy(vol, colors, thr, cam, out_w, out_h)
+
+
 def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True):
     """The 3D picture of vol (nc, nz, h, w uint8) seen after rotation `rot` (world -> view), (out_h, out_w, 3) uint8. spacing: a
     voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity."""
@@ -330,8 +549,12 @@ class StackWindow:
         self.gain = tk.DoubleVar(value=0.0)                 # brightness, as a power of 2 (white level / 2 ** gain)
         self.mode = tk.StringVar(value="slices")
         self.style = tk.StringVar(value="translucent")
-        self.perspective = tk.BooleanVar(value=True)
+        self.fine = tk.BooleanVar(value=True)               # 3D: drawn from a copy twice as detailed in x and y (when the stack is that big)
         self.density = tk.DoubleVar(value=0.0)              # translucent: how much light is absorbed, as a power of 2
+        self.thresh = [tk.DoubleVar(value=0.5) for _ in range(nc)]   # surfaces: each channel's, of its white level (0-1)
+        self.smooth_um = tk.DoubleVar(value=0.5)            # surfaces: the blur (Gaussian sigma, um) before thresholding
+        self.surf = None                                    # (surfaces: (key, smoothed copy, its blocks))
+        self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
         self.point = [entry.width // (2 * self.data.bin), entry.height // (2 * self.data.bin), min(max(z, 0), entry.nz - 1)]
         self.rot = self._start_rotation()
         self.zoom = 1.0
@@ -365,17 +588,56 @@ class StackWindow:
         ttk.Label(top, text="Brightness").pack(side=tk.LEFT)
         ttk.Scale(top, from_=-2, to=4, variable=self.gain, length=120, command=lambda _v: self._levels_changed()).pack(side=tk.LEFT)
 
+        self.sl_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
+        ttk.Label(self.sl_bar, text="Show").pack(side=tk.LEFT, padx=(0, 6))
+        for text, value in (("Images", "images"), ("Surfaces (cut)", "surfaces"), ("Images with surface outlines", "both")):
+            ttk.Radiobutton(self.sl_bar, text=text, value=value, variable=self.slice_show, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
+
         self.d3_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
-        for text, value in (("Translucent", "translucent"), ("Maximum intensity", "mip")):
+        for text, value in (("Translucent", "translucent"), ("Maximum intensity", "mip"), ("Surfaces", "surface")):
             ttk.Radiobutton(self.d3_bar, text=text, value=value, variable=self.style, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
         self.density_label = ttk.Label(self.d3_bar, text="Opacity")
         self.density_label.pack(side=tk.LEFT, padx=(8, 0))
         self.density_scale = ttk.Scale(self.d3_bar, from_=-4, to=4, variable=self.density, length=120, command=lambda _v: self.redraw())
         self.density_scale.pack(side=tk.LEFT)
-        ttk.Checkbutton(self.d3_bar, text="Perspective", variable=self.perspective, command=self.redraw).pack(side=tk.LEFT, padx=(12, 0))
+        can_fine = max(self.data.w, self.data.h) > VOLUME_3D
+        self.fine_check = ttk.Checkbutton(self.d3_bar, text="Finer detail (slower)" if can_fine else "Finer detail (already full)",
+                                          variable=self.fine, command=self._levels_changed, state=tk.NORMAL if can_fine else tk.DISABLED)
+        self.fine_check.pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(self.d3_bar, text="Reset view", command=self.reset_view).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom" + ("" if numba is not None else
                   "   (numba is not installed: drawn more slowly)"), style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
+
+        self.surf_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
+        # (always there, greyed when surfaces aren't shown: so that the picture below doesn't change size when they are)
+        self.surf_widgets, self.surf_swatches = [], []
+        lab = ttk.Label(self.surf_bar, text="Surface where brighter than:")
+        lab.pack(side=tk.LEFT, padx=(0, 4))
+        self.surf_widgets.append(lab)
+        for c, ch in enumerate(self.entry.channels):
+            r, g, b = (int(v * 255) for v in self.color(ch.lut))
+            box = tk.Frame(self.surf_bar, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}")
+            box.pack(side=tk.LEFT, padx=(8, 2))
+            self.surf_swatches.append((box, f"#{r:02x}{g:02x}{b:02x}", f"#{r // 3:02x}{g // 3:02x}{b // 3:02x}"))
+            lab = ttk.Label(self.surf_bar, text=ch.name)
+            lab.pack(side=tk.LEFT)
+            scale = ttk.Scale(self.surf_bar, from_=0.02, to=0.98, variable=self.thresh[c], length=110, command=lambda _v: self._moved())
+            scale.pack(side=tk.LEFT, padx=(2, 0))
+            self.surf_widgets += [lab, scale]
+        lab = ttk.Label(self.surf_bar, text="Smoothing")
+        lab.pack(side=tk.LEFT, padx=(14, 2))
+        smooth = ttk.Scale(self.surf_bar, from_=0, to=2, variable=self.smooth_um, length=90,
+                           command=lambda _v: self.smooth_label.config(text=f"{self.smooth_um.get():.1f} um"))
+        smooth.pack(side=tk.LEFT)
+        smooth.bind("<ButtonRelease-1>", lambda _e: self._showing_surfaces() and self.redraw())   # (blurring takes a moment: once let go)
+        self.smooth_label = ttk.Label(self.surf_bar, text=f"{self.smooth_um.get():.1f} um", width=7)
+        self.smooth_label.pack(side=tk.LEFT, padx=(2, 0))
+        self.surf_widgets += [lab, smooth, self.smooth_label]
+        self.win.update_idletasks()             # (the Slices and 3D rows as tall as each other: switching doesn't resize the picture)
+        tall = max(self.sl_bar.winfo_reqheight(), self.d3_bar.winfo_reqheight())
+        for bar in (self.sl_bar, self.d3_bar):
+            bar.config(height=tall)
+            bar.pack_propagate(False)
 
         self.status = ttk.Label(self.win, text="", anchor=tk.W, padding=(6, 2))
         self.status.pack(side=tk.BOTTOM, fill=tk.X)
@@ -435,19 +697,97 @@ class StackWindow:
         if self.closed:
             return
         if self.mode.get() == "3d":
+            self.sl_bar.pack_forget()
             self.d3_bar.pack(side=tk.TOP, fill=tk.X, after=self.top_bar)
             state = tk.NORMAL if self.style.get() == "translucent" else tk.DISABLED
             self.density_scale.state(["!disabled"] if state == tk.NORMAL else ["disabled"])
             self.canvas.config(cursor="fleur")
+            bar = self.d3_bar
         else:
             self.d3_bar.pack_forget()
+            self.sl_bar.pack(side=tk.TOP, fill=tk.X, after=self.top_bar)
             self.canvas.config(cursor="crosshair")
+            bar = self.sl_bar
+        self.surf_bar.pack(side=tk.TOP, fill=tk.X, after=bar)      # (the same thresholds and smoothing in both modes; always there)
+        using = self._showing_surfaces()
+        for wdg in self.surf_widgets:
+            wdg.state(["!disabled"] if using else ["disabled"])
+        for box, on, off in self.surf_swatches:
+            box.config(bg=on if using else off)
         if not self.ready:
             return
         if self.mode.get() == "3d":
             self.draw_3d(final=True)
         else:
             self.draw_slices()
+
+    def _showing_surfaces(self):
+        if self.mode.get() == "3d":
+            return self.style.get() == "surface"
+        return self.slice_show.get() != "images"
+
+    def _thresholds(self):
+        """Per channel, its surface threshold on the 3D copy's 0-255 scale (999: none, the channel off)."""
+        return [float(t.get()) * 255 if on.get() else 999.0 for t, on in zip(self.thresh, self.on)]
+
+    def _cuts(self, sizes):
+        """Slices: the surfaces cut through the point, as the plane and the two side views show it. sizes: their (width, height) on
+        the canvas. Per view, per channel, a mask (height, width) bool of where the channel is inside its surface (None: no surface):
+        the smoothed 3D copy, cut there (between its voxels, linearly), stretched to the view's size (bilinearly) and thresholded."""
+        d, (x, y, z) = self.data, self.point
+        vol = self._volume()
+        svol, _ = self._surface(vol, self._spacing())
+        nc, nz, h8, w8 = svol.shape
+        b = self.vol8_bin
+
+        def between(a, axis, at, n):         # (the cut at copy coordinate `at` along `axis`, between the two nearest voxels)
+            at = min(max(at, 0.0), n - 1.0)
+            i0 = int(at)
+            i1, f = min(i0 + 1, n - 1), at - int(at)
+            return np.take(a, i0, axis=axis).astype(np.float32) * (1 - f) + np.take(a, i1, axis=axis).astype(np.float32) * f
+
+        thr = self._thresholds()
+        out = {}
+        for name, size in zip(("xy", "yz", "xz"), sizes):
+            masks = []
+            for c in range(nc):
+                if thr[c] > 255:
+                    masks.append(None)
+                    continue
+                if name == "xy":
+                    a = svol[c, z].astype(np.float32)                                   # (rows y, columns x)
+                elif name == "yz":
+                    a = between(svol[c], 2, (x + 0.5) / b - 0.5, w8).T                 # (rows y, columns z)
+                else:
+                    a = between(svol[c], 1, (y + 0.5) / b - 0.5, h8)                   # (rows z, columns x)
+                big = np.asarray(Image.fromarray(np.ascontiguousarray(a, np.float32)).resize(size, Image.BILINEAR))
+                masks.append(big >= thr[c])
+            out[name] = masks
+        return out
+
+    def _paint_cut(self, img, masks, solid):
+        """img (h, w, 3) uint8 with the channels' surfaces in it: solid (filled with their colours, where channels overlap mixed
+        lighter) or as outlines (a pixel wide, lighter than the channel's colour) over the picture."""
+        colors = self._colors()
+        if solid:
+            out = np.zeros(img.shape, np.float32)
+            for c, m in enumerate(masks):
+                if m is not None:
+                    out[m] = np.maximum(out[m], colors[c] * 0.9)
+            return np.clip(out * 255, 0, 255).astype(np.uint8)
+        out = img.copy()
+        for c, m in enumerate(masks):
+            if m is None or not m.any():
+                continue
+            edge = m.copy()
+            inner = m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
+            edge[1:-1, 1:-1] &= ~inner
+            out[edge] = np.clip((colors[c] * 0.5 + 0.5) * 255, 0, 255).astype(np.uint8)
+        return out
+
+    def _spacing(self):
+        """The 3D copy's voxel size (x, y, z), um."""
+        return (self.data.px_um * self.vol8_bin, self.data.px_um * self.vol8_bin, self.data.z_um or self.data.px_um * self.vol8_bin)
 
     def _composite(self, arrays):
         if self.luts is None:
@@ -471,9 +811,14 @@ class StackWindow:
         xz = self._composite([d.vol[c, :, y, :] for c in range(nc)])                            # (rows z, columns x)
         big = Image.new("RGB", (cw, ch))
         smooth = Image.BILINEAR if s < 1 else Image.NEAREST
-        big.paste(Image.fromarray(xy).resize((W, H), smooth), (ox, oy))
-        big.paste(Image.fromarray(yz).resize((Z, H), smooth), self.layout["yz"][:2])
-        big.paste(Image.fromarray(xz).resize((W, Z), smooth), self.layout["xz"][:2])
+        sizes = ((W, H), (Z, H), (W, Z))
+        views = [np.asarray(Image.fromarray(a).resize(size, smooth)) for a, size in zip((xy, yz, xz), sizes)]
+        show = self.slice_show.get()
+        if show != "images":
+            cuts = self._cuts(sizes)
+            views = [self._paint_cut(v, cuts[name], show == "surfaces") for v, name in zip(views, ("xy", "yz", "xz"))]
+        for v, at in zip(views, ((ox, oy), self.layout["yz"][:2], self.layout["xz"][:2])):
+            big.paste(Image.fromarray(v), at)
         self.photo = ImageTk.PhotoImage(big)
         c = self.canvas
         c.delete("all")
@@ -494,11 +839,35 @@ class StackWindow:
 
     def _volume(self):
         levels = self._shown_levels()
-        key = tuple(levels)
+        fine = bool(self.fine.get())
+        key = (tuple(levels), fine)
         if self.vol8 is None or self.vol8_key != key:
-            self.vol8, self.vol8_bin = volume_8bit(self.data.vol, levels)
+            self.vol8 = None                                # (free the old copy first: the fine one is 4 times the size)
+            self.vol8, self.vol8_bin = volume_8bit(self.data.vol, levels, VOLUME_3D * (2 if fine else 1))
             self.vol8_key = key
         return self.vol8
+
+    def _surface(self, vol, spacing):
+        """Surfaces: the 3D copy blurred by Smoothing, and its blocks (bricks()); made again when the copy or Smoothing changes."""
+        sigma = round(float(self.smooth_um.get()), 1)
+        key = (self.vol8_key, sigma)
+        if self.surf is None or self.surf[0] != key:
+            self.surf = None
+            self.status.config(text=f"Smoothing ({sigma:.1f} um) ...")
+            self.win.update_idletasks()
+            svol = smoothed(vol, sigma, spacing)
+            self.surf = (key, svol, bricks(svol))
+        return self.surf[1], self.surf[2]
+
+    def _moved(self):
+        """A surface threshold moved: in 3D a coarse picture now, the sharp one once it stops; slices are quick to draw again."""
+        if not self.ready or self.closed or not self._showing_surfaces():
+            return
+        if self.mode.get() == "3d":
+            self.draw_3d(final=False)
+            self._settle()
+        else:
+            self.draw_slices()
 
     def _colors(self):
         return np.array([self.color(ch.lut) for ch in self.entry.channels], np.float32)
@@ -507,17 +876,26 @@ class StackWindow:
         """Draw the 3D picture: coarse at once (final False: the mouse is moving), or sharp in a thread (final True)."""
         vol = self._volume()
         cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
-        spacing = (self.data.px_um * self.vol8_bin, self.data.px_um * self.vol8_bin, self.data.z_um or self.data.px_um * self.vol8_bin)
+        spacing = self._spacing()
         mode = 0 if self.style.get() == "translucent" else 1
         size = np.array(vol.shape[:0:-1]) * np.array(spacing)
         density = 32 * 2 ** float(self.density.get()) / float(np.linalg.norm(size))   # (per um: a fully bright voxel opaque in 1/32 of the way across)
-        rot, zoom, colors, persp = self.rot.copy(), self.zoom, self._colors(), bool(self.perspective.get())
+        rot, zoom, colors, persp = self.rot.copy(), self.zoom, self._colors(), True
+        if self.style.get() == "surface":
+            svol, brick = self._surface(vol, spacing)
+            thr = self._thresholds()
+
+            def draw(w, h, smooth):
+                return render_surface(svol, brick, colors, thr, rot, spacing, w, h, zoom, perspective=persp)
+        else:
+            def draw(w, h, smooth):
+                return render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=smooth, perspective=persp)
         self.render_gen += 1
         gen = self.render_gen
         if not final:
             w, h = max(8, int(cw * PREVIEW_SCALE)), max(8, int(ch * PREVIEW_SCALE))
             t0 = time.perf_counter()
-            img = render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=False, perspective=persp)
+            img = draw(w, h, False)
             self._show_3d(img, cw, ch, rot, spacing, zoom, persp, time.perf_counter() - t0, False)
             return
 
@@ -525,7 +903,7 @@ class StackWindow:
 
         def work():                     # (in a thread: Tk is not called from it, the picture is picked up by poll)
             t0 = time.perf_counter()
-            done["img"] = render(vol, colors, rot, spacing, cw, ch, zoom, mode, density, smooth=True, perspective=persp)
+            done["img"] = draw(cw, ch, True)
             done["took"] = time.perf_counter() - t0
 
         def poll():

@@ -4,7 +4,7 @@ Slices: the plane at the chosen depth, with a side view along each edge: on the 
 bottom (y against z), below it cut from left to right (x against z), each as deep as the stack is in micrometres (planes further apart
 than pixels are stretched). Click or drag in any of the three to move the point; the wheel moves through the planes.
 
-3D: the whole stack, see-through, turned with the mouse (drag), the wheel zooming. Drawn here (no graphics card needed): rays cast
+3D: the whole stack, see-through, turned with the mouse (drag), the wheel zooming, in perspective (nearer parts larger) or not. Drawn here (no graphics card needed): rays cast
 through a copy of the stack of at most VOLUME_3D voxels a side, compiled with numba when it is installed (several pictures a second),
 else with numpy (slower). While the mouse moves, a coarser picture; a sharper one once it stops. Two ways of drawing it:
     translucent        each voxel as bright as it is and as opaque as it is bright: brighter structures hide what is behind them
@@ -29,6 +29,7 @@ except ImportError:                 # (installed with the ABC atlas browser's pa
 
 STACK_BUDGET = 1.0e9      # bytes of the stack (16-bit) kept in memory; a bigger one is binned in x and y as it is read
 VOLUME_3D = 256           # longest side (x or y) of the copy the 3D view is drawn from, in voxels
+FOV = 40                  # the perspective view's angle (degrees) across the stack's bounding sphere, unzoomed
 PREVIEW_SCALE = 0.5       # the 3D picture's size while the mouse moves, of the full one
 SETTLE_MS = 120           # the sharper 3D picture is drawn this long after the mouse stops
 CROSS = "#ffd040"         # the chosen point's lines
@@ -102,33 +103,55 @@ def volume_8bit(vol, levels, side=VOLUME_3D):
 
 # --------------------------------------------------------------------------------------------------------------------------- 3D rays
 
-def _camera(rot, shape, spacing, out_w, out_h, zoom):
-    """The rays of the 3D picture: (origin of pixel (0, 0) in voxel coordinates x, y, z; the step to the next column; to the next row;
-    the step along a ray; the number of steps). The stack is centred, seen along the view's z (into the screen) after `rot` (3 x 3,
-    world -> view). spacing: (x, y, z) size of a voxel in um."""
+def _camera(rot, shape, spacing, out_w, out_h, zoom, perspective=False):
+    """The rays of the 3D picture, one per pixel (column j, row i): it starts at origin + j * du + i * dv (voxel coordinates x, y, z) and
+    goes along dir0 + j * ddu + i * ddv (um, not normalised), in steps of step_um, at most `steps`. The stack is centred, seen along the
+    view's z (into the screen) after `rot` (3 x 3, world -> view). spacing: (x, y, z) size of a voxel in um. Without perspective the rays
+    are parallel (each its own start); with it they all start at the eye, FOV degrees across the stack's bounding sphere at zoom 1.
+    Returns (origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project): project(points um, relative to the stack's centre,
+    (n, 3)) -> picture (column, row), for the outline."""
     nz, h, w = shape
     sx, sy, sz = spacing
     half = np.array([(w - 1) * sx, (h - 1) * sy, (nz - 1) * sz]) / 2
-    diag = 2 * float(np.linalg.norm(half)) or 1.0
-    ppu = zoom * min(out_w, out_h) / diag                   # screen pixels per um
+    r = float(np.linalg.norm(half)) or 1.0                  # (the bounding sphere's radius, um)
     inv = rot.T                                             # view -> world
     to_vox = np.array([1 / sx, 1 / sy, 1 / sz])
     right, down, ahead = inv[:, 0], inv[:, 1], inv[:, 2]
-    depth = diag / 2
-    corner = -right * (out_w / 2) / ppu - down * (out_h / 2) / ppu - ahead * depth
-    origin = (corner + half) * to_vox
-    du = right / ppu * to_vox
-    dv = down / ppu * to_vox
+    cx, cy = out_w / 2, out_h / 2
     step_um = min(sx, sy, sz) * 0.8
-    dt = ahead * step_um * to_vox
-    return origin, du, dv, dt, int(diag / step_um) + 2, step_um
+    if perspective:
+        dist = r / math.sin(math.radians(FOV / 2))          # (the eye from the centre: the sphere just fits the view at zoom 1)
+        f = zoom * min(cx, cy) / math.tan(math.radians(FOV / 2))   # (picture pixels per unit of tangent)
+        eye = half - ahead * dist
+        origin, du, dv = eye * to_vox, np.zeros(3), np.zeros(3)
+        dir0, ddu, ddv = ahead - right * cx / f - down * cy / f, right / f, down / f
+        steps = int((dist + r) / step_um) + 2
+
+        def project(p):
+            v = p @ rot.T
+            depth = np.maximum(v[:, 2] + dist, 1e-6)
+            return np.stack([cx + f * v[:, 0] / depth, cy + f * v[:, 1] / depth], axis=1)
+    else:
+        ppu = zoom * min(cx, cy) / r                        # (picture pixels per um)
+        corner = -right * cx / ppu - down * cy / ppu - ahead * r
+        origin, du, dv = (corner + half) * to_vox, right / ppu * to_vox, down / ppu * to_vox
+        dir0, ddu, ddv = ahead.copy(), np.zeros(3), np.zeros(3)
+        steps = int(2 * r / step_um) + 2
+
+        def project(p):
+            v = p @ rot.T
+            return np.stack([cx + ppu * v[:, 0], cy + ppu * v[:, 1]], axis=1)
+    return origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project
 
 
-def _render_numpy(vol, colors, origin, du, dv, dt, steps, out_w, out_h, mode, density, step_um):
+def _render_numpy(vol, colors, cam, out_w, out_h, mode, density):
     """As _render_numba, with numpy: every ray at once, a step at a time (nearest voxel)."""
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
     nc, nz, h, w = vol.shape
-    jj, ii = np.meshgrid(np.arange(out_w, dtype=np.float32), np.arange(out_h, dtype=np.float32))
+    jj, ii = np.meshgrid(np.arange(out_w, dtype=np.float64), np.arange(out_h, dtype=np.float64))
     p = origin[None, None, :] + jj[..., None] * du + ii[..., None] * dv
+    d = dir0[None, None, :] + jj[..., None] * ddu + ii[..., None] * ddv
+    dt = d / np.linalg.norm(d, axis=2, keepdims=True) * step_um * to_vox
     acc = np.zeros((out_h, out_w, 3), np.float32)
     trans = np.ones((out_h, out_w), np.float32)
     best = np.zeros((nc, out_h, out_w), np.float32)
@@ -154,19 +177,28 @@ def _render_numpy(vol, colors, origin, du, dv, dt, steps, out_w, out_h, mode, de
 
 if numba is not None:
     @numba.njit(parallel=True, fastmath=True, cache=True, nogil=True)
-    def _render_numba(vol, colors, origin, du, dv, dt, steps, out_w, out_h, mode, density, step_um, smooth):
-        """The 3D picture (out_h, out_w, 3) uint8: a ray per pixel through vol (nc, nz, h, w uint8), from origin + column * du + row
-        * dv, `steps` steps of dt (voxel coordinates x, y, z). mode 0: translucent (front to back: a sample's colour
-        is its channels' colours by their brightness, its opacity 1 - exp(-density * total brightness * step)); 1: maximum intensity. colors: (nc, 3), 0-1. smooth: trilinear samples, else the nearest voxel."""
+    def _render_numba(vol, colors, origin, du, dv, dir0, ddu, ddv, to_vox, steps, out_w, out_h, mode, density, step_um, smooth):
+        """The 3D picture (out_h, out_w, 3) uint8: a ray per pixel through vol (nc, nz, h, w uint8), as _camera gives them. mode 0:
+        translucent (front to back: a sample's colour is its channels' colours by their brightness, its opacity
+        1 - exp(-density * total brightness * step)); 1: maximum intensity. colors: (nc, 3), 0-1. smooth: trilinear samples, else the
+        nearest voxel."""
         nc, nz, h, w = vol.shape
         out = np.zeros((out_h, out_w, 3), np.uint8)
         for i in numba.prange(out_h):
             best = np.zeros(nc, np.float32)
             s = np.zeros(nc, np.float32)
+            dt = np.zeros(3)
             for j in range(out_w):
                 px = origin[0] + j * du[0] + i * dv[0]
                 py = origin[1] + j * du[1] + i * dv[1]
                 pz = origin[2] + j * du[2] + i * dv[2]
+                ex = dir0[0] + j * ddu[0] + i * ddv[0]
+                ey = dir0[1] + j * ddu[1] + i * ddv[1]
+                ez = dir0[2] + j * ddu[2] + i * ddv[2]
+                n = math.sqrt(ex * ex + ey * ey + ez * ez)
+                dt[0] = ex / n * step_um * to_vox[0]
+                dt[1] = ey / n * step_um * to_vox[1]
+                dt[2] = ez / n * step_um * to_vox[2]
                 # (where the ray is inside the stack: the slabs of x, y and z)
                 t0, t1 = 0.0, float(steps)
                 for a in range(3):
@@ -241,37 +273,37 @@ if numba is not None:
         return out
 
 
-def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True):
+def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True):
     """The 3D picture of vol (nc, nz, h, w uint8) seen after rotation `rot` (world -> view), (out_h, out_w, 3) uint8. spacing: a
     voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity."""
-    origin, du, dv, dt, steps, step_um = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom)
+    cam = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
     colors = np.ascontiguousarray(colors, np.float32)
     if numba is not None:
-        return _render_numba(vol, colors, origin.astype(np.float64), du.astype(np.float64), dv.astype(np.float64),
-                             dt.astype(np.float64), steps, out_w, out_h, mode, float(density), float(step_um), bool(smooth))
-    return _render_numpy(vol, colors, origin, du, dv, dt, steps, out_w, out_h, mode, density, step_um)
+        origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
+        f8 = lambda a: np.ascontiguousarray(a, np.float64)        # noqa: E731
+        return _render_numba(vol, colors, f8(origin), f8(du), f8(dv), f8(dir0), f8(ddu), f8(ddv), f8(to_vox), steps, out_w, out_h,
+                             mode, float(density), float(step_um), bool(smooth))
+    return _render_numpy(vol, colors, cam, out_w, out_h, mode, density)
 
 
-def box_lines(rot, shape, spacing, out_w, out_h, zoom=1.0):
+def box_lines(rot, shape, spacing, out_w, out_h, zoom=1.0, perspective=True):
     """The stack's outline in the 3D picture: 12 lines ((x0, y0), (x1, y1)) in picture pixels; the first 4 those of plane 1's face."""
-    origin, du, dv, _, _, _ = _camera(rot, shape, spacing, out_w, out_h, zoom)
+    project = _camera(rot, shape, spacing, out_w, out_h, zoom, perspective)[-1]
     nz, h, w = shape
-    m = np.linalg.pinv(np.stack([du, dv], axis=1))          # voxel offset -> (column, row) (the ray direction drops out)
-    corners = {}
-    for x in (0, w - 1):
-        for y in (0, h - 1):
-            for z in (0, nz - 1):
-                corners[(x, y, z)] = m @ (np.array([x, y, z], float) - origin)
-    x1, y1, z1 = w - 1, h - 1, nz - 1
-    edges = [((0, 0, 0), (x1, 0, 0)), ((x1, 0, 0), (x1, y1, 0)), ((x1, y1, 0), (0, y1, 0)), ((0, y1, 0), (0, 0, 0)),
-             ((0, 0, z1), (x1, 0, z1)), ((x1, 0, z1), (x1, y1, z1)), ((x1, y1, z1), (0, y1, z1)), ((0, y1, z1), (0, 0, z1)),
-             ((0, 0, 0), (0, 0, z1)), ((x1, 0, 0), (x1, 0, z1)), ((x1, y1, 0), (x1, y1, z1)), ((0, y1, 0), (0, y1, z1))]
-    return [(tuple(corners[a]), tuple(corners[b])) for a, b in edges]
+    half = np.array([(w - 1) * spacing[0], (h - 1) * spacing[1], (nz - 1) * spacing[2]]) / 2
+    keys = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    pts = project(np.array([[(2 * x - 1), (2 * y - 1), (2 * z - 1)] for x, y, z in keys], float) * half)
+    at = {k: tuple(p) for k, p in zip(keys, pts)}
+    edges = [((0, 0, 0), (1, 0, 0)), ((1, 0, 0), (1, 1, 0)), ((1, 1, 0), (0, 1, 0)), ((0, 1, 0), (0, 0, 0)),
+             ((0, 0, 1), (1, 0, 1)), ((1, 0, 1), (1, 1, 1)), ((1, 1, 1), (0, 1, 1)), ((0, 1, 1), (0, 0, 1)),
+             ((0, 0, 0), (0, 0, 1)), ((1, 0, 0), (1, 0, 1)), ((1, 1, 0), (1, 1, 1)), ((0, 1, 0), (0, 1, 1))]
+    return [(at[a], at[b]) for a, b in edges]
 
 
 def turn(rot, dx, dy, speed=0.01):
-    """`rot` turned by a mouse drag of (dx, dy) screen pixels: about the screen's vertical axis for dx, its horizontal for dy."""
-    a, b = dx * speed, -dy * speed
+    """`rot` turned by a mouse drag of (dx, dy) screen pixels: about the screen's vertical axis for dx, its horizontal for dy. The near
+    side follows the mouse (dragging right brings the left side forward), as if grabbing the front of the stack."""
+    a, b = -dx * speed, dy * speed
     yaw = np.array([[math.cos(a), 0, math.sin(a)], [0, 1, 0], [-math.sin(a), 0, math.cos(a)]])
     pitch = np.array([[1, 0, 0], [0, math.cos(b), -math.sin(b)], [0, math.sin(b), math.cos(b)]])
     return pitch @ yaw @ rot
@@ -298,6 +330,7 @@ class StackWindow:
         self.gain = tk.DoubleVar(value=0.0)                 # brightness, as a power of 2 (white level / 2 ** gain)
         self.mode = tk.StringVar(value="slices")
         self.style = tk.StringVar(value="translucent")
+        self.perspective = tk.BooleanVar(value=True)
         self.density = tk.DoubleVar(value=0.0)              # translucent: how much light is absorbed, as a power of 2
         self.point = [entry.width // (2 * self.data.bin), entry.height // (2 * self.data.bin), min(max(z, 0), entry.nz - 1)]
         self.rot = self._start_rotation()
@@ -339,6 +372,7 @@ class StackWindow:
         self.density_label.pack(side=tk.LEFT, padx=(8, 0))
         self.density_scale = ttk.Scale(self.d3_bar, from_=-4, to=4, variable=self.density, length=120, command=lambda _v: self.redraw())
         self.density_scale.pack(side=tk.LEFT)
+        ttk.Checkbutton(self.d3_bar, text="Perspective", variable=self.perspective, command=self.redraw).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(self.d3_bar, text="Reset view", command=self.reset_view).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom" + ("" if numba is not None else
                   "   (numba is not installed: drawn more slowly)"), style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
@@ -477,21 +511,21 @@ class StackWindow:
         mode = 0 if self.style.get() == "translucent" else 1
         size = np.array(vol.shape[:0:-1]) * np.array(spacing)
         density = 32 * 2 ** float(self.density.get()) / float(np.linalg.norm(size))   # (per um: a fully bright voxel opaque in 1/32 of the way across)
-        rot, zoom, colors = self.rot.copy(), self.zoom, self._colors()
+        rot, zoom, colors, persp = self.rot.copy(), self.zoom, self._colors(), bool(self.perspective.get())
         self.render_gen += 1
         gen = self.render_gen
         if not final:
             w, h = max(8, int(cw * PREVIEW_SCALE)), max(8, int(ch * PREVIEW_SCALE))
             t0 = time.perf_counter()
-            img = render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=False)
-            self._show_3d(img, cw, ch, rot, spacing, zoom, time.perf_counter() - t0, False)
+            img = render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=False, perspective=persp)
+            self._show_3d(img, cw, ch, rot, spacing, zoom, persp, time.perf_counter() - t0, False)
             return
 
         done = {}
 
         def work():                     # (in a thread: Tk is not called from it, the picture is picked up by poll)
             t0 = time.perf_counter()
-            done["img"] = render(vol, colors, rot, spacing, cw, ch, zoom, mode, density, smooth=True)
+            done["img"] = render(vol, colors, rot, spacing, cw, ch, zoom, mode, density, smooth=True, perspective=persp)
             done["took"] = time.perf_counter() - t0
 
         def poll():
@@ -500,11 +534,11 @@ class StackWindow:
             if "img" not in done:
                 self.win.after(15, poll)
                 return
-            self._show_3d(done["img"], cw, ch, rot, spacing, zoom, done["took"], True)
+            self._show_3d(done["img"], cw, ch, rot, spacing, zoom, persp, done["took"], True)
         threading.Thread(target=work, daemon=True).start()
         self.win.after(15, poll)
 
-    def _show_3d(self, img, cw, ch, rot, spacing, zoom, took, final):
+    def _show_3d(self, img, cw, ch, rot, spacing, zoom, persp, took, final):
         if self.closed:
             return
         pic = Image.fromarray(img)
@@ -514,7 +548,7 @@ class StackWindow:
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, anchor=tk.NW, image=self.photo)
-        for k, (a, b) in enumerate(box_lines(rot, self.vol8.shape[1:], spacing, cw, ch, zoom)):
+        for k, (a, b) in enumerate(box_lines(rot, self.vol8.shape[1:], spacing, cw, ch, zoom, persp)):
             c.create_line(*a, *b, fill="#c08040" if k < 4 else BOX)
         d = self.data
         self.status.config(text=f"{d.w * d.px_um:.0f} x {d.h * d.px_um:.0f} x {(d.entry.nz - 1) * (d.z_um or d.px_um):.0f} um, "
@@ -525,7 +559,7 @@ class StackWindow:
 
     def _start_rotation(self):
         """Looking at the stack a little from the side and above, plane 1 at the top."""
-        return turn(turn(np.eye(3), math.radians(30) / 0.01, 0), 0, math.radians(25) / 0.01)
+        return turn(turn(np.eye(3), -math.radians(30) / 0.01, 0), 0, -math.radians(25) / 0.01)
 
     def reset_view(self):
         self.rot, self.zoom = self._start_rotation(), 1.0

@@ -200,7 +200,7 @@ PIXEL_GRID_COLOR = "#484848"     # lines along the pixels' edges at MAX_ZOOM, on
 THEMES = {
     "light": {"bg": "SystemButtonFace", "fg": "SystemButtonText", "field": "SystemWindow", "field_fg": "SystemWindowText",
               "muted": "#555555", "link": "#2060b0", "warn": "#c03030", "bad": "#999999",
-              "dim": "#7a7a7a", "link_dim": "#7f9fcb",
+              "dim": "#7a7a7a", "link_dim": "#7f9fcb", "menu_off": "#9a9a9a",
               "idle": "#e8e8e8", "idle_hover": "#d8d8d8", "idle_fg": "black", "selected": "#2f6fd4",
               "grid": "#f4f4f4", "tile": "white", "tile_line": "#d0d0d0", "tile_sel": "#cfe0fa", "tile_text": "black",
               "placeholder": "#e6e6e6", "placeholder_fg": "#777777", "download_bar": "#707070",
@@ -209,7 +209,7 @@ THEMES = {
               "off_white": "#e4e4e4", "off_line": "#999999"},
     "dark": {"bg": "#2b2b2b", "fg": "#e6e6e6", "field": "#1e1e1e", "field_fg": "#e6e6e6",
              "muted": "#a8a8a8", "link": "#6ea8ff", "warn": "#ff6b6b", "bad": "#7a7a7a",
-             "dim": "#9a9a9a", "link_dim": "#4d76b3",
+             "dim": "#9a9a9a", "link_dim": "#4d76b3", "menu_off": "#7a7a7a",
              "idle": "#3c3c3c", "idle_hover": "#4a4a4a", "idle_fg": "#e6e6e6", "selected": "#2f6fd4",
              "grid": "#232323", "tile": "#363636", "tile_line": "#4a4a4a", "tile_sel": "#28466f", "tile_text": "#e6e6e6",
              "placeholder": "#444444", "placeholder_fg": "#9a9a9a", "download_bar": "#ffffff",
@@ -273,6 +273,24 @@ def style_theme(root, name, native):
             root.option_add(key, value)
     for name_, key in (("Muted.TLabel", "muted"), ("Link.TLabel", "link"), ("Warn.TLabel", "warn")):
         style.configure(name_, foreground=PAL[key])
+
+
+def menu_entry(menu, index, usable, command, **options):
+    """Menu entry `index`: usable (running `command`), or greyed. Greyed is not Tk's disabled state: Tk on Windows draws a disabled
+    entry's text "embossed" (a light copy under it, offset), whatever its disabledforeground, and on the dark theme's menus that looks
+    blurred, not dimmer. So a greyed entry stays enabled, in plain grey (PAL["menu_off"]), not lit up under the pointer, and does nothing.
+    options: other entry options (label, ...)."""
+    if usable:
+        menu.entryconfigure(index, state=tk.NORMAL, command=command, foreground="", activeforeground="", activebackground="", **options)
+    else:
+        menu.entryconfigure(index, state=tk.NORMAL, command=lambda: None, foreground=PAL["menu_off"],
+                            activeforeground=PAL["menu_off"], activebackground=menu.cget("background"), **options)
+
+
+def add_menu_entry(menu, label, command, usable=True):
+    """A command at the end of `menu`, greyed if not usable (see menu_entry)."""
+    menu.add_command(label=label)
+    menu_entry(menu, "end", usable, command)
 
 
 def style_toggle(button, on):
@@ -5598,15 +5616,14 @@ class XlefViewer:
         """AutoUpdate's news, on the update menu: "Updating..." (the item disabled meanwhile, so that a second download can't start),
         "Updated: restart to use it" (the item then restarts the viewer), or None: back to "Updates available (n)"."""
         if text is None:
-            self.update_menu.entryconfigure(0, state=tk.NORMAL, command=self.update_app)
+            menu_entry(self.update_menu, 0, True, self.update_app)
             self._update_menu_label(getattr(self, "update_count", 0))
             return
         self.menubar.entryconfigure(self.update_menu_index, label=text)
         if text == "Updating...":
-            self.update_menu.entryconfigure(0, label="Downloading the update...", state=tk.DISABLED)
+            menu_entry(self.update_menu, 0, False, None, label="Downloading the update...")
         else:
-            self.update_menu.entryconfigure(0, label="Restart the viewer now", state=tk.NORMAL,
-                                            command=lambda: self._restart_over(self._on_top()))
+            menu_entry(self.update_menu, 0, True, lambda: self._restart_over(self._on_top()), label="Restart the viewer now")
 
     def _auto_failed(self, text):
         """The automatic update could not be applied: the menu says so ("Update failed"), and its item tells why (and can try again)."""
@@ -5916,14 +5933,14 @@ class XlefViewer:
             label, usable = f"Make pyramids for \"{name}\" (none needed)", False
         else:
             label, usable = f"Make pyramids for \"{name}\"...", True
-        self.file_menu.entryconfigure(self.pyramid_menu_index, label=label, state=tk.NORMAL if usable else tk.DISABLED)
+        menu_entry(self.file_menu, self.pyramid_menu_index, usable, self.make_pyramids_command, label=label)
         if pid is None or not self._is_lif_project(pid):
             label, usable = SAVE_XLEF_MENU, False
         elif self.xlef_job is not None:
             label, usable = "Save as .xlef (being saved)...", False
         else:
             label, usable = "Save as .xlef (for faster editing)...", True
-        self.file_menu.entryconfigure(self.xlef_menu_index, label=label, state=tk.NORMAL if usable else tk.DISABLED)
+        menu_entry(self.file_menu, self.xlef_menu_index, usable, self.save_as_xlef_command, label=label)
 
     def make_pyramids_command(self):
         """File > Make pyramids for "name"...: for the experiment of the selected row, or the only one open."""
@@ -5972,15 +5989,14 @@ class XlefViewer:
         time_text = "under a minute or two" if seconds < 90 else f"roughly {minutes} minutes"
         total = len(self._entries_of(pid))
         message = (
-            f"\"{name}\" has no pyramids for {len(can)} of its {total} image{'s' * (total != 1)}. These are reduced resolution copies of images "
-            f"which greatly speed up display when zoomed out.\n\n"
+            f"{len(can)} of the {total} image{'s' * (total != 1)} in \"{name}\" can get a pyramid: reduced resolution copies of the image, "
+            f"which greatly speed up display when zoomed out.{self._not_made_note(total - len(can) - len(cannot), cannot)}\n\n"
             f"Making them adds about {extra / 1e9:.1f} GB of files"
             + (f" (about {100 * extra / full:.0f}% more than the full images)" if full > 1 else "")
             + f" and is estimated to take {time_text} for all {planes} channels.\n\n"
             f"Making pyramids will write a new project, \"{os.path.basename(new_xlef)}\", and a new pyramid folder alongside the existing project, "
             f"and the original project will not be altered. Both projects will refer to the same full-resolution images, so they must stay where they are, and neither project should move or rename them. Annotations "
-            f"and other changes made later in either project won't be visible in the other."
-            + (f"\n\nNot made: {len(cannot)} image{'s' * (len(cannot) != 1)} (online-only, inside a .lif file, or small already)." if cannot else ""))
+            f"and other changes made later in either project won't be visible in the other.")
         unsaved = bool(self._unsaved_names(pid) or self._linked_projects([pid]) - {pid})
         if unsaved:                     # (the new project is copied from the files: changes not saved yet wouldn't be in it)
             message += (f"\n\n\"{name}\" has unsaved changes. They are saved first, so that the new project has them too.")
@@ -6101,6 +6117,27 @@ class XlefViewer:
                           [("Close the original and open it" if old else "Open it", "open"), ("Not now", None)]) == "open":
                 self._open_pyramid_project(pid, result)
         self._run_pyramids(pid, [entry], copy_xlef, job=job, made=made)
+
+    @staticmethod
+    def _not_made_note(have, cannot):
+        """For the Make pyramids question: what the other images are, by why they get none, e.g. " The other 10: 1 has one already, 9
+        are small already (1024 pixels or less)." (have: how many have a pyramid; cannot: [(name, why not)], see _pyramid_candidates)."""
+        why = collections.Counter(reason for _, reason in cannot)
+        if have:
+            why["it has a pyramid already"] += have
+        if not why:
+            return ""
+        short = {"it has a pyramid already": ("has one already", "have one already"),
+                 "it is small already": (f"is small already ({xlef_pyramids.MIN_IMAGE} pixels or less)",
+                                         f"are small already ({xlef_pyramids.MIN_IMAGE} pixels or less)"),
+                 "its files are online-only (download them first)": ("is online-only (download it first)",
+                                                                       "are online-only (download them first)"),
+                 "its data is inside a .lif file": ("is inside a .lif file", "are inside a .lif file"),
+                 "some of its files are missing": ("has files missing", "have files missing"),
+                 "the viewer cannot read it": ("can't be read", "can't be read")}
+        parts = [f"{n} {short[r][n != 1] if r in short else r.removeprefix('it ').removeprefix('its ')}" for r, n in why.most_common()]
+        n = sum(why.values())
+        return f" The other {n}: {', '.join(parts)}." if n > 1 else f" The other one {parts[0][2:]}."
 
     def _open_pyramid_project(self, pid, new_xlef):
         """Open the copy with pyramids in place of experiment `pid`: `pid` is closed first (asking to save anything not saved yet; Cancel
@@ -11110,8 +11147,8 @@ class XlefViewer:
                                  command=lambda: self.make_pyramids(pid))
             if self._is_lif_project(pid) and self.xlef_job is None:
                 menu.add_command(label="Save as .xlef (for faster editing)...", command=lambda: self.save_as_xlef(pid))
-            menu.add_command(label=f"Save project {self.projects[pid]['name']}", command=lambda: self.save_annotations([pid]),
-                             state=tk.NORMAL if self._unsaved_names(pid) else tk.DISABLED)
+            add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid]),
+                           bool(self._unsaved_names(pid)))
             menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
 
     def _item_menu(self, item, x_root, y_root):
@@ -11123,14 +11160,13 @@ class XlefViewer:
             # (Every resolution of it on this computer: greyed. Looks at the files (os.stat) and its pyramid's small .xlif files.)
             here = item not in self.download_progress and all(o["state"] == "here" for o in self._download_options(item))
             if item in self.download_progress or here:
-                menu.add_command(label="Download higher resolution images" + (" (downloading)" if item in self.download_progress
-                                                                               else " (all on this computer)"), state=tk.DISABLED)
+                add_menu_entry(menu, "Download higher resolution images" + (" (downloading)" if item in self.download_progress
+                                                                              else " (all on this computer)"), None, usable=False)
             else:
                 menu.add_command(label="Download higher resolution images...", command=lambda: self.download_higher_res(item))
             pyramid = self._section_pyramid_label(self.entries[item])
             if pyramid is not None:
-                menu.add_command(label=pyramid[0], command=lambda: self.make_section_pyramid(item),
-                                 state=tk.NORMAL if pyramid[1] else tk.DISABLED)
+                add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])
         pid = self._project_of(item)
         if item in self.projects:                   # (a project's name: closing it, ...)
             self._project_menu(menu, pid)

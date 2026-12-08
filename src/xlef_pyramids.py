@@ -75,7 +75,8 @@ def default_gamma(max_value, made_here=False):
         return 1.0
     return GAMMA_16 if max_value > 4095 else GAMMA     # (see also MEASURED: gamma_for)
 SMALLEST = 512          # levels are made until the longest side of the next would be under this
-MIN_IMAGE = 1024        # an image whose longest side is less than this gets no pyramid: its own overview is small already
+MIN_IMAGE = 1024        # an image whose longest side is no more than this gets no pyramid: it is small already (its first level would
+                        # be 512 or less, and the viewer reads an image that size whole about as quickly)
 SUFFIX = "_pyramid"
 LEVEL_WORKERS = 3       # planes made at once (each: a whole plane in memory, up to ~0.5 GB)
 
@@ -113,7 +114,7 @@ def why_not(entry, is_online_only):
         return "the viewer cannot read it"
     if entry.pyramid:
         return "it has a pyramid already"
-    if max(entry.width, entry.height) < MIN_IMAGE:
+    if max(entry.width, entry.height) <= MIN_IMAGE:
         return "it is small already"
     wanted = [(z, c) for z in range(entry.nz) for c in range(len(entry.channels))]
     if not entry.channels or any(k not in entry.files for k in wanted):

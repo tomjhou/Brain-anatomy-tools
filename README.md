@@ -2,13 +2,12 @@
 
 This repository has several tools for analyzing brain anatomy data.
 
-The fastest way to get started is to click the green "CODE" button above, then click "Download ZIP".
+If you are not familiar with git or github, the fastest way to get started is to click the green "CODE" button above, then click "Download ZIP".
 
 <p align="center"><img src="src/readme_images/download_zip.png" width="361" alt="The green Code button on GitHub, and Download ZIP in the menu it opens"></p>
 
 Unzip the download, then double click `INSTALL_APPS_WINDOWS.bat` on Windows (red arrow below), or `INSTALL_APPS_MAC.command` on Mac (orange
-arrow). If the folder is still in Downloads (which gets cleared out), the installer offers to move it to a permanent place first, a
-`BrainTools` folder in your home folder or one you choose, and installs from there.
+arrow). If you saved this in the Downloads folder (which might get cleared out), the installer will offer to move itself to a safer place first.
 
 <p align="center"><img src="src/readme_images/install_apps.png" width="471" alt="Double click the installer"></p>
 
@@ -18,45 +17,36 @@ You should see 4 new apps in the Windows Start Menu (or Mac Applications folder)
 
 Run the apps like you would any normal Windows or Mac app.
 
-The first time each app starts, it sets itself up: it installs Python if the computer has none, and downloads the libraries it needs into
-this folder. This takes a few minutes and needs an internet connection, and it leaves any Python you already have alone. Later starts are quick.
+The first time each app starts, it will do a lot of setting up: it first installs Python if it can't find an appropriate version
+(any existing Python installations are not disturbed), creates a custom environment, and downloads necessary libraries. This takes a few minutes, but later starts are quick.
 
 **On a Mac**, install Python 3.13 from [python.org](https://www.python.org/downloads/) first. macOS may refuse to open
-`INSTALL_APPS_MAC.command` ("can't verify"): see [README_MAC_INSTALL.md](README_MAC_INSTALL.md) for the short fix.
+`INSTALL_APPS_MAC.command` ("can't verify"): see [README_MAC_INSTALL.md](README_MAC_INSTALL.md) for a workaround.
 
 **Windows may warn** "Windows protected your PC" the first time you run one of the stand-alone `.exe` programs below, because they are not code-signed: choose More info, then Run anyway.
 
 ### Updating and uninstalling
 
-- **Update:** in the xlef viewer, choose Update > Update from GitHub. It shows what's new and updates all tools at once.
+- **Update:** All four installed tools will automatically install updates to themselves (you can turn this off in the settings if you don't want it).
 - **Uninstall:** Windows Settings > Apps > "Brain anatomy tools", or double-click `UNINSTALL_APPS_WINDOWS.bat` (`UNINSTALL_APPS_MAC.command` on a
   Mac). It asks before removing anything large, and never touches your images, projects or results.
-- **Installing again:** from the same folder, the installer says the tools are installed already, and that running it again only remakes
-  the shortcuts (it doesn't repair the programs: use Update for that). From a new folder while an earlier copy is still on the computer, it
-  asks whether the new folder is to be the installed one; if so, the first app you open from it offers to bring over the earlier copy's
-  settings, ABC atlas download and results, so nothing is downloaded again (and strongly recommends moving anything that is in Downloads).
-
-Most buttons and controls explain themselves when you hover the mouse over them.
 
 
 ## 1. XLEF viewer
 
-A fast viewer and organizer for Leica LAS X experiments (`.xlef` projects, and `.lif` files):
+A fast viewer and organizer for Leica LAS X experiments (`.xlef` projects, and `.lif` files, also views Olympus `.vsi` files):
 
-- **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only what is needed for the current view.
-  It uses LAS X's reduced-size copies of the images (pyramids) when there are some, and can make them for experiments that have none.
-- **See every image** in the experiment as a list or as thumbnails, and zoom from the whole slide down to single pixels.
-- **View the channels** overlaid in their LAS X colors, or side by side. Adjust each channel's brightness and contrast (with
-  a histogram) and its color.
+- **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only at the resolution needed for the current view.
+  It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.
+- **Thumbnail or list** two ways to quickly overview all images.
+- **View channels and Z-stacks** Unlike LASX, each channel's brightness and contrast controls are simultaneously visible and usable. 
 - **Z-stacks**: step through the planes, or see them merged: their max projection, or their extended focus (EFI: each pixel from
   the plane where it is sharpest). For an Olympus `.vsi` scanned with EFI, the extended-focus image cellSens saved can be shown too.
-- **Export a picture** (the Export button) of the channels switched on, as PNG, JPEG, TIFF, or SVG with a vector scale bar: the
+- **Export a picture** (the Export button) of the channels visible, as PNG, JPEG, TIFF, or SVG with a vector scale bar: the
   whole image or the view on screen, at the resolution you choose, with or without a scale bar.
 - **Annotate**: see the measuring lines, arrows, shapes and text added in LAS X, and add or edit your own.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
-- **Save back into LAS X's own files**, so LAS X shows the same changes. A backup of each changed file is kept. Close the experiment in
-  LAS X before saving. (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in a new folder
-  named after it, in the folder you choose (the `.lif`'s own, to start with), laid out as LAS X saves one, which can be edited and opens in LAS X too. It needs about as much disk space as the `.lif`.)
+- **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
 
 To open an experiment, use File > Open, or drag its `.xlef` file onto the window.
 
@@ -69,11 +59,9 @@ C57BL6J-638850):
 
 - Pick brain sections and regions of interest.
 - Compute a UMAP of the selected cells, and see it beside maps of the sections.
-- Color the cells by cell type (at any level of the atlas' taxonomy) or by the expression of any gene, including the imputed genes.
-- Export the cells' coordinates, e.g. to plot them in the CCF browser.
-- Add the lab's injection sites to a 3D page as white balls, each with its needle track (from where its DV was
-  measured, at its angle; optic fibers in blue): in the JhouLab surgery viewer, filter the
-  list and click Show in 3D, which shows the page in a panel beside the list (or Export CSV, then double-click `extra-tools/run-add-injections.bat`,
+- Color the cells by cell type (at any level of the atlas' taxonomy) or by the expression of any gene, up to 6 at a time.
+- Export the cells' coordinates in CCF space, e.g. to plot them in the CCF browser.
+- Add injection sites to a 3D display with targets and needle tracks, which shows the page in a panel beside the list (or Export CSV, then double-click `extra-tools/run-add-injections.bat`,
   `.command` on a Mac, and in its window choose the page and click Show in 3D). The page itself is not copied: the
   sites go in a small side file in `tmp/injection_sites` here, and the page opens in a new browser tab that reads
   it (a refresh keeps the same sites; each Show in 3D opens its own tab, so sets can be compared). A page from
@@ -94,13 +82,11 @@ anywhere and run `ABCAtlasBrowser\ABCAtlasBrowser.exe`.
 
 ## 3. CCF browser
 
-Browse the Allen Common Coordinate Framework (CCF), the standard 3D atlas of the mouse brain, in coronal, sagittal or horizontal
+Browse the Allen Common Coordinate Framework (CCF), a standard 3D atlas of the mouse brain, in coronal, sagittal or horizontal
 slices, and plot cells on it:
 
 - cells exported from the ABC atlas browser, or markers exported from NeuroInfo (as CSV files);
 - 3D surfaces of brain regions.
-
-It downloads the atlas it needs on first use, after asking.
 
 <p align="center"><img src="src/readme_images/ccf_browser.webp" width="800" alt="The CCF browser: a horizontal slice of the atlas colored by region, with cells from two CSV files plotted on it, and its info window"></p>
 
@@ -108,8 +94,7 @@ It downloads the atlas it needs on first use, after asking.
 ## 4. Brain section assembler
 
 This program augments the "Serial Section Assembler" of MBF's NeuroInfo program by allowing you to
-re-edit image stacks after they are made. It can replace NeuroInfo's entire workflow (detection, ordering,
-and aligning) for Zeiss .czi or jp2 input images. It is also faster, friendlier, and less buggy.
+re-edit image stacks after they are made. It is also faster, friendlier, and less buggy.
 
 It is in the Start menu (or Applications folder) with the other apps. There is also a stand-alone Windows version, with nothing to
 install: download

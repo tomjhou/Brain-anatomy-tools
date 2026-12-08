@@ -234,21 +234,62 @@ def _x_points(arm):
     return (rot * (0.5 / np.abs(rot).max()) + 0.5).tolist()
 
 
-def _star_points():
-    return [(0.5 + (0.5 if k % 2 == 0 else 0.2) * np.cos(-np.pi / 2 + k * np.pi / 5), 0.5 + (0.5 if k % 2 == 0 else 0.2) * np.sin(-np.pi / 2 + k * np.pi / 5))
+def _star_points(inner=0.2):
+    return [(0.5 + (0.5 if k % 2 == 0 else inner) * np.cos(-np.pi / 2 + k * np.pi / 5), 0.5 + (0.5 if k % 2 == 0 else inner) * np.sin(-np.pi / 2 + k * np.pi / 5))
             for k in range(10)]
 
 
 SHAPE_POLYGONS = {      # each marker but the circle, as a polygon in a unit square (y down)
     's': [(0, 0), (1, 0), (1, 1), (0, 1)], '^': [(0.5, 0), (1, 1), (0, 1)], 'v': [(0, 0), (1, 0), (0.5, 1)],
     '<': [(1, 0), (1, 1), (0, 0.5)], '>': [(0, 0), (1, 0.5), (0, 1)], 'D': [(0.5, 0), (1, 0.5), (0.5, 1), (0, 0.5)],
-    'P': _plus_points(0.34), 'X': _x_points(0.26), '*': _star_points()}
+    'P': _plus_points(0.34), 'X': _x_points(0.26), '*': _star_points(0.27)}     # (a fatter star: inner radius 0.27 of the box, 0.54 of the outer (was 0.2); 0.4 made it a pentagon; user, 2026-12-08)
+
+
+def _polygon_area(pts):
+    p = np.asarray(pts, float)
+    return 0.5 * abs(float(np.dot(p[:, 0], np.roll(p[:, 1], -1)) - np.dot(p[:, 1], np.roll(p[:, 0], -1))))
+
+
+# Every shape is drawn with the same ink as the disc (user, 2026-12-08): a shape whose polygon fills less of its box is drawn in a bigger box (a
+# star, a triangle), the square in a smaller one. A marker's "size" (d, the Cell size slider's) is the disc's diameter; a shape's box is d times this.
+SHAPE_SCALE = {'o': 1.0, **{m: float(np.sqrt((np.pi / 4) / _polygon_area(p))) for m, p in SHAPE_POLYGONS.items()}}
+# The order shapes are drawn in where they overlap: the blocky ones first, the spiky ones (which a blocky neighbor would hide) last.
+SHAPE_DRAW_RANK = {'s': 0, 'o': 0, 'D': 1, '^': 2, '<': 2, 'v': 2, '>': 2, 'P': 3, 'X': 3, '*': 4}
+_RANK_OF_CODE = np.array([SHAPE_DRAW_RANK[SHAPE_MARKERS[c % 10]] for c in range(20)], np.int8)
+
+
+def shape_px(code, d):
+    """The box, in pixels, of the marker of this code whose disc would be d across (see SHAPE_SCALE)."""
+    return max(1, int(round(d * SHAPE_SCALE[SHAPE_MARKERS[code % 10]])))
+
+
+def draw_order(marks):
+    """The order to draw points with these marker codes in: by SHAPE_DRAW_RANK, otherwise as they are (a stable sort)."""
+    return np.argsort(_RANK_OF_CODE[np.asarray(marks) % 20], kind="stable")
+
+
+def open_marker_size(d, marker):
+    """(box, line width) of an open marker of a disc d across (any unit, e.g. points) in a matplotlib export, drawn as the screen does: the line
+    is d / 6 wide (shape_mask) and lies inside the shape's edge, so the box the line's middle follows is the shape's less the line's width."""
+    lw = d / 6.0
+    return max(d * SHAPE_SCALE[marker] - lw, lw), lw
+
+
+def mpl_marker(marker):
+    """The matplotlib marker that draws `marker` (one of SHAPE_MARKERS) as the screen does: its polygon in a box of the marker's size (matplotlib's
+    own diamond, star and X differ). Its size (s, or markersize) is then the disc's times SHAPE_SCALE[marker]."""
+    if marker == 'o':
+        return 'o'
+    from matplotlib.path import Path as MplPath
+    pts = [(x - 0.5, 0.5 - y) for x, y in SHAPE_POLYGONS[marker]]          # (y up; the box's half-width 0.5, which matplotlib keeps)
+    return MplPath(pts + [pts[0]], closed=True)
 
 
 def shape_mask(code, d):
-    """The marker of this code as a d x d mask (1 inside), the right way up. (A maximum filter writes its kernel turned half way round, so the
-    kernels made from these are turned the other way first: see PointCanvas.marker_kernel.)"""
+    """The marker of this code, for a disc d across, as a D x D mask (1 inside; D = shape_px(code, d)), the right way up. (A maximum filter writes
+    its kernel turned half way round, so the kernels made from these are turned the other way first: see PointCanvas.marker_kernel.)"""
     marker, is_open = SHAPE_MARKERS[code % 10], code >= 10
+    line_d, d = d, shape_px(code, d)                       # (an open marker's line is as wide for every shape: from the disc's size)
     S = 8 * d                                              # (drawn eight times as big and shrunk, so that small shapes keep their form)
     big = np.zeros((S, S), np.uint8)
     if marker == 'o':
@@ -257,7 +298,7 @@ def shape_mask(code, d):
         cv2.fillPoly(big, [np.round(np.array(SHAPE_POLYGONS[marker]) * (S - 1)).astype(np.int32)], 255)
     mask = (cv2.resize(big, (d, d), interpolation=cv2.INTER_AREA) >= 128).astype(np.uint8)
     if is_open and d > 2:
-        t = max(1, int(round(d / 6)))
+        t = max(1, int(round(line_d / 6)))
         mask = mask & (1 - cv2.erode(mask, np.ones((2 * t + 1, 2 * t + 1), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0))   # (the box's edge is not inside)
     return mask
 
@@ -269,7 +310,7 @@ def draw_big_marker(img, X, Y, c, d, code):
     if marker == 'o':
         cv2.circle(img, (X, Y), d // 2, c, thick if is_open else -1)
     else:
-        pts = np.round((np.array(SHAPE_POLYGONS[marker]) - 0.5) * d + (X, Y)).astype(np.int32)
+        pts = np.round((np.array(SHAPE_POLYGONS[marker]) - 0.5) * (d * SHAPE_SCALE[marker]) + (X, Y)).astype(np.int32)
         if is_open:
             cv2.polylines(img, [pts], True, c, thick)
         else:
@@ -284,12 +325,14 @@ def shape_outline(code, cx, cy, size):
         pts = [(0.5 + 0.5 * np.cos(a), 0.5 + 0.5 * np.sin(a)) for a in np.linspace(0, 2 * np.pi, 32, endpoint=False)]
     else:
         pts = SHAPE_POLYGONS[marker]
+    size = size * SHAPE_SCALE[marker]
     return [c for x, y in pts for c in (cx + (x - 0.5) * size, cy + (y - 0.5) * size)]
 
 
 def draw_marker(canvas, cx, cy, code, color, size=12):
     """A marker of this code, `size` pixels across, on a Tk canvas (a legend swatch)."""
     marker, is_open = SHAPE_MARKERS[code % 10], code >= 10
+    size = size * SHAPE_SCALE[marker]
     h = size / 2
     style = {"fill": "", "outline": color, "width": 1.5} if is_open else {"fill": color, "outline": ""}
     if marker == 'o':
@@ -1615,6 +1658,8 @@ class PointCanvas:
         keep = (px >= -d) & (px < w + d) & (py >= -d) & (py < h + d)       # (the caller's margin is d, inclusive, and rounding can put a point
         if not keep.all():                                               # exactly on its far edge: outside the margin of d the arrays below have)
             px, py, rgb, marks = px[keep], py[keep], rgb[keep], marks[keep]
+        order = draw_order(marks)                                        # (spiky shapes over blocky ones: SHAPE_DRAW_RANK)
+        px, py, rgb, marks = px[order], py[order], rgb[order], marks[order]
         if d > BIG_DOT_PX:                                               # (very big dots, so few on screen: one by one)
             for X, Y, c, code in zip(px.tolist(), py.tolist(), rgb.tolist(), marks.tolist()):
                 draw_big_marker(img, X, Y, c, d, int(code))
@@ -1628,10 +1673,11 @@ class PointCanvas:
             return
         if d >= 6 and len(px) <= h * w * d / 6000:                         # (few, big markers: each stamped where it is, in order, which comes out the same as the
             stamps = {int(c): self.marker_kernel(int(c), d)[::-1, ::-1] > 0 for c in codes}       # filter's result but is not a filter over the whole picture)
-            off = d - 1 - d // 2
+            offs = {c: s.shape[0] - 1 - s.shape[0] // 2 for c, s in stamps.items()}               # (each shape's own box: shape_px)
             for X, Y, c, code in zip(px.tolist(), py.tolist(), rgb.tolist(), marks.tolist()):
+                D, off = stamps[code].shape[0], offs[code]
                 x0, y0 = X - off, Y - off
-                sx0, sy0, sx1, sy1 = max(-x0, 0), max(-y0, 0), min(d, w - x0), min(d, h - y0)
+                sx0, sy0, sx1, sy1 = max(-x0, 0), max(-y0, 0), min(D, w - x0), min(D, h - y0)
                 if sx1 > sx0 and sy1 > sy0:
                     img[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1][stamps[code][sy0:sy1, sx0:sx1]] = c
             return

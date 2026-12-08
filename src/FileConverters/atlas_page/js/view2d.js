@@ -22,6 +22,7 @@ import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, 
          valueText } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { previewTransform } from './level.js';
+import { outlineDark } from './tone.js';
 
 export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
 const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
@@ -81,7 +82,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
     if ($('level').value === 'off') { forgetServerCut(); applyVisibility(); drawCut(); return; }   // (no overlay to ask for)
     cutBusy = true;
     const id = state.selected, mode = aligned() ? 'atlas' : 'jpx', op = overlayOpacity();
-    const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` +
+    const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` + (outlineDark() ? '&tone=dark' : '') +
                 (mode === 'atlas' ? '&frame=atlas' : '') +
                 (op.boost > 0 ? `&scale=${op.scale.toFixed(3)}&boost=${op.boost.toFixed(3)}` : '') + `&_=${Date.now()}`;
     let placed = null;
@@ -145,6 +146,24 @@ function updateScale2d() {                       // um per CSS pixel: the view i
   const m = s.mesh.matrix.elements, perUnit = aligned() ? 1 : Math.hypot(m[0], m[1], m[2]);
   setScaleBar(el, perUnit / viewNow().k);       // (k: CSS pixels per view unit)
 }
+// The aligned view's frame (sectionFrame) turns with the section's plane, about the atlas's origin: a change of cutting angle
+// would carry a section far from it up or down (some 140 um per degree, 8 mm back along AP). So when the selected section's
+// frame turns, the view is panned by as much as its middle moved in the frame from the turn alone (its middle, in atlas um,
+// seen in the old frame and in the new): the section stays where it was on screen and the atlas cut turns about it (user,
+// 2026-12-08). A move of the section itself (a drag, Shift, Reset) leaves the frame as it was, so it shows as usual; another
+// section selected, or the JPX view, starts afresh.
+let heldFrame = { id: null, P: null };
+function holdSectionInView(s, v, refit) {
+  if (!aligned()) { heldFrame = { id: null, P: null }; return; }
+  const P = sectionFrame(s), id = state.selected, last = heldFrame;
+  heldFrame = { id, P };
+  if (refit || last.id !== id || !last.P || P.every((x, i) => Math.abs(x - last.P[i]) < 1e-12)) return;
+  const M = rowMajor(s.mesh.matrix), [x0, y0, x1, y1] = s.box, cs = (x0 + x1) / 2, ct = (y0 + y1) / 2;
+  const c = [0, 1, 2].map(r => M[r][0] * cs + M[r][1] * ct + M[r][3]);           // (the section's middle, atlas um)
+  const proj = (F, r) => F[r * 4] * c[0] + F[r * 4 + 1] * c[1] + F[r * 4 + 2] * c[2];
+  v.ox += v.k * (proj(last.P, 0) - proj(P, 0));
+  v.oy += v.k * (proj(last.P, 1) - proj(P, 1));
+}
 function paintCut() {
   if (!document.body.classList.contains('split')) return;
   clearGpuCut();
@@ -153,8 +172,9 @@ function paintCut() {
   ctx.fillStyle = '#0d0f14'; ctx.fillRect(0, 0, w, h);
   const s = sections.get(state.selected); if (!s) { showMode(); return; }
   const v = viewNow();
-  if (!v.fitted) fit();
-  else if (v.k < fitView().k * 0.9999) fit();      // (never farther out than the start: e.g. after the panel was widened)
+  const refit = !v.fitted || v.k < fitView().k * 0.9999;     // (never farther out than the start: e.g. after the panel was widened)
+  if (refit) fit();
+  holdSectionInView(s, v, refit);
   $('twodName').textContent = 'Section ' + s.label + (previewTransform(state.selected) ? '   (preview: as Level would place it)' : '');
   showMode();
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
@@ -359,6 +379,7 @@ $('next').addEventListener('click', () => step(1));
 $('close2d').addEventListener('click', () => select(null, false));   // (the panel shows whenever a section is selected)
 $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
+window.addEventListener('outlinetone', () => { restyleBorders(); refreshCut(); draw(); });   // (the Atlas window's Outlines: tone.js)
 $('showPrev').addEventListener('change', drawCut);
 $('alignBox').addEventListener('toggle', () => { if ($('showPrev').checked) drawCut(); });   // (Previous section: in B, and shown only while B is open)
 // (two radio buttons: Images aligned to atlas (#aligned) / Atlas aligned to images (#alignAtlas))

@@ -1,4 +1,4 @@
-"""Step 1 of the workflow: find the sections on Zeiss .czi slide scans (several sections each) and .jp2 / .jpg section images (one each).
+"""Step 1 of the workflow: find the sections on Zeiss .czi slide scans (several sections each) and .jp2 / .jpg / .png section images (one each).
 
 Three stages in one window, shown by a strip along the top:
   1. Load slides      - choose the .czi files (or open a saved project);
@@ -257,10 +257,42 @@ class SectionLoader:
             print(f"Couldn't save the project: {e}", flush=True)
         self.close()
 
+    def busy_cursor(self, on):
+        """The hourglass over the whole window while background work runs, or the cursors back. A widget with a cursor of its own (the
+        picture's arrow or crosshair, the thumbnails') does not show the window's, so each of those gets it too and has its own put back
+        after (unless something set it to another meanwhile, e.g. a change of mode)."""
+        if on:
+            self.saved_cursors = []
+            stack = [self.root]
+            while stack:
+                w = stack.pop()
+                for child in w.winfo_children():
+                    if child.winfo_class() == "Toplevel":
+                        continue                        # (dialogs keep their own)
+                    stack.append(child)
+                    try:
+                        own = str(child.cget("cursor"))
+                    except tk.TclError:
+                        continue
+                    if own and own != "watch":
+                        self.saved_cursors.append((child, own))
+                        child.config(cursor="watch")
+            self.root.config(cursor="watch")
+            return
+        for w, own in getattr(self, "saved_cursors", []):
+            try:
+                if w.winfo_exists() and str(w.cget("cursor")) == "watch":
+                    w.config(cursor=own)
+            except tk.TclError:
+                pass
+        self.saved_cursors = []
+        self.root.config(cursor="")
+
     def background(self, work, done):
         """Run work() in a thread, then done(result or exception) in the window's thread."""
         self.busy += 1
-        self.root.config(cursor="watch")
+        if self.busy == 1:
+            self.busy_cursor(True)
 
         def target():
             try:
@@ -368,7 +400,7 @@ class SectionLoader:
                     done, res = payload
                     self.busy -= 1
                     if not self.busy:
-                        self.root.config(cursor="")
+                        self.busy_cursor(False)
                     done(res)
         except queue.Empty:
             pass
@@ -390,7 +422,7 @@ class SectionLoader:
         self.btn_back.config(state="normal" if n else "disabled")
         self.btn_next.config(text="Done: open in the alignment tool" if n == 2 else "Next")
         self.update_next_button()
-        self.var_help.set(("Choose the slide scans (.czi) and section images (.jp2, .jpg) that hold your sections, or one .jpx stack on its own.",
+        self.var_help.set(("Choose the slide scans (.czi) and section images (.jp2, .jpg, .png) that hold your sections, or one .jpx stack on its own.",
                            "Set the threshold so that each section is tinted and debris is not, then accept the outlines.",
                            "Drag the pictures into the order of the sections along the brain.")[n])
         if n == 1:
@@ -413,7 +445,7 @@ class SectionLoader:
         ns.foreground_active(4.0)        # (the click is answered first: the background locating and picture-making wait for a moment)
         if self.stage == 0:
             if not self.project.slides:
-                messagebox.showinfo("No slides", "Add at least one .czi slide scan or .jp2 / .jpg section image first.", parent=self.root)
+                messagebox.showinfo("No slides", "Add at least one .czi slide scan or .jp2 / .jpg / .png section image first.", parent=self.root)
                 return
             if self.project.is_jpx:                  # (its sections come with outlines: straight on to the order)
                 if not self.save_slide_list():
@@ -449,7 +481,7 @@ class SectionLoader:
     def build_load(self):
         f = ttk.Frame(self.body, padding=20)
         ttk.Label(f, text="Image files", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        ttk.Label(f, text="Add every file whose sections you want to align: a slide scan holds several, a .jp2 or .jpg holds one. "
+        ttk.Label(f, text="Add every file whose sections you want to align: a slide scan holds several, a .jp2, .jpg or .png holds one. "
                           "They are taken in the order listed.",
                   foreground="gray30").pack(anchor="w", pady=(0, 8))
         mid = ttk.Frame(f)
@@ -636,7 +668,7 @@ class SectionLoader:
                 self.project.slides[i].pixel_um = float(value)
             self.refresh_slide_list()
 
-    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpg", ".jpeg", ".jpx", ".xml", ".xlef")      # what the Add images dialog offers first
+    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpg", ".jpeg", ".png", ".jpx", ".xml", ".xlef")      # what the Add images dialog offers first
 
     def enable_file_drop(self, widget):
         """Let files be dragged from Windows Explorer onto `widget` (the list of images): they are added as if chosen in Add images. Needs
@@ -661,7 +693,7 @@ class SectionLoader:
         paths = [p for p in dropped if os.path.isfile(p) and p.lower().endswith(self.DROPPABLE)]
         ignored = [p for p in dropped if p not in paths]
         if ignored:
-            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpg, .jpeg, .jpx, Leica .xlef and NeuroInfo .xml files):\n\n"
+            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpg, .jpeg, .png, .jpx, Leica .xlef and NeuroInfo .xml files):\n\n"
                                 + "\n".join(os.path.basename(p) or p for p in ignored[:10]) + ("\n..." if len(ignored) > 10 else ""), parent=self.root)
         if paths:
             self.add_slides(sorted(paths, key=lambda p: os.path.basename(p).lower()))
@@ -676,8 +708,8 @@ class SectionLoader:
             paths = filedialog.askopenfilenames(
                 parent=self.root, title="Slide scans, section images, JPX stacks, or a NeuroInfo reconstruction (.xml)", initialdir=folder or None,
                 filetypes=[("Slide scans, section images, JPX stacks, Leica projects and NeuroInfo .xml",
-                            "*.czi *.jp2 *.j2k *.j2c *.jpg *.jpeg *.jpx *.xlef *.xml"),
-                           ("Zeiss .czi", "*.czi"), ("JPEG 2000 section images", "*.jp2 *.j2k *.j2c"), ("JPEG section images", "*.jpg *.jpeg"), ("JPX stack of sections", "*.jpx"),
+                            "*.czi *.jp2 *.j2k *.j2c *.jpg *.jpeg *.png *.jpx *.xlef *.xml"),
+                           ("Zeiss .czi", "*.czi"), ("JPEG 2000 section images", "*.jp2 *.j2k *.j2c"), ("JPEG / PNG section images", "*.jpg *.jpeg *.png"), ("JPX stack of sections", "*.jpx"),
                            ("Leica LAS X project (its images are chosen in a list)", "*.xlef"),
                            ("NeuroInfo reconstruction .xml (its JPX and case file are found from it)", "*.xml"), ("All files", "*.*")])
         if not paths:
@@ -1057,7 +1089,9 @@ class SectionLoader:
             ttk.Radiobutton(number_box, text=text, value=value, variable=self.var_numbering, command=self.on_numbering).pack(anchor="w")
         # both buttons of the usual run in one: accept the detection for all the images, then merge the contours within scenes
         self.btn_full_auto = ttk.Button(right, text="Auto detect outlines (can be edited later)", command=self.full_auto)
-        self.btn_full_auto.pack(fill=tk.X, pady=(0, 10))
+        self.btn_full_auto.pack(fill=tk.X, pady=(0, 4))
+        # every image's outlines gone, to start the detection over (user, 2026-12-08)
+        ttk.Button(right, text="Delete all detections (start over)", command=self.delete_all_detections).pack(fill=tk.X, pady=(0, 10))
         self.panel_threshold = ttk.Frame(right)
         self.panel_edit = ttk.Frame(right)
         p = self.panel_threshold
@@ -1605,6 +1639,46 @@ class SectionLoader:
         """The outlines in the order chosen at the top of the panel (see sp.sort_by_scene)."""
         boxes = sp.scene_boxes(self.slide().path)
         return sp.sort_by_scene(polys, boxes, self.to_slide, self.project.numbering)[0]
+
+    def delete_all_detections(self):
+        """The "Delete all detections" button: every image's outlines (edited ones too) and the order of the sections made from them are
+        deleted, and every image goes back to finding the sections, keeping its threshold and the other settings (as "Change detect
+        parameters" does on the grid, but from any view)."""
+        if self.busy or not self.project.slides:
+            return
+        slides = self.project.slides
+        n = sum(1 for s in slides if s.accepted or s.polygons)
+        if not n:
+            messagebox.showinfo("Delete all detections", "No image has any outlines yet.", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "Delete all detections",
+                f"Delete the outlines of {n} image{'s' if n != 1 else ''}, including any you have edited, and the order of the sections made "
+                "from them?\n\nEach image keeps its threshold and other settings, and goes back to finding the sections. This can't be undone.",
+                icon="warning", parent=self.root):
+            return
+        for i, s in enumerate(slides):
+            s.accepted = False
+            s.polygons = []
+            self.polys.pop(i, None)
+            self.undo[i] = []
+        self.project.order = []
+        self.order_key = None
+        self.selected = set()
+        self.sync_project(save=False)
+        if self.project.path:              # (saved here: sync_project saves nothing when no image has outlines, which is the point now)
+            try:
+                self.write_project(self.project)
+            except OSError as e:
+                self.var_status.set(f"Couldn't save the project: {e}")
+        if self.slide().path in self.ov:
+            self.set_mode("threshold")
+        else:
+            self.mode = "threshold"
+        if self.grid_mode:
+            self.start_grid()                        # (the grid shows the blue preview of each image again)
+        self.update_next_button()
+        self.var_status.set(f"Deleted the outlines of {n} image{'s' if n != 1 else ''}: every image is back to finding the sections.")
 
     def back_to_threshold(self):
         if self.grid_mode:
@@ -2712,7 +2786,7 @@ class SectionLoader:
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    loader = SectionLoader(slides=[os.path.normpath(a) for a in argv if a.lower().endswith((".czi",) + sp.JP2_SUFFIXES + sp.JPEG_SUFFIXES)])
+    loader = SectionLoader(slides=[os.path.normpath(a) for a in argv if a.lower().endswith((".czi",) + sp.JP2_SUFFIXES + sp.IMAGE_SUFFIXES)])
     return loader.run()
 
 

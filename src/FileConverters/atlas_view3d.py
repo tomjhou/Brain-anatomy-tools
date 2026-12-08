@@ -697,7 +697,8 @@ class AtlasView3D:
                             M = atlas_slice.window_matrix(M, own, box)
                             aspect = (box[3] - box[1]) / (box[2] - box[0])
                         png = atlas_slice.atlas().overlay_png(M, aspect, q.get("level", "structure"), q.get("fill", "0") == "1",
-                                                              scale=float(q.get("scale", 1)), boost=float(q.get("boost", 0)))
+                                                              scale=float(q.get("scale", 1)), boost=float(q.get("boost", 0)),
+                                                              dark=q.get("tone") == "dark")
                     except Exception as e:      # (no atlas volume: the page says so)
                         return self._send(str(e).encode(), "text/plain", 503)
                     # (the matrix the cut was made with: the page lays it on the section in 3D with it, so it matches even

@@ -21,6 +21,10 @@ CUT_MAX_PX = 900                   # longest side of a cut (the 2D view's overla
 BORDER_RGBA = (255, 255, 255, 230)
 OUTSIDE_RGBA = (255, 214, 102, 255)   # the brain's own outline
 SHADE_RGBA = (219, 227, 245, 70)      # Fill: the brain tinted, all but the ventricles (as atlas_page/js/gpucut.js)
+# the same for brightfield sections (a light background): the page's Outlines "Dark" (atlas_page/js/tone.js; user, 2026-12-08)
+BORDER_DARK_RGBA = (20, 20, 20, 230)
+OUTSIDE_DARK_RGBA = (190, 90, 0, 255)
+SHADE_DARK_RGBA = (70, 85, 120, 70)
 VENTRICLE_DIVISIONS = ("VL", "V3", "V4", "AQ", "c")
 
 _lock = threading.Lock()
@@ -209,10 +213,11 @@ class Atlas:
         out[inside] = self.labels[i[:, 0], i[:, 1], i[:, 2]]
         return out
 
-    def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX, scale=1.0, boost=0.0):
+    def overlay_png(self, matrix, aspect, level="structure", fill=False, max_px=CUT_MAX_PX, scale=1.0, boost=0.0, dark=False):
         """PNG (RGBA) of the regions' borders over the texture square; `aspect` = its height / width. Fill: the brain
         tinted in one shade, all but the ventricles; level "off": nothing. boost > 0 (the page's Opacity slider past its
-        starting value): every drawn pixel's alpha a becomes mix(a * scale, 255, boost), as the page's own drawing does."""
+        starting value): every drawn pixel's alpha a becomes mix(a * scale, 255, boost), as the page's own drawing does.
+        dark: dark borders, for brightfield sections (the *_DARK_RGBA colours)."""
         import cv2
         w, h = (max_px, max(1, round(max_px * aspect))) if aspect <= 1 else (max(1, round(max_px / aspect)), max_px)
         lab = self.sample(matrix, w, h)
@@ -223,7 +228,7 @@ class Atlas:
         if level == "division_shaded":         # (an older page's name for Divisions with Fill)
             level, fill = "division", True
         if fill:                               # (without names the ventricles are not known: the whole brain tinted)
-            rgba[self.tissue[lab] if self.names else lab > 0] = SHADE_RGBA
+            rgba[self.tissue[lab] if self.names else lab > 0] = SHADE_DARK_RGBA if dark else SHADE_RGBA
         code = self.codes.get(level, self.codes["structure"])[lab]
         edge = np.zeros((h, w), bool)
         edge[:, 1:] |= code[:, 1:] != code[:, :-1]
@@ -232,9 +237,9 @@ class Atlas:
         rim = np.zeros((h, w), bool)
         rim[:, 1:] |= brain[:, 1:] != brain[:, :-1]
         rim[1:, :] |= brain[1:, :] != brain[:-1, :]
-        rgba[edge] = BORDER_RGBA
+        rgba[edge] = BORDER_DARK_RGBA if dark else BORDER_RGBA
         rim = cv2.dilate(rim.astype(np.uint8), np.ones((2, 2), np.uint8)) > 0
-        rgba[rim] = OUTSIDE_RGBA
+        rgba[rim] = OUTSIDE_DARK_RGBA if dark else OUTSIDE_RGBA
         boost = min(max(boost, 0.0), 1.0)
         if boost > 0:
             a = rgba[..., 3].astype(np.float32)

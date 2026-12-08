@@ -46,9 +46,11 @@
   `order_editor.OrderEditor` is the shared editor of both order windows (grid, Reverse/Reset/Undo, sizes, right-click menu, history): each
   window is its "host" (`order_caption`, `order_new_placeholder`, `order_reset_keys`, ... see the module's docstring). Deleting a section
   takes it out of the order (JPX: `apply_jpx_order` drops the frames not named, counted in `stack.deleted`). The thumbnail size resets each run.
-- .jpg/.jpeg section images (2026-12-08) are single-section files like a .jp2 (`sp.is_jpeg`, `sp.is_single`; `ns.JPEG_EXTENSIONS` are
-  `renderable`; `ns.read_section_image` decodes either kind). No pixel size in a JPEG: 0, so step 1 asks. Channels: red/green/blue, or one
-  gray. A brightfield JPEG (`ns.is_brightfield_picture`: light edge band) gets an inverted gray for detection (`sp.jpeg_overview`) and is
+- .jpg/.jpeg/.png section images (2026-12-08) are single-section files like a .jp2 (`sp.is_plain_image`, `sp.is_single`; `ns.IMAGE_EXTENSIONS`
+  are `renderable`; `ns.read_section_image` decodes every kind; a PNG's alpha is dropped). Pixel size: "pixel_um=" in a JPEG's comment or a
+  PNG's "pixel_um" text chunk (the ABC browser's folder export writes them; `sp.image_header`), else 0 and step 1 asks (dpi is never used).
+  Channels: red/green/blue, or one gray. A brightfield image (`ns.is_brightfield_picture`: light edge band) gets an inverted gray for
+  detection (`sp.image_overview`) and is
   masked to its outline at render, like a Leica brightfield scan.
 - Leica LAS X projects (.xlef), built in stages (2026-12-01: stages 1-3 done; stage 4's render is in, the export untested). `leica_images.py` is the one place
   the assembler reads Leica data: it calls src/xlef_viewer.py's reading (load_experiment / load_entry / pyramid_level /

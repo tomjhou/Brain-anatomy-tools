@@ -11,6 +11,7 @@ import { refreshCut, drawCut, layout } from './view2d.js';
 import { askState } from './edit.js';
 import { onSectionSelected } from './detect.js';
 import { setScaleBar } from './scalebar.js';
+import { noteSectionImage } from './tone.js';
 
 const host = $('view');
 export const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -115,7 +116,7 @@ export function addSection(info, order, tex = null) {
   const useTexture = t => { t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
-    entry.image = t.image; if (info.id === state.selected) drawCut(); draw(); };
+    entry.image = t.image; noteSectionImage(t.image); if (info.id === state.selected) drawCut(); draw(); };
   const loadTexture = () => loader.load(texUrl(info.id), useTexture, undefined, () => {
     if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
     else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);

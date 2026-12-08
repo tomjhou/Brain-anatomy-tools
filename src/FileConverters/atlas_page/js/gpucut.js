@@ -8,6 +8,7 @@
 // Three r160 GLSL3: declare `out` / `in` and the fragment output yourself (no gl_FragColor, no varying).
 import * as THREE from 'three';
 import { $, state, overlayOpacity } from './state.js';
+import { outlineDark } from './tone.js';
 import { borders, sections, applyVisibility, isAnchorId } from './scene3d.js';
 import { aligned, pictureTransform, drawCut, forgetServerCut, refreshCut, cutAlpha } from './view2d.js';
 
@@ -23,7 +24,7 @@ const CUT_FRAGMENT = `
   precision highp float; precision highp int; precision highp usampler3D; precision highp usampler2D;
   uniform usampler3D labels; uniform usampler2D codes;
   uniform vec3 dims; uniform vec3 origin; uniform float voxel; uniform float stepv;
-  uniform int level; uniform int fill; uniform float opacity; uniform float boost; uniform int thick;
+  uniform int level; uniform int fill; uniform float opacity; uniform float boost; uniform int thick; uniform int dark;
   in vec3 vAtlas;
   out highp vec4 fragColor;
   uint codeOf(uint l) { return l == 0u ? 0u : texelFetch(codes, ivec2(int(l), level), 0).r; }
@@ -67,9 +68,10 @@ const CUT_FRAGMENT = `
     bool edge = c != codeOf(lx) || c != codeOf(ly);
     vec4 col = vec4(0.0);
     bool tissue = inside && texelFetch(codes, ivec2(int(l), 3), 0).r == 1u;   // (row 3: brain tissue, not ventricle)
-    if (fill == 1 && tissue) col = vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
-    if (edge) col = vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
-    if (rim) col = vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
+    // (dark: for brightfield sections on a light background; tone.js. The same colours as atlas_slice.py's)
+    if (fill == 1 && tissue) col = dark == 1 ? vec4(70.0 / 255.0, 85.0 / 255.0, 120.0 / 255.0, ${SHADE_ALPHA}) : vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
+    if (edge) col = dark == 1 ? vec4(20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 230.0 / 255.0) : vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
+    if (rim) col = dark == 1 ? vec4(190.0 / 255.0, 90.0 / 255.0, 0.0, 1.0) : vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
     if (col.a > 0.0) col.a = mix(col.a * opacity, 1.0, boost);   // (state.js overlayOpacity)
     if (col.a <= 0.003) discard;
     fragColor = vec4(col.rgb * col.a, col.a);                  // (premultiplied)
@@ -79,7 +81,7 @@ function cutMaterial() {
     glslVersion: THREE.GLSL3, vertexShader: CUT_VERTEX, fragmentShader: CUT_FRAGMENT,
     uniforms: { labels: { value: null }, codes: { value: null }, dims: { value: new THREE.Vector3() },
                 origin: { value: new THREE.Vector3() }, voxel: { value: 25 }, stepv: { value: 1 }, level: { value: 1 },
-                fill: { value: 0 }, opacity: { value: 0.85 }, boost: { value: 0 }, thick: { value: 0 }, toAtlas: { value: new THREE.Matrix4() } },
+                fill: { value: 0 }, opacity: { value: 0.85 }, boost: { value: 0 }, thick: { value: 0 }, dark: { value: 0 }, toAtlas: { value: new THREE.Matrix4() } },
     transparent: true, premultipliedAlpha: true, depthWrite: false, side: THREE.DoubleSide,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
 }
@@ -94,6 +96,7 @@ function setCutLook(mat) {
   const lv = $('level').value;                   // (off: nothing drawn)
   u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
+  u.dark.value = outlineDark() ? 1 : 0;
   u.thick.value = isAnchorId(state.selected) ? 1 : 0;      // (an anchor: the brain's outline twice as thick)
   const o = overlayOpacity();
   u.opacity.value = lv === 'off' ? 0 : o.scale;

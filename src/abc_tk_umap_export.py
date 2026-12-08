@@ -434,17 +434,22 @@ class ExportsMixin:
             if cat is None:
                 ax.scatter(coords[:, 0], coords[:, 1], c="lightgray", s=size, alpha=POINT_ALPHA, linewidths=0, rasterized=True)
             else:
+                from abc_tk_umap import SHAPE_SCALE, SHAPE_DRAW_RANK, mpl_marker, open_marker_size
                 rest = cat["rank"] < 0
                 ax.scatter(coords[rest, 0], coords[rest, 1], c="lightgray", s=size, alpha=POINT_ALPHA, linewidths=0, rasterized=True)
-                for r, (color, label, count) in enumerate(cat["entries"]):
+                ranks = sorted(range(len(cat["entries"])), key=lambda r: SHAPE_DRAW_RANK.get(h["category_rank_shape"](r)[0], 0))   # (spiky shapes last)
+                for r in ranks:
+                    color = cat["entries"][r][0]
                     m = cat["rank"] == r
                     if not m.any():
                         continue
                     marker, is_open = h["category_rank_shape"](r)
-                    if is_open:
-                        ax.scatter(coords[m, 0], coords[m, 1], facecolors="none", edgecolors=color, marker=marker, s=size, alpha=POINT_ALPHA, linewidths=1.0)
+                    mk, s = (mpl_marker(marker), size * SHAPE_SCALE[marker] ** 2) if marker in SHAPE_SCALE else (marker, size)
+                    if is_open:                    # (its line in proportion to its size, inside its edge: a fixed 1 pt hid the hole)
+                        box, lw = open_marker_size(math.sqrt(size), marker) if marker in SHAPE_SCALE else (math.sqrt(size), 1.0)
+                        ax.scatter(coords[m, 0], coords[m, 1], facecolors="none", edgecolors=color, marker=mk, s=box ** 2, alpha=POINT_ALPHA, linewidths=lw)
                     else:
-                        ax.scatter(coords[m, 0], coords[m, 1], c=color, marker=marker, s=size, alpha=POINT_ALPHA, linewidths=0)
+                        ax.scatter(coords[m, 0], coords[m, 1], c=color, marker=mk, s=s, alpha=POINT_ALPHA, linewidths=0)
                 entries = cat
             from abc_tk_umap import ink_for
             for text, x, y, color, weight in getattr(self, "label_info", []):          # (sized by their group's cell count, as on the screen)
@@ -586,7 +591,9 @@ class ExportsMixin:
                 m = re.match(r"^(\d+)", e[1])
                 return int(m.group(1)) if m else math.inf
             rows.sort(key=key)
-        return [Line2D([], [], marker=m, linestyle="none", markersize=9, markerfacecolor="none" if o else c, markeredgecolor=c,
+        from abc_tk_umap import SHAPE_SCALE, mpl_marker
+        return [Line2D([], [], marker=mpl_marker(m) if m in SHAPE_SCALE else m, linestyle="none", markersize=9 * SHAPE_SCALE.get(m, 1.0),
+                       markerfacecolor="none" if o else c, markeredgecolor=c,
                        markeredgewidth=1.2 if o else 0.5, label=f"{lab}  ({n} cells)") for c, lab, n, m, o in rows]
 
     def save_umap(self):
@@ -741,9 +748,10 @@ class ExportsMixin:
                 fw, fh = pw_in + pad, ph_in + pad + row_extra
                 fig = Figure(figsize=(fw, fh))
                 FigureCanvasAgg(fig)
-                self.draw_section_panel(fig, [pad / 2 / fw, pad / 2 / fh, pw_in / fw, ph_in / fh], t, fmt,
-                                        scalebar=getattr(self, "export_scalebar", True))       # (each image stands alone: a bar on every one)
-                fig.savefig(names[k], dpi=dpi, **save_args)
+                ax, width_mm = self.draw_section_panel(fig, [pad / 2 / fw, pad / 2 / fh, pw_in / fw, ph_in / fh], t, fmt,
+                                                       scalebar=getattr(self, "export_scalebar", True), frame=False)       # (each image stands alone: a bar on every one; no box round it)
+                pixel_um = self.panel_pixel_um(fig, ax, width_mm, dpi)          # (recorded in the file, for the section assembler)
+                fig.savefig(names[k], dpi=dpi, **self.pixel_um_save_args(fmt, pixel_um, save_args))
             written = len(names)
             if legend is not None:                 # (its own file: as wide as a panel, or 8 inches if that is wider; Standard pixels unless the resolution applies to it)
                 lw = max(pw_in + pad, 8.0)
@@ -761,9 +769,9 @@ class ExportsMixin:
             print(f"Could not save section maps: {e}", flush=True)
         self.end_wait()
 
-    def draw_section_panel(self, fig, rect, t, fmt, scalebar=False):
+    def draw_section_panel(self, fig, rect, t, fmt, scalebar=False, frame=True):
         """One section panel `t`, as on the screen, in axes at `rect` ([x0, y0, w, h], fractions of `fig`), for the format `fmt` (in an SVG the gray
-        cells are pictures)."""
+        cells are pictures). `frame`: the black box round the panel (a folder of separate images has none; user, 2026-12-08)."""
         from matplotlib.patches import Rectangle
         if t.get("dirty") or not t["pc"].layers:
             self.build_tile(t)
@@ -777,11 +785,14 @@ class ExportsMixin:
         ax.set_ylim(yl[1], yl[0])                            # (a section's y grows downward)
         ax.set_xticks([])
         ax.set_yticks([])
+        if not frame:
+            for spine in ax.spines.values():
+                spine.set_visible(False)             # (the background color still fills the panel)
         ax.set_facecolor(tuple(v / 255 for v in pc.bgcolor))
         ax.set_title(t["title"].get(), fontsize=9, loc="left", pad=3)
         pw_in = rect[2] * fig.get_size_inches()[0]                 # (the panel's width on the page)
         pts_per_mm = 72.0 * pw_in / (xl[1] - xl[0])
-        from abc_tk_umap import DOT_MM, GREY, LIGHT_GREY, SHAPE_MARKERS
+        from abc_tk_umap import DOT_MM, GREY, LIGHT_GREY, SHAPE_MARKERS, SHAPE_SCALE, SHAPE_DRAW_RANK, mpl_marker, open_marker_size
         zero_rgb = np.array(self.zero_color()) if self.zero_color() is not None else None
         for lay in pc.layers:
             dot_mm = lay.get("size_mm", DOT_MM) * pc.dot_factor          # (a dot's width on the tissue, as on the screen: the Cell size slider)
@@ -801,14 +812,17 @@ class ExportsMixin:
             for sel, raster in parts:
                 if not sel.any():
                     continue
-                for code in (np.unique(marks[sel]) if marks is not None else [0]):
+                codes = np.unique(marks[sel]) if marks is not None else [0]
+                for code in sorted(codes, key=lambda c: SHAPE_DRAW_RANK[SHAPE_MARKERS[int(c) % 10]]):     # (spiky shapes over blocky ones, as on the screen)
                     sub = sel & (marks == code) if marks is not None else sel
                     marker, is_open = SHAPE_MARKERS[int(code) % 10], int(code) >= 10
-                    if is_open:
-                        ax.scatter(x[sub], y[sub], facecolors="none", edgecolors=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2,
-                                   linewidths=0.5, rasterized=raster)
+                    s = (dot_mm * pts_per_mm * SHAPE_SCALE[marker]) ** 2          # (each shape with the disc's ink, as on the screen)
+                    if is_open:                    # (its line in proportion to its size, inside its edge, as on the screen: not a fixed width)
+                        box, lw = open_marker_size(dot_mm * pts_per_mm, marker)
+                        ax.scatter(x[sub], y[sub], facecolors="none", edgecolors=shown[sub] / 255.0, marker=mpl_marker(marker), s=box ** 2,
+                                   linewidths=lw, rasterized=raster)
                     else:
-                        ax.scatter(x[sub], y[sub], c=shown[sub] / 255.0, marker=marker, s=(dot_mm * pts_per_mm) ** 2, linewidths=0,
+                        ax.scatter(x[sub], y[sub], c=shown[sub] / 255.0, marker=mpl_marker(marker), s=s, linewidths=0,
                                    rasterized=raster)
         if pc.outlines and getattr(pc, "outline_alpha", 1.0) > 0.001:     # (the CCF atlas box: the regions' outlines, as on the screen)
             from matplotlib.collections import LineCollection
@@ -827,9 +841,34 @@ class ExportsMixin:
             ink = "white" if sum(pc.bgcolor) < 300 else "black"
             bx0 = xl[0] + 0.06 * view_mm
             by = yl[1] - 0.06 * (yl[1] - yl[0])
-            ax.plot([bx0, bx0 + um / 1000], [by, by], color=ink, linewidth=2.5, solid_capstyle="butt")
+            ax.plot([bx0, bx0 + um / 1000], [by, by], color=ink, linewidth=1.25, solid_capstyle="butt")      # (half the old 2.5; user, 2026-12-08)
             ax.text(bx0 + um / 2000, by - 0.01 * view_mm, f"{um:g} µm" if um < 1000 else f"{um / 1000:g} mm", color=ink, fontsize=8,
                     ha="center", va="bottom")
+        return ax, xl[1] - xl[0]
+
+    @staticmethod
+    def panel_pixel_um(fig, ax, width_mm, dpi):
+        """The tissue's microns per pixel of a panel saved at `dpi` (its axes as placed after the equal aspect is applied)."""
+        ax.apply_aspect()
+        return width_mm * 1000.0 / (ax.get_position().width * fig.get_size_inches()[0] * dpi)
+
+    @staticmethod
+    def pixel_um_save_args(fmt, pixel_um, save_args):
+        """savefig's arguments for a single-section image that records its pixel size, for the section assembler (and anything that reads a
+        picture's resolution) to read (user, 2026-12-08): the text "pixel_um=<value>" (a JPEG's comment, a PNG's text chunk "pixel_um"), and
+        the resolution set to the tissue's (dots per inch = 25400 / pixel_um, which a JPEG can hold up to 65535)."""
+        if fmt not in ("png", "jpg") or not pixel_um > 0:
+            return save_args
+        tissue_dpi = 25400.0 / pixel_um
+        pil = dict(save_args.get("pil_kwargs", {}))
+        if fmt == "png" or tissue_dpi <= 65535:
+            pil["dpi"] = (tissue_dpi, tissue_dpi)
+        out = dict(save_args, pil_kwargs=pil)
+        if fmt == "jpg":
+            pil["comment"] = f"ABC atlas browser section map; pixel_um={pixel_um:.6g}"
+        else:
+            out["metadata"] = {"pixel_um": f"{pixel_um:.6g}", "Software": "ABC atlas browser section map"}
+        return out
 
     # ---- Export DEGs / expression
 

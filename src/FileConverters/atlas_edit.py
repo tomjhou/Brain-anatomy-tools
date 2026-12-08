@@ -279,7 +279,7 @@ class RegistrationEditor:
         if n not in self.reg.sections:
             return None
         s = self.reg.sections[n]
-        pivot = self._frame_point(n, self.pivots.get(n))
+        pivot = self._frame_point(n, self.pivots.get(n), self.view_frame(n))
         return {"number": n, "rotation": s.in_plane_deg, "shift_x": float(s.shift[0]), "shift_y": float(s.shift[1]),
                 "changed": not self._same_section(n), "pivot": [float(pivot[0]), float(pivot[1])] if pivot is not None else None,
                 "anchor": n in self.anchors, "offset": self.offset(n) if n not in self.anchors else None,
@@ -304,11 +304,22 @@ class RegistrationEditor:
         a, b = self.reg.sections[n], self.original[n]
         return abs(a.versor[2] - b.versor[2]) < 1e-12 and np.allclose(a.shift[:2], b.shift[:2], atol=1e-9)
 
-    def _frame_point(self, n, e):
+    def view_frame(self, n):
+        """The 2D view's frame for section n, as the page draws it (view2d.js sectionFrame): its own plane (atlas_slice.plane_frame
+        of its normal), so the view looks straight at the section whatever its cutting angle, the picture at its true size. Moves
+        and turns made in the 2D view, the pivot shown there and Level's estimates are in it. (self.frame, fixed when the
+        transforms were loaded, is kept for holding sections in place while a global setting changes: one frame before and after.)"""
+        import atlas_slice
+        M = self.reg.matrix(n)
+        return atlas_slice.plane_frame([np.cross(M[:3, 0], M[:3, 1])])
+
+    def _frame_point(self, n, e, frame=None):
+        """Experiment point e of section n in a frame (default self.frame), (u, v, w) um."""
         if e is None:
             return None
+        F = self.frame if frame is None else frame
         p = self.reg.experiment_to_atlas(n, np.asarray(e, float))[0]
-        return self.frame[:3, :3] @ p + self.frame[:3, 3]
+        return F[:3, :3] @ p + F[:3, 3]
 
     # ---- changing them -------------------------------------------------------------------------------------------
     def apply(self, op, n=None):
@@ -465,7 +476,7 @@ class RegistrationEditor:
                 before = self._anchor_params()
                 for a, ((u, v), _ap) in held.items():
                     now = self._frame_point(a, self._pivot(a))
-                    self._move(a, u - now[0], v - now[1])
+                    self._move(a, u - now[0], v - now[1], frame=self.frame)
                 self._propagate(before)
                 for a, (_uv, ap) in held.items():
                     k = self._ap_gain(a)
@@ -486,7 +497,7 @@ class RegistrationEditor:
             if n not in self.reg.sections:
                 continue
             if len(c) > 5:                  # (a turn about the old point = the same turn about today's pivot + a shift)
-                now = self._frame_point(n, self.pivots.get(n, self.reg.sections[n].center))[:2]
+                now = self._frame_point(n, self.pivots.get(n, self.reg.sections[n].center), self.view_frame(n))[:2]
                 t = math.radians(deg)
                 R = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
                 d = (np.eye(2) - R) @ (np.array([float(c[4]), float(c[5])]) - now)
@@ -563,7 +574,7 @@ class RegistrationEditor:
         for _ in range(3):                  # (the tilt couples the in-plane place and AP a little: a few rounds put both back)
             for n in changed:
                 now = self._frame_point(n, self._pivot(n))
-                self._move(n, held[n][0][0] - now[0], held[n][0][1] - now[1])
+                self._move(n, held[n][0][0] - now[0], held[n][0][1] - now[1], frame=self.frame)
                 k = self._ap_gain(n)
                 if n in self.anchor_depth and abs(k) > 1e-9:
                     self.anchor_depth[n] += (held[n][1] - self.ap_position(n)) / k
@@ -620,7 +631,7 @@ class RegistrationEditor:
                 changed.append(n)
         for n in changed if keep_centres else ():
             now = self._frame_point(n, self._pivot(n))
-            self._move(n, held[n][0] - now[0], held[n][1] - now[1])
+            self._move(n, held[n][0] - now[0], held[n][1] - now[1], frame=self.frame)
 
     def _set_anchor_scales(self, i, factors):
         """Several anchors' size factor i at once ({anchor: factor}), then the sections resized once (see _set_anchor_scale)."""
@@ -878,16 +889,18 @@ class RegistrationEditor:
             k = self._ap_gain(n)                                          # (atlas AP um per experiment um along the stack)
             s.shift[2] = self.tz0[n] + self._depth(n) + (self.ap_shift / k if abs(k) > 1e-9 else 0.0)
 
-    def _move(self, n, du, dv):
+    def _move(self, n, du, dv, frame=None):
+        """Move section n by (du, dv) um in a frame: the 2D view's (view_frame, the default), or the one given."""
         s = self.reg.sections[n]
-        J = self.frame[:2, :3] @ s.flip @ s.tilt_matrix @ np.diag(s.scale)[:, :2]   # (t_x, t_y) -> (u, v)
+        F = self.view_frame(n) if frame is None else frame
+        J = F[:2, :3] @ s.flip @ s.tilt_matrix @ np.diag(s.scale)[:, :2]   # (t_x, t_y) -> (u, v)
         s.shift[:2] += np.linalg.solve(J, np.array([du, dv]))
 
     def _rotate(self, n, angle, in_frame):
         """Rotate section n about its pivot: by `angle` as seen in the 2D view's frame (in_frame), or in its own plane."""
         s = self.reg.sections[n]
         if in_frame:                                 # (which way the frame shows a turn of the section: the flip mirrors it)
-            J = self.frame[:2, :3] @ s.flip @ s.tilt_matrix @ np.diag(s.scale)[:, :2]
+            J = self.view_frame(n)[:2, :3] @ s.flip @ s.tilt_matrix @ np.diag(s.scale)[:, :2]
             angle = angle if np.linalg.det(J) > 0 else -angle
         theta = 2 * math.asin(max(-1.0, min(1.0, s.versor[2])))
         Rz = s.in_plane_matrix

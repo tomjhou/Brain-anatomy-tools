@@ -691,7 +691,10 @@ class AtlasView3D:
                             frame = view._scene.get("frame")
                         if q.get("frame") == "atlas" and frame and frame.get("box"):    # (the atlas-aligned view's fixed window)
                             box = frame["box"]
-                            M = atlas_slice.window_matrix(M, frame["m"], box)
+                            # (seen along the section's own plane, as the page draws it: view2d.js sectionFrame)
+                            Ma = np.asarray(M, float).reshape(4, 4)
+                            own = atlas_slice.plane_frame([np.cross(Ma[:3, 0], Ma[:3, 1])])
+                            M = atlas_slice.window_matrix(M, own, box)
                             aspect = (box[3] - box[1]) / (box[2] - box[0])
                         png = atlas_slice.atlas().overlay_png(M, aspect, q.get("level", "structure"), q.get("fill", "0") == "1",
                                                               scale=float(q.get("scale", 1)), boost=float(q.get("boost", 0)))
@@ -1047,12 +1050,13 @@ class StackInAtlas:
                 mask = self.colorize(img).max(axis=2) > NO_OUTLINE_THRESHOLD
             else:
                 mask = img.max(axis=2) > 0
-            A = atlas_slice.plane_affine(self._matrix(sec, parts), ed.frame)
+            F = ed.view_frame(n)                                            # (the 2D view's frame for it: its own plane)
+            A = atlas_slice.plane_affine(self._matrix(sec, parts), F)
             pivot = ed.pivots.get(n, self.reg.sections[n].center)
-            piv = ed._frame_point(n, pivot)[:2]
+            piv = ed._frame_point(n, pivot, F)[:2]
             p = self.reg.experiment_to_atlas(n, pivot)[0].copy()
             p[0] = aa.ATLAS_CENTRE_UM[0]                                     # (the atlas's midline, at the pivot's height and depth)
-            midline_u = float(ed.frame[0, :3] @ p + ed.frame[0, 3])
+            midline_u = float(F[0, :3] @ p + F[0, 3])
             items.append((n, np.asarray(img, np.float32), mask, A, piv, midline_u))
             ids[n] = str(sec.frame)
         return items, ids
@@ -1151,7 +1155,7 @@ class StackInAtlas:
                     n = self.section_number(sec)
                     if sec.placeholder or n not in self.reg.sections:
                         continue
-                    piv = ed._frame_point(n, ed.pivots.get(n, self.reg.sections[n].center))[:2]
+                    piv = ed._frame_point(n, ed.pivots.get(n, self.reg.sections[n].center), ed.view_frame(n))[:2]
                     rows.append({"n": n, "own_deg": None, "own_du": None, "conf": 0.0, "deg": 0.0, "du": 0.0, "dv": 0.0,
                                  "flag": False, "anchor": n in ed.anchors, "blank": True, "id": str(sec.frame),
                                  "pivot": [float(piv[0]), float(piv[1])]})

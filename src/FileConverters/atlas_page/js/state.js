@@ -5,8 +5,9 @@ export const $ = id => document.getElementById(id);
 export const state = {
   selected: null,       // the selected section's id, or null
   waiting: null,        // a section stepped to whose picture is not in yet (scene3d's goTo), or null
-  planeFrame: null,     // the atlas-aligned 2D view's frame (scene.json 'frame'): {m: 16 numbers, row by row, atlas ->
-                        // (u, v, w); box: [u0, v0, u1, v1], the brain's extent in it}
+  planeFrame: null,     // the stack's shared frame (scene.json 'frame'): {m: 16 numbers, row by row, atlas -> (u, v, w);
+                        // box: [u0, v0, u1, v1], the brain's extent in it}. The 2D view draws each section in its OWN
+                        // plane's frame (view2d.js sectionFrame); only the box (the window) is taken from this
   editOK: true,         // false once the Section Assembler says editing is not available here (POST /edit: 503)
   alone: null,          // the anchor being adjusted on its own (the 2D bar's Adjust alone), or null: off again when another
                         // section is selected (edit.js)

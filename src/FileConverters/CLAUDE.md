@@ -230,11 +230,14 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
   through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
   The page refetches the cut at most every 60 ms while matrices arrive (a throttle: a debounce never fires during a drag).
-  2D modes (checkbox "Aligned to the atlas", the default): the atlas held still in one plane frame for all sections
-  (atlas_slice.plane_frame: mean normal of the sections' planes, u = left-right, v = ventral; `frame` in scene.json with its
-  window `box` = the brain shell's extent), each picture drawn by its 2D affine (atlas_slice.plane_affine), the cut sampled
-  over the fixed window ON each section's own plane (window_matrix; exact for per-section tilts too, the picture then seen
-  along the frame's normal). Unchecked: the picture as in the JPX, the cut over its square. /cut sends the matrix it used in
+  2D modes (checkbox "Aligned to the atlas", the default): each section seen straight on, in its OWN plane's frame
+  (view2d.js sectionFrame = atlas_edit.view_frame = atlas_slice.plane_frame of its one normal, recomputed at every draw:
+  a cutting-angle change turns/stretches the atlas cut, never foreshortens the picture), u = left-right, v = ventral; the
+  window is the shared `frame`'s `box` in scene.json (brain shell's extent, from the stack's mean normal; only the box is
+  used). Each picture drawn by its 2D affine (atlas_slice.plane_affine), the cut sampled over the window ON the section's
+  plane (window_matrix; the server's /cut?frame=atlas uses the section's own frame too). Moves/turns from the 2D view,
+  the pivot sent to the page and Level's estimates are in view_frame(n); holding sections in place through a global
+  change (_set_global etc.) uses the editor's fixed self.frame, before and after alike. Unchecked: the picture as in the JPX, the cut over its square. /cut sends the matrix it used in
   X-Cut-Matrix; the 3D borders are placed with it. Each mode keeps its zoom while stepping (Fit: the brain / all outlines).
   GPU cut (default once loaded): /labels.json + /labels.bin (atlas_slice.gpu_payload: the volume cropped to the brain, 5 MB
   gzip, cached on disk) become an R16UI 3D texture; a GLSL3 shader samples it per pixel (toAtlas: quad -> atlas um) and draws
@@ -383,7 +386,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   event) the chart is greyed but for its ✕ (.busy), preview/hand-levelling off, no blank estimate. With leveling open (and aligned)
   view2d.paintCut draws the cross hair, and the atlas cut only once anchors are chosen (else hideGpuCut clears
   the GPU cut canvas, which sits over the 2D one); the cross hair: vertical at the atlas midline (ATLAS_CENTRE ML at the picture's
-  depth, through planeFrame.m), horizontal at the frame box's middle.
+  depth, through the section's own frame, sectionFrame), horizontal at the frame box's middle.
   Per correction: each chart row has its own Estimate (POST /level/estimate {"params": ["deg"|"du"|"dv"]}) and
   Interpolate; B's "Estimate all" and the header's "Interpolate all" do all three. level_stack(params): deg/du need the
   symmetry scan; dv = chain solve of the ECC links' v (mv + pivot v difference) with a weak pull to 0 (DV_PULL 0.03:

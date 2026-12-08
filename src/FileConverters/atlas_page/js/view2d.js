@@ -2,9 +2,10 @@
 // under the pointer, and the panel's bar (previous / next, level, fill, opacity, Fit).
 //
 // Two ways to show the selected section in 2D:
-//   aligned to the atlas (the default): the atlas held still in one plane frame shared by all sections (u left-right,
-//     v dorsal-ventral, um; from the server), the picture placed into it by its own 2D transform (rotated, shifted and
-//     stretched as NeuroInfo's registration places it); the cut covers the frame's fixed window (the brain's extent).
+//   aligned to the atlas (the default): the section seen straight on, in a frame of its own plane (sectionFrame: u
+//     left-right, v dorsal-ventral, um; worked out afresh at every draw, so a cutting angle never foreshortens the picture:
+//     the atlas cut turns and stretches instead), the picture placed into it by its 2D transform (rotated, shifted and
+//     stretched as the registration places it); the cut covers the stack's fixed window (state.planeFrame.box).
 //   as in the JPX: the picture as the frame holds it, the cut drawn into its square.
 // Each keeps its own zoom and pan while stepping through the sections; Fit frames the brain (aligned) or every
 // section's outline together (JPX).
@@ -28,11 +29,28 @@ export const viewNow = () => views[aligned() ? 'atlas' : 'jpx'];
 export function unfitViews() { views.atlas.fitted = views.jpx.fitted = false; }
 
 function rowMajor(m4) { const e = m4.elements; return [0, 1, 2, 3].map(r => [0, 1, 2, 3].map(c => e[c * 4 + r])); }
+// The aligned 2D view's frame for section s: its OWN plane, worked out afresh from its matrix whenever it is drawn, so the
+// view always looks straight at it (a cutting angle turns the atlas cut, not the picture: no foreshortening). Row by row,
+// atlas um -> (u, v, w): u the atlas's left-right in the plane, v = n x u (ventral), w = n, the normal pointing posterior.
+// As atlas_slice.plane_frame of the one normal (atlas_edit.view_frame: the moves, pivot and Level are in the same frame).
+// The window (state.planeFrame.box) stays the one worked out for the stack: for a few degrees it hardly moves.
+export function sectionFrame(s) {
+  const M = rowMajor(s.mesh.matrix);
+  const a = [M[0][0], M[1][0], M[2][0]], b = [M[0][1], M[1][1], M[2][1]];
+  let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const nl = Math.hypot(n[0], n[1], n[2]) || 1, sg = n[2] < 0 ? -1 : 1;
+  n = n.map(x => sg * x / nl);
+  let u = [1 - n[0] * n[0], -n[0] * n[1], -n[0] * n[2]];
+  const ul = Math.hypot(u[0], u[1], u[2]) || 1;
+  u = u.map(x => x / ul);
+  const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+  return [u[0], u[1], u[2], 0, v[0], v[1], v[2], 0, n[0], n[1], n[2], 0, 0, 0, 0, 1];
+}
 export function pictureTransform(s) {
   // [a, b, c, d, e, f]: texture (s, t) -> the 2D view's coordinates (x = a s + c t + e, y = b s + d t + f): frame um when
-  // aligned (the frame's rows times the section's matrix), or the section's square with its true shape in the JPX
+  // aligned (the section's own frame's rows times its matrix), or the section's square with its true shape in the JPX
   if (!aligned()) return [1, 0, 0, s.aspect, 0, 0];
-  const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m;
+  const M = rowMajor(s.mesh.matrix), P = sectionFrame(s);
   const A = (r, c) => P[r * 4] * M[0][c] + P[r * 4 + 1] * M[1][c] + P[r * 4 + 2] * M[2][c] + P[r * 4 + 3] * M[3][c];
   return [A(0, 0), A(1, 0), A(0, 1), A(1, 1), A(0, 3), A(1, 3)];
 }
@@ -224,7 +242,7 @@ function hint2d() {
 const ATLAS_CENTRE = [5687.5, 3987.5];           // (um: as atlas_alignment.ATLAS_CENTRE_UM, ML and DV)
 const levelling = () => levelOpen() && aligned();
 function drawCrosshair(s, v, w, h, dpr) {
-  const M = rowMajor(s.mesh.matrix), P = state.planeFrame.m, box = state.planeFrame.box;
+  const M = rowMajor(s.mesh.matrix), P = sectionFrame(s), box = state.planeFrame.box;
   const z = M[2][0] * 0.5 + M[2][1] * 0.5 + M[2][3];          // (the atlas depth of the picture's middle)
   const p = [ATLAS_CENTRE[0], ATLAS_CENTRE[1], z];
   const u = P[0] * p[0] + P[1] * p[1] + P[2] * p[2] + P[3], vv = (box[1] + box[3]) / 2;

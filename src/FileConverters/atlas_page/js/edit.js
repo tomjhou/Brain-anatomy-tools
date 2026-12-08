@@ -217,6 +217,7 @@ function showEditState(st, forId) {
   $('restoredNote').textContent = restoredNow ? `Your unsaved edits from ${st.auto_restored} are back (Undo takes them out).` : '';
   $('restoreBar').hidden = !st.pending_restore;
   $('restoreWhen').textContent = st.pending_restore || '';
+  $('restoreWhy').textContent = st.pending_restore && !st.pending_kept ? ' (left when Step 6 did not close normally)' : '';
   const s = st.section;
   $('secEdit').hidden = $('anchorGroup').hidden = !s || cellsMode();
   if (s) {

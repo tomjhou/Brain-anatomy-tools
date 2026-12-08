@@ -137,7 +137,7 @@
   <div id="piecesNote" class="astatus bad" hidden></div>
   <div id="alignStatus" class="astatus"></div>
   <div id="restoredNote" class="astatus changed" hidden></div>
-  <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span>:
+  <div id="restoreBar" hidden>Unsaved atlas edits from <span id="restoreWhen"></span><span id="restoreWhy"></span>:
     <div class="row"><button id="restoreBtn">Restore them</button><button id="discardBtn">Discard</button></div></div>
 </div>
 <!-- Level the sections (Level sections… in the top bar): the estimate along the stack, over the bottom of the 3D view (level.js).
@@ -249,8 +249,8 @@
       <select id="level" aria-label="Atlas regions" title="The atlas overlay: off, or the regions' borders at one level."><option value="off">Off</option><option value="division" selected>Divisions</option>
         <option value="structure">Structures</option><option value="substructure">Substructures</option></select>
       <label for="cutOp" title="How strongly the atlas overlay shows">Opacity</label><input id="cutOp" type="range" min="0" max="100" value="85" title="How strongly the atlas overlay shows">
-      <label for="lineTone" title="Light outlines for dark (fluorescence) sections, dark outlines for brightfield ones. Auto: from the sections' pictures">Outlines</label>
-      <select id="lineTone" aria-label="Outline colour" title="Light outlines for dark (fluorescence) sections, dark outlines for brightfield ones. Auto: from the sections' pictures"><option value="auto" selected>Auto</option><option value="light">Light (fluorescence)</option><option value="dark">Dark (brightfield)</option></select></div>
+      <label for="lineTone" title="Dark: a dark 2D background with light atlas outlines, for fluorescence sections. Light: a white 2D background with dark outlines, for brightfield ones. Auto: from the sections' pictures">Display</label>
+      <select id="lineTone" aria-label="Display: background and outline colours" title="Dark: a dark 2D background with light atlas outlines, for fluorescence sections. Light: a white 2D background with dark outlines, for brightfield ones. Auto: from the sections' pictures"><option value="auto" selected>Auto</option><option value="fluor">Dark (fluorescence)</option><option value="bright">Light (brightfield)</option></select></div>
     <div class="check" title="The brain tinted in one light shade, all but the ventricles, so they show dark"><input id="fill" type="checkbox" checked><label for="fill">Fill regions</label></div>
     <div class="radios">
       <label title="The atlas held still, each picture placed into it (rotated, shifted and stretched as the registration places it)"><input type="radio" name="alignMode" id="aligned" value="images" checked>Images aligned to atlas</label>

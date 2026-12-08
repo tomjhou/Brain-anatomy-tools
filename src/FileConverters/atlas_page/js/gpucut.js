@@ -223,7 +223,10 @@ function viewToAtlasMatrix(s) {                  // 4x4: 2D view coordinates (x,
 }
 
 export function drawGpuCut(s, v, w, h, dpr) {
-  const rect = aligned() ? state.planeFrame.box : [0, 0, 1, s.aspect];
+  // aligned: the whole panel as it shows now (view coordinates), not the stack's fixed window: view2d's holdSectionInView pans
+  // the view when a cutting angle turns the frame, and the section (with its atlas) can leave that window (user, 2026-12-08).
+  // Outside the volume the shader draws nothing.
+  const rect = aligned() ? [-v.ox / v.k, -v.oy / v.k, (w - v.ox) / v.k, (h - v.oy) / v.k] : [0, 0, 1, s.aspect];
   const [x0, y0, x1, y1] = rect, pos = quad2.geometry.attributes.position;
   pos.array.set([x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0]); pos.needsUpdate = true;
   mat2.uniforms.toAtlas.value.copy(viewToAtlasMatrix(s));

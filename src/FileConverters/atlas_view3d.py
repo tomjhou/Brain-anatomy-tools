@@ -470,8 +470,13 @@ def outline_mask(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0
         col, row = P[:, 0] / px, -P[:, 1] / px
         if not is_frame:
             col, row = col + source_offset[0], row + source_offset[1]
-        pts = np.c_[col / kx, row / ky]
+        # (pixel centres: source pixel j is at j, and preview pixel i averages source pixels i*k .. (i+1)*k - 1, so its centre is
+        # at (i + 0.5) k - 0.5. Without this the mask sat half a preview pixel down and right of the picture: a dark rim there,
+        # the canvas's black outside the outline, on brightfield sections in Step 6's light 2D view; user, 2026-12-08)
+        pts = np.c_[(col + 0.5) / kx - 0.5, (row + 0.5) / ky - 0.5]
         cv2.fillPoly(m, [np.round(pts * 4).astype(np.int32)], 1, shift=2)
+    # (one preview pixel in all round: the edge's pixels are part black, averaged with the blanked canvas outside the outline)
+    m = cv2.erode(m, np.ones((3, 3), np.uint8))
     return m > 0
 
 
@@ -998,7 +1003,7 @@ class StackInAtlas:
         frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
         self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, stack_jpx(self.stack), base_folder,
                                                     CACHE_DIR, on_saved=on_saved, extents=extents)
-        if restore and self.editor.pending_restore:
+        if restore and self.editor.pending_restore and self.editor.pending_kept:    # (left by a crash: the page asks instead)
             when = self.editor.pending_restore
             self.editor.apply({"op": "restore"})
             self.editor.auto_restored, self.editor.auto_restored_undo = when, self.editor.undo_count

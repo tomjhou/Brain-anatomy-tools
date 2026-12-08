@@ -124,7 +124,7 @@ function sizeCut() {
 export function fitView() {
   const [w, h] = sizeCut();
   let box;
-  if (aligned()) box = state.planeFrame.box;
+  if (aligned()) box = frameBox(sections.get(state.selected));
   else {                                          // (every section's outline, in its square: the stack's extent)
     box = [Infinity, Infinity, -Infinity, -Infinity];
     let aspect = 1;
@@ -139,6 +139,19 @@ export function fitView() {
   return { k, ox: w / 2 - k * (box[0] + box[2]) / 2, oy: h / 2 - k * (box[1] + box[3]) / 2 };
 }
 function fit() { Object.assign(viewNow(), fitView(), { fitted: true }); }
+// The stack's window (state.planeFrame.box, in the stack's frame) moved into section s's own frame: both frames turn about the
+// atlas's origin, so with a cutting angle of its own the section sits elsewhere in its frame (some 140 um per degree). The box is
+// shifted by as much as the section's middle is (its middle in its own frame less in the stack's), so a zoom all the way out
+// frames the brain around it, not where it would be at the stack's angle (user, 2026-12-08).
+function frameBox(s) {
+  const box = state.planeFrame.box, F = state.planeFrame.m;
+  if (!s || !F || F.length !== 16) return box;
+  const M = rowMajor(s.mesh.matrix), P = sectionFrame(s), [x0, y0, x1, y1] = s.box, cs = (x0 + x1) / 2, ct = (y0 + y1) / 2;
+  const c = [0, 1, 2].map(r => M[r][0] * cs + M[r][1] * ct + M[r][3]);
+  const proj = (G, r) => G[r * 4] * c[0] + G[r * 4 + 1] * c[1] + G[r * 4 + 2] * c[2] + G[r * 4 + 3];
+  const du = proj(P, 0) - proj(F, 0), dv = proj(P, 1) - proj(F, 1);
+  return [box[0] + du, box[1] + dv, box[2] + du, box[3] + dv];
+}
 export function drawCut() { paintCut(); updateScale2d(); }
 function updateScale2d() {                       // um per CSS pixel: the view is in um when aligned, else in the section's own width
   const s = sections.get(state.selected), el = $('scale2d');
@@ -169,7 +182,7 @@ function paintCut() {
   clearGpuCut();
   const [w, h, dpr] = sizeCut();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#0d0f14'; ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = outlineDark() ? '#ffffff' : '#0d0f14'; ctx.fillRect(0, 0, w, h);     // (Display: Light, for brightfield; tone.js)
   const s = sections.get(state.selected); if (!s) { showMode(); return; }
   const v = viewNow();
   const refit = !v.fitted || v.k < fitView().k * 0.9999;     // (never farther out than the start: e.g. after the panel was widened)
@@ -262,13 +275,13 @@ function hint2d() {
 const ATLAS_CENTRE = [5687.5, 3987.5];           // (um: as atlas_alignment.ATLAS_CENTRE_UM, ML and DV)
 const levelling = () => levelOpen() && aligned();
 function drawCrosshair(s, v, w, h, dpr) {
-  const M = rowMajor(s.mesh.matrix), P = sectionFrame(s), box = state.planeFrame.box;
+  const M = rowMajor(s.mesh.matrix), P = sectionFrame(s), box = frameBox(s);
   const z = M[2][0] * 0.5 + M[2][1] * 0.5 + M[2][3];          // (the atlas depth of the picture's middle)
   const p = [ATLAS_CENTRE[0], ATLAS_CENTRE[1], z];
   const u = P[0] * p[0] + P[1] * p[1] + P[2] * p[2] + P[3], vv = (box[1] + box[3]) / 2;
   const x = v.ox + v.k * u, y = v.oy + v.k * vv;               // (screen, CSS pixels)
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.strokeStyle = 'rgba(255, 209, 102, 0.85)'; ctx.lineWidth = 1;
+  ctx.strokeStyle = outlineDark() ? 'rgba(190, 90, 0, 0.9)' : 'rgba(255, 209, 102, 0.85)'; ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(Math.round(x) + 0.5, 0); ctx.lineTo(Math.round(x) + 0.5, h);
   ctx.moveTo(0, Math.round(y) + 0.5); ctx.lineTo(w, Math.round(y) + 0.5);

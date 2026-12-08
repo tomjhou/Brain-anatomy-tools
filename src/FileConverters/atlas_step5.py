@@ -1076,8 +1076,9 @@ def flush_edits(sia):
 
 
 def ask_unsaved_on_close(root, editor):
-    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "close" (without saving:
-    they are kept on this computer and offered back), or None (stay)."""
+    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "keep" (close; they are kept
+    on this computer and come back by themselves next time), "discard" (close; they are thrown away), or None (stay). Keep and
+    Discard are carried out here (editor.keep_for_later / discard_edits), before the close's own flush_edits."""
     import tkinter as tk
     from tkinter import ttk
     dlg = tk.Toplevel(root)
@@ -1092,9 +1093,9 @@ def ask_unsaved_on_close(root, editor):
               text="Your atlas edits are not saved.").pack(anchor="w")
     ttk.Label(f, wraplength=440, justify="left",
               text="No transform files have been written for them yet. Save transforms as... writes them into a new folder "
-                   "beside the JPX (for NeuroInfo), as the page's button does.\n\nClosing without saving keeps them on this "
-                   f"computer: they are offered back the next time you open this stack with {base} (or load those "
-                   "transforms on the page).").pack(anchor="w", pady=(6, 0))
+                   "beside the JPX (for NeuroInfo), as the page's button does.\n\nKeep for later closes and keeps them on this "
+                   f"computer: they come back by themselves the next time you open this stack with {base}.\n\n"
+                   "Discard edits closes and throws them away: next time starts from the saved transforms.").pack(anchor="w", pady=(6, 0))
     answer = {"choice": None}
 
     def done(choice):
@@ -1103,7 +1104,8 @@ def ask_unsaved_on_close(root, editor):
     row = ttk.Frame(f)
     row.pack(fill=tk.X, pady=(14, 0))
     ttk.Button(row, text="Cancel", command=lambda: done(None)).pack(side=tk.RIGHT)
-    ttk.Button(row, text="Close without saving", command=lambda: done("close")).pack(side=tk.RIGHT, padx=(0, 6))
+    ttk.Button(row, text="Discard edits", command=lambda: done("discard")).pack(side=tk.RIGHT, padx=(0, 6))
+    ttk.Button(row, text="Keep for later", command=lambda: done("keep")).pack(side=tk.RIGHT, padx=(0, 6))
     save = ttk.Button(row, text="Save transforms as...", command=lambda: done("save"), default="active")
     save.pack(side=tk.RIGHT, padx=(0, 6))
     dlg.bind("<Return>", lambda e: done("save"))
@@ -1120,6 +1122,10 @@ def ask_unsaved_on_close(root, editor):
     save.focus_set()
     dlg.grab_set()
     dlg.wait_window()
+    if answer["choice"] == "keep":
+        editor.keep_for_later()
+    elif answer["choice"] == "discard":
+        editor.discard_edits()
     return answer["choice"]
 
 

@@ -196,6 +196,11 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #scale3d { position: fixed; right: 16px; bottom: 78px; pointer-events: auto; align-items: flex-end; }
 body.split #scale3d { right: calc(var(--twod) + 16px); }      /* (the 2D panel open: at the 3D view's own right edge) */
 #scale2d { left: 14px; bottom: 12px; }
+/* the Atlas window's Display: Light (brightfield sections): the 2D view white, what is drawn over it dark (tone.js) */
+body.lightBg #cutHost { background: #ffffff; }
+body.lightBg #scale2d { color: #111; text-shadow: 0 0 3px #fff, 0 0 3px #fff; }
+body.lightBg #scale2d .line { border-color: #111; filter: drop-shadow(0 0 2px #fff); }
+body.lightBg #cutMsg { color: #555; }
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
 .pair input[type=range] { flex: 1; min-width: 0; }

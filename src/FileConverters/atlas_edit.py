@@ -58,7 +58,10 @@ are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
-transforms; saving the transforms removes it. Edits offered back but not restored (yet) are moved aside to
+transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ask_unsaved_on_close): Keep for
+later marks the file "kept" (keep_for_later), and then they come back by themselves the next time; Discard edits removes it
+(discard_edits). A file not marked kept was left by a crash (or a program ended some other way): it is only offered back, on the
+page (Restore them / Discard), never put back by itself (user, 2026-12-08). Edits offered back but not restored (yet) are moved aside to
 atlas_edits_<key>_earlier.json before this session's own are kept, so working on without restoring never writes over
 them; unsaved_edits() lists them all, for the transforms chooser to point at (the page doesn't: only the loaded transforms' edits)."""
 import hashlib
@@ -250,12 +253,16 @@ class RegistrationEditor:
         self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
         self._autosave_timer = None
         self.pending_restore = ""      # (the time of the edits offered back, while they are; their file: restore_path)
+        self.pending_kept = False      # (and whether they were kept on purpose, by Keep for later: else left by a crash)
+        self.final = None              # ("kept" or "discarded": how this session closed; no autosave after that)
         self.auto_restored, self.auto_restored_undo = "", -1     # (restored by themselves at the start: when, and the undo count then)
         self.restore_path = None
         for p in (self.autosave_path, self.earlier_path):
             try:
                 if p.is_file():
-                    self.pending_restore = json.loads(p.read_text(encoding="utf-8")).get("time", "") or "earlier"
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                    self.pending_restore = doc.get("time", "") or "earlier"
+                    self.pending_kept = bool(doc.get("kept", False))
                     self.restore_path = p
                     break
             except (OSError, ValueError):
@@ -296,7 +303,7 @@ class RegistrationEditor:
                     "crossing": self.crossing(),
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
-                    "pending_restore": self.pending_restore,
+                    "pending_restore": self.pending_restore, "pending_kept": self.pending_kept,
                     "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
 
@@ -360,7 +367,7 @@ class RegistrationEditor:
                         self.restore_path.unlink()
                     except OSError:
                         pass
-                self.restore_path, self.pending_restore = None, ""
+                self.restore_path, self.pending_restore, self.pending_kept = None, "", False
                 return self.state(n)
             if kind in ("global", "move", "rotate", "set_section", "reset_section", "reset_all", "anchor", "anchors_hold",
                         "anchor_ap", "anchor_scale", "level", "auto_anchors", "clear_anchors", "anchors_same_scale",
@@ -960,13 +967,33 @@ class RegistrationEditor:
             except OSError:
                 pass
 
-    def _autosave(self):
+    def keep_for_later(self):
+        """Closing without saving, Keep for later: the edits written now, marked kept (they come back by themselves the next
+        time this stack is opened with these transforms); nothing is written after this."""
+        if self._autosave_timer is not None:
+            self._autosave_timer.cancel()
+        self._autosave(kept=True)
+        self.final = "kept"
+
+    def discard_edits(self):
+        """Closing without saving, Discard edits: this session's autosave removed (edits offered back and not restored are other
+        edits: set aside, they stay offered); nothing is written after this."""
+        if self._autosave_timer is not None:
+            self._autosave_timer.cancel()
         with self.lock:
+            self.final = "discarded"
+            self._set_aside()
+            self._remove_autosave()
+
+    def _autosave(self, kept=False):
+        with self.lock:
+            if self.final is not None:         # (closed: Keep for later wrote them, or Discard removed them)
+                return
             self._set_aside()
             if not self.dirty:
                 self._remove_autosave()
                 return
-            doc = {"jpx": self.jpx_path, "base": self.base_folder, "time": time.strftime("%Y-%m-%d %H:%M"),
+            doc = {"jpx": self.jpx_path, "base": self.base_folder, "time": time.strftime("%Y-%m-%d %H:%M"), "kept": kept,
                    "ap_shift": self.ap_shift, "spacing": self.spacing,
                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold,
                    "tz0": {str(n): v for n, v in self.tz0.items()},

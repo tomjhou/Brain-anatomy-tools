@@ -469,8 +469,12 @@ AUTO_DOWNLOAD_MAX = 50e6     # online-only files up to this size (bytes) IN ALL 
 
 
 def size_text(n_bytes):
-    """A file size for people: "640 MB", or from 1,000 MB on "1.4 GB"."""
+    """A file size for people: "266 KB" under 1 MB, "1.1 MB" under 10, "640 MB", or from 1,000 MB on "1.4 GB"."""
     mb = n_bytes / 1e6
+    if mb < 0.9995:
+        return f"{n_bytes / 1e3:,.0f} KB"
+    if mb < 9.95:
+        return f"{mb:.1f} MB"
     return f"{mb:,.0f} MB" if mb < 999.5 else f"{mb / 1e3:,.1f} GB"
 
 
@@ -5358,7 +5362,7 @@ class XlefViewer:
         def show_saved():
             count, size = thumb_cache_size()
             saved.config(text=f"{count} thumbnail{'s' if count != 1 else ''}, "
-                             + (f"{size / 1e3:,.0f} KB" if size < 1e6 else size_text(size)))
+                             + size_text(size))
             clear.config(state=tk.NORMAL if count else tk.DISABLED)
 
         def clear_saved():
@@ -5999,6 +6003,105 @@ class XlefViewer:
                 return
         self._run_pyramids(pid, can, new_xlef)
 
+    def _section_pyramid_label(self, entry):
+        """The list's right-click entry for making one section's pyramid: (label, usable), or None where it doesn't apply (a .lif's or
+        .vsi's images)."""
+        if entry.read_only or entry.lif_block is not None or getattr(entry, "vsi", None):
+            return None
+        reason = xlef_pyramids.why_not(entry, is_online_only)
+        if reason is not None:
+            return f"Make pyramid for this section ({reason})", False
+        if self.pyramid_job is not None:
+            return "Make pyramid for this section (pyramids are being made)", False
+        return "Make pyramid for this section...", True
+
+    def make_section_pyramid(self, item):
+        """Make the pyramid of one section (right-click on it), in the background, as Make pyramids does for a whole project: in the
+        project's copy with pyramids (<name>_pyramid.xlef beside it), never in the experiment itself. In that copy (open now), the
+        section's pyramid is added to it and used at once. From the original: added to its copy if one was made earlier (to be opened
+        to use it), else a new copy is made with this section's pyramid only."""
+        entry, pid = self.entries.get(item), self._project_of(item)
+        if entry is None or pid not in self.projects:
+            return
+        if self.pyramid_job is not None:
+            messagebox.showinfo("Make pyramid", "Pyramids are being made already.", parent=self.root)
+            return
+        reason = xlef_pyramids.why_not(entry, is_online_only)
+        if reason is not None:
+            messagebox.showinfo("Make pyramid", f"No pyramid can be made for {entry.name}: {reason}.", parent=self.root)
+            return
+        path, name = self.projects[pid]["path"], self.projects[pid]["name"]
+        in_copy = os.path.splitext(path)[0].lower().endswith(xlef_pyramids.SUFFIX.lower())
+        copy_xlef = path if in_copy else xlef_pyramids.project_files(path)[0]
+        target = entry.xlif_path if in_copy else None
+        if not in_copy and os.path.isfile(copy_xlef):
+            found = xlef_pyramids.copy_of_image(copy_xlef, entry)
+            if found is None:
+                messagebox.showinfo("Make pyramid", f"{os.path.basename(copy_xlef)}, the copy with pyramids made earlier beside "
+                                    f"\"{name}\", has no copy of {entry.name} (it was made before this section was added?).\n\nTo make "
+                                    f"its pyramid, make the pyramids of the whole project again (right-click on \"{name}\").",
+                                    parent=self.root)
+                return
+            target, has = found
+            if has:
+                if ask_choice(self.root, "Make pyramid", f"{entry.name} has a pyramid already in {os.path.basename(copy_xlef)}, the copy "
+                              f"with pyramids made earlier beside \"{name}\".\n\nOpening it closes \"{name}\" first (asking to save any "
+                              "unsaved changes, which go into it only).", [("Close this and open it", "open"), ("Cancel", None)]) == "open":
+                    self._open_pyramid_project(pid, copy_xlef)
+                return
+        _, extra, seconds = xlef_pyramids.estimate([entry])
+        time_text = "a few seconds" if seconds < 10 else f"about {duration_text(seconds)}"
+        if in_copy:
+            where = "It goes into this project's pyramid folder, and the section uses it at once. Nothing else is changed."
+        elif target is not None:
+            where = (f"It goes into {os.path.basename(copy_xlef)}, the copy with pyramids made earlier beside \"{name}\" (\"{name}\" "
+                     "itself is not changed): open that copy to use it.")
+        else:
+            where = (f"\"{name}\" itself is not changed: this writes a new project beside it, {os.path.basename(copy_xlef)}, and a "
+                     "pyramid folder, as Make pyramids does for a whole project, with this section's pyramid only (the other sections' can "
+                     "be added to it later). Both projects refer to the same full-resolution images. Open the copy to use the pyramid; "
+                     "changes made later in either project aren't seen in the other.")
+        unsaved = target is None and bool(self._unsaved_names(pid) or self._linked_projects([pid]) - {pid})
+        message = (f"Make a pyramid for {entry.name}: reduced resolution copies of it, which greatly speed up its display when zoomed "
+                   f"out. It adds about {size_text(extra)} of files and should take {time_text}.\n\n{where}"
+                   + (f"\n\n\"{name}\" has unsaved changes. They are saved first, so that the new project has them too." if unsaved else ""))
+        if ask_choice(self.root, "Make pyramid?", message,
+                      [("Save, then make pyramid" if unsaved else "Make pyramid", "make"), ("Cancel", None)]) != "make":
+            return
+        if unsaved:
+            key = os.path.normcase(entry.xlif_path)
+            self.save_annotations([pid])
+            if pid not in self.projects or self._unsaved_names(pid) or self._linked_projects([pid]) - {pid}:
+                self.status.config(text="Pyramid not made: the changes were not all saved")
+                return
+            entry = next((e for e in self._entries_of(pid).values() if os.path.normcase(e.xlif_path) == key), None)
+            if entry is None:                   # (the project was read again, without it?)
+                return
+        if target is None:
+            self._run_pyramids(pid, [entry], copy_xlef)
+            return
+        job = xlef_pyramids.AddJob(copy_xlef, entry, target, read_plane_whole)
+
+        def made(result, seconds):
+            took = f"{seconds // 60}:{seconds % 60:02d}"
+            if in_copy:
+                entry.pyramid = job.first_level()
+                self.status.config(text=f"Pyramid made for {entry.name} in {took}")
+                shown = self._item_of(entry)
+                if shown is not None:
+                    self._refresh_thumbnails([shown])
+                if self.img is not None and self.img.entry is entry:
+                    self.show_entry(entry)      # (read again: zoomed out, from the pyramid now)
+                return
+            self.status.config(text=f"Pyramid made for {entry.name} in {took}, in {os.path.basename(copy_xlef)}")
+            old = self.projects[pid]["name"] if pid in self.projects else None
+            if ask_choice(self.root, "Pyramid made", f"Made the pyramid for {entry.name} in {took}, in {result}."
+                          + (f"\n\nOpening it closes \"{old}\" first (asking to save any unsaved changes, which go into \"{old}\" "
+                             "only), so that the two copies are not open side by side." if old else "") + "\n\nOpen it now?",
+                          [("Close the original and open it" if old else "Open it", "open"), ("Not now", None)]) == "open":
+                self._open_pyramid_project(pid, result)
+        self._run_pyramids(pid, [entry], copy_xlef, job=job, made=made)
+
     def _open_pyramid_project(self, pid, new_xlef):
         """Open the copy with pyramids in place of experiment `pid`: `pid` is closed first (asking to save anything not saved yet; Cancel
         there leaves both as they are), so that the two copies, which share the same full-resolution images, are not open side by side
@@ -6010,12 +6113,17 @@ class XlefViewer:
                 return
         self.open_xlef(new_xlef, offer_pyramids=False)
 
-    def _run_pyramids(self, pid, entries, new_xlef):
-        """Make the pyramids in a thread and show a window with the progress and a Cancel button; when done, offer to open the result."""
+    def _run_pyramids(self, pid, entries, new_xlef, job=None, made=None):
+        """Make the pyramids in a thread and show a window with the progress and a Cancel button; when done, offer to open the result.
+        job: an xlef_pyramids.AddJob to run instead (its progress is set here); made(result, seconds): what to do when it is done, in
+        place of the offer."""
         state = {"done": 0, "total": sum(e.nz * len(e.channels) for e in entries), "name": "", "finished": False, "result": None,
                  "error": None}
-        job = xlef_pyramids.Job(self.projects[pid]["path"], entries, read_plane_whole,
-                                progress=lambda d, t, n: state.update(done=d, total=t, name=n))
+        progress = lambda d, t, n: state.update(done=d, total=t, name=n)       # noqa: E731
+        if job is None:
+            job = xlef_pyramids.Job(self.projects[pid]["path"], entries, read_plane_whole, progress=progress)
+        else:
+            job.progress = progress
 
         def work():
             try:
@@ -6064,6 +6172,8 @@ class XlefViewer:
                                                       f"{state['error']}", parent=self.root)
             elif state["result"] is None:
                 self.status.config(text="Making pyramids stopped; nothing was kept")
+            elif made is not None:
+                made(state["result"], seconds)
             else:
                 self.status.config(text=f"Pyramids made in {seconds // 60}:{seconds % 60:02d}")
                 old = self.projects[pid]["name"] if pid in self.projects else None
@@ -11017,6 +11127,10 @@ class XlefViewer:
                                                                                else " (all on this computer)"), state=tk.DISABLED)
             else:
                 menu.add_command(label="Download higher resolution images...", command=lambda: self.download_higher_res(item))
+            pyramid = self._section_pyramid_label(self.entries[item])
+            if pyramid is not None:
+                menu.add_command(label=pyramid[0], command=lambda: self.make_section_pyramid(item),
+                                 state=tk.NORMAL if pyramid[1] else tk.DISABLED)
         pid = self._project_of(item)
         if item in self.projects:                   # (a project's name: closing it, ...)
             self._project_menu(menu, pid)

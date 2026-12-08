@@ -11,7 +11,10 @@ The experiment's own files are left alone. Beside <name>.xlef it writes
     <name>_pyramid/Pyramid/             the levels' TIFFs (8-bit, uncompressed, so that rows can be read straight from them)
     <name>_pyramid/Pyramid/Metadata/    and their .xlif files
 The levels are encoded as level = 255 * (original / max) ** (1 / gamma), as LAS X's are: gamma 1.8 for a 12-bit image and 2.48 for a
-16-bit one (see gamma_for). An 8-bit image's levels made here use 1.8 too (LAS X's own use none): those made before that was known."""
+16-bit one (see gamma_for). An 8-bit image's levels made here use 1.8 too (LAS X's own use none): those made before that was known.
+
+One image's pyramid alone (the viewer's right-click on a section): with no copy yet, Job makes the copy with only that image's pyramid; with
+one, AddJob adds the image's levels to it and names them in its copy of the image's .xlif (found by copy_of_image)."""
 
 import concurrent.futures
 import os
@@ -177,6 +180,60 @@ def next_level(level, size):
         blk = level[2 * r:2 * r1, :2 * lw]
         out[r:r1] = (blk[0::2, 0::2].astype(np.uint16) + blk[0::2, 1::2] + blk[1::2, 0::2] + blk[1::2, 1::2] + 2) >> 2
     return out
+
+
+def _with_pyramid(text, first):
+    """An image's .xlif text with a reference to its pyramid's first level (`first`, as written in a reference) among its children:
+    in the image's own <Children>, the last in the file (elements inside the image's data, such as a confocal scan's BleachPointROISet,
+    have their own, before it)."""
+    ref = f'<Reference File="{first}" UUID="{uuid.uuid4()}" />'
+    last = _own_children(text)
+    if last is None:
+        k = text.rindex("</Element>")
+        return text[:k] + f"  <Children>\n      {ref}\n    </Children>\n  " + text[k:]
+    if last.group(0).startswith("</"):
+        return text[:last.start()] + f"  {ref}\n    " + text[last.start():]
+    return text[:last.start()] + f"<Children>\n      {ref}\n    </Children>" + text[last.end():]
+
+
+def _own_children(text):
+    """The end of the image's own <Children> in an .xlif's text (its "</Children>", or "<Children />" if empty) as a match, or None."""
+    last = None
+    for last in re.finditer(r"<Children\s*/>|</Children>", text):
+        pass
+    return last
+
+
+def _pixel_files(text, base_dir):
+    """The files an .xlif's pixels are in (every File= but its references to other .xlif/.xlcf/.xlef), resolved, normcased."""
+    out = set()
+    for m in re.finditer(r'<(?P<tag>[A-Za-z]+)\b[^>]*?\bFile="(?P<val>[^"]*)"', text):
+        if m.group("tag") != "Reference":
+            out.add(os.path.normcase(_resolve(m.group("val"), base_dir)))
+    return out
+
+
+def copy_of_image(copy_xlef, entry):
+    """In the copy made by Job (copy_xlef, its .xlef): (its .xlif of `entry`, an image of the original experiment: the one whose pixels
+    are the same files; True if that .xlif names a pyramid already), or None if the copy has no such image (made before the image was
+    added to the experiment?). Reads each .xlif of the copy's Metadata folder until found."""
+    mine = {os.path.normcase(os.path.abspath(f)) for f in entry.all_files() if f}
+    meta = os.path.join(os.path.splitext(copy_xlef)[0], "Metadata")
+    if not mine or not os.path.isdir(meta):
+        return None
+    for name in sorted(os.listdir(meta)):
+        if not name.lower().endswith(".xlif"):
+            continue
+        path = os.path.join(meta, name)
+        try:
+            text, _ = _read_text(path)
+        except OSError:
+            continue
+        if _pixel_files(text, meta) & mine:
+            end = _own_children(text)
+            kids = text[text.rfind("<Children", 0, end.start()):end.start()] if end is not None and end.group(0).startswith("</") else ""
+            return path, "_pmd_" in unquote(kids).lower()
+    return None
 
 
 def _lengths(text):
@@ -353,14 +410,7 @@ class Job:
         entry = self.by_path.get(key)
         if entry is not None:
             self._write_levels(entry, text)
-            first = _ref(os.path.join(self.pyr_meta, self._level_name(entry, 0) + ".xlif"), new_dir)
-            ref = f'<Reference File="{first}" UUID="{uuid.uuid4()}" />'
-            if re.search(r"<Children\s*/>", text):
-                text = re.sub(r"<Children\s*/>", f"<Children>\n      {ref}\n    </Children>", text, count=1)
-            elif "</Children>" in text:
-                text = text.replace("</Children>", f"  {ref}\n    </Children>", 1)
-            else:
-                text = text.replace("</Element>", f"  <Children>\n      {ref}\n    </Children>\n  </Element>", 1)
+            text = _with_pyramid(text, _ref(os.path.join(self.pyr_meta, self._level_name(entry, 0) + ".xlif"), new_dir))
         if dest == self.xlef:
             text = re.sub(r'(<Element\b[^>]*?\bName=")[^"]*"', lambda m: m.group(1) + _attr(os.path.basename(dest)) + '"', text, count=1)
             text = re.sub(r'(<Experiment\b[^>]*?\bPath=")[^"]*"', lambda m: m.group(1) + _attr(dest.lower()) + '"', text, count=1)
@@ -369,32 +419,82 @@ class Job:
 
     # --- the whole job
 
+    def _make_all_planes(self):
+        """Every level of every plane of the entries, LEVEL_WORKERS planes at a time."""
+        jobs = []
+        self.total = sum(e.nz * len(e.channels) for e in self.entries)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=LEVEL_WORKERS) as pool:
+            for e in self.entries:
+                sizes = level_sizes(e.width, e.height)
+                table = _gamma_table(max(c.max_value for c in e.channels))
+                jobs += [pool.submit(self._make_plane, e, z, c, table, sizes) for c in range(len(e.channels)) for z in range(e.nz)]
+            try:
+                for j in concurrent.futures.as_completed(jobs):
+                    j.result()
+            except BaseException:
+                self.cancel.set()
+                for j in jobs:
+                    j.cancel()
+                raise
+        self.check_cancelled()
+
     def run(self):
         """Make everything; the new project's .xlef path. Raises Cancelled (after taking back what was written) or the error that stopped
         it (likewise)."""
         try:
             for d in (self.folder, self.meta, self.pyr, self.pyr_meta):
                 self._make_dir(d)
-            jobs = []
-            self.total = sum(e.nz * len(e.channels) for e in self.entries)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=LEVEL_WORKERS) as pool:
-                for e in self.entries:
-                    sizes = level_sizes(e.width, e.height)
-                    table = _gamma_table(max(c.max_value for c in e.channels))
-                    jobs += [pool.submit(self._make_plane, e, z, c, table, sizes) for c in range(len(e.channels)) for z in range(e.nz)]
-                try:
-                    for j in concurrent.futures.as_completed(jobs):
-                        j.result()
-                except BaseException:
-                    self.cancel.set()
-                    for j in jobs:
-                        j.cancel()
-                    raise
-            self.check_cancelled()
+            self._make_all_planes()
             self._copy_file(self.project_path, dest=self.xlef)
             return self.xlef
         except BaseException:
             self.cancel.set()
+            self._remove_everything_written()
+            raise
+
+
+class AddJob(Job):
+    """The pyramid of one image (`entry`), added to a copy Job made (copy_xlef: its .xlef; or the copy itself, open in the viewer): its
+    levels in the copy's Pyramid folder, named after the copy's .xlif of the image (target, see copy_of_image), and a reference to the
+    first in that .xlif (nothing else in it changes). The pixels are read from `entry` (the original's image or the copy's: the same
+    files). Stopped or failed, the levels written are deleted and the .xlif is put back as it was."""
+
+    def __init__(self, copy_xlef, entry, target, read_plane, progress=None, cancel=None):
+        super().__init__(copy_xlef, [entry], read_plane, progress, cancel)
+        self.xlef = os.path.normpath(copy_xlef)
+        self.folder = os.path.splitext(self.xlef)[0]
+        self.meta = os.path.join(self.folder, "Metadata")
+        self.pyr = os.path.join(self.folder, "Pyramid")
+        self.pyr_meta = os.path.join(self.pyr, "Metadata")
+        self.target = os.path.normpath(target)
+
+    def _level_name(self, entry, k):
+        return f"{os.path.splitext(os.path.basename(self.target))[0]}_pmd_{k}"
+
+    def first_level(self):
+        """The .xlif of the pyramid's first level (once run: what the image's entry.pyramid is)."""
+        return os.path.join(self.pyr_meta, self._level_name(self.entries[0], 0) + ".xlif")
+
+    def run(self):
+        """Make the levels and name the first in the target .xlif; the copy's .xlef path. Raises Cancelled or the error that stopped it
+        (after taking back what was written)."""
+        old = None
+        try:
+            for d in (self.pyr, self.pyr_meta):
+                self._make_dir(d)
+            self._make_all_planes()
+            old, bom = _read_text(self.target)
+            self._write_levels(self.entries[0], old)
+            self.check_cancelled()
+            _write_text(self.target, _with_pyramid(old, _ref(self.first_level(), os.path.dirname(self.target))), bom)
+            return self.xlef
+        except BaseException:
+            self.cancel.set()
+            if old is not None:
+                try:
+                    _write_text(self.target, old, bom)
+                except OSError:
+                    pass
             self._remove_everything_written()
             raise
 

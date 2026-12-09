@@ -12,10 +12,20 @@ else with numpy (slower). While the mouse moves, a coarser picture; a sharper on
     surfaces           solid: each channel's surface where it gets brighter than its threshold (a slider each), in a copy blurred by
                        Smoothing; shaded by the surface's slant, lit from the eye. Where a surface is cut by the stack's edge, flat.
 
+Sharpen: per channel an unsharp mask (the plane plus Amount times its detail, the plane less a Gaussian blur of Radius um), each
+plane on its own (x and y; z is left as it is, as ImageJ's Unsharp Mask does a stack), made in the background into a copy of that
+channel; everything (the slices, the 3D view, surfaces, Analysis) then uses the sharpened copy.
+
+Its settings (all but the viewer's levels: channels shown, Brightness, the mode and drawing, Sharpen, Surface levels, Range, the
+point, the 3D view's turn and zoom, which groups are open, the distances window's choices) are saved as they change, in a
+"<name>.project3d" file next to the .xlef (JSON, one entry per image in it), and put back when the image's z-stack view opens again.
+
 The window is given what it needs from the viewer (how to read a plane, its colour maps), so that it does not import the viewer.
 The stack is read once, whole, into memory (STACK_BUDGET bytes at most: a bigger one is shrunk in x and y as it is read)."""
 
+import json
 import math
+import os
 import threading
 import time
 import tkinter as tk
@@ -41,7 +51,36 @@ SELECTED = (1.0, 0.82, 0.25)   # surfaces: the colour of selected pieces (clicke
 BRICK = 8                # surfaces: rays skip through blocks of this many voxels a side where no channel reaches its threshold
 BG = "#000000"
 MAX_RANGE = 10            # slices: the most planes either side that Range shows faintly over the plane
+SHARPEN_AMOUNT = (0.0, 5.0, 1.0)      # Sharpen: Amount slider (from, to, start): how much of the detail (image less its blur) is added
+SHARPEN_RADIUS = (0.2, 10.0, 1.0)     # ... Radius slider, um: the blur's Gaussian sigma (detail finer than this is boosted)
 NEAR_ALPHA = 0.5          # ... the nearest one's strength (screen blend); farther ones fall off in steps to 0 past the range
+SAVE_MS = 1500            # settings are saved to the .project3d file this long after the last change
+PROJECT3D = ".project3d"
+
+
+def project3d_path(source):
+    """The settings file of the z-stack views of the images in `source` (an .xlef, .lif or .vsi): beside it, the same name."""
+    return os.path.splitext(source)[0] + PROJECT3D if source else None
+
+
+def read_project3d(path):
+    """The settings file as a dict ({"version", "stacks": {image name: settings}}); empty if it isn't there or can't be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        return doc if isinstance(doc, dict) and isinstance(doc.get("stacks"), dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_project3d(path, name, settings):
+    """Image `name`'s settings into the file (the other images' as they are there now), written whole and then swapped in."""
+    doc = read_project3d(path) or {"version": 1, "stacks": {}}
+    doc["stacks"][name] = settings
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=1)
+    os.replace(tmp, path)
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ data
@@ -90,8 +129,9 @@ class StackData:
 
 def volume_8bit(vol, levels, side=VOLUME_3D):
     """The 3D view's copy: (nc, nz, h, w) uint8, each channel through its black/white levels (lo, hi; None: off, all 0), binned in x
-    and y to at most `side`. Returns (copy, the binning)."""
-    nc, nz, h, w = vol.shape
+    and y to at most `side`. vol: (nc, nz, h, w), or a list of the channels' (nz, h, w). Returns (copy, the binning)."""
+    nc = len(vol)
+    nz, h, w = vol[0].shape
     b = max(1, math.ceil(max(w, h) / side))
     h2, w2 = h // b, w // b
     out = np.zeros((nc, nz, h2, w2), np.uint8)
@@ -101,7 +141,7 @@ def volume_8bit(vol, levels, side=VOLUME_3D):
         lo, hi = levels[c]
         hi = max(hi, lo + 1)
         for z in range(nz):
-            a = vol[c, z, :h2 * b, :w2 * b].astype(np.float32)
+            a = vol[c][z, :h2 * b, :w2 * b].astype(np.float32)
             if b > 1:
                 a = a.reshape(h2, b, w2, b).mean(axis=(1, 3))
             out[c, z] = np.clip((a - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
@@ -297,6 +337,23 @@ def smoothed(vol, sigma_um, spacing):
     for c in range(vol.shape[0]):
         if vol[c].any():
             out[c] = np.clip(np.rint(ndimage.gaussian_filter(vol[c].astype(np.float32), sig, mode="nearest")), 0, 255)
+    return out
+
+
+def unsharp(stack, amount, radius_px, cancel=None):
+    """Sharpen: stack (nz, h, w uint16) through an unsharp mask, each plane on its own: plane + amount * (plane - its Gaussian blur of
+    sigma radius_px), clipped to 0-65535. A new array; None if cancel (an Event) is set meanwhile, or without scipy."""
+    try:
+        from scipy import ndimage
+    except ImportError:
+        return None
+    out = np.empty_like(stack)
+    for z in range(stack.shape[0]):
+        if cancel is not None and cancel.is_set():
+            return None
+        a = stack[z].astype(np.float32)
+        a += amount * (a - ndimage.gaussian_filter(a, radius_px, mode="nearest"))
+        out[z] = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
     return out
 
 
@@ -654,9 +711,10 @@ def turn(rot, dx, dy, speed=0.01):
 class StackWindow:
     """The window. viewer: what it needs from the xlef viewer: read_plane(entry, z, c), make_luts(channels, settings) and
     composite(arrays, luts) (its 2D drawing), color(lut name) -> (r, g, b) 0-1, and place(window) (on the viewer's monitor).
-    settings: per channel {"on", "lo", "hi"}, as the viewer shows it now. z: the plane to start at."""
+    settings: per channel {"on", "lo", "hi"}, as the viewer shows it now. z: the plane to start at. source: the .xlef (or .lif, .vsi)
+    the image is in: its .project3d file keeps this window's settings (None: not kept)."""
 
-    def __init__(self, parent, entry, settings, z, read_plane, make_luts, composite, color, place):
+    def __init__(self, parent, entry, settings, z, read_plane, make_luts, composite, color, place, source=None):
         self.entry, self.make_luts, self.composite, self.color = entry, make_luts, composite, color
         self.data = StackData(entry, read_plane)
         self.win = tk.Toplevel(parent)
@@ -678,6 +736,11 @@ class StackWindow:
         self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
         self.show_images = tk.BooleanVar(value=True)        # (slice_show's two checkboxes)
         self.show_surfaces = tk.BooleanVar(value=False)
+        self.sharp_on = [tk.BooleanVar(value=False) for _ in range(nc)]              # Sharpen: per channel, on,
+        self.sharp_amount = [tk.DoubleVar(value=SHARPEN_AMOUNT[2]) for _ in range(nc)]   # its Amount
+        self.sharp_radius = [tk.DoubleVar(value=SHARPEN_RADIUS[2]) for _ in range(nc)]   # and Radius (um)
+        self.sharp = {}                                     # (per channel: (settings, its sharpened copy (nz, h, w) uint16))
+        self.sharp_jobs = {}                                # (per channel: (settings, cancel Event) of the copy being made)
         self.near_range = tk.StringVar(value="1")           # slices, Surfaces only: planes either side shown faintly (_near_planes)
         self.labels = {}                                    # (surfaces: per channel (key, its pieces' labels, their sizes))
         self.hover = None                                   # (slices: the piece under the mouse, (channel, label))
@@ -699,7 +762,16 @@ class StackWindow:
         self.settle_job = None
         self.closed = False
         self.analysis = None                                # (the Analysis group's distances window, while open)
+        self.analysis_saved = {}                            # (its choices, kept for when it opens again)
+        self.project_path = project3d_path(source)
+        self.save_job = None
+        self.saved_text = None                              # (the settings as last read or written: unchanged ones are not written)
+        self.save_error = None
+        loaded = self._load_settings()
         self._build(nc)
+        self._restore_folds(loaded)
+        self.saved_text = json.dumps(self._settings(), sort_keys=True)
+        self._watch_settings()
         threading.Thread(target=self.data.load, daemon=True).start()
         self._poll_load()
 
@@ -786,7 +858,9 @@ class StackWindow:
                 body.pack(fill=tk.X)
                 head.config(text="▼ " + title)
         head.bind("<Button-1>", fold)
+        head.bind("<ButtonRelease-1>", lambda _e: self._save_soon(), add="+")
         self.folds[title] = fold
+        self.fold_open[title] = lambda: bool(body.winfo_manager())
         return body
 
     def _build_panel(self):
@@ -797,6 +871,7 @@ class StackWindow:
         panel = self.panel = ttk.Frame(self.win, padding=(0, 6, 8, 6))
         panel.pack(side=tk.RIGHT, fill=tk.Y)
         self.folds = {}
+        self.fold_open = {}
         width = 240
 
         disp = self._group(panel, "Display")
@@ -821,6 +896,33 @@ class StackWindow:
         self.range_note = ttk.Label(disp, text="Slices, Surfaces only: the nearby planes' surfaces shown faintly over the plane, fainter the "
                                                "farther, as out of focus", style="Muted.TLabel", wraplength=width, justify=tk.LEFT)
         self.range_note.pack(anchor=tk.W, pady=(2, 0))
+
+        sh = self._group(panel, "Sharpen")
+        ttk.Label(sh, text="Unsharp mask: each plane plus Amount times its detail finer than Radius.", style="Muted.TLabel",
+                  wraplength=width, justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 2))
+        self.sharp_widgets = []
+        for c, ch in enumerate(self.entry.channels):
+            r, g, b = (int(v * 255) for v in self.color(ch.lut))
+            row = ttk.Frame(sh)
+            row.pack(fill=tk.X, pady=(6, 0))
+            tk.Frame(row, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}").pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Checkbutton(row, text=ch.name, variable=self.sharp_on[c], command=lambda c=c: self._sharpen_changed(c)).pack(side=tk.LEFT)
+            widgets = []
+            for text, var, (lo, hi, _start), fmt in (("Amount", self.sharp_amount[c], SHARPEN_AMOUNT, "{:.1f}"),
+                                                      ("Radius", self.sharp_radius[c], SHARPEN_RADIUS, "{:.1f} um")):
+                line = ttk.Frame(sh)
+                line.pack(fill=tk.X)
+                name = ttk.Label(line, text=text, width=7)
+                name.pack(side=tk.LEFT)
+                val = ttk.Label(line, text=fmt.format(var.get()), width=7, anchor=tk.E)
+                val.pack(side=tk.RIGHT)
+                scale = ttk.Scale(line, from_=lo, to=hi, variable=var, command=lambda _v, val=val, var=var, fmt=fmt: val.config(
+                    text=fmt.format(var.get())))
+                scale.pack(side=tk.LEFT, fill=tk.X, expand=True)
+                scale.bind("<ButtonRelease-1>", lambda _e, c=c: self._sharpen_changed(c))   # (made again once let go: it takes a moment)
+                widgets += [name, val, scale]
+            self.sharp_widgets.append(widgets)
+        self._sharpen_greying()
 
         lev = self._group(panel, "Surface levels")
         self.surf_widgets, self.surf_swatches, self.surf_chan = [], [], []
@@ -868,6 +970,7 @@ class StackWindow:
         panel.update_idletasks()                           # (fixed width: folding a group doesn't widen the picture)
         panel.config(width=panel.winfo_reqwidth())
         panel.pack_propagate(False)
+        self.folds["Sharpen"]()                             # (Sharpen starts closed: the panel is tall enough already)
 
     def _poll_load(self):
         if self.closed:
@@ -884,10 +987,84 @@ class StackWindow:
             return
         self.progress.pack_forget()
         self.redraw()
+        for c in range(len(self.entry.channels)):          # (ticked while the stack was being read)
+            if self._sharp_settings(c) is not None:
+                self._sharpen_changed(c)
 
     @property
     def ready(self):
         return self.data.loaded >= self.data.total and self.data.error is None
+
+    # --- sharpen
+
+    def _sharpen_greying(self):
+        for c, widgets in enumerate(self.sharp_widgets):
+            for wdg in widgets:
+                wdg.state(["!disabled"] if self.sharp_on[c].get() else ["disabled"])
+
+    def _sharp_settings(self, c):
+        """Channel c's Sharpen now: (amount, radius um), or None (off, or nothing to add)."""
+        amount = round(float(self.sharp_amount[c].get()), 1)
+        if not self.sharp_on[c].get() or amount <= 0:
+            return None
+        return amount, round(float(self.sharp_radius[c].get()), 1)
+
+    def _sharp_used(self, c):
+        """Channel c's Sharpen settings if its sharpened copy is made for them (and so used), else None."""
+        got, want = self.sharp.get(c), self._sharp_settings(c)
+        return want if got is not None and want is not None and got[0] == want else None
+
+    def _chan(self, c):
+        """Channel c's stack (nz, h, w) as it is used: its sharpened copy when Sharpen is on for it and made, else as read."""
+        return self.sharp[c][1] if self._sharp_used(c) is not None else self.data.vol[c]
+
+    def _channels(self):
+        return [self._chan(c) for c in range(self.data.vol.shape[0])]
+
+    def _sharpen_changed(self, c):
+        """Channel c's Sharpen ticked, or a slider let go: its copy made again in the background (an earlier one for it given up),
+        then everything drawn from the new one; ticked off, the stack as read at once."""
+        self._sharpen_greying()
+        want = self._sharp_settings(c)
+        job = self.sharp_jobs.pop(c, None)
+        if job is not None:
+            job[1].set()
+        if want is None or (c in self.sharp and self.sharp[c][0] == want):
+            self._data_changed()
+            return
+        if not self.ready:                      # (made once the stack is in: _poll_load)
+            return
+        amount, radius = want
+        cancel = threading.Event()
+        self.sharp_jobs[c] = (want, cancel)
+        stack, px = self.data.vol[c], self.data.px_um
+        out = {}
+
+        def work():
+            out["a"] = unsharp(stack, amount, radius / px, cancel)
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        self.status.config(text=f"Sharpening {self.entry.channels[c].name} ...")
+
+        def poll():
+            if self.closed or cancel.is_set():
+                return
+            if th.is_alive():
+                self.win.after(100, poll)
+                return
+            self.sharp_jobs.pop(c, None)
+            if out.get("a") is not None:
+                self.sharp[c] = (want, out["a"])
+            self._data_changed()
+        self.win.after(100, poll)
+
+    def _data_changed(self):
+        """The channels' stacks changed (Sharpen): the 3D copy, its surfaces and pieces made again from them, and drawn."""
+        self.vol8_key = None
+        self.hover = None
+        self.near_cache = None
+        self.redraw()
 
     def _levels_changed(self):
         self.luts = None
@@ -900,6 +1077,112 @@ class StackWindow:
         g = 2 ** float(self.gain.get())
         return [(lo, lo + (hi - lo) / g) if self.on[c].get() else None for c, (lo, hi) in enumerate(self.levels)]
 
+    # --- the settings file (.project3d)
+
+    def _settings(self):
+        """This window's settings, as saved (see the module's docstring)."""
+        a = self.analysis
+        if a is not None and not a.closed:
+            self.analysis_saved = a.settings()
+        b = self.data.bin
+        return {"channels": [ch.name for ch in self.entry.channels],
+                "on": [bool(v.get()) for v in self.on], "brightness": round(float(self.gain.get()), 3),
+                "mode": self.mode.get(), "style": self.style.get(), "finer": bool(self.fine.get()),
+                "opacity": round(float(self.density.get()), 3), "slice_show": self.slice_show.get(),
+                "surface_levels": [round(float(v.get()), 4) for v in self.thresh], "smoothing_um": round(float(self.smooth_um.get()), 2),
+                "sharpen": [{"on": bool(o.get()), "amount": round(float(a_.get()), 1), "radius_um": round(float(r.get()), 1)}
+                            for o, a_, r in zip(self.sharp_on, self.sharp_amount, self.sharp_radius)],
+                "range": self.near_range.get(),
+                "point": [int(self.point[0] * b), int(self.point[1] * b), int(self.point[2])],      # (x, y in the image's pixels; z plane)
+                "rotation": [[round(float(v), 6) for v in row] for row in np.asarray(self.rot)], "zoom": round(float(self.zoom), 4),
+                "open_groups": [t for t, is_open in self.fold_open.items() if is_open()] if self.fold_open else None,
+                "analysis": dict(self.analysis_saved)}
+
+    def _load_settings(self):
+        """The settings saved for this image, put into the controls before they are made. Returns them ({} if none)."""
+        if not self.project_path:
+            return {}
+        st = read_project3d(self.project_path).get("stacks", {}).get(self.entry.saved_name if hasattr(self.entry, "saved_name")
+                                                                       else self.entry.name)
+        if not isinstance(st, dict):
+            return {}
+        try:
+            same = st.get("channels") == [ch.name for ch in self.entry.channels]
+
+            def put(var, key, kind=float):
+                if key in st:
+                    var.set(kind(st[key]))
+            put(self.gain, "brightness")
+            put(self.mode, "mode", str)
+            put(self.style, "style", str)
+            put(self.fine, "finer", bool)
+            put(self.density, "opacity")
+            put(self.smooth_um, "smoothing_um")
+            put(self.near_range, "range", str)
+            if st.get("slice_show") in ("images", "surfaces", "both"):
+                self._set_show(st["slice_show"])
+            if same:                                         # (per channel: only if the channels are the ones saved)
+                for v, x in zip(self.on, st.get("on", [])):
+                    v.set(bool(x))
+                for v, x in zip(self.thresh, st.get("surface_levels", [])):
+                    v.set(float(x))
+                for c, sh in enumerate(st.get("sharpen", [])[:len(self.sharp_on)]):
+                    self.sharp_on[c].set(bool(sh.get("on", False)))
+                    self.sharp_amount[c].set(float(sh.get("amount", SHARPEN_AMOUNT[2])))
+                    self.sharp_radius[c].set(float(sh.get("radius_um", SHARPEN_RADIUS[2])))
+                if isinstance(st.get("analysis"), dict):
+                    self.analysis_saved = dict(st["analysis"])
+            pt, b = st.get("point"), self.data.bin
+            if isinstance(pt, list) and len(pt) == 3:
+                self.point = [min(max(int(pt[0]) // b, 0), self.data.w - 1), min(max(int(pt[1]) // b, 0), self.data.h - 1),
+                              min(max(int(pt[2]), 0), self.entry.nz - 1)]
+            rot = np.array(st.get("rotation", []), dtype=np.float64)
+            if rot.shape == (3, 3) and np.all(np.isfinite(rot)):
+                self.rot = rot
+            if "zoom" in st:
+                self.zoom = min(max(float(st["zoom"]), 0.3), 12)
+        except (TypeError, ValueError, tk.TclError):
+            pass                                             # (what could be read is kept; the rest as it starts)
+        return st
+
+    def _restore_folds(self, st):
+        groups = st.get("open_groups") if st else None
+        if isinstance(groups, list):
+            for title, is_open in self.fold_open.items():
+                if is_open() != (title in groups):
+                    self.folds[title]()
+        self._sharpen_greying()
+
+    def _watch_settings(self):
+        """Every setting's change saves them (a moment later, see _save_soon)."""
+        for v in [self.gain, self.mode, self.style, self.fine, self.density, self.smooth_um, self.near_range, self.slice_show,
+                  *self.on, *self.thresh, *self.sharp_on, *self.sharp_amount, *self.sharp_radius]:
+            v.trace_add("write", lambda *_a: self._save_soon())
+
+    def _save_soon(self):
+        if self.closed or not self.project_path:
+            return
+        if self.save_job is not None:
+            self.win.after_cancel(self.save_job)
+        self.save_job = self.win.after(SAVE_MS, self._save)
+
+    def _save(self):
+        """The settings into the .project3d file, if they changed since last read or written."""
+        self.save_job = None
+        if not self.project_path:
+            return
+        st = self._settings()
+        text = json.dumps(st, sort_keys=True)
+        if text == self.saved_text:
+            return
+        try:
+            write_project3d(self.project_path, self.entry.saved_name if hasattr(self.entry, "saved_name") else self.entry.name, st)
+            self.saved_text, self.save_error = text, None
+        except OSError as e:
+            if self.save_error is None and not self.closed:   # (said once, not at every change)
+                self.status.config(text=f"The settings could not be saved in {os.path.basename(self.project_path)}: {e}")
+            self.save_error = e
+
     def open_analysis(self):
         """The Analysis group's button: the distances window (one; brought to the front if it is open)."""
         if self.analysis is not None and self.analysis.win.winfo_exists():
@@ -909,6 +1192,9 @@ class StackWindow:
         self.analysis = DistanceWindow(self)
 
     def close(self):
+        if self.save_job is not None:
+            self.win.after_cancel(self.save_job)
+        self._save()                                         # (before the distances window closes: its choices too)
         self.closed = True
         if self.analysis is not None:
             self.analysis.close()
@@ -1234,10 +1520,10 @@ class StackWindow:
         W, H, Z = max(1, round(d.w * s)), max(1, round(d.h * s)), max(1, round(depth * s))
         ox, oy = max(0, (cw - W - gap - Z) // 2), max(0, (ch - H - gap - Z) // 2)
         self.layout = {"s": s, "xy": (ox, oy, W, H), "yz": (ox + W + gap, oy, Z, H), "xz": (ox, oy + H + gap, W, Z)}
-        nc = d.vol.shape[0]
-        xy = self._composite([d.vol[c, z] for c in range(nc)])
-        yz = self._composite([np.ascontiguousarray(d.vol[c, :, :, x].T) for c in range(nc)])    # (rows y, columns z)
-        xz = self._composite([d.vol[c, :, y, :] for c in range(nc)])                            # (rows z, columns x)
+        vol = self._channels()                              # (Sharpen's copies where it is on)
+        xy = self._composite([v[z] for v in vol])
+        yz = self._composite([np.ascontiguousarray(v[:, :, x].T) for v in vol])    # (rows y, columns z)
+        xz = self._composite([v[:, y, :] for v in vol])                            # (rows z, columns x)
         big = Image.new("RGB", (cw, ch))
         smooth = Image.BILINEAR if s < 1 else Image.NEAREST
         sizes = ((W, H), (Z, H), (W, Z))
@@ -1337,10 +1623,10 @@ class StackWindow:
     def _volume(self):
         levels = self._shown_levels()
         fine = bool(self.fine.get())
-        key = (tuple(levels), fine)
+        key = (tuple(levels), fine, tuple(self._sharp_used(c) for c in range(len(levels))))
         if self.vol8 is None or self.vol8_key != key:
             self.vol8 = None                                # (free the old copy first: the fine one is 4 times the size)
-            self.vol8, self.vol8_bin = volume_8bit(self.data.vol, levels, VOLUME_3D * (2 if fine else 1))
+            self.vol8, self.vol8_bin = volume_8bit(self._channels(), levels, VOLUME_3D * (2 if fine else 1))
             self.vol8_key = key
         return self.vol8
 
@@ -1443,6 +1729,7 @@ class StackWindow:
     def reset_view(self):
         self.rot, self.zoom = self._start_rotation(), 1.0
         self.redraw()
+        self._save_soon()
 
     def _panel_at(self, x, y):
         if not self.layout:
@@ -1466,6 +1753,7 @@ class StackWindow:
         else:
             self.point[0], self.point[2] = clamp(u, d.w), clamp(v / per_z, d.entry.nz)
         self.draw_slices()
+        self._save_soon()
 
     def _press(self, e):
         if not self.ready:
@@ -1522,6 +1810,7 @@ class StackWindow:
 
     def _settled(self):
         self.settle_job = None
+        self._save_soon()                                    # (the turn or zoom)
         if not self.closed and self.mode.get() == "3d":
             self.draw_3d(final=True)
 
@@ -1540,6 +1829,7 @@ class StackWindow:
             return
         self.point[2] = min(max(self.point[2] + dz, 0), self.data.entry.nz - 1)
         self.draw_slices()
+        self._save_soon()
 
 
 # -------------------------------------------------------------------------------------------------------------------------- analysis
@@ -1566,8 +1856,10 @@ class DistanceWindow:
         self.names = names
         top = ttk.Frame(win, padding=(10, 8, 10, 4))
         top.pack(side=tk.TOP, fill=tk.X)
-        self.target = tk.StringVar(value=names[0])
-        self.adjacent = tk.StringVar(value=names[min(2, nc - 1)] if nc > 1 else names[0])
+        saved = owner.analysis_saved
+        self.target = tk.StringVar(value=saved.get("target") if saved.get("target") in names else names[0])
+        self.adjacent = tk.StringVar(value=saved.get("adjacent") if saved.get("adjacent") in names else
+                                     (names[min(2, nc - 1)] if nc > 1 else names[0]))
         for col, (text, var, tip) in enumerate((("Target", self.target, "each of its objects is measured"),
                                                 ("Adjacent", self.adjacent, "to the nearest of its objects"))):
             ttk.Label(top, text=text).grid(row=0, column=2 * col, sticky=tk.W, padx=(0 if col == 0 else 16, 6))
@@ -1576,9 +1868,14 @@ class DistanceWindow:
         row = ttk.Frame(win, padding=(10, 2, 10, 4))
         row.pack(side=tk.TOP, fill=tk.X)
         ttk.Label(row, text="Leave out target objects smaller than").pack(side=tk.LEFT)
-        self.min_um3 = tk.StringVar(value="0")
+        self.min_um3 = tk.StringVar(value=str(saved.get("min_um3", "0")))
         ttk.Spinbox(row, from_=0, to=1e6, increment=1, textvariable=self.min_um3, width=7).pack(side=tk.LEFT, padx=4)
         ttk.Label(row, text="um3").pack(side=tk.LEFT)
+        ttk.Label(row, text="Bins").pack(side=tk.LEFT, padx=(24, 4))
+        self.log_bins = tk.BooleanVar(value=bool(saved.get("log_bins", False)))
+        for text, val in (("Linear", False), ("Log", True)):
+            ttk.Radiobutton(row, text=text, variable=self.log_bins, value=val,
+                            command=self._redraw).pack(side=tk.LEFT, padx=(0, 6))
         buttons = ttk.Frame(win, padding=(10, 4, 10, 4))
         buttons.pack(side=tk.TOP, fill=tk.X)
         self.calc_button = ttk.Button(buttons, text="Calculate", command=self.calculate)
@@ -1592,8 +1889,16 @@ class DistanceWindow:
         self.plot_host = ttk.Frame(win, padding=(6, 0, 6, 6))
         self.plot_host.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.figure = self.plot = None
+        for v in (self.target, self.adjacent, self.min_um3, self.log_bins):
+            v.trace_add("write", lambda *_a: owner._save_soon())
+
+    def settings(self):
+        return {"target": self.target.get(), "adjacent": self.adjacent.get(), "min_um3": self.min_um3.get(),
+                "log_bins": bool(self.log_bins.get())}
 
     def close(self):
+        if not self.closed:
+            self.owner.analysis_saved = self.settings()
         self.closed = True
         try:
             self.win.destroy()
@@ -1700,6 +2005,10 @@ class DistanceWindow:
         self.save_button.state(["!disabled"] if n else ["disabled"])
         self._draw(r)
 
+    def _redraw(self):
+        if self.result is not None:
+            self._draw(self.result)
+
     def _draw(self, r):
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -1724,14 +2033,34 @@ class DistanceWindow:
             side.set_color(fg)
         ax.tick_params(colors=fg)
         gaps = r["gaps"][np.isfinite(r["gaps"])]
-        if len(gaps):
-            color = self.owner.color(self.owner.entry.channels[self._channel(r["target"])].lut)
-            hi = float(gaps.max())
-            edges = np.histogram_bin_edges(gaps, bins="auto", range=(0, hi if hi > 0 else 1))
-            if len(edges) > 61:
-                edges = np.linspace(0, hi, 61)
-            ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5)
-        ax.set_xlim(left=0)
+        color = self.owner.color(self.owner.entry.channels[self._channel(r["target"])].lut)
+        if self.log_bins.get():
+            # (0 um, touching or overlapping, has no place on a log axis: it is counted in a note instead)
+            pos = gaps[gaps > 0]
+            if len(pos):
+                lo, hi = float(pos.min()), float(pos.max())
+                if hi <= lo:
+                    lo, hi = lo / 1.5, hi * 1.5
+                n_bins = int(np.clip(len(np.histogram_bin_edges(np.log10(pos), bins="auto")) - 1, 5, 60))
+                ax.hist(pos, bins=np.geomspace(lo, hi, n_bins + 1), color=color, edgecolor=bg, linewidth=0.5)
+            ax.set_xscale("log")
+            from matplotlib.ticker import FuncFormatter
+            plain = FuncFormatter(lambda v, _: f"{v:g}")
+            ax.xaxis.set_major_formatter(plain)
+            ax.xaxis.set_minor_formatter(FuncFormatter(    # (minor ticks: only 2, 3 and 5 in each decade, to keep clear)
+                lambda v, _: f"{v:g}" if v > 0 and round(v / 10 ** math.floor(math.log10(v) + 1e-9)) in (2, 3, 5) else ""))
+            touch = int((gaps == 0).sum())
+            if touch:
+                ax.text(0.99, 0.97, f"{touch} touching (0 um) not shown", transform=ax.transAxes,
+                        ha="right", va="top", color=fg, fontsize=8)
+        else:
+            if len(gaps):
+                hi = float(gaps.max())
+                edges = np.histogram_bin_edges(gaps, bins="auto", range=(0, hi if hi > 0 else 1))
+                if len(edges) > 61:
+                    edges = np.linspace(0, hi, 61)
+                ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5)
+            ax.set_xlim(left=0)
         ax.set_xlabel(f"Distance to the nearest {r['adjacent']} object (um)", color=fg)
         ax.set_ylabel(f"{r['target']} objects", color=fg)
         fig.tight_layout()

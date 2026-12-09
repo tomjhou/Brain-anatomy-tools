@@ -6049,8 +6049,10 @@ class XlefViewer:
         else:
             settings = [{"on": True, "lo": c.black, "hi": c.white} for c in entry.channels]
             z = entry.nz // 2
+        pid = self._project_of(self._item_of(entry))
+        source = self.projects[pid]["path"] if pid else None      # (its .project3d file, beside it, keeps the window's settings)
         stack_view.StackWindow(self.root, entry, settings, min(z, entry.nz - 1), read_plane_whole, make_luts, composite, lut_ui_color,
-                               self._keep_on_screen)
+                               self._keep_on_screen, source=source)
 
     def _section_pyramid_label(self, entry):
         """The list's right-click entry for making one section's pyramid: (label, usable), or None where it doesn't apply (a .lif's or

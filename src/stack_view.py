@@ -37,7 +37,8 @@ PREVIEW_SCALE = 0.5       # the 3D picture's size while the mouse moves, of the 
 SETTLE_MS = 120           # the sharper 3D picture is drawn this long after the mouse stops
 CROSS = "#ffd040"         # the chosen point's lines
 BOX = "#808080"           # the 3D view's outline of the stack
-BRICK = 8                 # surfaces: rays skip through blocks of this many voxels a side where no channel reaches its threshold
+SELECTED = (1.0, 0.82, 0.25)   # surfaces: the colour of selected pieces (clicked in the slices), in both views
+BRICK = 8                # surfaces: rays skip through blocks of this many voxels a side where no channel reaches its threshold
 BG = "#000000"
 
 
@@ -316,8 +317,8 @@ def _shade(color, lam, entry):
     return color[None, :] * (0.2 + 0.8 * lam)[:, None] + (0.3 * np.where(entry, 0.0, lam) ** 24)[:, None]
 
 
-def _surface_numpy(vol, colors, thr, cam, out_w, out_h):
-    """As _surface_numba, with numpy: every ray at once, a step at a time (nearest voxel)."""
+def _surface_numpy(vol, colors, thr, cam, out_w, out_h, sel=None, sel_color=None):
+    """As _surface_numba, with numpy: every ray at once, a step at a time (nearest voxel). sel: its marks, or None."""
     origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
     nc, nz, h, w = vol.shape
     jj, ii = np.meshgrid(np.arange(out_w, dtype=np.float64), np.arange(out_h, dtype=np.float64))
@@ -358,6 +359,13 @@ def _surface_numpy(vol, colors, thr, cam, out_w, out_h):
         gn = np.linalg.norm(g, axis=1)
         lam = np.abs((g * u[m]).sum(axis=1)) / np.maximum(gn, 1e-9)
         out[m] = _shade(colors[c], lam, entry[m] | (gn < 1e-9))
+        if sel is not None:                                 # (marks: 1 selected, 2 under the mouse)
+            mk = sel[c, z, y, x]
+            flat_ = entry[m] | (gn < 1e-9)
+            base = np.where((mk & 1)[:, None] > 0, np.asarray(sel_color, np.float32)[None, :], colors[c][None, :])
+            base = np.where((mk & 2)[:, None] > 0, base * 0.45 + 0.55, base)
+            lam_ = np.where(flat_, 0.55, lam)
+            out[m] = base * (0.2 + 0.8 * lam_)[:, None] + (0.3 * np.where(flat_, 0.0, lam_) ** 24)[:, None]
     return np.clip(out * 255, 0, 255).astype(np.uint8)
 
 
@@ -377,12 +385,76 @@ if numba is not None:
                 + ((vol[c, z1, y0, x0] * (1 - fx) + vol[c, z1, y0, x1] * fx) * (1 - fy)
                    + (vol[c, z1, y1, x0] * (1 - fx) + vol[c, z1, y1, x1] * fx) * fy) * fz)
 
+    @numba.njit(fastmath=True, cache=True, nogil=True)
+    def _march(vol, brick, thr, px, py, pz, dt, steps, prev):
+        """One ray, from voxel coordinates (px, py, pz) in steps of dt (voxels), at most `steps`: where a channel first reaches its
+        threshold (thr: per channel, 0-255; above 255 none), placed between the two samples it lies between. Returns (channel, t in
+        steps, entry: the ray starts inside, where the stack's edge cuts a surface); channel -1: none. prev: scratch, a float per
+        channel. brick: as bricks(vol), to skip blocks that no channel reaches."""
+        nc, nz, h, w = vol.shape
+        t0, t1 = 0.0, float(steps)
+        for a in range(3):
+            p0 = px if a == 0 else (py if a == 1 else pz)
+            d = dt[a]
+            hi = (w if a == 0 else (h if a == 1 else nz)) - 1.0
+            if abs(d) < 1e-12:
+                if p0 < -0.5 or p0 > hi + 0.5:
+                    t1 = -1.0
+            else:
+                ta = (-0.5 - p0) / d
+                tb = (hi + 0.5 - p0) / d
+                if ta > tb:
+                    ta, tb = tb, ta
+                t0 = max(t0, ta)
+                t1 = min(t1, tb)
+        for c in range(nc):
+            prev[c] = -1.0                  # (-1: no sample before, the ray's first; -2: below, in a skipped block, not read)
+        k = int(math.ceil(t0))
+        while k <= t1:
+            x = px + k * dt[0]
+            y = py + k * dt[1]
+            z = pz + k * dt[2]
+            bx = min(max(int(x), 0), w - 1) // BRICK
+            by = min(max(int(y), 0), h - 1) // BRICK
+            bz = min(max(int(z), 0), nz - 1) // BRICK
+            near = False
+            for c in range(nc):
+                if brick[c, bz, by, bx] >= thr[c]:
+                    near = True
+            if not near:
+                for c in range(nc):
+                    prev[c] = -2.0
+                k += 1
+                continue
+            best_t, best_c, best_entry = 1e30, -1, False
+            for c in range(nc):
+                if thr[c] > 255:
+                    continue
+                v = _tri(vol, c, x, y, z)
+                if v >= thr[c]:
+                    p = prev[c]
+                    if p == -2.0:
+                        p = _tri(vol, c, x - dt[0], y - dt[1], z - dt[2])
+                    if p < 0:
+                        tt, ent = float(k), True
+                    else:
+                        tt, ent = k - 1 + ((thr[c] - p) / (v - p) if v > p else 1.0), False
+                    if tt < best_t:
+                        best_t, best_c, best_entry = tt, c, ent
+                prev[c] = v
+            if best_c >= 0:
+                return best_c, best_t, best_entry
+            k += 1
+        return -1, 0.0, False
+
     @numba.njit(parallel=True, fastmath=True, cache=True, nogil=True)
-    def _surface_numba(vol, brick, colors, thr, origin, du, dv, dir0, ddu, ddv, to_vox, steps, out_w, out_h, step_um):
-        """The surfaces picture (out_h, out_w, 3) uint8: each ray (as _camera gives them) stops where a channel first reaches its
-        threshold (thr: per channel, 0-255; above 255 none), placed between the two samples it lies between; the point is that
-        channel's colour, as lit from the eye: by the cosine between the brightness gradient there and the ray, with a highlight. A ray
-        that starts inside (the stack's edge cuts a surface) is flat. brick: as bricks(vol), to skip empty blocks."""
+    def _surface_numba(vol, brick, colors, thr, origin, du, dv, dir0, ddu, ddv, to_vox, steps, out_w, out_h, step_um, marks,
+                       has_marks, sel_color):
+        """The surfaces picture (out_h, out_w, 3) uint8: each ray (as _camera gives them) stops where _march says; the point is that
+        channel's colour, as lit from the eye: by the cosine between the brightness gradient there and the ray, with a highlight; flat
+        where the stack's edge cuts a surface. has_marks: marks (nc, nz, h, w uint8) per voxel, 1 in a selected piece, 2 in the piece
+        under the mouse (3 both): a point between voxels any of which is marked (in its channel) is sel_color if selected, and lighter
+        if under the mouse."""
         nc, nz, h, w = vol.shape
         out = np.zeros((out_h, out_w, 3), np.uint8)
         for i in numba.prange(out_h):
@@ -400,69 +472,28 @@ if numba is not None:
                 dt[0] = ux * step_um * to_vox[0]
                 dt[1] = uy * step_um * to_vox[1]
                 dt[2] = uz * step_um * to_vox[2]
-                t0, t1 = 0.0, float(steps)
-                for a in range(3):
-                    p0 = px if a == 0 else (py if a == 1 else pz)
-                    d = dt[a]
-                    hi = (w if a == 0 else (h if a == 1 else nz)) - 1.0
-                    if abs(d) < 1e-12:
-                        if p0 < -0.5 or p0 > hi + 0.5:
-                            t1 = -1.0
-                    else:
-                        ta = (-0.5 - p0) / d
-                        tb = (hi + 0.5 - p0) / d
-                        if ta > tb:
-                            ta, tb = tb, ta
-                        t0 = max(t0, ta)
-                        t1 = min(t1, tb)
-                for c in range(nc):
-                    prev[c] = -1.0          # (-1: no sample before, the ray's first; -2: below, in a skipped block, not read)
-                hit_c, hit_t, entry = -1, 0.0, False
-                k = int(math.ceil(t0))
-                while k <= t1:
-                    x = px + k * dt[0]
-                    y = py + k * dt[1]
-                    z = pz + k * dt[2]
-                    bx = min(max(int(x), 0), w - 1) // BRICK
-                    by = min(max(int(y), 0), h - 1) // BRICK
-                    bz = min(max(int(z), 0), nz - 1) // BRICK
-                    near = False
-                    for c in range(nc):
-                        if brick[c, bz, by, bx] >= thr[c]:
-                            near = True
-                    if not near:
-                        for c in range(nc):
-                            prev[c] = -2.0
-                        k += 1
-                        continue
-                    best_t, best_c, best_entry = 1e30, -1, False
-                    for c in range(nc):
-                        if thr[c] > 255:
-                            continue
-                        v = _tri(vol, c, x, y, z)
-                        if v >= thr[c]:
-                            p = prev[c]
-                            if p == -2.0:
-                                p = _tri(vol, c, x - dt[0], y - dt[1], z - dt[2])
-                            if p < 0:
-                                tt, ent = float(k), True
-                            else:
-                                tt, ent = k - 1 + ((thr[c] - p) / (v - p) if v > p else 1.0), False
-                            if tt < best_t:
-                                best_t, best_c, best_entry = tt, c, ent
-                        prev[c] = v
-                    if best_c >= 0:
-                        hit_c, hit_t, entry = best_c, best_t, best_entry
-                        break
-                    k += 1
-                if hit_c < 0:
+                c, hit_t, entry = _march(vol, brick, thr, px, py, pz, dt, steps, prev)
+                if c < 0:
                     continue
-                c = hit_c
                 lam = 0.55
+                x = px + hit_t * dt[0]
+                y = py + hit_t * dt[1]
+                z = pz + hit_t * dt[2]
+                cr, cg, cb = colors[c, 0], colors[c, 1], colors[c, 2]
+                if has_marks:
+                    x0 = int(min(max(x, 0.0), w - 1.0))
+                    y0 = int(min(max(y, 0.0), h - 1.0))
+                    z0 = int(min(max(z, 0.0), nz - 1.0))
+                    m = 0
+                    for zz in (z0, min(z0 + 1, nz - 1)):
+                        for yy in (y0, min(y0 + 1, h - 1)):
+                            for xx in (x0, min(x0 + 1, w - 1)):
+                                m |= marks[c, zz, yy, xx]
+                    if m & 1:
+                        cr, cg, cb = sel_color[0], sel_color[1], sel_color[2]
+                    if m & 2:
+                        cr, cg, cb = cr * 0.45 + 0.55, cg * 0.45 + 0.55, cb * 0.45 + 0.55
                 if not entry:
-                    x = px + hit_t * dt[0]
-                    y = py + hit_t * dt[1]
-                    z = pz + hit_t * dt[2]
                     gx = (_tri(vol, c, x + 1, y, z) - _tri(vol, c, x - 1, y, z)) * 0.5 * to_vox[0]
                     gy = (_tri(vol, c, x, y + 1, z) - _tri(vol, c, x, y - 1, z)) * 0.5 * to_vox[1]
                     gz = (_tri(vol, c, x, y, z + 1) - _tri(vol, c, x, y, z - 1)) * 0.5 * to_vox[2]
@@ -473,29 +504,87 @@ if numba is not None:
                         entry = True
                 shade = 0.2 + 0.8 * lam
                 spec = 0.0 if entry else 0.3 * lam ** 24
-                out[i, j, 0] = min(255, int((colors[c, 0] * shade + spec) * 255))
-                out[i, j, 1] = min(255, int((colors[c, 1] * shade + spec) * 255))
-                out[i, j, 2] = min(255, int((colors[c, 2] * shade + spec) * 255))
+                out[i, j, 0] = min(255, int((cr * shade + spec) * 255))
+                out[i, j, 1] = min(255, int((cg * shade + spec) * 255))
+                out[i, j, 2] = min(255, int((cb * shade + spec) * 255))
         return out
 
+    @numba.njit(fastmath=True, cache=True, nogil=True)
+    def _pick_numba(vol, brick, thr, p, dt, steps):
+        prev = np.zeros(vol.shape[0])
+        c, t, _entry = _march(vol, brick, thr, p[0], p[1], p[2], dt, steps, prev)
+        return c, p[0] + t * dt[0], p[1] + t * dt[1], p[2] + t * dt[2]
 
-def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0, perspective=True):
-    """The surfaces picture of vol (as smoothed() gives it), (out_h, out_w, 3) uint8: see _surface_numba. thr: per channel, 0-255."""
-    cam = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
+
+def _camera_on(rot, shape, spacing, out_w, out_h, zoom, perspective, canvas=None):
+    """As _camera, for a picture of out_w x out_h that will be stretched to canvas (cw, ch) (a smaller one, drawn while the mouse
+    moves): its pixels' rays are those through the same places as the full picture's, so that the two line up exactly. Its pixel j
+    covers the canvas from j * cw / out_w to (j + 1) * cw / out_w: its centre is the canvas's pixel (j + 0.5) * cw / out_w - 0.5
+    (as PIL stretches). canvas None, or the same size: _camera itself."""
+    if canvas is None or tuple(canvas) == (out_w, out_h):
+        return _camera(rot, shape, spacing, out_w, out_h, zoom, perspective)
+    cw, ch = canvas
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project = _camera(rot, shape, spacing, cw, ch, zoom, perspective)
+    ax, ay = cw / out_w, ch / out_h
+    bx, by = 0.5 * ax - 0.5, 0.5 * ay - 0.5
+    return (origin + bx * du + by * dv, du * ax, dv * ay, dir0 + bx * ddu + by * ddv, ddu * ax, ddv * ay, to_vox, steps, step_um,
+            project)
+
+
+def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0, perspective=True, marks=None, canvas=None):
+    """The surfaces picture of vol (as smoothed() gives it), (out_h, out_w, 3) uint8: see _surface_numba. thr: per channel, 0-255.
+    marks: None, or (nc, nz, h, w) uint8: 1 selected pieces (drawn SELECTED), 2 the piece under the mouse (lighter). canvas: see
+    _camera_on."""
+    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas)
     colors = np.ascontiguousarray(colors, np.float32)
     thr = np.ascontiguousarray(thr, np.float32)
+    sel_color = np.array(SELECTED, np.float32)
     if numba is not None:
         origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
         f8 = lambda a: np.ascontiguousarray(a, np.float64)        # noqa: E731
         return _surface_numba(vol, brick, colors, thr, f8(origin), f8(du), f8(dv), f8(dir0), f8(ddu), f8(ddv), f8(to_vox), steps,
-                              out_w, out_h, float(step_um))
-    return _surface_numpy(vol, colors, thr, cam, out_w, out_h)
+                              out_w, out_h, float(step_um), marks if marks is not None else np.zeros((1, 1, 1, 1), np.uint8),
+                              marks is not None, sel_color)
+    return _surface_numpy(vol, colors, thr, cam, out_w, out_h, marks, sel_color)
 
 
-def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True):
+def pick_surface(vol, brick, thr, rot, spacing, out_w, out_h, zoom, sx, sy, perspective=True):
+    """The surface point seen at picture pixel (sx, sy) of render_surface(... out_w, out_h, zoom): (channel, (x, y, z) voxel
+    coordinates, between voxels) or None."""
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
+    p = origin + sx * du + sy * dv
+    e = dir0 + sx * ddu + sy * ddv
+    dt = e / np.linalg.norm(e) * step_um * to_vox
+    thr = np.ascontiguousarray(thr, np.float32)
+    if numba is not None:
+        c, x, y, z = _pick_numba(vol, brick, thr, np.ascontiguousarray(p, np.float64), np.ascontiguousarray(dt, np.float64), steps)
+        return None if c < 0 else (int(c), (x, y, z))
+    nc, nz, h, w = vol.shape
+    for k in range(steps):                  # (without numba: nearest voxels, a step at a time)
+        x, y, z = p + k * dt
+        xi, yi, zi = int(round(x)), int(round(y)), int(round(z))
+        if 0 <= xi < w and 0 <= yi < h and 0 <= zi < nz:
+            for c in range(nc):
+                if thr[c] <= 255 and vol[c, zi, yi, xi] >= thr[c]:
+                    return c, (x, y, z)
+    return None
+
+
+def pieces(mask):
+    """The connected pieces of mask (nz, h, w bool), voxels joined through their faces: (labels int32, 0 outside, 1.. each piece;
+    each piece's voxel count, by label). None without scipy."""
+    try:
+        from scipy import ndimage
+    except ImportError:
+        return None
+    labels, _n = ndimage.label(mask)
+    return labels, np.bincount(labels.ravel())
+
+
+def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True, canvas=None):
     """The 3D picture of vol (nc, nz, h, w uint8) seen after rotation `rot` (world -> view), (out_h, out_w, 3) uint8. spacing: a
-    voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity."""
-    cam = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
+    voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity. canvas: see _camera_on."""
+    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas)
     colors = np.ascontiguousarray(colors, np.float32)
     if numba is not None:
         origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
@@ -555,6 +644,13 @@ class StackWindow:
         self.smooth_um = tk.DoubleVar(value=0.5)            # surfaces: the blur (Gaussian sigma, um) before thresholding
         self.surf = None                                    # (surfaces: (key, smoothed copy, its blocks))
         self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
+        self.labels = {}                                    # (surfaces: per channel (key, its pieces' labels, their sizes))
+        self.hover = None                                   # (slices: the piece under the mouse, (channel, label))
+        self.selected = []                                  # (selected pieces: (channel, a voxel of it (z, y, x) in the 3D copy))
+        self.sel_cache = None                               # (3D: (key, the selected pieces' voxels))
+        self.pending_pick = None                            # (slices: a press on a piece, a click if the mouse doesn't move)
+        self.press_at = (0, 0)
+        self.press_shift = False
         self.point = [entry.width // (2 * self.data.bin), entry.height // (2 * self.data.bin), min(max(z, 0), entry.nz - 1)]
         self.rot = self._start_rotation()
         self.zoom = 1.0
@@ -577,7 +673,7 @@ class StackWindow:
         top = self.top_bar = ttk.Frame(self.win, padding=(6, 4))
         top.pack(side=tk.TOP, fill=tk.X)
         for text, value in (("Slices", "slices"), ("3D", "3d")):
-            ttk.Radiobutton(top, text=text, value=value, variable=self.mode, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Radiobutton(top, text=text, value=value, variable=self.mode, command=self._mode_changed).pack(side=tk.LEFT, padx=(0, 6))
         ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
         for c, ch in enumerate(self.entry.channels):
             r, g, b = (int(v * 255) for v in self.color(ch.lut))
@@ -592,6 +688,10 @@ class StackWindow:
         ttk.Label(self.sl_bar, text="Show").pack(side=tk.LEFT, padx=(0, 6))
         for text, value in (("Images", "images"), ("Surfaces (cut)", "surfaces"), ("Images with surface outlines", "both")):
             ttk.Radiobutton(self.sl_bar, text=text, value=value, variable=self.slice_show, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
+        self.clear_button = ttk.Button(self.sl_bar, text="Clear selection", command=self.clear_selection)
+        self.clear_button.pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Label(self.sl_bar, text="Click a surface: select it, with all that joins it; Shift+click: several", style="Muted.TLabel").pack(side=tk.LEFT,
+                                                                                                               padx=(12, 0))
 
         self.d3_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
         for text, value in (("Translucent", "translucent"), ("Maximum intensity", "mip"), ("Surfaces", "surface")):
@@ -605,7 +705,7 @@ class StackWindow:
                                           variable=self.fine, command=self._levels_changed, state=tk.NORMAL if can_fine else tk.DISABLED)
         self.fine_check.pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(self.d3_bar, text="Reset view", command=self.reset_view).pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom" + ("" if numba is not None else
+        ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom, click to select" +("" if numba is not None else
                   "   (numba is not installed: drawn more slowly)"), style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
 
         self.surf_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
@@ -649,6 +749,8 @@ class StackWindow:
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._motion)
         self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<Motion>", self._hover_at)
+        self.canvas.bind("<Leave>", lambda _e: self.hover is not None and self._hover_at(_e))
         self.canvas.bind("<MouseWheel>", self._wheel)
         self.win.bind("<Up>", lambda _e: self.step_z(-1))
         self.win.bind("<Down>", lambda _e: self.step_z(1))
@@ -677,6 +779,7 @@ class StackWindow:
 
     def _levels_changed(self):
         self.luts = None
+        self.hover = None
         self.vol8_key = None
         self.redraw()
 
@@ -721,6 +824,15 @@ class StackWindow:
         else:
             self.draw_slices()
 
+    def _mode_changed(self):
+        """Slices <-> 3D: looking at surfaces in one, the other shows them too (3D: Surfaces; slices: Surfaces (cut), unless outlined)."""
+        self.hover = None
+        if self.mode.get() == "3d" and self.slice_show.get() != "images":
+            self.style.set("surface")
+        elif self.mode.get() == "slices" and self.style.get() == "surface" and self.slice_show.get() == "images":
+            self.slice_show.set("surfaces")
+        self.redraw()
+
     def _showing_surfaces(self):
         if self.mode.get() == "3d":
             return self.style.get() == "surface"
@@ -730,10 +842,165 @@ class StackWindow:
         """Per channel, its surface threshold on the 3D copy's 0-255 scale (999: none, the channel off)."""
         return [float(t.get()) * 255 if on.get() else 999.0 for t, on in zip(self.thresh, self.on)]
 
+    def _pieces(self, c):
+        """Channel c's surfaces split into connected pieces (in the smoothed 3D copy, at its threshold now): (labels (nz, h, w), sizes)
+        or None (the channel off, or no scipy). Found again when the copy, smoothing or threshold changes."""
+        thr = self._thresholds()[c]
+        if thr > 255:
+            return None
+        svol, _ = self._surface(self._volume(), self._spacing())
+        key = (self.surf[0], round(thr, 2))
+        got = self.labels.get(c)
+        if got is None or got[0] != key:
+            self.labels.pop(c, None)
+            self.status.config(text=f"Finding the connected pieces of {self.entry.channels[c].name} ...")
+            self.win.update_idletasks()
+            found = pieces(svol[c] >= thr)
+            if found is None:
+                return None
+            self.labels[c] = (key, *found)
+        return self.labels[c][1], self.labels[c][2]
+
+    def _selected_ids(self, c):
+        """The labels (as _pieces(c) now numbers them) of the selected pieces of channel c."""
+        got = self._pieces(c) if any(sc == c for sc, _ in self.selected) else None
+        if got is None:
+            return set()
+        lab = got[0]
+        return {int(lab[v]) for sc, v in self.selected if sc == c} - {0}
+
+    def _marks(self):
+        """3D: per voxel of the copy (nc, nz, h, w uint8), 1 in a selected piece, 2 in the one under the mouse (3 both); None if
+        neither."""
+        nc = len(self.entry.channels)
+        sel = None
+        if self.selected:
+            ids = [frozenset(self._selected_ids(c)) for c in range(nc)]
+            key = (self.surf[0], tuple(self.labels[c][0] if c in self.labels else None for c in range(nc)), tuple(ids))
+            if self.sel_cache is None or self.sel_cache[0] != key:
+                s = np.zeros(self.surf[1].shape, np.uint8)
+                for c in range(nc):
+                    if ids[c]:
+                        s[c] = np.isin(self.labels[c][1], list(ids[c]))
+                self.sel_cache = (key, s if s.any() else None)
+            sel = self.sel_cache[1]
+        if self.hover is None or self.hover[0] not in self.labels:
+            return sel
+        c, label = self.hover
+        marks = sel.copy() if sel is not None else np.zeros(self.surf[1].shape, np.uint8)
+        marks[c] |= (self.labels[c][1] == label).view(np.uint8) << 1
+        return marks
+
+    def _piece_at_3d(self, ex, ey):
+        """3D Surfaces: the piece (channel, label, voxel (z, y, x) in the 3D copy) seen at canvas (ex, ey), or None."""
+        if self.mode.get() != "3d" or self.style.get() != "surface" or not self.ready:
+            return None
+        vol = self._volume()
+        spacing = self._spacing()
+        svol, brick = self._surface(vol, spacing)
+        cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
+        hit = pick_surface(svol, brick, self._thresholds(), self.rot, spacing, cw, ch, self.zoom, ex, ey)
+        if hit is None:
+            return None
+        c, (x, y, z) = hit
+        got = self._pieces(c)
+        if got is None:
+            return None
+        lab = got[0]
+        nc, nz, h8, w8 = svol.shape
+        best = None                         # (of the voxels around the point, the one most inside the surface that has a piece)
+        x0, y0, z0 = (int(min(max(x, 0), w8 - 1)), int(min(max(y, 0), h8 - 1)), int(min(max(z, 0), nz - 1)))
+        for zz in (z0, min(z0 + 1, nz - 1)):
+            for yy in (y0, min(y0 + 1, h8 - 1)):
+                for xx in (x0, min(x0 + 1, w8 - 1)):
+                    if lab[zz, yy, xx] and (best is None or svol[c, zz, yy, xx] > svol[(c, *best)]):
+                        best = (zz, yy, xx)
+        return None if best is None else (c, int(lab[best]), best)
+
+    def _coords_at(self, name, x, y):
+        """Slices: canvas (x, y) in view `name` as (x, y, z) in the stack (pixels of the plane, planes), the other one the point's."""
+        d, s = self.data, self.layout["s"]
+        px, py, _, _ = self.layout[name]
+        u, v = (x - px) / s, (y - py) / s                    # (in pixels of the plane)
+        per_z = self.layout["xz"][3] / s / d.entry.nz          # (pixels of the plane per plane, as the strips are drawn)
+        clamp = lambda a, n: min(max(a, 0), n - 1)          # noqa: E731
+        X, Y, Z = self.point
+        if name == "xy":
+            return clamp(u, d.w), clamp(v, d.h), Z
+        if name == "yz":
+            return X, clamp(v, d.h), clamp(u / per_z, d.entry.nz)
+        return clamp(u, d.w), Y, clamp(v / per_z, d.entry.nz)
+
+    def _piece_at(self, ex, ey):
+        """Slices: the surface piece (channel, label, voxel (z, y, x) in the 3D copy) under canvas (ex, ey), or None."""
+        if self.mode.get() != "slices" or not self._showing_surfaces() or not self.ready or not self.layout:
+            return None
+        name = self._panel_at(ex, ey)
+        if name is None:
+            return None
+        x, y, z = self._coords_at(name, ex, ey)
+        svol, _ = self._surface(self._volume(), self._spacing())
+        nc, nz, h8, w8 = svol.shape
+        b = self.vol8_bin
+        v = (min(int(z), nz - 1), min(int(y / b), h8 - 1), min(int(x / b), w8 - 1))
+        thr = self._thresholds()
+        best = None
+        for c in range(nc):
+            if thr[c] <= 255 and svol[c][v] >= thr[c] and (best is None or svol[c][v] - thr[c] > svol[best][v] - thr[best]):
+                best = c
+        if best is None:
+            return None
+        got = self._pieces(best)
+        if got is None or got[0][v] == 0:
+            return None
+        return best, int(got[0][v]), v
+
+    def _hover_at(self, e):
+        if self.drag is not None or not self.ready:
+            return
+        in3d = self.mode.get() == "3d"
+        hit = self._piece_at_3d(e.x, e.y) if in3d else self._piece_at(e.x, e.y)
+        hover = hit[:2] if hit else None
+        if hover != self.hover:
+            self.hover = hover
+            if in3d:
+                if self.style.get() == "surface":
+                    self.draw_3d(final=False)
+                    self._settle()
+            else:
+                self.draw_slices()
+
+    def _click_piece(self, hit, add):
+        """A click on piece `hit` (channel, label, voxel; None: on no piece). add (Shift held): select it, or unselect it if it is,
+        keeping the others. Without: select only it, or if it is the only one selected, unselect it; a click on no piece unselects all."""
+        if hit is None:
+            if not add and self.selected:
+                self.selected = []
+                self.redraw()
+            return
+        c, label, v = hit
+        lab = self._pieces(c)[0]
+        mine = [(sc, sv) for sc, sv in self.selected if sc == c and lab[sv] == label]
+        if add:
+            if mine:
+                self.selected = [p for p in self.selected if p not in mine]
+            else:
+                self.selected.append((c, v))
+        elif mine and len(mine) == len(self.selected):
+            self.selected = []
+        else:
+            self.selected = [(c, v)]
+        self.redraw()
+
+    def clear_selection(self):
+        self.selected = []
+        self.redraw()
+
     def _cuts(self, sizes):
         """Slices: the surfaces cut through the point, as the plane and the two side views show it. sizes: their (width, height) on
-        the canvas. Per view, per channel, a mask (height, width) bool of where the channel is inside its surface (None: no surface):
-        the smoothed 3D copy, cut there (between its voxels, linearly), stretched to the view's size (bilinearly) and thresholded."""
+        the canvas. Per view, per channel, (mask, selected, hovered): masks (height, width) bool of where the channel is inside its
+        surface, and of those parts of it in a selected piece or the one under the mouse (None: no surface / nothing). The mask is the
+        smoothed 3D copy, cut there (between its voxels, linearly), stretched to the view's size (bilinearly) and thresholded."""
         d, (x, y, z) = self.data, self.point
         vol = self._volume()
         svol, _ = self._surface(vol, self._spacing())
@@ -746,13 +1013,17 @@ class StackWindow:
             i1, f = min(i0 + 1, n - 1), at - int(at)
             return np.take(a, i0, axis=axis).astype(np.float32) * (1 - f) + np.take(a, i1, axis=axis).astype(np.float32) * f
 
+        def stretch(a, size):
+            return np.asarray(Image.fromarray(np.ascontiguousarray(a, np.float32)).resize(size, Image.BILINEAR))
+
         thr = self._thresholds()
+        x8, y8 = min(int(x / b), w8 - 1), min(int(y / b), h8 - 1)
         out = {}
         for name, size in zip(("xy", "yz", "xz"), sizes):
             masks = []
             for c in range(nc):
                 if thr[c] > 255:
-                    masks.append(None)
+                    masks.append((None, None, None))
                     continue
                 if name == "xy":
                     a = svol[c, z].astype(np.float32)                                   # (rows y, columns x)
@@ -760,30 +1031,47 @@ class StackWindow:
                     a = between(svol[c], 2, (x + 0.5) / b - 0.5, w8).T                 # (rows y, columns z)
                 else:
                     a = between(svol[c], 1, (y + 0.5) / b - 0.5, h8)                   # (rows z, columns x)
-                big = np.asarray(Image.fromarray(np.ascontiguousarray(a, np.float32)).resize(size, Image.BILINEAR))
-                masks.append(big >= thr[c])
+                m = stretch(a, size) >= thr[c]
+                ids = self._selected_ids(c)
+                hov = self.hover[1] if self.hover and self.hover[0] == c else None
+                sel = hv = None
+                if ids or hov:
+                    lab = self._pieces(c)[0]
+                    lab = lab[z] if name == "xy" else (lab[:, :, x8].T if name == "yz" else lab[:, y8, :])
+                    if ids:
+                        sel = m & (stretch(np.isin(lab, list(ids)), size) >= 0.5)
+                    if hov:
+                        hv = m & (stretch(lab == hov, size) >= 0.5)
+                masks.append((m, sel, hv))
             out[name] = masks
         return out
 
     def _paint_cut(self, img, masks, solid):
         """img (h, w, 3) uint8 with the channels' surfaces in it: solid (filled with their colours, where channels overlap mixed
-        lighter) or as outlines (a pixel wide, lighter than the channel's colour) over the picture."""
+        lighter) or as outlines (a pixel wide, lighter than the channel's colour) over the picture. masks: per channel, as _cuts.
+        Selected pieces are SELECTED (filled, also over the picture); the piece under the mouse lighter (selected or not)."""
         colors = self._colors()
+        gold = np.array(SELECTED, np.float32)
         if solid:
             out = np.zeros(img.shape, np.float32)
-            for c, m in enumerate(masks):
+            for c, (m, _sel, _hv) in enumerate(masks):
                 if m is not None:
                     out[m] = np.maximum(out[m], colors[c] * 0.9)
-            return np.clip(out * 255, 0, 255).astype(np.uint8)
-        out = img.copy()
-        for c, m in enumerate(masks):
-            if m is None or not m.any():
-                continue
-            edge = m.copy()
-            inner = m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
-            edge[1:-1, 1:-1] &= ~inner
-            out[edge] = np.clip((colors[c] * 0.5 + 0.5) * 255, 0, 255).astype(np.uint8)
-        return out
+        else:
+            out = img.astype(np.float32) / 255
+            for c, (m, _sel, _hv) in enumerate(masks):
+                if m is None or not m.any():
+                    continue
+                edge = m.copy()
+                inner = m[1:-1, 1:-1] & m[:-2, 1:-1] & m[2:, 1:-1] & m[1:-1, :-2] & m[1:-1, 2:]
+                edge[1:-1, 1:-1] &= ~inner
+                out[edge] = colors[c] * 0.5 + 0.5
+        for c, (m, sel, hv) in enumerate(masks):
+            if sel is not None:
+                out[sel] = gold if solid else out[sel] * 0.35 + gold * 0.65
+            if hv is not None:
+                out[hv] = out[hv] * 0.45 + 0.55                 # (lighter, towards white)
+        return np.clip(out * 255, 0, 255).astype(np.uint8)
 
     def _spacing(self):
         """The 3D copy's voxel size (x, y, z), um."""
@@ -835,7 +1123,24 @@ class StackWindow:
         self.status.config(text=f"Plane {z + 1} of {d.entry.nz}   x {x * um:.1f} um, y {y * um:.1f} um"
                            + (f", z {z * d.z_um:.2f} um" if d.z_um else "")
                            + (f"   (shown binned {d.bin} x {d.bin}: the stack is large)" if d.bin > 1 else "")
+                           + self._pieces_text()
                            + "   Click or drag to move the point; wheel or Up/Down: planes")
+
+    def _pieces_text(self):
+        """Status (slices and 3D): the piece under the mouse (its size), and how many are selected."""
+        if not self._showing_surfaces():
+            return ""
+        text = ""
+        if self.hover is not None and self.hover[0] in self.labels:
+            c, label = self.hover
+            sx, sy, sz = self._spacing()
+            n = int(self.labels[c][2][label])
+            text += f"   {self.entry.channels[c].name} piece: {n * sx * sy * sz:.1f} um3 ({n} voxels)" + \
+                    (", selected" if label in self._selected_ids(c) else "")
+        n_sel = sum(len(self._selected_ids(c)) for c in range(len(self.entry.channels)))
+        if n_sel:
+            text += f"   {n_sel} piece{'s' if n_sel > 1 else ''} selected"
+        return text
 
     def _volume(self):
         levels = self._shown_levels()
@@ -853,6 +1158,7 @@ class StackWindow:
         key = (self.vol8_key, sigma)
         if self.surf is None or self.surf[0] != key:
             self.surf = None
+            self.hover = None                               # (its pieces will be numbered afresh)
             self.status.config(text=f"Smoothing ({sigma:.1f} um) ...")
             self.win.update_idletasks()
             svol = smoothed(vol, sigma, spacing)
@@ -863,6 +1169,7 @@ class StackWindow:
         """A surface threshold moved: in 3D a coarse picture now, the sharp one once it stops; slices are quick to draw again."""
         if not self.ready or self.closed or not self._showing_surfaces():
             return
+        self.hover = None                                   # (the pieces will be numbered afresh at the new threshold)
         if self.mode.get() == "3d":
             self.draw_3d(final=False)
             self._settle()
@@ -884,12 +1191,14 @@ class StackWindow:
         if self.style.get() == "surface":
             svol, brick = self._surface(vol, spacing)
             thr = self._thresholds()
+            marks = self._marks()
 
             def draw(w, h, smooth):
-                return render_surface(svol, brick, colors, thr, rot, spacing, w, h, zoom, perspective=persp)
+                return render_surface(svol, brick, colors, thr, rot, spacing, w, h, zoom, perspective=persp, marks=marks,
+                                      canvas=(cw, ch))
         else:
             def draw(w, h, smooth):
-                return render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=smooth, perspective=persp)
+                return render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=smooth, perspective=persp, canvas=(cw, ch))
         self.render_gen += 1
         gen = self.render_gen
         if not final:
@@ -931,7 +1240,7 @@ class StackWindow:
         d = self.data
         self.status.config(text=f"{d.w * d.px_um:.0f} x {d.h * d.px_um:.0f} x {(d.entry.nz - 1) * (d.z_um or d.px_um):.0f} um, "
                            f"drawn from {self.vol8.shape[3]} x {self.vol8.shape[2]} x {self.vol8.shape[1]} voxels in {took * 1000:.0f} ms"
-                           + ("" if final else " (coarse while moving)") + "   Orange edges: plane 1")
+                           + ("" if final else " (coarse while moving)") + "   Orange edges: plane 1" + self._pieces_text())
 
     # --- the mouse and keys
 
@@ -969,28 +1278,50 @@ class StackWindow:
     def _press(self, e):
         if not self.ready:
             return
+        self.press_at = (e.x, e.y)
+        self.press_shift = bool(getattr(e, "state", 0) & 0x0001)
         if self.mode.get() == "3d":
+            # (a click, the mouse not moving: selects pieces, as in the slices; a drag turns the stack)
             self.drag = (e.x, e.y)
+            self.pending_pick = "3d"
             return
         name = self._panel_at(e.x, e.y)
         self.drag = name
-        if name:
+        # (on a surface piece: a click selects or unselects it, and doesn't move the point; a drag still moves it)
+        self.pending_pick = self._piece_at(e.x, e.y)
+        if name and self.pending_pick is None:
             self._set_point_from(name, e.x, e.y)
 
     def _motion(self, e):
         if not self.ready or self.drag is None:
             return
         if self.mode.get() == "3d":
+            if self.pending_pick is not None:
+                if abs(e.x - self.press_at[0]) + abs(e.y - self.press_at[1]) <= 3:
+                    return
+                self.pending_pick = None
+                self.hover = None
             x0, y0 = self.drag
             self.rot = turn(self.rot, e.x - x0, e.y - y0)
             self.drag = (e.x, e.y)
             self.draw_3d(final=False)
             self._settle()
         else:
+            if self.pending_pick is not None:
+                if abs(e.x - self.press_at[0]) + abs(e.y - self.press_at[1]) <= 3:
+                    return
+                self.pending_pick = None
             self._set_point_from(self.drag, e.x, e.y)
 
     def _release(self, _e):
         self.drag = None
+        pick, self.pending_pick = self.pending_pick, None
+        if pick is None:
+            return
+        if self.mode.get() == "slices":
+            self._click_piece(pick, self.press_shift)
+        elif pick == "3d" and self.style.get() == "surface":
+            self._click_piece(self._piece_at_3d(*self.press_at), self.press_shift)
 
     def _settle(self):
         if self.settle_job is not None:

@@ -135,6 +135,14 @@ def local_density(x, y, bins=DENSITY_BINS):
     return h[ix, iy]
 
 
+def group_value(values, scale, average):
+    """One group's value from its cells' `values` (in `scale`: 'log' values are log2(1 + x)), in the same scale. average "mean": the mean
+    of the linear values; "logmean": the mean of log2(1 + x), turned back (2**m - 1). Either way the scale only stretches the axis."""
+    lin = np.exp2(values) - 1.0 if scale == "log" else np.asarray(values, dtype=float)
+    m = float(np.mean(lin)) if average == "mean" else float(np.exp2(np.mean(core.log2p1(lin))) - 1.0)
+    return float(core.log2p1(m)) if scale == "log" else m
+
+
 def units(imputed, scale, own=None):
     if imputed:
         return "imputed, log2" if scale == "log" else "imputed, linear"
@@ -419,6 +427,7 @@ class AnalyzeWindow:
         self.var_exclude_small = tk.BooleanVar(top, True)
         self.var_jitter = tk.BooleanVar(top, True)
         self.var_density = tk.BooleanVar(top, False)
+        self.var_average = tk.StringVar(top, "mean")               # (Per group: "mean" of the cells' values, or "logmean", the mean of their log2(1 + x))
 
         # where each tab's genes come from: Expression starts as the viewer's colouring is, Selectivity on the imputed genes (a dataset of the user's own
         # has none)
@@ -471,6 +480,16 @@ class AnalyzeWindow:
         ttk.Label(fewer, text="cells").pack(side=tk.LEFT)
         self.min_cells_entry.bind("<Return>", lambda ev: self.redraw())
         self.min_cells_entry.bind("<FocusOut>", lambda ev: self.redraw())
+        # which average stands for a group: separate from the scale, which only stretches the axes
+        ttk.Label(self.exclude_row, text="Each group's value:").pack(anchor="w", pady=(4, 0))
+        avg_mean = ttk.Radiobutton(self.exclude_row, text="Mean", value="mean", variable=self.var_average, command=self.redraw)
+        avg_mean.pack(anchor="w", padx=(21, 0))
+        avg_log = ttk.Radiobutton(self.exclude_row, text="Mean of log (typical cell)", value="logmean", variable=self.var_average, command=self.redraw)
+        avg_log.pack(anchor="w", padx=(21, 0))
+        from abc_tk_umap import HoverTip as _Tip
+        _Tip(avg_mean, lambda: "The plain average of the group's cells. A few strongly expressing cells can pull it up a lot.")
+        _Tip(avg_log, lambda: "The average of log2(1 + x) over the group's cells, turned back into expression: close to what a typical cell "
+                              "shows; a few very bright cells barely move it. A group far apart in the two has uneven expression.")
         self.chk_jitter = ttk.Checkbutton(page, text="Jitter counts", variable=self.var_jitter, command=self.redraw)
         self.chk_jitter.pack(anchor="w", pady=(6, 0))
         from abc_tk_umap import HoverTip                  # (the viewer's own tip; imported here, as that module imports this one)
@@ -1003,17 +1022,23 @@ class AnalyzeWindow:
             self.var_status.set(f"{int(in_group.sum()):,} cells plotted." + note)
         else:
             xs, ys, names, cols, counts, shown_groups = [], [], [], [], [], []
+            average = self.var_average.get()
             for g in chosen:
                 m = in_group & (codes == g)
                 if not m.any() or (self.var_exclude_small.get() and m.sum() < self.min_plotted_cells()):
                     continue
-                xs.append(float(np.mean(vx[m])))
-                ys.append(float(np.mean(vy[m])))
+                xs.append(group_value(vx[m], scale, average))
+                ys.append(group_value(vy[m], scale, average))
                 names.append(label_of[g])
                 shown_groups.append(g)
                 cols.append(color_of[g])
                 counts.append(int(m.sum()))
-            self.table = pd.DataFrame({self.v.level_names[level]: [full_of[g] for g in shown_groups], "cells": counts, f"mean {gx}": xs, f"mean {gy}": ys})
+            what = "mean" if average == "mean" else "mean of log"
+            lin = (lambda a: (np.exp2(np.asarray(a)) - 1.0).tolist()) if scale == "log" else list
+            self.table = pd.DataFrame({self.v.level_names[level]: [full_of[g] for g in shown_groups], "cells": counts,
+                                       f"{what} {gx}": lin(xs), f"{what} {gy}": lin(ys),
+                                       f"{what} {gx}, log2(1 + x)": core.log2p1(np.asarray(lin(xs))),
+                                       f"{what} {gy}, log2(1 + x)": core.log2p1(np.asarray(lin(ys)))})
             areas = np.maximum(np.array(counts, dtype=float) / max(counts) * LARGEST_GROUP_AREA, SMALLEST_AREA) if counts else []
             ax.scatter(xs, ys, c=cols, s=areas, alpha=0.85, linewidths=0.4, edgecolors="black")
             self.hover = {"kind": "groups", "x": np.array(xs), "y": np.array(ys), "areas": np.asarray(areas, dtype=float),
@@ -1026,10 +1051,11 @@ class AnalyzeWindow:
                 for x, y, n, a, c in zip(xs, ys, names, areas, cols):
                     ax.annotate(n, (x, y), xytext=(np.sqrt(a) / 2 + 2, 0), textcoords="offset points", fontsize=LABEL_FONT_SIZE,
                                 ha="left", va="center", color=darker(c))
-            ax.set_xlabel(f"mean {gx} ({unit})")
-            ax.set_ylabel(f"mean {gy} ({unit})")
+            what = "mean" if average == "mean" else "mean of log"
+            ax.set_xlabel(f"{what} {gx} ({unit})")
+            ax.set_ylabel(f"{what} {gy} ({unit})")
             ax.set_title(f"{len(xs)} {plural(self.v.level_names[level])}")
-            self.var_status.set(f"{len(xs)} groups plotted (the mean of each, over {sum(counts):,} cells; the circle's area follows the cell count).")
+            self.var_status.set(f"{len(xs)} groups plotted (the {what} of each, over {sum(counts):,} cells; the circle's area follows the cell count).")
         ax.grid(True, alpha=0.25)
         ax.margins(0.08)                                      # (room for the big dots and their numbers at the edges)
         self.legend_room = per == "cell" and len(chosen) <= MAX_LEGEND_GROUPS and not self.var_density.get()      # (a legend, not the colour bar: its room is measured)

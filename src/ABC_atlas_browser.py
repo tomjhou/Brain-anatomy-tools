@@ -9031,6 +9031,14 @@ raw_backed_cache = {}
 # it's opened read-only (backed='r'), and consumers only read it or copy
 # subsets out of it.
 session_imputed_state = {'adata': None, 'load_thread': None, 'load_error': None}
+# "I plan to use imputed genes" ticked: opened now, in the background, while the launch screen is up (nothing is being zoomed yet, so
+# its seconds of Python work get in no one's way), so it is ready by the time an imputed gene is asked for. Only if the file is already
+# here (preload_imputed_gene_dataset never starts a download); anyone who wants it before it is open waits for this same load.
+if COORD_SETTINGS['use_imputed'] is True:
+    try:
+        preload_imputed_gene_dataset(session_imputed_state, abc_cache)
+    except Exception as e:
+        print(f"Could not start loading the imputed genes in the background ({e}); they load when first chosen.", flush=True)
 # Seeded with the last folder used (persisted across launches — see
 # remember_recent_output_folder), or the historical default on a first run,
 # then overridden per-session by whatever the startup panel's output-folder

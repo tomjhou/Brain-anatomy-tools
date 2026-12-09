@@ -7,9 +7,8 @@ images, the 3D view's surfaces (below) cut through there, solid, or the images w
 
 3D: the whole stack, see-through, turned with the mouse (drag), the wheel zooming, in perspective (nearer parts larger). Drawn here (no graphics card needed): rays cast
 through a copy of the stack of at most VOLUME_3D voxels a side, compiled with numba when it is installed (several pictures a second),
-else with numpy (slower). While the mouse moves, a coarser picture; a sharper one once it stops. Three ways of drawing it:
+else with numpy (slower). While the mouse moves, a coarser picture; a sharper one once it stops. Two ways of drawing it:
     translucent        each voxel as bright as it is and as opaque as it is bright: brighter structures hide what is behind them
-    maximum intensity  the brightest voxel along each ray, per channel (nothing hides anything)
     surfaces           solid: each channel's surface where it gets brighter than its threshold (a slider each), in a copy blurred by
                        Smoothing; shaded by the surface's slant, lit from the eye. Where a surface is cut by the stack's edge, flat.
 
@@ -20,6 +19,7 @@ import math
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import ttk
 
 import numpy as np
@@ -629,7 +629,7 @@ class StackWindow:
         self.data = StackData(entry, read_plane)
         self.win = tk.Toplevel(parent)
         self.win.title(f"Z-stack: {entry.name}")
-        self.win.geometry(f"1100x820+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 60}")
+        self.win.geometry(f"1340x820+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 60}")
         place(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         nc = len(entry.channels)
@@ -644,6 +644,8 @@ class StackWindow:
         self.smooth_um = tk.DoubleVar(value=0.5)            # surfaces: the blur (Gaussian sigma, um) before thresholding
         self.surf = None                                    # (surfaces: (key, smoothed copy, its blocks))
         self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
+        self.show_images = tk.BooleanVar(value=True)        # (slice_show's two checkboxes)
+        self.show_surfaces = tk.BooleanVar(value=False)
         self.labels = {}                                    # (surfaces: per channel (key, its pieces' labels, their sizes))
         self.hover = None                                   # (slices: the piece under the mouse, (channel, label))
         self.selected = []                                  # (selected pieces: (channel, a voxel of it (z, y, x) in the 3D copy))
@@ -674,27 +676,20 @@ class StackWindow:
         top.pack(side=tk.TOP, fill=tk.X)
         for text, value in (("Slices", "slices"), ("3D", "3d")):
             ttk.Radiobutton(top, text=text, value=value, variable=self.mode, command=self._mode_changed).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        for c, ch in enumerate(self.entry.channels):
-            r, g, b = (int(v * 255) for v in self.color(ch.lut))
-            box = tk.Frame(top, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}")
-            box.pack(side=tk.LEFT, padx=(4, 2))
-            ttk.Checkbutton(top, text=ch.name, variable=self.on[c], command=self._levels_changed).pack(side=tk.LEFT)
-        ttk.Separator(top, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=6)
-        ttk.Label(top, text="Brightness").pack(side=tk.LEFT)
-        ttk.Scale(top, from_=-2, to=4, variable=self.gain, length=120, command=lambda _v: self._levels_changed()).pack(side=tk.LEFT)
 
         self.sl_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
         ttk.Label(self.sl_bar, text="Show").pack(side=tk.LEFT, padx=(0, 6))
-        for text, value in (("Images", "images"), ("Surfaces (cut)", "surfaces"), ("Images with surface outlines", "both")):
-            ttk.Radiobutton(self.sl_bar, text=text, value=value, variable=self.slice_show, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
+        # (both: the images with the surfaces outlined; surfaces alone: cut through, solid; at least one is always on)
+        for text, var, other in (("Images", self.show_images, self.show_surfaces), ("Surfaces", self.show_surfaces, self.show_images)):
+            ttk.Checkbutton(self.sl_bar, text=text, variable=var,
+                            command=lambda var=var, other=other: self._show_changed(var, other)).pack(side=tk.LEFT, padx=(0, 6))
         self.clear_button = ttk.Button(self.sl_bar, text="Clear selection", command=self.clear_selection)
         self.clear_button.pack(side=tk.LEFT, padx=(12, 0))
         ttk.Label(self.sl_bar, text="Click a surface: select it, with all that joins it; Shift+click: several", style="Muted.TLabel").pack(side=tk.LEFT,
                                                                                                                padx=(12, 0))
 
         self.d3_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
-        for text, value in (("Translucent", "translucent"), ("Maximum intensity", "mip"), ("Surfaces", "surface")):
+        for text, value in (("Translucent", "translucent"), ("Surfaces", "surface")):
             ttk.Radiobutton(self.d3_bar, text=text, value=value, variable=self.style, command=self.redraw).pack(side=tk.LEFT, padx=(0, 6))
         self.density_label = ttk.Label(self.d3_bar, text="Opacity")
         self.density_label.pack(side=tk.LEFT, padx=(8, 0))
@@ -708,31 +703,6 @@ class StackWindow:
         ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom, click to select" +("" if numba is not None else
                   "   (numba is not installed: drawn more slowly)"), style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
 
-        self.surf_bar = ttk.Frame(self.win, padding=(6, 0, 6, 4))
-        # (always there, greyed when surfaces aren't shown: so that the picture below doesn't change size when they are)
-        self.surf_widgets, self.surf_swatches = [], []
-        lab = ttk.Label(self.surf_bar, text="Surface where brighter than:")
-        lab.pack(side=tk.LEFT, padx=(0, 4))
-        self.surf_widgets.append(lab)
-        for c, ch in enumerate(self.entry.channels):
-            r, g, b = (int(v * 255) for v in self.color(ch.lut))
-            box = tk.Frame(self.surf_bar, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}")
-            box.pack(side=tk.LEFT, padx=(8, 2))
-            self.surf_swatches.append((box, f"#{r:02x}{g:02x}{b:02x}", f"#{r // 3:02x}{g // 3:02x}{b // 3:02x}"))
-            lab = ttk.Label(self.surf_bar, text=ch.name)
-            lab.pack(side=tk.LEFT)
-            scale = ttk.Scale(self.surf_bar, from_=0.02, to=0.98, variable=self.thresh[c], length=110, command=lambda _v: self._moved())
-            scale.pack(side=tk.LEFT, padx=(2, 0))
-            self.surf_widgets += [lab, scale]
-        lab = ttk.Label(self.surf_bar, text="Smoothing")
-        lab.pack(side=tk.LEFT, padx=(14, 2))
-        smooth = ttk.Scale(self.surf_bar, from_=0, to=2, variable=self.smooth_um, length=90,
-                           command=lambda _v: self.smooth_label.config(text=f"{self.smooth_um.get():.1f} um"))
-        smooth.pack(side=tk.LEFT)
-        smooth.bind("<ButtonRelease-1>", lambda _e: self._showing_surfaces() and self.redraw())   # (blurring takes a moment: once let go)
-        self.smooth_label = ttk.Label(self.surf_bar, text=f"{self.smooth_um.get():.1f} um", width=7)
-        self.smooth_label.pack(side=tk.LEFT, padx=(2, 0))
-        self.surf_widgets += [lab, smooth, self.smooth_label]
         self.win.update_idletasks()             # (the Slices and 3D rows as tall as each other: switching doesn't resize the picture)
         tall = max(self.sl_bar.winfo_reqheight(), self.d3_bar.winfo_reqheight())
         for bar in (self.sl_bar, self.d3_bar):
@@ -743,6 +713,7 @@ class StackWindow:
         self.status.pack(side=tk.BOTTOM, fill=tk.X)
         self.progress = ttk.Progressbar(self.win, maximum=max(1, self.data.total))
         self.progress.pack(side=tk.BOTTOM, fill=tk.X, padx=6)
+        self._build_panel()
         self.canvas = tk.Canvas(self.win, bg=BG, highlightthickness=0, cursor="crosshair")
         self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.canvas.bind("<Configure>", lambda _e: self.redraw())
@@ -756,6 +727,96 @@ class StackWindow:
         self.win.bind("<Down>", lambda _e: self.step_z(1))
         self.win.bind("<Prior>", lambda _e: self.step_z(-1))
         self.win.bind("<Next>", lambda _e: self.step_z(1))
+
+    def _group(self, parent, title):
+        """A boxed group in the right-hand panel whose title (with a fold triangle: pointing down open, right closed) opens and
+        closes it. Returns the frame its contents go in."""
+        box = ttk.Labelframe(parent, padding=(8, 4, 8, 8))
+        if not hasattr(self, "bold"):
+            self.bold = tkfont.nametofont("TkDefaultFont").copy()
+            self.bold.configure(weight="bold")
+        head = ttk.Label(box, text="▼ " + title, cursor="hand2", font=self.bold)
+        box.configure(labelwidget=head)
+        box.pack(side=tk.TOP, fill=tk.X, pady=(0, 8))
+        body = ttk.Frame(box)
+        body.pack(fill=tk.X)
+        spacer = ttk.Frame(box, height=1)                   # (closed, the box keeps a sliver below its title)
+
+        def fold(_e=None):
+            if body.winfo_manager():
+                body.pack_forget()
+                spacer.pack(fill=tk.X)
+                head.config(text="▶ " + title)
+            else:
+                spacer.pack_forget()
+                body.pack(fill=tk.X)
+                head.config(text="▼ " + title)
+        head.bind("<Button-1>", fold)
+        self.folds[title] = fold
+        return body
+
+    def _build_panel(self):
+        """The panel on the right: Display (which channels are shown, Brightness) and Surface levels (per channel its surface
+        threshold, a fraction of its white level as shown, and the smoothing: for the surfaces in 3D and in the slices alike; greyed
+        while no surfaces are shown). Each a box that its title opens and closes. Its width stays the same either way, so that the
+        picture doesn't change size."""
+        panel = self.panel = ttk.Frame(self.win, padding=(0, 6, 8, 6))
+        panel.pack(side=tk.RIGHT, fill=tk.Y)
+        self.folds = {}
+        width = 240
+
+        disp = self._group(panel, "Display")
+        for c, ch in enumerate(self.entry.channels):
+            r, g, b = (int(v * 255) for v in self.color(ch.lut))
+            row = ttk.Frame(disp)
+            row.pack(fill=tk.X, pady=1)
+            tk.Frame(row, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}").pack(side=tk.LEFT, padx=(0, 6))
+            ttk.Checkbutton(row, text=ch.name, variable=self.on[c], command=self._levels_changed).pack(side=tk.LEFT)
+        ttk.Label(disp, text="Brightness").pack(anchor=tk.W, pady=(8, 0))
+        ttk.Scale(disp, from_=-2, to=4, variable=self.gain, length=width,
+                  command=lambda _v: self._levels_changed()).pack(fill=tk.X)
+
+        lev = self._group(panel, "Surface levels")
+        self.surf_widgets, self.surf_swatches = [], []
+        lab = ttk.Label(lev, text="A surface where each channel is brighter than:", wraplength=width, justify=tk.LEFT)
+        lab.pack(anchor=tk.W, pady=(0, 4))
+        self.surf_widgets.append(lab)
+        for c, ch in enumerate(self.entry.channels):
+            r, g, b = (int(v * 255) for v in self.color(ch.lut))
+            row = ttk.Frame(lev)
+            row.pack(fill=tk.X, pady=(4, 0))
+            box = tk.Frame(row, width=12, height=12, bg=f"#{r:02x}{g:02x}{b:02x}")
+            box.pack(side=tk.LEFT, padx=(0, 6))
+            self.surf_swatches.append((box, f"#{r:02x}{g:02x}{b:02x}", f"#{r // 3:02x}{g // 3:02x}{b // 3:02x}"))
+            name = ttk.Label(row, text=ch.name)
+            name.pack(side=tk.LEFT)
+            val = ttk.Label(row, text=f"{self.thresh[c].get():.0%}", anchor=tk.E)
+            val.pack(side=tk.RIGHT)
+
+            def moved(_v, c=c, val=val):
+                val.config(text=f"{self.thresh[c].get():.0%}")
+                self._moved()
+            scale = ttk.Scale(lev, from_=0.02, to=0.98, variable=self.thresh[c], length=width, command=moved)
+            scale.pack(fill=tk.X)
+            self.surf_widgets += [name, val, scale]
+        row = ttk.Frame(lev)
+        row.pack(fill=tk.X, pady=(10, 0))
+        lab = ttk.Label(row, text="Smoothing")
+        lab.pack(side=tk.LEFT)
+        self.smooth_label = ttk.Label(row, text=f"{self.smooth_um.get():.1f} um", anchor=tk.E)
+        self.smooth_label.pack(side=tk.RIGHT)
+        smooth = ttk.Scale(lev, from_=0, to=2, variable=self.smooth_um, length=width,
+                           command=lambda _v: self.smooth_label.config(text=f"{self.smooth_um.get():.1f} um"))
+        smooth.pack(fill=tk.X)
+        smooth.bind("<ButtonRelease-1>", lambda _e: self._showing_surfaces() and self.redraw())   # (blurring takes a moment: once let go)
+        note = ttk.Label(lev, text="For 3D Surfaces and the slices' Surfaces. Smoothing dims the brightest parts: lower the levels "
+                                   "with it.", style="Muted.TLabel", wraplength=width, justify=tk.LEFT)
+        note.pack(anchor=tk.W, pady=(8, 0))
+        self.surf_widgets += [lab, self.smooth_label, smooth, note]
+
+        panel.update_idletasks()                            # (fixed width: folding a group doesn't widen the picture)
+        panel.config(width=panel.winfo_reqwidth())
+        panel.pack_propagate(False)
 
     def _poll_load(self):
         if self.closed:
@@ -811,8 +872,7 @@ class StackWindow:
             self.sl_bar.pack(side=tk.TOP, fill=tk.X, after=self.top_bar)
             self.canvas.config(cursor="crosshair")
             bar = self.sl_bar
-        self.surf_bar.pack(side=tk.TOP, fill=tk.X, after=bar)      # (the same thresholds and smoothing in both modes; always there)
-        using = self._showing_surfaces()
+        using = self._showing_surfaces()                    # (the Surface levels window: greyed when no surfaces are shown)
         for wdg in self.surf_widgets:
             wdg.state(["!disabled"] if using else ["disabled"])
         for box, on, off in self.surf_swatches:
@@ -830,8 +890,22 @@ class StackWindow:
         if self.mode.get() == "3d" and self.slice_show.get() != "images":
             self.style.set("surface")
         elif self.mode.get() == "slices" and self.style.get() == "surface" and self.slice_show.get() == "images":
-            self.slice_show.set("surfaces")
+            self._set_show("surfaces")
         self.redraw()
+
+    def _show_changed(self, var, other):
+        """Slices, the Images or Surfaces checkbox: one of them is always on (unticking the last one ticks the other)."""
+        if not var.get() and not other.get():
+            other.set(True)
+        self.slice_show.set("both" if self.show_images.get() and self.show_surfaces.get() else
+                            ("images" if self.show_images.get() else "surfaces"))
+        self.redraw()
+
+    def _set_show(self, value):
+        """Slices: show "images", "surfaces" or "both", ticking the checkboxes to match."""
+        self.slice_show.set(value)
+        self.show_images.set(value in ("images", "both"))
+        self.show_surfaces.set(value in ("surfaces", "both"))
 
     def _showing_surfaces(self):
         if self.mode.get() == "3d":
@@ -1184,7 +1258,7 @@ class StackWindow:
         vol = self._volume()
         cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
         spacing = self._spacing()
-        mode = 0 if self.style.get() == "translucent" else 1
+        mode = 0                                            # (translucent; render() can also draw maximum intensity, 1, unused)
         size = np.array(vol.shape[:0:-1]) * np.array(spacing)
         density = 32 * 2 ** float(self.density.get()) / float(np.linalg.norm(size))   # (per um: a fully bright voxel opaque in 1/32 of the way across)
         rot, zoom, colors, persp = self.rot.copy(), self.zoom, self._colors(), True

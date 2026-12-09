@@ -40,6 +40,8 @@ BOX = "#808080"           # the 3D view's outline of the stack
 SELECTED = (1.0, 0.82, 0.25)   # surfaces: the colour of selected pieces (clicked in the slices), in both views
 BRICK = 8                # surfaces: rays skip through blocks of this many voxels a side where no channel reaches its threshold
 BG = "#000000"
+MAX_RANGE = 10            # slices: the most planes either side that Range shows faintly over the plane
+NEAR_ALPHA = 0.5          # ... the nearest one's strength (screen blend); farther ones fall off in steps to 0 past the range
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ data
@@ -581,6 +583,36 @@ def pieces(mask):
     return labels, np.bincount(labels.ravel())
 
 
+def nearest_distances(target_labels, other_mask, spacing, min_voxels=1):
+    """Analysis: for each piece of target_labels (nz, h, w int, 0 outside), the gap in um from its nearest point to the nearest point
+    of other_mask (nz, h, w bool), voxels taken as boxes of spacing (x, y, z) um: 0 where they touch (share a face, an edge or a
+    corner) or overlap, never less. Pieces of fewer than min_voxels voxels are left out. Returns (piece labels, their gaps um, their
+    voxel counts), or None without scipy; gaps are inf when other_mask is empty.
+    (Each target voxel's nearest other voxel is the nearest by centre (an exact Euclidean distance transform); the gap between the two
+    boxes is then, per axis, the steps between them less one, times the voxel's size there.)"""
+    try:
+        from scipy import ndimage
+    except ImportError:
+        return None
+    sizes = np.bincount(target_labels.ravel())
+    ids = np.nonzero(sizes >= max(1, min_voxels))[0]
+    ids = ids[ids > 0]
+    if not other_mask.any():
+        return ids, np.full(len(ids), np.inf), sizes[ids]
+    sx, sy, sz = spacing
+    where = np.nonzero(np.isin(target_labels, ids))
+    if not len(where[0]):
+        return ids, np.zeros(0), sizes[ids]
+    _d, near = ndimage.distance_transform_edt(~other_mask, sampling=(sz, sy, sx), return_indices=True)
+    steps = [np.maximum(np.abs(near[a][where] - where[a]) - 1, 0) * s for a, s in enumerate((sz, sy, sx))]
+    del near, _d
+    gap = np.sqrt(steps[0] ** 2 + steps[1] ** 2 + steps[2] ** 2)
+    lab = target_labels[where]
+    best = np.full(int(lab.max()) + 1, np.inf)
+    np.minimum.at(best, lab, gap)
+    return ids, best[ids], sizes[ids]
+
+
 def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True, canvas=None):
     """The 3D picture of vol (nc, nz, h, w uint8) seen after rotation `rot` (world -> view), (out_h, out_w, 3) uint8. spacing: a
     voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity. canvas: see _camera_on."""
@@ -646,6 +678,7 @@ class StackWindow:
         self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
         self.show_images = tk.BooleanVar(value=True)        # (slice_show's two checkboxes)
         self.show_surfaces = tk.BooleanVar(value=False)
+        self.near_range = tk.StringVar(value="1")           # slices, Surfaces only: planes either side shown faintly (_near_planes)
         self.labels = {}                                    # (surfaces: per channel (key, its pieces' labels, their sizes))
         self.hover = None                                   # (slices: the piece under the mouse, (channel, label))
         self.selected = []                                  # (selected pieces: (channel, a voxel of it (z, y, x) in the 3D copy))
@@ -665,6 +698,7 @@ class StackWindow:
         self.render_gen = 0
         self.settle_job = None
         self.closed = False
+        self.analysis = None                                # (the Analysis group's distances window, while open)
         self._build(nc)
         threading.Thread(target=self.data.load, daemon=True).start()
         self._poll_load()
@@ -775,9 +809,21 @@ class StackWindow:
         ttk.Label(disp, text="Brightness").pack(anchor=tk.W, pady=(8, 0))
         ttk.Scale(disp, from_=-2, to=4, variable=self.gain, length=width,
                   command=lambda _v: self._levels_changed()).pack(fill=tk.X)
+        row = ttk.Frame(disp)
+        row.pack(fill=tk.X, pady=(8, 0))
+        self.range_label = ttk.Label(row, text="Range (planes either side)")
+        self.range_label.pack(side=tk.LEFT)
+        self.range_spin = ttk.Spinbox(row, from_=0, to=MAX_RANGE, increment=1, textvariable=self.near_range, width=4,
+                                      command=self._range_changed)
+        self.range_spin.pack(side=tk.RIGHT)
+        self.range_spin.bind("<Return>", lambda _e: self._range_changed())
+        self.range_spin.bind("<FocusOut>", lambda _e: self._range_changed())
+        self.range_note = ttk.Label(disp, text="Slices, Surfaces only: the nearby planes' surfaces shown faintly over the plane, fainter the "
+                                               "farther, as out of focus", style="Muted.TLabel", wraplength=width, justify=tk.LEFT)
+        self.range_note.pack(anchor=tk.W, pady=(2, 0))
 
         lev = self._group(panel, "Surface levels")
-        self.surf_widgets, self.surf_swatches = [], []
+        self.surf_widgets, self.surf_swatches, self.surf_chan = [], [], []
         lab = ttk.Label(lev, text="A surface where each channel is brighter than:", wraplength=width, justify=tk.LEFT)
         lab.pack(anchor=tk.W, pady=(0, 4))
         self.surf_widgets.append(lab)
@@ -798,7 +844,7 @@ class StackWindow:
                 self._moved()
             scale = ttk.Scale(lev, from_=0.02, to=0.98, variable=self.thresh[c], length=width, command=moved)
             scale.pack(fill=tk.X)
-            self.surf_widgets += [name, val, scale]
+            self.surf_chan.append([name, val, scale])       # (greyed too while its channel is off under Display: redraw)
         row = ttk.Frame(lev)
         row.pack(fill=tk.X, pady=(10, 0))
         lab = ttk.Label(row, text="Smoothing")
@@ -814,7 +860,12 @@ class StackWindow:
         note.pack(anchor=tk.W, pady=(8, 0))
         self.surf_widgets += [lab, self.smooth_label, smooth, note]
 
-        panel.update_idletasks()                            # (fixed width: folding a group doesn't widen the picture)
+        ana = self._group(panel, "Analysis")
+        ttk.Button(ana, text="Distances between objects...", command=self.open_analysis).pack(fill=tk.X)
+        ttk.Label(ana, text="Objects: each channel's surfaces' connected pieces, at the Surface levels above.", style="Muted.TLabel",
+                  wraplength=width, justify=tk.LEFT).pack(anchor=tk.W, pady=(6, 0))
+
+        panel.update_idletasks()                           # (fixed width: folding a group doesn't widen the picture)
         panel.config(width=panel.winfo_reqwidth())
         panel.pack_propagate(False)
 
@@ -849,8 +900,18 @@ class StackWindow:
         g = 2 ** float(self.gain.get())
         return [(lo, lo + (hi - lo) / g) if self.on[c].get() else None for c, (lo, hi) in enumerate(self.levels)]
 
+    def open_analysis(self):
+        """The Analysis group's button: the distances window (one; brought to the front if it is open)."""
+        if self.analysis is not None and self.analysis.win.winfo_exists():
+            self.analysis.win.deiconify()
+            self.analysis.win.lift()
+            return
+        self.analysis = DistanceWindow(self)
+
     def close(self):
         self.closed = True
+        if self.analysis is not None:
+            self.analysis.close()
         self.data.cancel.set()
         self.render_gen += 1
         self.win.destroy()
@@ -872,11 +933,17 @@ class StackWindow:
             self.sl_bar.pack(side=tk.TOP, fill=tk.X, after=self.top_bar)
             self.canvas.config(cursor="crosshair")
             bar = self.sl_bar
+        near = self.mode.get() == "slices" and self.slice_show.get() == "surfaces"   # (Range: only for the slices' surfaces alone)
+        for wdg in (self.range_label, self.range_spin, self.range_note):
+            wdg.state(["!disabled"] if near else ["disabled"])
         using = self._showing_surfaces()                    # (the Surface levels window: greyed when no surfaces are shown)
         for wdg in self.surf_widgets:
             wdg.state(["!disabled"] if using else ["disabled"])
-        for box, on, off in self.surf_swatches:
-            box.config(bg=on if using else off)
+        for c, ((box, on, off), widgets) in enumerate(zip(self.surf_swatches, self.surf_chan)):
+            live = using and self.on[c].get()               # (a channel switched off under Display has no surface: its level greyed)
+            box.config(bg=on if live else off)
+            for wdg in widgets:
+                wdg.state(["!disabled"] if live else ["disabled"])
         if not self.ready:
             return
         if self.mode.get() == "3d":
@@ -1179,6 +1246,8 @@ class StackWindow:
         if show != "images":
             cuts = self._cuts(sizes)
             views = [self._paint_cut(v, cuts[name], show == "surfaces") for v, name in zip(views, ("xy", "yz", "xz"))]
+            if show == "surfaces":                          # (Range: the nearby planes' surfaces faintly, as out of focus)
+                views[0] = self._near_planes(views[0], z)
         for v, at in zip(views, ((ox, oy), self.layout["yz"][:2], self.layout["xz"][:2])):
             big.paste(Image.fromarray(v), at)
         self.photo = ImageTk.PhotoImage(big)
@@ -1199,6 +1268,55 @@ class StackWindow:
                            + (f"   (shown binned {d.bin} x {d.bin}: the stack is large)" if d.bin > 1 else "")
                            + self._pieces_text()
                            + "   Click or drag to move the point; wheel or Up/Down: planes")
+
+    def _range(self):
+        try:
+            return min(max(int(float(self.near_range.get())), 0), MAX_RANGE)
+        except ValueError:
+            return 0
+
+    def _range_changed(self):
+        n = self._range()
+        if self.near_range.get() != str(n):
+            self.near_range.set(str(n))
+        if self.ready and self.mode.get() == "slices":
+            self.draw_slices()
+
+    def _near_planes(self, xy, z):
+        """Slices, Surfaces only: the surfaces of the planes within Range either side of z laid faintly over plane z's (xy: its
+        picture as drawn, (h, w, 3) uint8), as if out of focus: a screen blend (it lightens, never past white), the nearest at
+        NEAR_ALPHA, each step farther weaker (n = 3: 1/2, 1/3, 1/6). Those planes' surfaces in their channels' colours (no
+        selection or hover marks: those are the plane's own). The nearby planes' layer is made at the 3D copy's size (far fewer
+        pixels than the view's), stretched once, and kept (self.near_cache) until the plane, Range, the levels, Smoothing or the
+        view's size change: a hover or a click (which draw the slices again) reuse it."""
+        n = self._range()
+        if n == 0:
+            return xy
+        svol, _ = self._surface(self._volume(), self._spacing())
+        nc, nz = svol.shape[:2]
+        thr = self._thresholds()
+        size = (xy.shape[1], xy.shape[0])
+        key = (self.surf[0], tuple(round(t, 2) for t in thr), z, n, size)
+        if getattr(self, "near_cache", None) is None or self.near_cache[0] != key:
+            colors = self._colors() * 0.9
+            keep = np.ones(svol.shape[2:] + (3,), np.float32)          # (the screen blend: 1 - the product of (1 - w * paint))
+            for k in range(1, n + 1):
+                w = NEAR_ALPHA * (n + 1 - k) / n
+                for zz in (z - k, z + k):
+                    if not 0 <= zz < nz:
+                        continue
+                    paint = np.zeros_like(keep)
+                    for c in range(nc):
+                        if thr[c] <= 255:
+                            m = svol[c, zz] >= thr[c]
+                            paint[m] = np.maximum(paint[m], colors[c])
+                    keep *= 1 - w * paint
+            small = np.clip((1 - keep) * 255 + 0.5, 0, 255).astype(np.uint8)
+            layer = np.asarray(Image.fromarray(small).resize(size, Image.BILINEAR)).astype(np.float32) / 255
+            self.near_cache = (key, layer)
+        layer = self.near_cache[1]
+        out = 1 - (1 - xy.astype(np.float32) / 255) * (1 - layer)
+        return np.clip(out * 255 + 0.5, 0, 255).astype(np.uint8)
 
     def _pieces_text(self):
         """Status (slices and 3D): the piece under the mouse (its size), and how many are selected."""
@@ -1422,3 +1540,220 @@ class StackWindow:
             return
         self.point[2] = min(max(self.point[2] + dz, 0), self.data.entry.nz - 1)
         self.draw_slices()
+
+
+# -------------------------------------------------------------------------------------------------------------------------- analysis
+
+class DistanceWindow:
+    """The Analysis group's "Distances between objects...": a floating window. For each object (a connected piece of a channel's
+    surfaces, as Surface levels and Smoothing make them, in the 3D copy) of the Target channel, the distance from its nearest point to
+    the nearest point of any object of the Adjacent channel: 0 where they touch or overlap (nearest_distances). A histogram of them,
+    a summary, and Save CSV (one row per object). Calculated when asked (Calculate), with the levels as they are then."""
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.result = None                  # (the last calculation: dict, see _calculated)
+        self.busy = False
+        self.closed = False
+        win = self.win = tk.Toplevel(owner.win)
+        win.title("Distances between objects")
+        win.transient(owner.win)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        owner.win.update_idletasks()
+        win.geometry(f"640x560+{owner.win.winfo_rootx() + max(0, owner.win.winfo_width() - 700)}+{owner.win.winfo_rooty() + 60}")
+        names = [ch.name for ch in owner.entry.channels]
+        nc = len(names)
+        self.names = names
+        top = ttk.Frame(win, padding=(10, 8, 10, 4))
+        top.pack(side=tk.TOP, fill=tk.X)
+        self.target = tk.StringVar(value=names[0])
+        self.adjacent = tk.StringVar(value=names[min(2, nc - 1)] if nc > 1 else names[0])
+        for col, (text, var, tip) in enumerate((("Target", self.target, "each of its objects is measured"),
+                                                ("Adjacent", self.adjacent, "to the nearest of its objects"))):
+            ttk.Label(top, text=text).grid(row=0, column=2 * col, sticky=tk.W, padx=(0 if col == 0 else 16, 6))
+            cb = ttk.Combobox(top, textvariable=var, values=names, state="readonly", width=18)
+            cb.grid(row=0, column=2 * col + 1, sticky=tk.W)
+        row = ttk.Frame(win, padding=(10, 2, 10, 4))
+        row.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(row, text="Leave out target objects smaller than").pack(side=tk.LEFT)
+        self.min_um3 = tk.StringVar(value="0")
+        ttk.Spinbox(row, from_=0, to=1e6, increment=1, textvariable=self.min_um3, width=7).pack(side=tk.LEFT, padx=4)
+        ttk.Label(row, text="um3").pack(side=tk.LEFT)
+        buttons = ttk.Frame(win, padding=(10, 4, 10, 4))
+        buttons.pack(side=tk.TOP, fill=tk.X)
+        self.calc_button = ttk.Button(buttons, text="Calculate", command=self.calculate)
+        self.calc_button.pack(side=tk.LEFT)
+        self.save_button = ttk.Button(buttons, text="Save CSV...", command=self.save_csv, state=tk.DISABLED)
+        self.save_button.pack(side=tk.LEFT, padx=(8, 0))
+        self.summary = ttk.Label(win, text="Choose the channels, then Calculate. Objects are each channel's surfaces' connected pieces "
+                                           "at its Surface level (and the Smoothing), as the slices' and 3D view's Surfaces show them.",
+                                 wraplength=610, justify=tk.LEFT, padding=(10, 4))
+        self.summary.pack(side=tk.TOP, fill=tk.X)
+        self.plot_host = ttk.Frame(win, padding=(6, 0, 6, 6))
+        self.plot_host.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.figure = self.plot = None
+
+    def close(self):
+        self.closed = True
+        try:
+            self.win.destroy()
+        except tk.TclError:
+            pass
+
+    def _channel(self, name):
+        return self.names.index(name)
+
+    def calculate(self):
+        o = self.owner
+        if self.busy:
+            return
+        if not o.ready:
+            self.summary.config(text="The stack is still being read: try again once it is in.")
+            return
+        t, a = self._channel(self.target.get()), self._channel(self.adjacent.get())
+        if t == a:
+            self.summary.config(text="Choose two different channels.")
+            return
+        off = [self.names[c] for c in (t, a) if not o.on[c].get()]
+        if off:
+            self.summary.config(text=f"{' and '.join(off)} {'is' if len(off) == 1 else 'are'} switched off: tick "
+                                     f"{'it' if len(off) == 1 else 'them'} under Display first.")
+            return
+        try:
+            min_um3 = max(0.0, float(self.min_um3.get() or 0))
+        except ValueError:
+            self.summary.config(text="The smallest size is not a number.")
+            return
+        self.win.config(cursor="watch")
+        self.summary.config(text="Finding the objects ...")
+        self.win.update_idletasks()
+        try:
+            got_t, got_a = o._pieces(t), o._pieces(a)
+        finally:
+            self.win.config(cursor="")
+        if got_t is None or got_a is None:
+            self.summary.config(text="Objects can't be found without scipy.")
+            return
+        spacing = o._spacing()
+        voxel = spacing[0] * spacing[1] * spacing[2]
+        labels, other = got_t[0], got_a[0] > 0
+        settings = {"target": self.names[t], "adjacent": self.names[a], "target_level": float(o.thresh[t].get()),
+                    "adjacent_level": float(o.thresh[a].get()), "smoothing_um": round(float(o.smooth_um.get()), 1),
+                    "voxel_um": spacing, "min_um3": min_um3, "n_adjacent": int(len(got_a[1]) - 1)}
+        min_vox = max(1, math.ceil(min_um3 / voxel - 1e-9))
+        self.busy = True
+        self.calc_button.state(["disabled"])
+        self.win.config(cursor="watch")
+        self.summary.config(text="Measuring the distances ...")
+        out = {}
+
+        def work():                          # (a thread: no Tk here)
+            try:
+                res = nearest_distances(labels, other, spacing, min_vox)
+                if res is not None:
+                    from scipy import ndimage
+                    ids = res[0]
+                    out["centres"] = np.array(ndimage.center_of_mass(np.ones_like(labels, np.uint8), labels, ids)) \
+                        if len(ids) else np.zeros((0, 3))
+                out["res"] = res
+            except Exception as e:           # (e.g. out of memory on a very large copy)
+                out["error"] = e
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+
+        def poll():
+            if self.closed:
+                return
+            if th.is_alive():
+                self.win.after(100, poll)
+                return
+            self.busy = False
+            self.calc_button.state(["!disabled"])
+            self.win.config(cursor="")
+            if "error" in out:
+                self.summary.config(text=f"The distances could not be measured: {out['error']}")
+                return
+            if out["res"] is None:
+                self.summary.config(text="Distances can't be measured without scipy.")
+                return
+            ids, gaps, sizes = out["res"]
+            self._calculated(dict(settings, ids=ids, gaps=gaps, voxels=sizes, volume_um3=sizes * voxel, centres=out["centres"]))
+        self.win.after(100, poll)
+
+    def _calculated(self, r):
+        self.result = r
+        gaps, n = r["gaps"], len(r["gaps"])
+        sx, sy, sz = r["voxel_um"]
+        head = (f"{r['target']} objects: {n}" + (f" (of at least {r['min_um3']:g} um3)" if r["min_um3"] > 0 else "") +
+                f"; {r['adjacent']} objects: {r['n_adjacent']}.")
+        if n == 0:
+            self.summary.config(text=head + " Nothing to measure: lower the target's Surface level or the smallest size.")
+        elif not np.isfinite(gaps).any():
+            self.summary.config(text=head + f" No {r['adjacent']} objects at its Surface level: nothing to measure to.")
+        else:
+            touch = int((gaps == 0).sum())
+            self.summary.config(text=head + f"  Touching or overlapping (0 um): {touch} ({touch / n:.0%}).  Median {np.median(gaps):.2f} um, "
+                                f"mean {gaps.mean():.2f} um, largest {gaps.max():.2f} um.\nLevels {r['target']} {r['target_level']:.0%}, "
+                                f"{r['adjacent']} {r['adjacent_level']:.0%}; smoothing {r['smoothing_um']:.1f} um; voxels "
+                                f"{sx:.2f} x {sy:.2f} x {sz:.2f} um (distances are to about a voxel).")
+        self.save_button.state(["!disabled"] if n else ["disabled"])
+        self._draw(r)
+
+    def _draw(self, r):
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        style = ttk.Style()
+        def rgb(name, default):              # (a Tk colour, "SystemButtonFace" too, as matplotlib takes it)
+            try:
+                return tuple(v / 65535 for v in self.win.winfo_rgb(name or default))
+            except tk.TclError:
+                return default
+        bg = rgb(style.lookup("TFrame", "background"), "#ffffff")
+        fg = rgb(style.lookup("TLabel", "foreground"), "#000000")
+        if self.figure is None:
+            self.figure = Figure(figsize=(6, 3.6), dpi=96)
+            self.plot = FigureCanvasTkAgg(self.figure, master=self.plot_host)
+            self.plot.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        fig = self.figure
+        fig.clear()
+        fig.set_facecolor(bg)
+        ax = fig.add_subplot(111)
+        ax.set_facecolor(bg)
+        for side in ax.spines.values():
+            side.set_color(fg)
+        ax.tick_params(colors=fg)
+        gaps = r["gaps"][np.isfinite(r["gaps"])]
+        if len(gaps):
+            color = self.owner.color(self.owner.entry.channels[self._channel(r["target"])].lut)
+            hi = float(gaps.max())
+            edges = np.histogram_bin_edges(gaps, bins="auto", range=(0, hi if hi > 0 else 1))
+            if len(edges) > 61:
+                edges = np.linspace(0, hi, 61)
+            ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5)
+        ax.set_xlim(left=0)
+        ax.set_xlabel(f"Distance to the nearest {r['adjacent']} object (um)", color=fg)
+        ax.set_ylabel(f"{r['target']} objects", color=fg)
+        fig.tight_layout()
+        self.plot.draw()
+
+    def save_csv(self):
+        r = self.result
+        if r is None:
+            return
+        from tkinter import filedialog
+        import csv
+        stem = f"{self.owner.entry.name}_{r['target']}_to_{r['adjacent']}_distances".replace("/", "-").replace("\\", "-")
+        path = filedialog.asksaveasfilename(parent=self.win, title="Save the distances", defaultextension=".csv",
+                                            initialfile=stem + ".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        sx, sy, sz = r["voxel_um"]
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["object", "voxels", "volume_um3", "centre_x_um", "centre_y_um", "centre_z_um",
+                        f"distance_to_{r['adjacent']}_um"])
+            for i, (lab, vox, vol, (cz, cy, cx), gap) in enumerate(zip(r["ids"], r["voxels"], r["volume_um3"], r["centres"], r["gaps"])):
+                w.writerow([i + 1, int(vox), f"{vol:.3f}", f"{cx * sx:.2f}", f"{cy * sy:.2f}", f"{cz * sz:.2f}",
+                            "" if not np.isfinite(gap) else f"{gap:.3f}"])
+        self.summary.config(text=self.summary.cget("text").split("\nSaved")[0] + f"\nSaved {path}")

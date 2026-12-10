@@ -4783,6 +4783,9 @@ class XlefViewer:
         if self.enlarge_method not in ENLARGE_METHODS:
             self.enlarge_method = "mitchell"
         self.asking_download = False         # (the download question is open: see _full_res_allowed)
+        self.on_demand = False               # "Download on demand" picked: zooming in on any section downloads what it needs, unasked,
+        self.on_demand_step = None           # at this resolution (None: full; else a pyramid copy's 1/step), until the viewer closes
+        self.no_download_ask = set()         # (sections whose download question was answered "Don't ask again this session")
         self.moving_until, self.rest_job = 0.0, None     # (see _moving)
         self.glide, self.glide_job = None, None          # (the zoom gliding to where the wheel asked: see on_wheel, _glide_frame)
         self.base_view = None                            # (the last picture drawn properly, and the view it is of: see _put)
@@ -7355,6 +7358,7 @@ class XlefViewer:
         agreed to already; None: ask then; False: no)."""
         self.full_res_ok = full_res_ok
         entry.full_res_declined = False        # (Cancel in the download question lasts until the section is opened again)
+        self._download_first(next((i for i, x in self.entries.items() if x is entry), None))
         if entry.warning:
             self.root.after_idle(lambda: self._warn_about(entry))
         self._probe_speed(entry)
@@ -10084,6 +10088,19 @@ class XlefViewer:
             return not_now(f"{e.name}: full resolution not downloaded (online-only; right-click it to download)")
         if self.asking_download:
             return False
+        if self.on_demand and item is not None:
+            st = self.on_demand_step
+            opt = next((o for o in self._download_options(item) if o["step"] == st), None)
+            if opt is not None and opt["state"] in ("download", "auto"):
+                self.download_full_res([item], st)
+                what = "full resolution" if st is None else f"1/{st} resolution copy"
+                if st is not None:
+                    e.full_res_declined = True      # (stops at that copy, as when it is picked in the question)
+                return not_now(f"{e.name}: downloading its {what} from OneDrive (download on demand); the sharper view follows when it is in")
+            if opt is not None and st is not None:  # (that copy is on this computer already: the view stops there)
+                e.full_res_declined = True
+                return not_now(f"{e.name}: its 1/{st} resolution copy is shown (download on demand); right-click it for full resolution")
+            # (no copy at that resolution in this section's pyramid: asked as before)
         choice = self._ask_download(item, f"Sharper views of {e.name} need files that are online-only. Pick the resolution to download:")
         if choice in ("cancel", "never"):
             e.full_res_declined = True          # (until the section is opened again: see show_entry)
@@ -10116,14 +10133,19 @@ class XlefViewer:
             self._set_no_ask(e, True)
         elif choice != "cancel":
             scope, step = choice
-            items = [item] if scope == "this" else [item] + [i for i in self._download_candidates(self._project_of(item), step) if i != item]
+            if scope == "demand":
+                self.on_demand, self.on_demand_step = True, step
+                self.status.config(text="Download on demand: zooming in on any section downloads its "
+                                        + ("full resolution" if step is None else f"1/{step} resolution copy")
+                                        + " without asking, until the viewer is closed (right-click a section to stop)")
+            items = [item] if scope in ("this", "demand") else [item] + [i for i in self._download_candidates(self._project_of(item), step) if i != item]
             self.download_full_res(items, step)     # (this one first)
         return choice
 
     def download_higher_res(self, item):
         """Right-click on a section: Download higher resolution images: the download question, for any of its resolutions. Asked
-        for, so its "don't ask again" (if it had one) is forgotten first; zooming in asks again unless Cancel, don't ask again is
-        picked here."""
+        for, so its "don't ask again" (if it had one) is forgotten first; zooming in asks again unless Don't ask again this
+        session is picked here."""
         e = self.entries.get(item)
         if e is None or self.asking_download:
             return
@@ -10137,16 +10159,18 @@ class XlefViewer:
         return os.path.normcase(files[0]) if files else None
 
     def _no_ask(self, entry):
-        """The user said not to ask again about downloading this section (Cancel, don't ask again: remembered in the settings)."""
-        return self._no_ask_key(entry) in self.settings.get("no_download_ask", [])
+        """The user said not to ask again about downloading this section ("Don't ask again this session": until the viewer closes)."""
+        return self._no_ask_key(entry) in self.no_download_ask
 
     def _set_no_ask(self, entry, on):
         key = self._no_ask_key(entry)
-        keys = [k for k in self.settings.get("no_download_ask", []) if k != key]
+        self.no_download_ask.discard(key)
         if on and key:
-            keys.append(key)
-        self.settings["no_download_ask"] = keys
-        self._save_settings()
+            self.no_download_ask.add(key)
+
+    def stop_on_demand(self):
+        self.on_demand = False
+        self.status.config(text="Download on demand is off: zooming in asks before downloading again")
 
     def _download_files(self, item, step):
         """The online-only files to download for a section: its full resolution's (step None), or its pyramid's 1/step copy's."""
@@ -11068,6 +11092,14 @@ class XlefViewer:
             what = "full resolution" if step is None else f"the 1/{step} resolution copy"
             self.status.config(text=f"Downloading {what} of {len(queued)} section{'s' * (len(queued) != 1)} from OneDrive ...")
 
+    def _download_first(self, item):
+        """The section on screen goes first: to the front of the download queue if it is waiting there, and (see
+        _download_queue_work) the section being downloaded steps aside for it after the file it is on."""
+        self.download_shown = item
+        if item in self.download_queue and self.download_queue[0] != item:
+            self.download_queue.remove(item)
+            self.download_queue.insert(0, item)
+
     def _start_download_thread(self):
         if self.download_queue and self.download_thread is None:
             gen, stop = self.download_gen, threading.Event()
@@ -11091,12 +11123,20 @@ class XlefViewer:
                 files = (self.download_what.get(item) or (None,))[0]
                 if files is None:
                     files = entry.online_only_files() if entry is not None else []
-                files = [f for f in files if is_online_only(f)]          # (downloaded meanwhile: nothing to do)
-                sizes = [os.path.getsize(f) for f in files]
-                done = 0
-                total, last = max(sum(sizes), 1), -1
+                left = [f for f in files if is_online_only(f)]           # (downloaded meanwhile, or before it stepped aside: done)
+                total = max(sum(_size_or_0(f) for f in files), 1)        # (the percentage carries on where it was after stepping aside)
+                done = total - sum(_size_or_0(f) for f in left) if len(left) < len(files) else 0
+                files, sizes = left, [os.path.getsize(f) for f in left]
+                last, fetched = -1, 0
+                stepped_aside = False
                 for f, size in zip(files, sizes):
                     if stop.is_set() or gen != self.download_gen:
+                        break
+                    shown = getattr(self, "download_shown", None)
+                    if fetched and shown != item and self.download_queue and self.download_queue[0] == shown:
+                        # (the section on screen is waiting: it goes now, this one right after it, with the files it has left)
+                        self.download_queue.insert(1, item)
+                        stepped_aside = True
                         break
                     # The read (in a thread of its own) returns only when OneDrive has downloaded the whole file; meanwhile, how much
                     # of it is on this computer already is asked 4 times a second, for the percentage.
@@ -11134,7 +11174,9 @@ class XlefViewer:
                         self.results.put(("download_speed", gen, {"rate": (size - first_here) / (end - first),
                                                                   "latency": first - opened, "when": time.time()}))
                     done += size
-                self.results.put(("downloaded", gen, item))
+                    fetched += 1
+                if not stepped_aside:
+                    self.results.put(("downloaded", gen, item))
         finally:
             self.results.put(("download_idle", gen, None))
 
@@ -11207,9 +11249,12 @@ class XlefViewer:
         pid = self._project_of(item)
         if item in self.projects:                   # (a project's name: closing it, ...)
             self._project_menu(menu, pid)
-        if self.download_queue or self.download_thread is not None:
+        if self.download_queue or self.download_thread is not None or self.on_demand:
             menu.add_separator()
+        if self.download_queue or self.download_thread is not None:
             menu.add_command(label="Stop downloading", command=self.stop_downloads)
+        if self.on_demand:
+            menu.add_command(label="Stop downloading on demand", command=self.stop_on_demand)
         if item not in self.projects and pid is not None:
             menu.add_separator()
             self._project_menu(menu, pid)
@@ -12484,7 +12529,7 @@ def ask_choice(parent, title, message, choices):
 
 
 NO_ASK_TIP = ("Don't ask again about downloading this section: zooming in on it then stops at the sharpest copy on this computer. "
-              "Only this section; remembered after the viewer is closed. To download it later, right-click it and pick "
+              "Only this section, until the viewer is closed. To download it sooner, right-click it and pick "
               "Download higher resolution images.")
 
 
@@ -12493,7 +12538,8 @@ def ask_download(parent, title, message, options, estimate, all_info):
     "files" (how many), "total" (bytes of all its files, online-only or not), "state": "download" (online-only and large: may be picked), "auto" (online-only but small: downloaded
     when needed, without asking) or "here" (on this computer)}], sharpest first. estimate(bytes, files): (seconds, where the speed
     comes from) or (None, None). all_info(step): (sections, bytes, files) for "all sections" at that resolution.
-    Returns ("this" or "all", step), "cancel" (ask again next time: Cancel, Escape, closed) or "never" (Cancel, don't ask again)."""
+    Returns ("this", "demand" (this one now, then any other when zooming in needs it, unasked) or "all", step), "cancel" (ask again
+    next time: Cancel, Escape, closed) or "never" (Don't ask again this session)."""
     dlg = tk.Toplevel(parent)
     dlg.title(title)
     dlg.transient(parent)
@@ -12541,8 +12587,14 @@ def ask_download(parent, title, message, options, estimate, all_info):
     bar.pack(fill=tk.X, pady=(14, 0))
     this = ttk.Button(bar, text="Download for this section", command=lambda: pick(("this", step())))
     this.pack(side=tk.LEFT)
-    every = ttk.Button(bar, command=lambda: pick(("all", step())))
-    every.pack(side=tk.LEFT, padx=(6, 0))
+    demand = ttk.Button(bar, text="Download on demand", command=lambda: pick(("demand", step())))
+    demand.pack(side=tk.LEFT, padx=(6, 0))
+    Tooltip(demand, "This section now, then any other section as soon as you zoom in on it: downloaded at this resolution without "
+                    "asking, until the viewer is closed. Right-click a section to stop.")
+    bar_all = ttk.Frame(body)
+    bar_all.pack(fill=tk.X, pady=(6, 0))
+    every = ttk.Button(bar_all, command=lambda: pick(("all", step())))
+    every.pack(side=tk.LEFT)
 
     def all_label(*_):
         n, nbytes, nfiles = all_info(step())
@@ -12552,8 +12604,8 @@ def ask_download(parent, title, message, options, estimate, all_info):
     chosen.trace_add("write", all_label)
     all_label()
     bar2 = ttk.Frame(body)
-    bar2.pack(fill=tk.X, pady=(6, 0))
-    never = ttk.Button(bar2, text="Cancel, don't ask again", command=lambda: pick("never"))
+    bar2.pack(fill=tk.X, pady=(10, 0))
+    never = ttk.Button(bar2, text="Don't ask again this session", command=lambda: pick("never"))
     never.pack(side=tk.RIGHT)
     Tooltip(never, NO_ASK_TIP)
     cancel = ttk.Button(bar2, text="Cancel", command=lambda: pick("cancel"))
@@ -12561,6 +12613,7 @@ def ask_download(parent, title, message, options, estimate, all_info):
     Tooltip(cancel, "Not now: asked again the next time this section is opened and zoomed into.")
     if not choices:
         this.configure(state=tk.DISABLED)
+        demand.configure(state=tk.DISABLED)
     this.focus_set()
     dlg.bind("<Return>", lambda e: pick(("this", step())) if choices else None)
     dlg.bind("<Escape>", lambda e: pick("cancel"))

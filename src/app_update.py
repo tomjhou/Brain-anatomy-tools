@@ -550,6 +550,8 @@ def set_auto_update(on):
 
 AUTO_FAILED_LABEL = "Update failed: click for why"      # (the apps' update button after a failed automatic update)
 
+MANUAL = {"started": False}     # the user has used Check for updates (UpdateCheck) in this run: the automatic update then stands down (see AutoUpdate)
+
 
 def failure_text(message):
     """What a failed automatic update says when it is asked about: git's (or the download's) reason, and what happens next."""
@@ -568,6 +570,8 @@ class AutoUpdate(_OnWindow):
       restart()     -> ends this run and starts the app again;
       failed(text)  -> (optional) the update could not be applied (e.g. changes in the apps' folder clash with it): `text` says why, for the
                        app to show where it says an update is available (without the hook: status(None), and only the console says why).
+    Once the user has used Check for updates in this run (MANUAL), it stands down: their answers decide (a No is not overruled by a download
+    and restart a moment later). A download already under way is let finish, but the app is not restarted: status says to restart to use it.
     A class with methods that are scheduled again, not a function that schedules itself: such a function is a reference cycle that keeps the window
     alive after it is closed (see UpdateWatch)."""
 
@@ -586,7 +590,7 @@ class AutoUpdate(_OnWindow):
                 return                                          # (the window was closed meanwhile: nothing to do)
             hooks = self.hooks
             if self.thread is None:
-                if hooks["busy"]():
+                if MANUAL["started"] or hooks["busy"]():
                     return                                      # (the user's own check or update is under way)
                 if hooks["blocked"]():
                     self.later(1000, self.step)
@@ -610,6 +614,10 @@ class AutoUpdate(_OnWindow):
                     return
                 self.pulled = True
             if self.pulled:
+                if MANUAL["started"]:                      # (the user's own check since: no restart they didn't ask for)
+                    hooks["status"]("Updated: restart to use it")
+                    print("Updated. Not restarting: Check for updates was used meanwhile. The new version runs the next time the app starts.")
+                    return
                 if hooks["blocked"]():
                     self.later(1000, self.step)            # (a dialog came up while it was downloading: restarting waits for it)
                     return
@@ -686,6 +694,7 @@ class UpdateCheck(_OnWindow):
         if self.active:
             return
         self.active = True
+        MANUAL["started"] = True                       # (the automatic update stands down from now on: see AutoUpdate)
         try:
             self.folder = repo_root()
         except UpdateError as e:

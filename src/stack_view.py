@@ -55,6 +55,7 @@ SHARPEN_AMOUNT = (0.0, 5.0, 1.0)      # Sharpen: Amount slider (from, to, start)
 SHARPEN_RADIUS = (0.2, 10.0, 1.0)     # ... Radius slider, um: the blur's Gaussian sigma (detail finer than this is boosted)
 NEAR_ALPHA = 0.5          # ... the nearest one's strength (screen blend); farther ones fall off in steps to 0 past the range
 SAVE_MS = 1500            # settings are saved to the .project3d file this long after the last change
+STALE_CHECK_MS = 400      # the distances window checks this often whether its numbers are still those of the settings now
 PROJECT3D = ".project3d"
 
 
@@ -640,13 +641,110 @@ def pieces(mask):
     return labels, np.bincount(labels.ravel())
 
 
-def nearest_distances(target_labels, other_mask, spacing, min_voxels=1):
-    """Analysis: for each piece of target_labels (nz, h, w int, 0 outside), the gap in um from its nearest point to the nearest point
-    of other_mask (nz, h, w bool), voxels taken as boxes of spacing (x, y, z) um: 0 where they touch (share a face, an edge or a
-    corner) or overlap, never less. Pieces of fewer than min_voxels voxels are left out. Returns (piece labels, their gaps um, their
-    voxel counts), or None without scipy; gaps are inf when other_mask is empty.
-    (Each target voxel's nearest other voxel is the nearest by centre (an exact Euclidean distance transform); the gap between the two
-    boxes is then, per axis, the steps between them less one, times the voxel's size there.)"""
+N_RANDOM = 10000          # random points measured for the distances' chance comparison (see centroid_distances)
+RANDOM_SEED = 0           # always the same points: the same stack and levels give the same numbers each time
+
+
+def _box_distances(points, mask, spacing):
+    """The distance in um from each point ((n, 3) z, y, x in voxels, continuous), none of them inside mask, to the nearest of mask's
+    voxels, taken as boxes of spacing (x, y, z) um; inf when mask is empty.
+    (Exact: only mask's outer voxels can be nearest to a point outside it; the nearest of those by centre is found with a k-d tree,
+    and every box whose centre is within that distance plus half a voxel's diagonal is then measured as a box.)"""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+    if not len(points):
+        return np.zeros(0)
+    if not mask.any():
+        return np.full(len(points), np.inf)
+    sx, sy, sz = spacing
+    s = np.array([sz, sy, sx], float)
+    shell = np.argwhere(mask & ~ndimage.binary_erosion(mask))
+    tree = cKDTree(shell * s)
+    near, _ = tree.query(points * s)
+    out = np.empty(len(points))
+    for k, cand in enumerate(tree.query_ball_point(points * s, near + 0.5 * np.linalg.norm(s))):
+        box = np.maximum(np.abs(shell[cand] - points[k]) - 0.5, 0) * s
+        out[k] = np.sqrt((box ** 2).sum(1)).min()
+    return out
+
+
+def _point_distances(points, other_mask, spacing):
+    """The signed distance in um from each point ((n, 3) z, y, x in voxels, continuous) to the surface of other_mask (nz, h, w bool),
+    its voxels taken as boxes of spacing (x, y, z) um: outside it, the distance to its nearest point (positive); inside it (the
+    voxel the point is in is one of its), minus the distance to the nearest voxel that is not (how deep inside: negative). inf when
+    other_mask is empty (-inf inside one filling the stack). Needs scipy."""
+    points = np.asarray(points, float).reshape(-1, 3)
+    out = np.empty(len(points))
+    if not len(points):
+        return out
+    vox = np.clip(np.floor(points + 0.5).astype(int), 0, np.array(other_mask.shape) - 1)     # (the voxel each point is in)
+    inside = other_mask[vox[:, 0], vox[:, 1], vox[:, 2]]
+    out[~inside] = _box_distances(points[~inside], other_mask, spacing)
+    if inside.any():
+        out[inside] = -_box_distances(points[inside], ~other_mask, spacing)
+    return out
+
+
+def random_anywhere(shape, n, seed=RANDOM_SEED):
+    """n points ((n, 3) z, y, x in voxels, continuous) placed evenly at random anywhere in a stack of `shape` (nz, h, w); the same
+    ones for the same seed."""
+    return np.random.default_rng(seed).random((max(0, n), 3)) * np.array(shape) - 0.5
+
+
+def random_jittered(centres, shape, spacing, n, radius_um, seed=RANDOM_SEED, avoid=None):
+    """n points ((n, 3) z, y, x in voxels, continuous), each a target centre ((m, 3) z, y, x in voxels) picked at random, moved by
+    a random offset evenly spread within a ball of radius_um; those landing outside the stack (or inside `avoid`, a bool mask) drawn
+    again. So chance follows where the targets actually are, not empty parts of the stack. The same ones for the same seed and
+    inputs; none if there are no centres (or nowhere to put them)."""
+    centres = np.asarray(centres, float).reshape(-1, 3)
+    rng = np.random.default_rng(seed)
+    out = np.zeros((0, 3))
+    if n <= 0 or not len(centres):
+        return out
+    sx, sy, sz = spacing
+    s = np.array([sz, sy, sx], float)
+    hi = np.array(shape) - 0.5
+    for _ in range(200):                    # (drawn in batches until there are enough; gives up only if almost all are rejected)
+        need = n - len(out)
+        if need <= 0:
+            break
+        k = need * 2 + 16
+        d = rng.normal(size=(k, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        pts = centres[rng.integers(0, len(centres), k)] + d * (radius_um * rng.random((k, 1)) ** (1 / 3)) / s
+        good = ((pts >= -0.5) & (pts < hi)).all(1)
+        if avoid is not None:
+            vox = np.clip(np.floor(pts + 0.5).astype(int), 0, np.array(shape) - 1)
+            good &= ~avoid[vox[:, 0], vox[:, 1], vox[:, 2]]
+        out = np.concatenate([out, pts[good]])
+    return out[:n]
+
+
+def _random_outside(other_mask, n, seed=RANDOM_SEED):
+    """n points ((n, 3) z, y, x in voxels, continuous) placed evenly at random in the stack but never inside other_mask (a point is in
+    the voxel it rounds to); the same ones for the same seed and mask. Fewer (none) only if other_mask fills the stack."""
+    rng = np.random.default_rng(seed)
+    shape = np.array(other_mask.shape)
+    out = np.zeros((0, 3))
+    if n <= 0 or other_mask.all():
+        return out
+    while len(out) < n:                     # (drawn in batches, those inside other_mask dropped, until there are enough)
+        need = n - len(out)
+        free = max(1e-3, 1.0 - float(other_mask.mean()))
+        pts = rng.random((int(need / free * 1.1) + 16, 3)) * shape - 0.5
+        vox = np.clip(np.floor(pts + 0.5).astype(int), 0, shape - 1)
+        out = np.concatenate([out, pts[~other_mask[vox[:, 0], vox[:, 1], vox[:, 2]]]])
+    return out[:n]
+
+
+def centroid_distances(target_labels, other_mask, spacing, min_voxels=1, n_random=0, seed=RANDOM_SEED):
+    """Analysis: for each piece of target_labels (nz, h, w int, 0 outside), the distance in um from its centroid (the mean of its
+    voxels' centres: a point, so that it moves little when the target's level changes how far the piece reaches) to the nearest point
+    of other_mask (nz, h, w bool), its voxels taken as boxes of spacing (x, y, z) um: negative where the centroid is inside one (how deep). Pieces of
+    fewer than min_voxels voxels are left out. And the same for n_random points placed at random (evenly, anywhere in the stack
+    outside other_mask; the same ones for the same seed): what chance alone gives with this other_mask, so that a lower adjacent
+    level, which brings every distance down, brings these down with them. Returns (piece labels, their distances um, their voxel counts, their centroids
+    (z, y, x) in voxels, the random points' distances um), or None without scipy; distances are inf when other_mask is empty."""
     try:
         from scipy import ndimage
     except ImportError:
@@ -654,20 +752,39 @@ def nearest_distances(target_labels, other_mask, spacing, min_voxels=1):
     sizes = np.bincount(target_labels.ravel())
     ids = np.nonzero(sizes >= max(1, min_voxels))[0]
     ids = ids[ids > 0]
-    if not other_mask.any():
-        return ids, np.full(len(ids), np.inf), sizes[ids]
-    sx, sy, sz = spacing
-    where = np.nonzero(np.isin(target_labels, ids))
-    if not len(where[0]):
-        return ids, np.zeros(0), sizes[ids]
-    _d, near = ndimage.distance_transform_edt(~other_mask, sampling=(sz, sy, sx), return_indices=True)
-    steps = [np.maximum(np.abs(near[a][where] - where[a]) - 1, 0) * s for a, s in enumerate((sz, sy, sx))]
-    del near, _d
-    gap = np.sqrt(steps[0] ** 2 + steps[1] ** 2 + steps[2] ** 2)
-    lab = target_labels[where]
-    best = np.full(int(lab.max()) + 1, np.inf)
-    np.minimum.at(best, lab, gap)
-    return ids, best[ids], sizes[ids]
+    centres = (np.array(ndimage.center_of_mass(target_labels > 0, target_labels, ids), float).reshape(-1, 3) if len(ids)
+               else np.zeros((0, 3)))
+    random_points = _random_outside(other_mask, n_random, seed)
+    both = _point_distances(np.concatenate([centres, random_points]), other_mask, spacing)
+    return ids, both[:len(ids)], sizes[ids], centres, both[len(ids):]
+
+
+def chance_comparison(gaps, random_gaps):
+    """How the objects' distances compare with the random points': dict of
+      percentiles: each object's place among the random points (the fraction of them nearer, ties counted half): even between 0 and 1
+                   by chance, low where objects lie nearer than chance;
+      median_ratio: the objects' median over the random points' (None when the random median is 0);
+      inside, inside_random: the fraction inside an adjacent object (below 0 um), objects and random points;
+      p_closer: one-sided Mann-Whitney p that the objects lie nearer than random points (None without scipy.stats or data)."""
+    gaps, rnd = np.asarray(gaps, float), np.sort(np.asarray(random_gaps, float))
+    rnd = rnd[np.isfinite(rnd)]
+    out = {"percentiles": np.full(len(gaps), np.nan), "median_ratio": None, "inside": None, "inside_random": None, "p_closer": None}
+    ok = np.isfinite(gaps)
+    if not len(rnd) or not ok.any():
+        return out
+    below = np.searchsorted(rnd, gaps[ok], "left")
+    same = np.searchsorted(rnd, gaps[ok], "right") - below
+    out["percentiles"][ok] = (below + 0.5 * same) / len(rnd)
+    med_r = float(np.median(rnd))
+    med_o = float(np.median(gaps[ok]))
+    out["median_ratio"] = med_o / med_r if med_r > 0 and med_o >= 0 else None      # (a ratio only of two distances outside)
+    out["inside"], out["inside_random"] = float((gaps[ok] < 0).mean()), float((rnd < 0).mean())
+    try:
+        from scipy.stats import mannwhitneyu
+        out["p_closer"] = float(mannwhitneyu(gaps[ok], rnd, alternative="less").pvalue)
+    except Exception:                       # (no scipy.stats, or all values the same)
+        pass
+    return out
 
 
 def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True, canvas=None):
@@ -708,6 +825,28 @@ def turn(rot, dx, dy, speed=0.01):
 
 # ---------------------------------------------------------------------------------------------------------------------------- window
 
+OPEN_WINDOWS = []          # the z-stack windows open now, to tell them (and their distances windows) apart by their titles
+
+
+def _exists(win):
+    try:
+        return bool(win.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+def _experiment(source):
+    return os.path.splitext(os.path.basename(source))[0] if source else ""
+
+
+def _retitle_all():
+    """Every open z-stack window's title, and its distances window's: the section's name; its experiment's too while another open
+    window shows a section of the same name from another experiment; and "(2)", "(3)" ... for a second, third window on the same
+    section (numbers kept while open: never renumbered)."""
+    for w in OPEN_WINDOWS:
+        w._retitle()
+
+
 class StackWindow:
     """The window. viewer: what it needs from the xlef viewer: read_plane(entry, z, c), make_luts(channels, settings) and
     composite(arrays, luts) (its 2D drawing), color(lut name) -> (r, g, b) 0-1, and place(window) (on the viewer's monitor).
@@ -718,7 +857,14 @@ class StackWindow:
         self.entry, self.make_luts, self.composite, self.color = entry, make_luts, composite, color
         self.data = StackData(entry, read_plane)
         self.win = tk.Toplevel(parent)
-        self.win.title(f"Z-stack: {entry.name}")
+        self.source = source
+        self.closed = False
+        # (its number among the open windows of the same section: 1 for the first (not shown), 2, ... for more; kept while open)
+        OPEN_WINDOWS[:] = [w for w in OPEN_WINDOWS if not w.closed and _exists(w.win)]     # (any gone without close())
+        same =[w.number for w in OPEN_WINDOWS if w._section_key() == self._section_key()]
+        self.number = next(n for n in range(1, len(same) + 2) if n not in same)
+        OPEN_WINDOWS.append(self)
+        _retitle_all()
         self.win.geometry(f"1340x820+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 60}")
         place(self.win)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -757,12 +903,16 @@ class StackWindow:
         self.luts = None
         self.photo = None
         self.layout = None                                  # slices: where each panel is on the canvas
+        self.sl_zoom = 1.0                                  # slices: Shift+wheel's zoom (1: the whole plane fits)
+        self.sl_centre = None                               # slices, zoomed: the plane's point (x, y, plane pixels) in the middle
+        self.pan_from = None
         self.drag = None
         self.render_gen = 0
         self.settle_job = None
         self.closed = False
         self.analysis = None                                # (the Analysis group's distances window, while open)
         self.analysis_saved = {}                            # (its choices, kept for when it opens again)
+        self.analysis_result = None                         # (its last calculation, shown again when it opens again)
         self.project_path = project3d_path(source)
         self.save_job = None
         self.saved_text = None                              # (the settings as last read or written: unchanged ones are not written)
@@ -829,6 +979,9 @@ class StackWindow:
         self.canvas.bind("<Motion>", self._hover_at)
         self.canvas.bind("<Leave>", lambda _e: self.hover is not None and self._hover_at(_e))
         self.canvas.bind("<MouseWheel>", self._wheel)
+        for b in (2, 3):                                    # (slices, zoomed in: the middle or right button drags the view)
+            self.canvas.bind(f"<ButtonPress-{b}>", self._pan_start)
+            self.canvas.bind(f"<B{b}-Motion>", self._pan)
         self.win.bind("<Up>", lambda _e: self.step_z(-1))
         self.win.bind("<Down>", lambda _e: self.step_z(1))
         self.win.bind("<Prior>", lambda _e: self.step_z(-1))
@@ -1183,6 +1336,28 @@ class StackWindow:
                 self.status.config(text=f"The settings could not be saved in {os.path.basename(self.project_path)}: {e}")
             self.save_error = e
 
+    def _section_key(self):
+        return (os.path.normcase(os.path.abspath(self.source)) if self.source else None, self.entry.name)
+
+    def label(self):
+        """What tells this window apart from the other open ones (see _retitle_all): "Series015_Lng", "Series015_Lng (2)",
+        "Series015 (Sox72C-DAT+TH)"."""
+        name = self.entry.name
+        if any(w is not self and w.entry.name == name and w._section_key() != self._section_key() for w in OPEN_WINDOWS):
+            exp = _experiment(self.source)
+            if exp:
+                name += f" ({exp})"
+        return name + (f" ({self.number})" if self.number > 1 else "")
+
+    def _retitle(self):
+        try:
+            self.win.title(f"Z-stack: {self.label()}")
+            a = getattr(self, "analysis", None)
+            if a is not None and not a.closed:
+                a.retitle()
+        except tk.TclError:
+            pass
+
     def open_analysis(self):
         """The Analysis group's button: the distances window (one; brought to the front if it is open)."""
         if self.analysis is not None and self.analysis.win.winfo_exists():
@@ -1196,6 +1371,9 @@ class StackWindow:
             self.win.after_cancel(self.save_job)
         self._save()                                         # (before the distances window closes: its choices too)
         self.closed = True
+        if self in OPEN_WINDOWS:
+            OPEN_WINDOWS.remove(self)
+            _retitle_all()                                   # (another experiment's name may not be needed now)
         if self.analysis is not None:
             self.analysis.close()
         self.data.cancel.set()
@@ -1345,18 +1523,20 @@ class StackWindow:
         return None if best is None else (c, int(lab[best]), best)
 
     def _coords_at(self, name, x, y):
-        """Slices: canvas (x, y) in view `name` as (x, y, z) in the stack (pixels of the plane, planes), the other one the point's."""
-        d, s = self.data, self.layout["s"]
-        px, py, _, _ = self.layout[name]
-        u, v = (x - px) / s, (y - py) / s                    # (in pixels of the plane)
-        per_z = self.layout["xz"][3] / s / d.entry.nz          # (pixels of the plane per plane, as the strips are drawn)
+        """Slices: canvas (x, y) in view `name` as (x, y, z) in the stack (pixels of the plane, planes), the other one the point's.
+        Zoomed (Shift+wheel), x and y are within the part shown (layout "win"); the strips' depth is always the whole stack."""
+        d, L = self.data, self.layout
+        px, py, _, _ = L[name]
+        x0, y0 = L["win"][:2]
+        u, v = x0 + (x - px) / L["kx"], y0 + (y - py) / L["ky"]       # (in pixels of the plane)
+        per_z = L["xz"][3] / d.entry.nz                     # (canvas pixels per plane, as the strips are drawn)
         clamp = lambda a, n: min(max(a, 0), n - 1)          # noqa: E731
         X, Y, Z = self.point
         if name == "xy":
             return clamp(u, d.w), clamp(v, d.h), Z
         if name == "yz":
-            return X, clamp(v, d.h), clamp(u / per_z, d.entry.nz)
-        return clamp(u, d.w), Y, clamp(v / per_z, d.entry.nz)
+            return X, clamp(v, d.h), clamp((x - px) / per_z, d.entry.nz)
+        return clamp(u, d.w), Y, clamp((y - py) / per_z, d.entry.nz)
 
     def _piece_at(self, ex, ey):
         """Slices: the surface piece (channel, label, voxel (z, y, x) in the 3D copy) under canvas (ex, ey), or None."""
@@ -1440,13 +1620,19 @@ class StackWindow:
             i1, f = min(i0 + 1, n - 1), at - int(at)
             return np.take(a, i0, axis=axis).astype(np.float32) * (1 - f) + np.take(a, i1, axis=axis).astype(np.float32) * f
 
-        def stretch(a, size):
-            return np.asarray(Image.fromarray(np.ascontiguousarray(a, np.float32)).resize(size, Image.BILINEAR))
+        # (zoomed, only the part shown: the window in the copy's own pixels; the depth whole)
+        wx0, wy0, wx1, wy1 = self.layout["win"] if self.layout and "win" in self.layout else (0, 0, d.w, d.h)
+        fx, fy = w8 / d.w, h8 / d.h
+        boxes = {"xy": (wx0 * fx, wy0 * fy, wx1 * fx, wy1 * fy), "yz": (0, wy0 * fy, nz, wy1 * fy), "xz": (wx0 * fx, 0, wx1 * fx, nz)}
+
+        def stretch(a, size, box):
+            return np.asarray(Image.fromarray(np.ascontiguousarray(a, np.float32)).resize(size, Image.BILINEAR, box=box))
 
         thr = self._thresholds()
         x8, y8 = min(int(x / b), w8 - 1), min(int(y / b), h8 - 1)
         out = {}
         for name, size in zip(("xy", "yz", "xz"), sizes):
+            box = boxes[name]
             masks = []
             for c in range(nc):
                 if thr[c] > 255:
@@ -1458,7 +1644,7 @@ class StackWindow:
                     a = between(svol[c], 2, (x + 0.5) / b - 0.5, w8).T                 # (rows y, columns z)
                 else:
                     a = between(svol[c], 1, (y + 0.5) / b - 0.5, h8)                   # (rows z, columns x)
-                m = stretch(a, size) >= thr[c]
+                m = stretch(a, size, box) >= thr[c]
                 ids = self._selected_ids(c)
                 hov = self.hover[1] if self.hover and self.hover[0] == c else None
                 sel = hv = None
@@ -1466,9 +1652,9 @@ class StackWindow:
                     lab = self._pieces(c)[0]
                     lab = lab[z] if name == "xy" else (lab[:, :, x8].T if name == "yz" else lab[:, y8, :])
                     if ids:
-                        sel = m & (stretch(np.isin(lab, list(ids)), size) >= 0.5)
+                        sel = m & (stretch(np.isin(lab, list(ids)), size, box) >= 0.5)
                     if hov:
-                        hv = m & (stretch(lab == hov, size) >= 0.5)
+                        hv = m & (stretch(lab == hov, size, box) >= 0.5)
                 masks.append((m, sel, hv))
             out[name] = masks
         return out
@@ -1519,15 +1705,23 @@ class StackWindow:
         s = min((cw - gap) / (d.w + depth), (ch - gap) / (d.h + depth))
         W, H, Z = max(1, round(d.w * s)), max(1, round(d.h * s)), max(1, round(depth * s))
         ox, oy = max(0, (cw - W - gap - Z) // 2), max(0, (ch - H - gap - Z) // 2)
+        # (the panels keep their places and sizes when zoomed: the plane shows part of itself (win), the right strip the same rows,
+        # the bottom strip the same columns, both still the whole depth: kx, ky canvas pixels per pixel of the plane)
         self.layout = {"s": s, "xy": (ox, oy, W, H), "yz": (ox + W + gap, oy, Z, H), "xz": (ox, oy + H + gap, W, Z)}
+        win = self._slice_window()
+        x0, y0, x1, y1 = win
+        kx, ky = W / (x1 - x0), H / (y1 - y0)
+        self.layout.update(win=win, kx=kx, ky=ky)
+        nz = d.entry.nz
         vol = self._channels()                              # (Sharpen's copies where it is on)
         xy = self._composite([v[z] for v in vol])
         yz = self._composite([np.ascontiguousarray(v[:, :, x].T) for v in vol])    # (rows y, columns z)
         xz = self._composite([v[:, y, :] for v in vol])                            # (rows z, columns x)
         big = Image.new("RGB", (cw, ch))
-        smooth = Image.BILINEAR if s < 1 else Image.NEAREST
+        smooth = Image.BILINEAR if kx < 1 else Image.NEAREST
         sizes = ((W, H), (Z, H), (W, Z))
-        views = [np.asarray(Image.fromarray(a).resize(size, smooth)) for a, size in zip((xy, yz, xz), sizes)]
+        boxes = ((x0, y0, x1, y1), (0, y0, nz, y1), (x0, 0, x1, nz))
+        views = [np.asarray(Image.fromarray(a).resize(size, smooth, box=box)) for a, size, box in zip((xy, yz, xz), sizes, boxes)]
         show = self.slice_show.get()
         if show != "images":
             cuts = self._cuts(sizes)
@@ -1540,20 +1734,23 @@ class StackWindow:
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, anchor=tk.NW, image=self.photo)
-        px, py = ox + (x + 0.5) * s, oy + (y + 0.5) * s
-        pz = (z + 0.5) * Z / d.entry.nz
+        px, py = ox + (x + 0.5 - x0) * kx, oy + (y + 0.5 - y0) * ky
+        pz = (z + 0.5) * Z / nz
         yx0, yy0 = self.layout["yz"][:2]
         zx0, zy0 = self.layout["xz"][:2]
-        for line in (((ox, py), (ox + W, py)), ((px, oy), (px, oy + H)),            # the plane: the point's row and column
-                     ((yx0, py), (yx0 + Z, py)), ((yx0 + pz, oy), (yx0 + pz, oy + H)),   # right: its row, and the plane's depth
-                     ((px, zy0), (px, zy0 + Z)), ((ox, zy0 + pz), (ox + W, zy0 + pz))):  # below: its column, and the depth
-            c.create_line(*line[0], *line[1], fill=CROSS, dash=(4, 3))
+        row, col = oy <= py <= oy + H, ox <= px <= ox + W   # (zoomed, the point's row or column may be out of view)
+        for show_it, line in ((row, ((ox, py), (ox + W, py))), (col, ((px, oy), (px, oy + H))),     # the plane: its row, column
+                              (row, ((yx0, py), (yx0 + Z, py))), (True, ((yx0 + pz, oy), (yx0 + pz, oy + H))),  # right: row, depth
+                              (col, ((px, zy0), (px, zy0 + Z))), (True, ((ox, zy0 + pz), (ox + W, zy0 + pz)))):  # below
+            if show_it:
+                c.create_line(*line[0], *line[1], fill=CROSS, dash=(4, 3))
         um = d.px_um
         self.status.config(text=f"Plane {z + 1} of {d.entry.nz}   x {x * um:.1f} um, y {y * um:.1f} um"
                            + (f", z {z * d.z_um:.2f} um" if d.z_um else "")
                            + (f"   (shown binned {d.bin} x {d.bin}: the stack is large)" if d.bin > 1 else "")
                            + self._pieces_text()
-                           + "   Click or drag to move the point; wheel or Up/Down: planes")
+                           + (f"   Zoom {self.sl_zoom:.1f}x (Shift+drag or right-drag to pan)" if self.sl_zoom > 1 else "")
+                           + "   Click or drag to move the point; wheel or Up/Down: planes; Shift+wheel: zoom")
 
     def _range(self):
         try:
@@ -1582,7 +1779,10 @@ class StackWindow:
         nc, nz = svol.shape[:2]
         thr = self._thresholds()
         size = (xy.shape[1], xy.shape[0])
-        key = (self.surf[0], tuple(round(t, 2) for t in thr), z, n, size)
+        h8, w8 = svol.shape[2:]
+        win = self.layout["win"] if self.layout and "win" in self.layout else (0, 0, self.data.w, self.data.h)
+        box = (win[0] * w8 / self.data.w, win[1] * h8 / self.data.h, win[2] * w8 / self.data.w, win[3] * h8 / self.data.h)
+        key = (self.surf[0], tuple(round(t, 2) for t in thr), z, n, size, tuple(round(v, 3) for v in box))
         if getattr(self, "near_cache", None) is None or self.near_cache[0] != key:
             colors = self._colors() * 0.9
             keep = np.ones(svol.shape[2:] + (3,), np.float32)          # (the screen blend: 1 - the product of (1 - w * paint))
@@ -1598,7 +1798,7 @@ class StackWindow:
                             paint[m] = np.maximum(paint[m], colors[c])
                     keep *= 1 - w * paint
             small = np.clip((1 - keep) * 255 + 0.5, 0, 255).astype(np.uint8)
-            layer = np.asarray(Image.fromarray(small).resize(size, Image.BILINEAR)).astype(np.float32) / 255
+            layer = np.asarray(Image.fromarray(small).resize(size, Image.BILINEAR, box=box)).astype(np.float32) / 255
             self.near_cache = (key, layer)
         layer = self.near_cache[1]
         out = 1 - (1 - xy.astype(np.float32) / 255) * (1 - layer)
@@ -1657,8 +1857,29 @@ class StackWindow:
     def _colors(self):
         return np.array([self.color(ch.lut) for ch in self.entry.channels], np.float32)
 
+    def _surface_ready(self):
+        """Whether the surfaces' smoothed copy is made for the settings now, and a surfaces picture has been drawn with it (the first
+        one also waits for the drawing code to be compiled)."""
+        levels = self._shown_levels()
+        want = ((tuple(levels), bool(self.fine.get()), tuple(self._sharp_used(c) for c in range(len(levels)))),
+                round(float(self.smooth_um.get()), 1))
+        return self.vol8 is not None and self.surf is not None and self.surf[0] == want and getattr(self, "surface_shown", False)
+
+    def _banner(self, text):
+        """A notice in the middle of the view (over what is there), shown at once: it goes when the next picture is drawn."""
+        c = self.canvas
+        c.delete("banner")
+        cw, ch = max(10, c.winfo_width()), max(10, c.winfo_height())
+        t = c.create_text(cw / 2, ch / 2, text=text, fill="#ffffff", font=("Segoe UI", 14), tags="banner")
+        x0, y0, x1, y1 = c.bbox(t)
+        c.tag_lower(c.create_rectangle(x0 - 22, y0 - 12, x1 + 22, y1 + 12, fill="#303030", outline="#a0a0a0", tags="banner"), t)
+        c.update_idletasks()
+
     def draw_3d(self, final):
-        """Draw the 3D picture: coarse at once (final False: the mouse is moving), or sharp in a thread (final True)."""
+        """Draw the 3D picture: coarse at once (final False: the mouse is moving), or sharp in a thread (final True). Surfaces not
+        made yet (the first time, or after Smoothing or the levels change) say so in the middle of the view meanwhile."""
+        if self.style.get() == "surface" and not self._surface_ready():
+            self._banner("Calculating surfaces ...")
         vol = self._volume()
         cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
         spacing = self._spacing()
@@ -1710,6 +1931,8 @@ class StackWindow:
         if pic.size != (cw, ch):
             pic = pic.resize((cw, ch), Image.BILINEAR)
         self.photo = ImageTk.PhotoImage(pic)
+        if final and self.style.get() == "surface":
+            self.surface_shown = True                       # (the banner is only for the wait before the first sharp one)
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, anchor=tk.NW, image=self.photo)
@@ -1741,19 +1964,63 @@ class StackWindow:
         return None
 
     def _set_point_from(self, name, x, y):
-        d, s = self.data, self.layout["s"]
-        px, py, _, _ = self.layout[name]
-        u, v = (x - px) / s, (y - py) / s                    # (in pixels of the plane)
-        per_z = self.layout["xz"][3] / s / d.entry.nz          # (pixels of the plane per plane, as the strips are drawn)
-        clamp = lambda a, n: int(min(max(a, 0), n - 1))     # noqa: E731
-        if name == "xy":
-            self.point[0], self.point[1] = clamp(u, d.w), clamp(v, d.h)
-        elif name == "yz":
-            self.point[2], self.point[1] = clamp(u / per_z, d.entry.nz), clamp(v, d.h)
-        else:
-            self.point[0], self.point[2] = clamp(u, d.w), clamp(v / per_z, d.entry.nz)
+        self.point[:] = [int(a) for a in self._coords_at(name, x, y)]
         self.draw_slices()
         self._save_soon()
+
+    def _slice_window(self):
+        """Slices: the part of the plane shown, (x0, y0, x1, y1) in pixels of the plane (edges): all of it at zoom 1; zoomed, a part
+        of the same shape around sl_centre, kept inside the plane (no panning past its edges)."""
+        d, k = self.data, self.sl_zoom
+        if k <= 1 or self.sl_centre is None:
+            return 0.0, 0.0, float(d.w), float(d.h)
+        vw, vh = d.w / k, d.h / k
+        x0 = min(max(self.sl_centre[0] - vw / 2, 0.0), d.w - vw)
+        y0 = min(max(self.sl_centre[1] - vh / 2, 0.0), d.h - vh)
+        self.sl_centre = [x0 + vw / 2, y0 + vh / 2]           # (kept where it can be)
+        return x0, y0, x0 + vw, y0 + vh
+
+    def _max_slice_zoom(self):
+        """At most 32 canvas pixels per pixel of the plane."""
+        return max(1.0, 32 / self.layout["s"]) if self.layout else 1.0
+
+    def _zoom_slices(self, e):
+        """Shift+wheel in the slices: zooms in or out about the point under the mouse, which stays under it. Over the plane both x
+        and y hold still; over the right strip, y (its x, the depth, is not zoomed); over the bottom strip, x. Never out past the
+        whole plane."""
+        if not self.layout:
+            return
+        d = self.data
+        name = self._panel_at(e.x, e.y) or "xy"
+        old = self._slice_window()
+        k = min(max(self.sl_zoom * (1.25 if e.delta > 0 else 1 / 1.25), 1.0), self._max_slice_zoom())
+        if abs(k - self.sl_zoom) < 1e-9:
+            return
+        px, py, W, H = self.layout["xy"]
+        fx = (e.x - px) / W if name in ("xy", "xz") else 0.5          # (where across the view the anchor is, 0-1)
+        fy = (e.y - py) / H if name in ("xy", "yz") else 0.5
+        fx, fy = min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)
+        ax = old[0] + fx * (old[2] - old[0])                          # (the plane's point there)
+        ay = old[1] + fy * (old[3] - old[1])
+        vw, vh = d.w / k, d.h / k
+        self.sl_zoom = k
+        self.sl_centre = [ax - fx * vw + vw / 2, ay - fy * vh + vh / 2]
+        self.draw_slices()
+
+    def _pan_start(self, e):
+        self.pan_from = (e.x, e.y, self._panel_at(e.x, e.y))
+
+    def _pan(self, e):
+        """Shift, middle or right drag in the slices, zoomed in: moves the view (over a strip, only along the axis it shares with the plane)."""
+        if self.pan_from is None or not self.ready or self.mode.get() != "slices" or self.sl_zoom <= 1 or not self.layout:
+            return
+        x0, y0, name = self.pan_from
+        self.pan_from = (e.x, e.y, name)
+        win = self._slice_window()
+        dx = (e.x - x0) / self.layout["kx"] if name != "yz" else 0.0
+        dy = (e.y - y0) / self.layout["ky"] if name != "xz" else 0.0
+        self.sl_centre = [(win[0] + win[2]) / 2 - dx, (win[1] + win[3]) / 2 - dy]
+        self.draw_slices()
 
     def _press(self, e):
         if not self.ready:
@@ -1769,6 +2036,13 @@ class StackWindow:
         self.drag = name
         # (on a surface piece: a click selects or unselects it, and doesn't move the point; a drag still moves it)
         self.pending_pick = self._piece_at(e.x, e.y)
+        if self.press_shift:
+            # (Shift: a drag pans the zoomed view (as the right button does); a click without moving does what it always did, on
+            # release: adds or removes the piece there, or moves the point)
+            self.shift_press = {"panel": name, "panning": False}
+            self._pan_start(e)
+            return
+        self.shift_press = None
         if name and self.pending_pick is None:
             self._set_point_from(name, e.x, e.y)
 
@@ -1787,6 +2061,14 @@ class StackWindow:
             self.draw_3d(final=False)
             self._settle()
         else:
+            sp = getattr(self, "shift_press", None)
+            if sp is not None:                              # (Shift held at the press: panning, once it is a drag)
+                if not sp["panning"] and abs(e.x - self.press_at[0]) + abs(e.y - self.press_at[1]) <= 3:
+                    return
+                sp["panning"] = True
+                self.pending_pick = None
+                self._pan(e)
+                return
             if self.pending_pick is not None:
                 if abs(e.x - self.press_at[0]) + abs(e.y - self.press_at[1]) <= 3:
                     return
@@ -1795,7 +2077,15 @@ class StackWindow:
 
     def _release(self, _e):
         self.drag = None
+        sp, self.shift_press = getattr(self, "shift_press", None), None
         pick, self.pending_pick = self.pending_pick, None
+        if sp is not None and self.mode.get() == "slices":
+            if sp["panning"]:
+                return
+            if pick is None:                                # (a Shift+click off any piece: moves the point, as a click does)
+                if sp["panel"]:
+                    self._set_point_from(sp["panel"], *self.press_at)
+                return
         if pick is None:
             return
         if self.mode.get() == "slices":
@@ -1821,6 +2111,8 @@ class StackWindow:
             self.zoom = min(max(self.zoom * (1.15 if e.delta > 0 else 1 / 1.15), 0.3), 12)
             self.draw_3d(final=False)
             self._settle()
+        elif getattr(e, "state", 0) & 0x0001:                # (Shift: zoom the slices)
+            self._zoom_slices(e)
         else:
             self.step_z(-1 if e.delta > 0 else 1)
 
@@ -1836,9 +2128,11 @@ class StackWindow:
 
 class DistanceWindow:
     """The Analysis group's "Distances between objects...": a floating window. For each object (a connected piece of a channel's
-    surfaces, as Surface levels and Smoothing make them, in the 3D copy) of the Target channel, the distance from its nearest point to
-    the nearest point of any object of the Adjacent channel: 0 where they touch or overlap (nearest_distances). A histogram of them,
-    a summary, and Save CSV (one row per object). Calculated when asked (Calculate), with the levels as they are then."""
+    surfaces, as Surface levels and Smoothing make them, in the 3D copy) of the Target channel, the distance from its centroid to the
+    nearest point of any object of the Adjacent channel: negative where the centroid is inside one, by how deep (centroid_distances). The same for random
+    points in the stack (chance: a lower Adjacent level brings both down, so experiments are best compared by the objects against
+    chance, chance_comparison). A histogram of them, a summary, and Save CSV (one row per object, with its chance percentile).
+    Calculated when asked (Calculate), with the levels as they are then."""
 
     def __init__(self, owner):
         self.owner = owner
@@ -1846,7 +2140,7 @@ class DistanceWindow:
         self.busy = False
         self.closed = False
         win = self.win = tk.Toplevel(owner.win)
-        win.title("Distances between objects")
+        win.title(f"Distances: {owner.label()}")
         win.transient(owner.win)
         win.protocol("WM_DELETE_WINDOW", self.close)
         owner.win.update_idletasks()
@@ -1854,7 +2148,13 @@ class DistanceWindow:
         names = [ch.name for ch in owner.entry.channels]
         nc = len(names)
         self.names = names
-        top = ttk.Frame(win, padding=(10, 8, 10, 4))
+        # (which z-stack window's: its section, as in both titles; here too, as a title bar may be cut short)
+        if not hasattr(owner, "bold"):
+            owner.bold = tkfont.nametofont("TkDefaultFont").copy()
+            owner.bold.configure(weight="bold")
+        self.heading = ttk.Label(win, text=owner.label(), font=owner.bold, padding=(10, 8, 10, 0))
+        self.heading.pack(side=tk.TOP, anchor=tk.W)
+        top = ttk.Frame(win, padding=(10, 6, 10, 4))
         top.pack(side=tk.TOP, fill=tk.X)
         saved = owner.analysis_saved
         self.target = tk.StringVar(value=saved.get("target") if saved.get("target") in names else names[0])
@@ -1876,6 +2176,28 @@ class DistanceWindow:
         for text, val in (("Linear", False), ("Log", True)):
             ttk.Radiobutton(row, text=text, variable=self.log_bins, value=val,
                             command=self._redraw).pack(side=tk.LEFT, padx=(0, 6))
+        row = ttk.Frame(win, padding=(10, 2, 10, 4))
+        row.pack(side=tk.TOP, fill=tk.X)
+        # (off: those objects (negative distances) left out of the numbers, the graph and the CSV, at once: the distances need no measuring again)
+        self.include_inside = tk.BooleanVar(value=bool(saved.get("include_inside", True)))
+        ttk.Checkbutton(row, text="Include target objects whose centroid is inside an Adjacent object (negative distances)",
+                        variable=self.include_inside, command=self._include_changed).pack(side=tk.LEFT)
+        row = ttk.Frame(win, padding=(10, 2, 10, 4))
+        row.pack(side=tk.TOP, fill=tk.X)
+        # (off: the chance comparison's random points are all outside the Adjacent objects; both sets are measured each time)
+        self.random_inside = tk.BooleanVar(value=bool(saved.get("random_inside", True)))
+        ttk.Checkbutton(row, text="Random points (chance) may fall inside an Adjacent object",
+                        variable=self.random_inside, command=self._include_changed).pack(side=tk.LEFT)
+        row = ttk.Frame(win, padding=(10, 2, 10, 4))
+        row.pack(side=tk.TOP, fill=tk.X)
+        # (on: chance follows where the targets are, each random point a target's centroid moved at random within the radius;
+        # both kinds are measured each time, so ticking switches at once; a new radius needs Calculate)
+        self.jitter = tk.BooleanVar(value=bool(saved.get("jitter", False)))
+        ttk.Checkbutton(row, text="Random points are generated by jittering existing targets, within",
+                        variable=self.jitter, command=self._include_changed).pack(side=tk.LEFT)
+        self.jitter_um = tk.StringVar(value=str(saved.get("jitter_um", "10")))
+        ttk.Spinbox(row, from_=0.5, to=1000, increment=1, textvariable=self.jitter_um, width=6).pack(side=tk.LEFT, padx=4)
+        ttk.Label(row, text="um").pack(side=tk.LEFT)
         buttons = ttk.Frame(win, padding=(10, 4, 10, 4))
         buttons.pack(side=tk.TOP, fill=tk.X)
         self.calc_button = ttk.Button(buttons, text="Calculate", command=self.calculate)
@@ -1889,16 +2211,91 @@ class DistanceWindow:
         self.plot_host = ttk.Frame(win, padding=(6, 0, 6, 6))
         self.plot_host.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         self.figure = self.plot = None
-        for v in (self.target, self.adjacent, self.min_um3, self.log_bins):
+        self.stale = False                  # (the numbers shown were calculated with settings that have changed since)
+        self.summary_text = ""              # (the result's summary, without the stale note or the saved file)
+        self.saved_note = ""
+        self.view_cache = None              # ((result, include_inside), the numbers shown: see _view)
+        for v in (self.target, self.adjacent, self.min_um3, self.log_bins, self.include_inside, self.random_inside,
+                  self.jitter, self.jitter_um):
             v.trace_add("write", lambda *_a: owner._save_soon())
+        if owner.analysis_result is not None:
+            self._calculated(owner.analysis_result)        # (the last numbers again, greyed if the settings have changed since)
+        else:
+            self.win.after(50, self._calculate_when_ready)  # (nothing calculated yet: at once, no need to click Calculate)
+        self.win.after(STALE_CHECK_MS, self._watch)
+
+    def retitle(self):
+        """Its title and heading, as its z-stack window's label is now (see _retitle_all)."""
+        label = self.owner.label()
+        self.win.title(f"Distances: {label}")
+        self.heading.config(text=label)
+
+    def _calculate_when_ready(self):
+        if self.closed:
+            return
+        if not self.owner.ready:
+            self.summary.config(text="The stack is still being read: the distances are calculated once it is in.")
+            self.win.after(300, self._calculate_when_ready)
+            return
+        self.calculate()
+
+    def _inputs(self):
+        """Everything the numbers depend on, as it is now: compared with the result's (stale when they differ). Not the bins: they
+        only change how the numbers are drawn."""
+        o = self.owner
+        try:
+            t, a = self._channel(self.target.get()), self._channel(self.adjacent.get())
+        except ValueError:
+            return None
+        try:
+            min_um3 = max(0.0, float(self.min_um3.get() or 0))
+        except ValueError:
+            min_um3 = self.min_um3.get()
+        levels = o._shown_levels()
+        return (t, a, min_um3, bool(o.fine.get()), tuple(bool(o.on[c].get()) for c in (t, a)), tuple(levels[c] for c in (t, a)),
+                tuple(o._sharp_used(c) for c in (t, a)), tuple(round(float(o.thresh[c].get()), 4) for c in (t, a)),
+                round(float(o.smooth_um.get()), 1), self._jitter_um())
+
+    def _jitter_um(self):
+        """The jitter radius (um) as typed; 10 if it can't be read."""
+        try:
+            return max(0.0, round(float(self.jitter_um.get()), 2))
+        except (ValueError, tk.TclError, AttributeError):
+            return 10.0
+
+    def _watch(self):
+        """Every STALE_CHECK_MS: whether the numbers shown are still those of the settings as they are now."""
+        if self.closed:
+            return
+        try:
+            stale = self.result is not None and self.result.get("inputs") != self._inputs()
+            if stale != self.stale:
+                self.stale = stale
+                self._show_summary()
+                self._draw(self._view())
+        finally:
+            self.win.after(STALE_CHECK_MS, self._watch)
+
+    def _show_summary(self):
+        if self.result is None:
+            return
+        if self.stale:
+            self.summary.config(text="Stale: settings have changed since these numbers were calculated. Calculate to update them.\n"
+                                + self.summary_text + self.saved_note, style="Muted.TLabel")
+        else:
+            self.summary.config(text=self.summary_text + self.saved_note, style="TLabel")
 
     def settings(self):
         return {"target": self.target.get(), "adjacent": self.adjacent.get(), "min_um3": self.min_um3.get(),
-                "log_bins": bool(self.log_bins.get())}
+                "log_bins": bool(self.log_bins.get()), "include_inside": bool(self.include_inside.get()),
+                "random_inside": bool(self.random_inside.get()), "jitter": bool(self.jitter.get()),
+                "jitter_um": self.jitter_um.get()}
 
     def close(self):
         if not self.closed:
             self.owner.analysis_saved = self.settings()
+            if self.result is not None:
+                self.owner.analysis_result = self.result
         self.closed = True
         try:
             self.win.destroy()
@@ -1942,10 +2339,12 @@ class DistanceWindow:
         spacing = o._spacing()
         voxel = spacing[0] * spacing[1] * spacing[2]
         labels, other = got_t[0], got_a[0] > 0
-        settings = {"target": self.names[t], "adjacent": self.names[a], "target_level": float(o.thresh[t].get()),
+        settings = {"inputs": self._inputs(), "target": self.names[t], "adjacent": self.names[a], "target_level": float(o.thresh[t].get()),
                     "adjacent_level": float(o.thresh[a].get()), "smoothing_um": round(float(o.smooth_um.get()), 1),
                     "voxel_um": spacing, "min_um3": min_um3, "n_adjacent": int(len(got_a[1]) - 1)}
         min_vox = max(1, math.ceil(min_um3 / voxel - 1e-9))
+        jitter_um = self._jitter_um()
+        settings["jitter_um"] = jitter_um
         self.busy = True
         self.calc_button.state(["disabled"])
         self.win.config(cursor="watch")
@@ -1954,12 +2353,17 @@ class DistanceWindow:
 
         def work():                          # (a thread: no Tk here)
             try:
-                res = nearest_distances(labels, other, spacing, min_vox)
+                res = centroid_distances(labels, other, spacing, min_vox, n_random=N_RANDOM)
                 if res is not None:
-                    from scipy import ndimage
-                    ids = res[0]
-                    out["centres"] = np.array(ndimage.center_of_mass(np.ones_like(labels, np.uint8), labels, ids)) \
-                        if len(ids) else np.zeros((0, 3))
+                    # (the random points both ways, never inside an adjacent object and anywhere: the checkbox picks at once)
+                    ids, gaps, sizes, centres, rnd_out = res
+                    rnd_any = _point_distances(random_anywhere(other.shape, N_RANDOM), other, spacing)
+                    # (and jittered from the targets, both ways too: the third checkbox picks at once; the radius is an input)
+                    jit = lambda avoid: _point_distances(random_jittered(centres, other.shape, spacing, N_RANDOM, jitter_um,
+                                                                         avoid=avoid), other, spacing)
+                    out["r"] = dict(settings, ids=ids, gaps=gaps, voxels=sizes, volume_um3=sizes * voxel, centres=centres,
+                                    random_outside=rnd_out, random_anywhere=rnd_any,
+                                    jitter_anywhere=jit(None), jitter_outside=jit(other))
                 out["res"] = res
             except Exception as e:           # (e.g. out of memory on a very large copy)
                 out["error"] = e
@@ -1967,11 +2371,21 @@ class DistanceWindow:
         th = threading.Thread(target=work, daemon=True)
         th.start()
 
+        # (polled from the z-stack window, not this one: closed meanwhile, the result is still kept, for when it opens again)
         def poll():
-            if self.closed:
+            if self.owner.closed:
                 return
             if th.is_alive():
-                self.win.after(100, poll)
+                self.owner.win.after(100, poll)
+                return
+            if self.closed:
+                if "r" in out:
+                    r = out["r"]
+                    now =self.owner.analysis                  # (reopened meanwhile, and not calculating itself: shown there)
+                    if now is not None and now is not self and not now.closed and not now.busy:
+                        now._calculated(r)
+                    else:
+                        self.owner.analysis_result = r
                 return
             self.busy = False
             self.calc_button.state(["!disabled"])
@@ -1982,32 +2396,91 @@ class DistanceWindow:
             if out["res"] is None:
                 self.summary.config(text="Distances can't be measured without scipy.")
                 return
-            ids, gaps, sizes = out["res"]
-            self._calculated(dict(settings, ids=ids, gaps=gaps, voxels=sizes, volume_um3=sizes * voxel, centres=out["centres"]))
-        self.win.after(100, poll)
+            self._calculated(out["r"])
+        self.owner.win.after(100, poll)
+
+    def _view(self):
+        """The numbers shown: the result, without the objects whose centroid is inside an adjacent one (negative) when Include ...
+        inside is unticked, compared with chance by the random points anywhere, or only those outside the adjacent objects, as
+        Random points ... inside says (random_gaps, chance, random_inside)."""
+        r = self.result
+        if r is None:
+            return None
+        key = (id(r), bool(self.include_inside.get()), bool(self.random_inside.get()), bool(self.jitter.get()))
+        if self.view_cache is not None and self.view_cache[0] == key and self.view_cache[2] is r:
+            return self.view_cache[1]
+        v = dict(r)
+        if not key[1]:
+            keep = ~(r["gaps"] < 0)
+            v.update(ids=r["ids"][keep], gaps=r["gaps"][keep], voxels=r["voxels"][keep], volume_um3=r["volume_um3"][keep],
+                     centres=r["centres"][keep], left_out=int((~keep).sum()), numbers=np.nonzero(keep)[0] + 1)
+        jit = key[3] and r.get("jitter_anywhere") is not None    # (jittered from the targets: a result made before has none)
+        rnd = r.get(("jitter_" if jit else "random_") + ("anywhere" if key[2] else "outside"))
+        if rnd is None:                     # (a result made before both sets were measured: its own)
+            rnd = r.get("random_gaps")
+        v["random_gaps"], v["random_inside"] = rnd, key[2] and r.get("random_anywhere") is not None
+        v["jittered"] = jit
+        v["chance"] = chance_comparison(v["gaps"], rnd) if rnd is not None else r.get("chance")
+        self.view_cache = (key, v, r)
+        return v
+
+    def _include_changed(self):
+        """Include ... inside ticked or unticked: the numbers, graph and CSV again at once, with or without those objects."""
+        if self.result is not None:
+            self._calculated(self.result)
 
     def _calculated(self, r):
         self.result = r
+        self.owner.analysis_result = r
+        self.saved_note = ""
+        full = r
+        r = self._view()
         gaps, n = r["gaps"], len(r["gaps"])
         sx, sy, sz = r["voxel_um"]
+        left = r.get("left_out", 0)
         head = (f"{r['target']} objects: {n}" + (f" (of at least {r['min_um3']:g} um3)" if r["min_um3"] > 0 else "") +
+                (f", leaving out {left} whose centroid is inside a {r['adjacent']} object" if left else "") +
                 f"; {r['adjacent']} objects: {r['n_adjacent']}.")
         if n == 0:
-            self.summary.config(text=head + " Nothing to measure: lower the target's Surface level or the smallest size.")
+            self.summary_text = head + " Nothing to measure: lower the target's Surface level or the smallest size."
         elif not np.isfinite(gaps).any():
-            self.summary.config(text=head + f" No {r['adjacent']} objects at its Surface level: nothing to measure to.")
+            self.summary_text = head + f" No {r['adjacent']} objects at its Surface level: nothing to measure to."
         else:
-            touch = int((gaps == 0).sum())
-            self.summary.config(text=head + f"  Touching or overlapping (0 um): {touch} ({touch / n:.0%}).  Median {np.median(gaps):.2f} um, "
-                                f"mean {gaps.mean():.2f} um, largest {gaps.max():.2f} um.\nLevels {r['target']} {r['target_level']:.0%}, "
-                                f"{r['adjacent']} {r['adjacent_level']:.0%}; smoothing {r['smoothing_um']:.1f} um; voxels "
-                                f"{sx:.2f} x {sy:.2f} x {sz:.2f} um (distances are to about a voxel).")
+            touch = int((gaps < 0).sum())
+            inside = (f"Centroid inside a {r['adjacent']} object (negative distance, by how deep): {touch} ({touch / n:.0%})." if r.get("left_out") is None else
+                      f"Those inside a {r['adjacent']} object left out.")
+            self.summary_text = (head + f"  Measured from each {r['target']} object's centroid.  {inside}  Median {np.median(gaps):.2f} um, "
+                                 f"mean {gaps.mean():.2f} um, largest {gaps.max():.2f} um"
+                                 + (f", deepest inside {gaps.min():.2f} um" if gaps.min() < 0 else "") +
+                                 f".\nLevels {r['target']} {r['target_level']:.0%}, "
+                                 f"{r['adjacent']} {r['adjacent_level']:.0%}; smoothing {r['smoothing_um']:.1f} um; voxels "
+                                 f"{sx:.2f} x {sy:.2f} x {sz:.2f} um (distances are to about a voxel)." + self._chance_text(r))
+        self.stale = full.get("inputs") != self._inputs()
+        self._show_summary()
         self.save_button.state(["!disabled"] if n else ["disabled"])
         self._draw(r)
 
+    @staticmethod
+    def _chance_text(r):
+        """The summary's last line: the objects against random points (chance_comparison), the part least changed by the adjacent
+        channel's level: compare experiments by it."""
+        ch, rnd = r.get("chance"), r.get("random_gaps")
+        if not ch or rnd is None or not len(rnd) or ch["inside_random"] is None:
+            return ""
+        pct = ch["percentiles"][np.isfinite(ch["percentiles"])]
+        ratio = "" if ch["median_ratio"] is None else f"; objects' median / random median {ch['median_ratio']:.2f}"
+        p = ch["p_closer"]
+        ptext = "" if p is None else f"; nearer than chance p = {p:.2g}" if p >= 1e-4 else "; nearer than chance p < 0.0001"
+        where = (f"anywhere: {ch['inside_random']:.0%} inside a {r['adjacent']} object" if r.get("random_inside") else
+                 f"none inside a {r['adjacent']} object")
+        how = (f"{len(rnd)} random points, each a {r['target']} centroid moved at random within {r.get('jitter_um', 0):g} um"
+               if r.get("jittered") else f"{len(rnd)} random points in the stack")
+        return (f"\nChance ({how}, {where}): median "
+                f"{np.median(rnd):.2f} um{ratio}.  Objects' median place among them {np.median(pct):.2f} (0.5 = as chance; lower = nearer){ptext}.")
+
     def _redraw(self):
         if self.result is not None:
-            self._draw(self.result)
+            self._draw(self._view())
 
     def _draw(self, r):
         from matplotlib.figure import Figure
@@ -2034,40 +2507,74 @@ class DistanceWindow:
         ax.tick_params(colors=fg)
         gaps = r["gaps"][np.isfinite(r["gaps"])]
         color = self.owner.color(self.owner.entry.channels[self._channel(r["target"])].lut)
+        line = fg
+        if self.stale:                      # (greyed until Calculate: the settings have changed since)
+            color = line = (0.5, 0.5, 0.5)
+        # (the random points' distances as an outline over the bars, scaled to as many as the objects: what chance alone would give)
+        rnd = r.get("random_gaps")
+        rnd = rnd[np.isfinite(rnd)] if rnd is not None else np.zeros(0)
+        chance = {"histtype": "step", "color": line, "linewidth": 1.2, "label": "random points (chance), scaled",
+                  "alpha": 0.6 if self.stale else 1.0}
+        if len(rnd):
+            chance["weights"] = np.full(len(rnd), len(gaps) / len(rnd))
         if self.log_bins.get():
-            # (0 um, touching or overlapping, has no place on a log axis: it is counted in a note instead)
+            # (0 um and below, the centroid on or inside an adjacent object, have no place on a log axis: counted in a note instead;
+            # the random points likewise)
             pos = gaps[gaps > 0]
             if len(pos):
                 lo, hi = float(pos.min()), float(pos.max())
+                if len(rnd) and (rnd > 0).any():
+                    lo, hi = min(lo, float(np.percentile(rnd[rnd > 0], 1))), max(hi, float(np.percentile(rnd[rnd > 0], 99)))
                 if hi <= lo:
                     lo, hi = lo / 1.5, hi * 1.5
                 n_bins = int(np.clip(len(np.histogram_bin_edges(np.log10(pos), bins="auto")) - 1, 5, 60))
-                ax.hist(pos, bins=np.geomspace(lo, hi, n_bins + 1), color=color, edgecolor=bg, linewidth=0.5)
+                edges = np.geomspace(lo, hi, n_bins + 1)
+                ax.hist(pos, bins=edges, color=color, edgecolor=bg, linewidth=0.5, label=f"{r['target']} objects")
+                if len(rnd):
+                    out_r = rnd > 0
+                    ax.hist(rnd[out_r], bins=edges, **dict(chance, weights=chance["weights"][out_r]))
+                    ax.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=fg)
             ax.set_xscale("log")
             from matplotlib.ticker import FuncFormatter
             plain = FuncFormatter(lambda v, _: f"{v:g}")
             ax.xaxis.set_major_formatter(plain)
             ax.xaxis.set_minor_formatter(FuncFormatter(    # (minor ticks: only 2, 3 and 5 in each decade, to keep clear)
                 lambda v, _: f"{v:g}" if v > 0 and round(v / 10 ** math.floor(math.log10(v) + 1e-9)) in (2, 3, 5) else ""))
-            touch = int((gaps == 0).sum())
+            touch = int((gaps <= 0).sum())
             if touch:
-                ax.text(0.99, 0.97, f"{touch} touching (0 um) not shown", transform=ax.transAxes,
+                ax.text(0.99, 0.97, f"{touch} inside (0 um or less) not shown", transform=ax.transAxes,
                         ha="right", va="top", color=fg, fontsize=8)
         else:
+            lo = 0.0
             if len(gaps):
-                hi = float(gaps.max())
-                edges = np.histogram_bin_edges(gaps, bins="auto", range=(0, hi if hi > 0 else 1))
-                if len(edges) > 61:
-                    edges = np.linspace(0, hi, 61)
-                ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5)
-            ax.set_xlim(left=0)
-        ax.set_xlabel(f"Distance to the nearest {r['adjacent']} object (um)", color=fg)
+                lo, hi = min(0.0, float(gaps.min())), float(gaps.max())
+                if len(rnd):                                             # (the random tails past these: off the sides)
+                    lo = min(lo, float(np.percentile(rnd, 1)))
+                    hi = max(hi, float(np.percentile(rnd, 99)))
+                hi = hi if hi > lo else lo + 1
+                width = (hi - lo) / int(np.clip(len(np.histogram_bin_edges(gaps, bins="auto")) - 1, 5, 60))
+                # (bins lined up on 0, the surface: none straddles it)
+                edges = np.arange(math.floor(lo / width), math.ceil(hi / width) + 1) * width
+                ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5, label=f"{r['target']} objects")
+                if len(rnd):
+                    ax.hist(rnd, bins=edges, **chance)
+                    ax.legend(loc="upper right", fontsize=8, frameon=False, labelcolor=fg)
+                if lo < 0:                                               # (the surface: inside to its left)
+                    ax.axvline(0, color=fg, linewidth=0.8, linestyle=(0, (4, 3)))
+            ax.set_xlim(left=lo)
+        ax.set_ylim(0, ax.get_ylim()[1] * 1.25)                  # (room above the bars for the legend and the note)
+        ax.set_xlabel(f"Centroid to the nearest {r['adjacent']} surface (um; below 0: inside)", color=fg)
         ax.set_ylabel(f"{r['target']} objects", color=fg)
+        if self.stale:
+            for patch in ax.patches:
+                patch.set_alpha(0.45)
+            ax.text(0.5, 0.55, "Stale: settings changed\nCalculate to update", transform=ax.transAxes, ha="center", va="center",
+                    fontsize=13, color=fg, bbox={"facecolor": bg, "edgecolor": fg, "alpha": 0.9, "boxstyle": "round,pad=0.5"})
         fig.tight_layout()
         self.plot.draw()
 
     def save_csv(self):
-        r = self.result
+        r = self._view()                    # (without the objects inside an adjacent one, when they are left out)
         if r is None:
             return
         from tkinter import filedialog
@@ -2081,8 +2588,14 @@ class DistanceWindow:
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
             w.writerow(["object", "voxels", "volume_um3", "centre_x_um", "centre_y_um", "centre_z_um",
-                        f"distance_to_{r['adjacent']}_um"])
-            for i, (lab, vox, vol, (cz, cy, cx), gap) in enumerate(zip(r["ids"], r["voxels"], r["volume_um3"], r["centres"], r["gaps"])):
-                w.writerow([i + 1, int(vox), f"{vol:.3f}", f"{cx * sx:.2f}", f"{cy * sy:.2f}", f"{cz * sz:.2f}",
-                            "" if not np.isfinite(gap) else f"{gap:.3f}"])
-        self.summary.config(text=self.summary.cget("text").split("\nSaved")[0] + f"\nSaved {path}")
+                        f"centroid_distance_to_{r['adjacent']}_um", "chance_percentile"])
+            # (chance_percentile: the fraction of the random points nearer than this object, ties half: 0.5 on average by chance)
+            pct = (r.get("chance") or {}).get("percentiles")
+            if pct is None:
+                pct = np.full(len(r["gaps"]), np.nan)
+            numbers = r.get("numbers", np.arange(1, len(r["gaps"]) + 1))    # (left-out objects keep their numbers out: gaps in them)
+            for num, vox, vol, (cz, cy, cx), gap, p in zip(numbers, r["voxels"], r["volume_um3"], r["centres"], r["gaps"], pct):
+                w.writerow([int(num), int(vox), f"{vol:.3f}", f"{cx * sx:.2f}", f"{cy * sy:.2f}", f"{cz * sz:.2f}",
+                            "" if not np.isfinite(gap) else f"{gap:.3f}", "" if not np.isfinite(p) else f"{p:.4f}"])
+        self.saved_note = f"\nSaved {path}"
+        self._show_summary()

@@ -39,7 +39,7 @@ from tkinter import ttk, filedialog, messagebox
 
 import numpy as np
 import tifffile
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 import logging
 
 
@@ -4311,9 +4311,13 @@ class ThumbGrid(ttk.Frame):
 
     GAP, NAME_H = 8, 30
 
-    def __init__(self, parent, on_click, size=THUMB_SIZE, on_menu=None, on_drop=None, name_tip=None, mark_text=None, orient=None):
+    def __init__(self, parent, on_click, size=THUMB_SIZE, on_menu=None, on_drop=None, name_tip=None, mark_text=None, orient=None,
+                 overlay=None):
         super().__init__(parent)
         self.on_click, self.size, self.on_menu, self.on_drop = on_click, size, on_menu, on_drop
+        # (overlay: None, or (key(item), draw(item, PIL image) -> PIL image): what is drawn over an image's thumbnail (its annotations),
+        # before it is turned as the view shows it; key: None for nothing, else a value that changes whenever the drawing would)
+        self.overlay = overlay
         # (orient(item): (mirrored left-right, mirrored top-bottom, badge text) for an image's thumbnail, as the view shows it: see
         # XlefViewer._thumb_orient; the thumbnails themselves are made, and saved, as the image is)
         self.orient = orient
@@ -4328,7 +4332,7 @@ class ThumbGrid(ttk.Frame):
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.rows = []            # ("project", name, its list item), ("folder", name, its list item), ("image", item, name, tag), or
                                   # ("loading", text, its project's list item): a tile with `text`, under a project still being read
-        self.thumbs = {}          # item -> (PhotoImage or None, state, PIL image or None, the orient() the PhotoImage was made with)
+        self.thumbs = {}          # item -> (PhotoImage or None, state, PIL image or None, the _look() the PhotoImage was made with)
         self.dimmed = set()       # items whose names are dimmed (nothing of the image in memory yet: see set_dimmed)
         self.selected = None
         self.cols = 1
@@ -4418,34 +4422,45 @@ class ThumbGrid(ttk.Frame):
         c.create_rectangle(x0 + 4, y1 - 6, x0 + 4 + (x1 - x0 - 8) * frac, y1 - 3, fill=color, outline="", tags=(f"prog:{item}",))
 
     def set_thumb(self, item, image, state):
-        o = self._orient(item)
-        self.thumbs[item] = (self._photo(image, o), state, image, o)
+        look = self._look(item)
+        self.thumbs[item] = (self._photo(item, image, look), state, image, look)
         self._draw_picture(item)
 
     def _orient(self, item):
         return self.orient(item) if self.orient is not None else (False, 0, "")
 
-    def _photo(self, image, o):
-        """The thumbnail as the view shows the image: o = (mirrored left-right, quarter turns clockwise, badge): turned, then mirrored
-        (see XlefViewer._orient_picture)."""
+    def _look(self, item):
+        """(its orient(), its overlay's key): what its PhotoImage depends on besides the picture itself."""
+        return self._orient(item), (self.overlay[0](item) if self.overlay is not None else None)
+
+    def _photo(self, item, image, look):
+        """The thumbnail as the view shows the image: its overlay drawn on (if any), then, by o = look[0] = (mirrored left-right,
+        quarter turns clockwise, badge), turned, then mirrored (see XlefViewer._orient_picture)."""
         if image is None:
             return None
+        o, key = look
+        if key is not None:
+            image = self.overlay[1](item, image)
         image = turned(image, o[1])
         if o[0]:
             image = image.transpose(Image.FLIP_LEFT_RIGHT)
         return ImageTk.PhotoImage(image, master=self.canvas)
 
     def update_orientation(self, items=None):
-        """The flip or rotation of these images (default: all) may have changed: their pictures and badges redrawn if so."""
+        """The flip or rotation of these images (default: all), or what is drawn over them (their annotations), may have changed: their
+        pictures and badges redrawn if so (from the thumbnails in memory: nothing is read)."""
         if items is None:
             items = [row[1] for row in self.rows if row[0] == "image"]
         for item in items:
-            o = self._orient(item)
+            look = self._look(item)
             t = self.thumbs.get(item)
-            if t is not None and t[3] != o:
-                self.thumbs[item] = (self._photo(t[2], o), t[1], t[2], o)
-            if self.drawn_orient.get(item) != o:
+            remade = t is not None and t[3] != look
+            if remade:
+                self.thumbs[item] = (self._photo(item, t[2], look), t[1], t[2], look)
+            if remade or self.drawn_orient.get(item) != look[0]:
                 self._draw_picture(item)
+
+    refresh_overlays = update_orientation
 
     def set_selected(self, item):
         if item == self.selected:
@@ -4929,7 +4944,8 @@ class XlefViewer:
         self.tree.bind("<Double-Button-1>", lambda e: self._cancel_rename_job(), add="+")
         self.thumb_grid = ThumbGrid(tree_frame, on_click=self.select_item, on_menu=lambda item, x, y: self._item_menu(item, x, y),
                                     on_drop=self._grid_drop,
-                                    name_tip=self._grid_tip_text, mark_text=self._mark_text, orient=self._thumb_orient)
+                                    name_tip=self._grid_tip_text, mark_text=self._mark_text, orient=self._thumb_orient,
+                                    overlay=(self._thumb_ann_key, self._thumb_annotations))
         self.grid_marks_job = None   # (the grid's red *s redrawn once, after a change to what is unsaved: see _place_unsaved_mark)
         self.thumb_gen = 0           # bumped for each experiment opened: thumbnails made for an earlier one are dropped
         self.channels_on = {}        # channel names -> on/off: the switches last set for images of those channels (see show_entry)
@@ -8055,6 +8071,45 @@ class XlefViewer:
         badge = ", ".join(["flipped"] * flipped + [f"{q * 90}°"] * bool(q))
         return bool(self.flip_x.get()) ^ flipped, (-q) % 4 if flipped else q, badge
 
+    def _thumb_ann_key(self, item):
+        """For the thumbnail grid: None (Show annotations off, or nothing to draw on this image's thumbnail), else a value that changes
+        with any of its visible annotations (texts left out: at thumbnail size their words would cover the picture)."""
+        e = self.entries.get(item)
+        if e is None or not e.pixel_um or not e.width or not e.height or not self.show_annotations.get():
+            return None
+        key = tuple((tuple(a.attrs.items()), tuple(a.verts)) for a in e.annotations if a.visible and a.kind != "text")
+        return key or None
+
+    def _thumb_annotations(self, item, image):
+        """An image's thumbnail with its visible annotations drawn on it (no texts): outlines and lines in their colours, about 1.5 px
+        wide (drawn at twice the size, then shrunk, so that they are smooth), at least a pixel long however small they are."""
+        e = self.entries[item]
+        w, h = image.size
+        k = 2
+        layer = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        sx, sy = w * k / e.width, h * k / e.height
+        um = 1e6 / e.pixel_um
+        for a in e.annotations:
+            if not a.visible or a.kind == "text":
+                continue
+            pts = [((e.width / 2 + x * um) * sx, (e.height / 2 + y * um) * sy) for x, y in a.points()]
+            if not pts:
+                continue
+            if a.kind in ("rectangle", "ellipse") and len(pts) >= 3:
+                pts.append(pts[0])
+            try:
+                if len(pts) >= 2 and max(abs(p[0] - pts[0][0]) + abs(p[1] - pts[0][1]) for p in pts) >= 1:
+                    draw.line(pts, fill=a.color, width=3, joint="curve")
+                else:                                       # (smaller than a pixel: a dot, so that it is still seen)
+                    x, y = pts[0]
+                    draw.ellipse((x - 1.5, y - 1.5, x + 1.5, y + 1.5), fill=a.color)
+            except ValueError:                              # (a colour PIL doesn't know)
+                continue
+        out = image.convert("RGBA")
+        out.alpha_composite(layer.resize((w, h), Image.BOX))
+        return out.convert("RGB")
+
     @staticmethod
     def _flip_key(entry):
         key = os.path.normcase(os.path.normpath(entry.xlif_path))
@@ -9820,10 +9875,13 @@ class XlefViewer:
             self.selected = None
             self.set_tool(None)
         self._draw_annotations()
+        self.thumb_grid.refresh_overlays()          # (the thumbnails' annotations, on or off)
 
     def _update_annotations_check(self):
         n = sum(a.visible for a in self.img.entry.annotations) if self.img else 0
         self.annotations_check.configure(text=f"Show annotations ({n or 'none'})")
+        if getattr(self, "thumb_grid", None) is not None:
+            self.thumb_grid.refresh_overlays()      # (only those whose annotations changed are drawn again)
         changed = any(o.unsaved for o in self._all_objects())
         for item in set(getattr(self, "unsaved_marks", {})) | set(self.projects):
             self._place_unsaved_mark(item)          # (gone after Save or Undo; a project's own, after its rename)

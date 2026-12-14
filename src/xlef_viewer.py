@@ -6,9 +6,10 @@ view of a 680 MB image reads a few tens of MB. OneDrive/SharePoint data: a file 
 of it is read, so the list marks such images and the viewer asks before opening one.
 
 Also opens, read only: a LAS X .lif (see load_lif), and an Olympus cellSens / VS200 .vsi, each scanned region of the slide an image (see
-load_vsi and vsi_reader; needs the slideio package).
+load_vsi and vsi_reader; needs the slideio package); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
+laid over it (see XlefViewer.load_rois).
 
-Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi]
+Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.tif]
 
 Metadata used: <Frame File=...> per channel (and z), ChannelScalingInfo (LAS X contrast), WideFieldChannelInfo UserDefName (channel
 names), DimensionDescription (size, pixel size). Test headless: build XlefViewer(), root.withdraw(), patch canvas.winfo_width/height,
@@ -35,7 +36,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 
 import numpy as np
 import tifffile
@@ -85,6 +86,7 @@ from open_file_dialog import ask_open_file
 import leica_luts           # (LAS X's colour maps, sampled: see lut_table)
 import app_update          # (the Update menu)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
+import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
@@ -133,6 +135,7 @@ BAND_DRAW_INTERVAL = 0.2     # s: the bands that came in are drawn at most this 
                              # must hold up neither the reading nor the next wheel click)
 READ_BUDGET = 0.3            # s: a sharper picture expected to take longer than this to read counts as slow (see XlefViewer._slow)
 LEVEL_BUDGET = 1.0           # s: the same for the pyramid's whole sharper copy (read in the background, the preview shown meanwhile)
+SLOW_RATE = 32e6 / LEVEL_BUDGET      # bytes/s: a drive that transfers less counts as slow (a typical sharper copy is 32 MB)
 RELAXED_ENLARGE = 2.5        # then the preview may be shown enlarged up to this much (preview pixels on screen) before reading
 PROBE_INTERVAL = 600         # s: a storage location's speed is measured again after this long (see StorageSpeed)
 PROBE_ROUNDS = 3             # a storage location is timed this many times, the middle result kept (see StorageSpeed.probe)
@@ -616,6 +619,7 @@ class ImageEntry:
         self.width = self.height = 0
         self.nz = 1
         self.pixel_um = None
+        self.view = None         # where it was zoomed in to when last left: (scale, cx, cy, pixel_grid); None: all of it in view
         self.z_um = None         # the step between z planes (um), when the metadata says
         self.channels = []
         self.files = {}          # (z, c) -> TIFF path
@@ -635,11 +639,23 @@ class ImageEntry:
         self.lif_block = None    # its data block, when it is an image in a .lif (or a pyramid level in a .lifext; see load_lif)
         self.read_only = False   # from a .lif: shown, never written (changes made in the viewer are only for viewing)
         self.vsi = None          # (.vsi path, scene index) when it is a scanned region of an Olympus .vsi (read only; see load_vsi)
-        self.sidecar = None      # a .vsi's: the file next to it that its edits are saved in, as they can't go into it (see write_vsi_edits)
+        self.tiff = None         # (path, 0) when it is a TIFF opened by itself, as ImageJ saves one (read only; see load_tiff)
+        self.sidecar = None      # a .vsi's or TIFF's: the file next to it that its edits are saved in, as they can't go into it (see write_vsi_edits)
 
     @property
     def path(self):
         return self.xlif_path
+
+    @property
+    def side_source(self):
+        """(file, index of the image in it) for an image whose edits go into a sidecar (a .vsi's scene, a TIFF); else None."""
+        return self.vsi or self.tiff
+
+    @property
+    def ann_um(self):
+        """The pixel size annotations are placed with (they are kept in metres): the image's own; for a TIFF that has none, 1 um stands
+        for a pixel (so nothing may be measured on it); None: no annotations."""
+        return self.pixel_um or (1.0 if self.tiff else None)
 
     @property
     def luts_changed(self):
@@ -688,6 +704,7 @@ class FolderEntry:
         self.order_changed = False   # what it lists, or their order, changed in the viewer (dragged, deleted) and not saved yet
         self.read_only = False       # from a .lif (path None, too: nothing is dragged into or out of it)
         self.vsi = False             # an Olympus .vsi (read only too, and no .xlef to save it as)
+        self.tiff = False            # an ImageJ TIFF, opened by itself (the same)
 
     @property
     def unsaved(self):
@@ -1054,6 +1071,8 @@ def count_images(path, _seen=None):
     not the images' own .xlif files."""
     if path.lower().endswith(".lif"):          # (one file: its XML lists every image)
         return sum(1 for el in _lif_header(path)[0].iter("Element") if el.find("Data/Image") is not None and el.find("Memory") is not None)
+    if imagej_tiff.is_tiff(path):
+        return 1
     seen = set() if _seen is None else _seen
     key = os.path.normcase(os.path.abspath(path))
     if key in seen:
@@ -1129,18 +1148,18 @@ def storage_notes(entries, path):
     download it), and whether LAS X made pyramids (see pyramid_note). A list of lines."""
     shown = [e for e in entries if e.width and e.files]
     n = len(shown)
-    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": []}
+    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "ij": []}
     for e in shown:
         raw = e.lif_block is not None or any(isinstance(p, RawPlane) for p in e.pages.values())
-        kinds["vsi" if e.vsi else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
+        kinds["vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
     names = {"raw": "raw data (.lof / .lif)", "ome": "OME-TIFF (all channels in one file)", "tiff": "separate TIFFs (one per channel and layer)",
-             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)"}
+             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "ij": "one TIFF (all its channels and layers)"}
     present = [k for k in kinds if kinds[k]]
     lines = []
     if present:
         lines.append("Stored as: " + (names[present[0]] if len(present) == 1 else
                                       ", ".join(f"{names[k]} {len(kinds[k])} of {n}" for k in present)))
-    tiffs = kinds["tiff"] + kinds["ome"]
+    tiffs = kinds["tiff"] + kinds["ome"] + kinds["ij"]
     found, looked = set(), 0
     for e in [tiffs[int(i * len(tiffs) / 5)] for i in range(5)] if len(tiffs) > 5 else tiffs:
         f = next(iter(e.all_files()), None)
@@ -1168,7 +1187,10 @@ def _count_folder(folder):
 
 
 # LAS X annotation types (<Annotation type=...> in an image's "Annotations" attachment), worked out from LAS X 1.15's own drawing of them.
-ANNOTATION_KINDS = {128: "measure", 2: "line", 256: "arrow", 16: "rectangle", 32: "ellipse", 512: "text"}
+# The last two are this viewer's own, for ImageJ's outlines (see XlefViewer.load_rois): only ever saved in a sidecar, never in LAS X's files.
+ANNOTATION_KINDS = {128: "measure", 2: "line", 256: "arrow", 16: "rectangle", 32: "ellipse", 512: "text", 900001: "polygon",
+                    900002: "polyline"}
+CLOSED = ("rectangle", "ellipse", "polygon")     # (drawn back to their first point, and picked by their inside)
 TWO_POINT = ("measure", "line", "arrow")     # (drawn from one end to the other; an arrow's head is at its second point)
 ANNOTATION_TYPES = {kind: t for t, kind in ANNOTATION_KINDS.items()}
 ELLIPSE_POINTS = 100     # LAS X writes an ellipse as 100 points, at angles 0, 2pi/99, ..., 2pi (the last repeats the first)
@@ -1290,6 +1312,16 @@ class Annotation:
             return [self.center]
         return [self.to_world(x, y) for x, y in self.local()]
 
+    def outline(self):
+        """points(), and the first again at the end for a polygon."""
+        pts = self.points()
+        return pts + pts[:1] if self.kind == "polygon" else pts
+
+    @property
+    def label(self):
+        """The name shown in the middle of an ImageJ outline, or ""."""
+        return self.attrs.get("roiLabel") or ""
+
     def half_size(self):
         """Half width and half height of a rectangle or ellipse, in its own (unrotated) frame, metres."""
         loc = self.local()
@@ -1319,6 +1351,20 @@ class Annotation:
         return nl.join(lines)
 
 
+ROI_WAIT = 12            # s to wait for an ImageJ ROI file before saying that it isn't coming (see XlefViewer.load_rois)
+ROI_LABEL_FONT = ("Arial", 11, "bold")       # an ImageJ outline's name
+
+
+def polygon_holds(pts, p):
+    """(whether point p is inside the polygon, its area); pts: its points, the first again at the end."""
+    inside, area = False, 0.0
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        area += x0 * y1 - x1 * y0
+        if (y0 > p[1]) != (y1 > p[1]) and p[0] < x0 + (p[1] - y0) * (x1 - x0) / (y1 - y0):
+            inside = not inside
+    return inside, abs(area) / 2
+
+
 ANNOTATIONS_BLOCK = re.compile(r'([ \t]*)(<Attachment\b[^>]*\bName="Annotations"[^>]*?)(/>|>.*?</Attachment>)', re.S)
 BACKUP_SUFFIX = ".bak"
 OLD_BACKUP_SUFFIXES = (".before_xlef_viewer.bak",)       # (what earlier versions called it: such a backup is the original too)
@@ -1330,6 +1376,8 @@ def write_annotations(xlif_path, annotations):
     element, where LAS X puts it); every other byte of the file stays as it was (encoding, BOM, line endings). A copy of the file as it
     was before the viewer first changed it is kept next to it (BACKUP_SUFFIX). The new file is checked (it must read back, with these
     annotations) and written to a temporary file first, then moved over the old one. Returns the backup's path."""
+    if any(a.kind in ("polygon", "polyline") for a in annotations):
+        raise ValueError("ImageJ outlines can't be saved in LAS X's files")
     with open(xlif_path, "rb") as f:
         raw = f.read()
     bom = raw.startswith(b"\xef\xbb\xbf")
@@ -1378,7 +1426,7 @@ def _read_text(path):
 def _write_text(path, new_text, bom):
     """Write a LAS X file the careful way: a copy of it as it was before the viewer first changed it is kept next to it (BACKUP_SUFFIX),
     and the new text goes to a temporary file first, which then replaces the old one. Returns the backup's path."""
-    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".ets")):
+    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".ets", ".tif", ".tiff")):
         raise ValueError(f"{os.path.basename(path)} is read only here")       # (never written into: see ImageEntry.read_only)
     path = _real_case(path)          # (so that the file keeps its name exactly as it is: LAS X's references are lower case)
     backup =next((path + s for s in OLD_BACKUP_SUFFIXES if os.path.exists(path + s)), path + BACKUP_SUFFIX)
@@ -1473,7 +1521,7 @@ RENAME_NOTE = ("Off: a rename changes only the name LAS X shows (in its .xlif / 
                "On: the image's .xlif and channel TIFFs, or the folder, get the new name too.")
 READING_MODES = {"auto": "Automatic (based on file read speed)", "sharp": "Always the sharpest",
                  "save": "Save reading (for a slow connection)"}
-READING_NOTE = (f"Automatic: on slower drives or network shares (speed < {32 / LEVEL_BUDGET:.0f} MB/s), images at middle zoom levels\n"     # (as _measured_slow)
+READING_NOTE = (f"Automatic: on slower drives or network shares (speed < {SLOW_RATE / 1e6:.0f} MB/s), images at middle zoom levels\n"     # (as _measured_slow)
                 "may show at lower resolution to reduce disk reads. On fast drives, sharp pictures are read at once.\n"
                 "Always the sharpest: read as soon as more detail would show. Save reading: always the slower-connection way.")
 FLIP_NOTE = ("On: flip/mirror and rotation status is saved into the section's metadata (.xlif) in a custom field, so it goes\n"
@@ -1953,15 +2001,19 @@ def _dec(v, digits=1):
 def image_properties(entry, experiment_path):
     """What LAS X's Properties window shows for an image, read from its .xlif: {"header": [(label, value)], "sections": [(title,
     [lines])], "stamps": [(frame, relative s, clock, date)]}. Parts LAS X stores only as codes this viewer can't name are left out."""
-    if entry.vsi:                   # (an Olympus .vsi: what slideio gives, no LAS X metadata)
-        header = [("Image", entry.name), ("File Location", entry.vsi[0]),
+    if entry.side_source:           # (an Olympus .vsi: what slideio gives, no LAS X metadata; or a TIFF)
+        header = [("Image", entry.name), ("File Location", entry.side_source[0]),
                   ("Dimensions", f"{entry.width} x {entry.height} px" + (f", {entry.nz} z planes" if entry.nz > 1 else ""))]
         if entry.pixel_um:
             header.append(("Pixel size", f"{entry.pixel_um:.4f} µm"))
         if entry.full_bytes:
             header.append(("Size", f"{entry.full_bytes / 1e6:,.1f} MB"))
         lines = [f"{c.name}: shown {c.black} to {c.white} (of 0 to {c.max_value})" for c in entry.channels]
-        return {"header": header, "sections": [("Channels (display limits from cellSens)", lines)], "stamps": []}
+        sections = [("Channels (display limits from cellSens)" if entry.vsi else "Channels", lines)]
+        if entry.tiff and entry.annotations:
+            named = [a.label for a in entry.annotations if a.label]
+            sections.append(("Annotations", [f"{len(entry.annotations)} (ImageJ ROIs, or drawn here)"] + named[:40]))
+        return {"header": header, "sections": sections, "stamps": []}
     root = ET.parse(entry.xlif_path).getroot()
     el = root.find("Element")
     n = len(entry.channels)
@@ -2206,6 +2258,7 @@ def load_lif(path):
     return project
 
 
+# (What follows is for a .vsi's scenes, and the same for a TIFF, which is one image: "the .vsi" is either. See ImageEntry.side_source.)
 VSI_EDITS_SUFFIX = ".edits.json"     # a .vsi's sidecar: "Image_B3.vsi.edits.json" next to "Image_B3.vsi"
 
 
@@ -2229,7 +2282,7 @@ def _vsi_changes(entry):
     chans = [{k: c[k] for k in c if c[k] != o[k]} for c, o in zip(now["channels"], orig["channels"])]
     if any(chans):
         out["channels"] = chans
-    if now["annotations"]:
+    if now["annotations"] != orig["annotations"]:        # (a TIFF's may have come with some: an overlay saved in it)
         out["annotations"] = now["annotations"]
     return out
 
@@ -2267,6 +2320,8 @@ def apply_vsi_edits(entry, scene):
         if "black" in c or "white" in c:
             black, white = int(c.get("black", ch.black)), int(c.get("white", ch.white))
             ch.black, ch.white = ch.saved_black, ch.saved_white = max(0, black), min(ch.max_value, max(black + 1, white))
+    if "annotations" not in scene:
+        return
     notes = [Annotation({str(k): str(v) for k, v in a["attrs"].items()}, [tuple(map(float, v)) for v in a["verts"]])
              for a in scene.get("annotations") or [] if isinstance(a, dict) and "attrs" in a and "verts" in a]
     entry.annotations = notes
@@ -2279,7 +2334,7 @@ def write_vsi_edits(vsi, entries):
     temporary file first and checked to read back, then moved over the old one (whose copy is kept as .bak, as an .xlif's is)."""
     path = vsi_edits_path(vsi)
     old = read_vsi_edits(vsi) or {"scenes": []}
-    mine = {e.vsi[1]: e for e in entries}
+    mine = {e.side_source[1]: e for e in entries}
     scenes = [sc for sc in old["scenes"] if isinstance(sc, dict) and sc.get("index") not in mine]
     for index, e in sorted(mine.items()):
         changes = _vsi_changes(e)
@@ -2344,8 +2399,129 @@ def load_vsi(path):
     return project
 
 
+def load_tiff(path):
+    """A TIFF as ImageJ saves one (see imagej_tiff.describe) as a FolderEntry holding its one image: its channels (or the colors of an RGB
+    picture) with ImageJ's color maps and contrast, its slices as z planes, its overlay as annotations. Read only: edits go into a
+    sidecar, as a .vsi's do. ImageJ's planes are stored plain, one after another, so a part of one is read straight from the file (a
+    RawPlane), however large the file."""
+    info = imagej_tiff.describe(path)
+    project = FolderEntry(os.path.splitext(os.path.basename(path))[0])
+    project.read_only = project.tiff = True
+    entry = ImageEntry(project.name, path)
+    entry.tiff, entry.read_only, entry.sidecar = (path, 0), True, vsi_edits_path(path)
+    entry.width, entry.height, entry.nz = info["width"], info["height"], info["nz"]
+    entry.pixel_um, entry.z_um, entry.tiff_note = info["pixel_um"], info["z_um"], info["note"]
+    entry.full_bytes = os.path.getsize(path)
+    for ch in info["channels"]:
+        entry.channels.append(Channel(ch["name"], ch["lut"], ch["max"], ch["black"], ch["white"], named=ch["named"]))
+    for key, (kind, value) in info["planes"].items():
+        entry.files[key] = path
+        entry.pages[key] = (RawPlane(WHOLE_FILE, value, info["dtype"], (entry.height, entry.width)) if kind == "at"
+                            else TiffSample(*value) if kind == "sample" else value)
+    entry.annotations = roi_annotations(entry, info["rois"])
+    entry.vsi_scene, entry.vsi_original = entry.name, _vsi_state(entry)
+    project.children.append(entry)
+    try:
+        for scene in (read_vsi_edits(path) or {}).get("scenes", []):
+            if isinstance(scene, dict) and scene.get("index") == 0:
+                apply_vsi_edits(entry, scene)
+    except ValueError as e:
+        print(f"Not used: {e}")
+    return project
+
+
+_UNNAMED_ROI = re.compile(r"\d{3,}-\d{3,}(-\d+)*")      # ("0412-0380": the place ImageJ names an outline by when the user doesn't)
+
+
+def roi_annotations(entry, shapes):
+    """ImageJ's shapes (see imagej_tiff.parse_roi: in the image's pixels) as annotations of `entry`, with the names they were given."""
+    k = entry.ann_um * 1e-6
+    out, labelled = [], {}
+    for sh in shapes:
+        pts = [((x - entry.width / 2) * k, (y - entry.height / 2) * k) for x, y in sh["points"]]
+        kind = sh["kind"]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        centre = ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
+        if kind == "text":
+            a = Annotation.new("text", sh["color"], pts[0], [], text=sh["text"])
+        elif kind in ("rectangle", "ellipse"):
+            a = Annotation.new(kind, sh["color"], centre, [])
+            a.set_half_size((max(xs) - min(xs)) / 2, (max(ys) - min(ys)) / 2)
+        else:
+            a = Annotation.new(kind, sh["color"], centre, [(x - centre[0], y - centre[1]) for x, y in pts])
+        name = sh["name"].strip()
+        if name and kind != "text" and not _UNNAMED_ROI.fullmatch(name):
+            area = (max(xs) - min(xs)) * (max(ys) - min(ys))
+            before = labelled.get(name)
+            if before is None or area > before[0]:       # (an ROI of several outlines: its name once, on the largest)
+                if before is not None:
+                    before[1].attrs.pop("roiLabel", None)
+                a.attrs["roiLabel"] = name
+                labelled[name] = (area, a)
+        out.append(a)
+    return out
+
+
+def roi_name(entry, a):
+    """What the ROI Manager calls an annotation: its name; a text's first line; else its place, as ImageJ does ("0412-0380": y, then x), the
+    name it also gets in a .zip for ImageJ (see imagej_tiff.write_rois)."""
+    if a.label:
+        return a.label
+    if a.kind == "text" and a.text.strip():
+        return a.text.strip().split("\n")[0]
+    pts, k = a.points(), 1e6 / entry.ann_um
+    if not pts:
+        return a.kind
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return (f"{max(0, round(entry.height / 2 + (min(ys) + max(ys)) / 2 * k)):04d}-"
+            f"{max(0, round(entry.width / 2 + (min(xs) + max(xs)) / 2 * k)):04d}")
+
+
+def annotation_shapes(entry, annotations):
+    """Annotations of `entry` as ImageJ's shapes, in the image's pixels (the other way round from roi_annotations), for
+    imagej_tiff.write_rois. A turned rectangle or ellipse becomes a polygon (ImageJ's can't be turned); a measuring line, a line."""
+    k = 1e6 / entry.ann_um
+    out = []
+    for a in annotations:
+        pts = [(entry.width / 2 + x * k, entry.height / 2 + y * k) for x, y in a.points()]
+        kind = {"measure": "line", "other": "polyline"}.get(a.kind, a.kind)
+        if not pts or (kind != "text" and len(pts) < 2):
+            continue
+        if kind in ("rectangle", "ellipse"):
+            if abs(a.rotation / 90 - round(a.rotation / 90)) < 1e-9:
+                pts = [(min(x for x, _ in pts), min(y for _, y in pts)), (max(x for x, _ in pts), max(y for _, y in pts))]
+                if kind == "ellipse":                # (from its axes: its corner points needn't be at its furthest)
+                    (ha, hb), (cx, cy) = a.half_size(), a.center
+                    ha, hb = (hb, ha) if round(a.rotation / 90) % 2 else (ha, hb)
+                    cx, cy = entry.width / 2 + cx * k, entry.height / 2 + cy * k
+                    pts = [(cx - ha * k, cy - hb * k), (cx + ha * k, cy + hb * k)]
+            else:
+                kind, pts = "polygon", pts[:-1] if kind == "ellipse" else pts
+        out.append({"kind": kind, "points": pts, "name": a.label, "color": a.color, "text": a.text if kind == "text" else "",
+                    "size": abs(a.font[1])})
+    return out
+
+
+def without_repeats(entry, annotations):
+    """Those of `annotations` that `entry` doesn't have yet: the same kind, name and words, every corner within 0.02 pixel (ImageJ's files
+    keep fewer digits than this viewer)."""
+    have = {}
+    key = lambda sh: (sh["kind"], sh["name"], sh["text"], len(sh["points"]))
+    for sh in annotation_shapes(entry, entry.annotations):
+        have.setdefault(key(sh), []).append(np.array(sh["points"]))
+    out = []
+    for a in annotations:
+        sh = next(iter(annotation_shapes(entry, [a])), None)
+        if sh is None or not any(np.abs(p - sh["points"]).max() < 0.02 for p in have.get(key(sh), [])):
+            out.append(a)
+    return out
+
+
 def load_experiment(path):
-    """The .xlef (or .lif, see load_lif; or an Olympus .vsi, see load_vsi) as a FolderEntry (its images and sub-folders)."""
+    """The .xlef (or .lif, see load_lif; an Olympus .vsi, see load_vsi; or a TIFF, see load_tiff) as a FolderEntry (its images and
+    sub-folders)."""
+    if imagej_tiff.is_tiff(path):
+        return load_tiff(path)
     if path.lower().endswith(".lif"):
         return load_lif(path)
     if path.lower().endswith(".vsi"):
@@ -2739,6 +2915,8 @@ class StorageSpeed:
     """How fast each storage location (a drive, or a network share) is: the wait per read request and the transfer rate, so that
     the time a read would take can be told before it is done (see XlefViewer._slow). Not by the kind of drive: a network drive can be
     faster than a local disk, and the same one slower over wifi.
+    - Only the transfer rate decides whether a drive is slow (see SLOW_RATE): the images are large, read in few, long reads, so a long
+      wait per read (a network share at 60 ms and 100 MB/s) delays a picture little. The wait is measured and shown all the same.
     - Measured (probe) by reading a few small pieces from random places in the middle of a large image file: those are almost never
       in Windows' file cache, so this times the storage itself. Again after PROBE_INTERVAL (e.g. moved from wifi to a cable).
     - Kept up to date by the viewer's own reads (observe). One served from the cache looks too fast; the estimate then says "fast",
@@ -2754,23 +2932,29 @@ class StorageSpeed:
     def location(path):
         return os.path.normcase(os.path.splitdrive(os.path.abspath(path))[0])
 
-    def estimate(self, path, nbytes, requests, parallel=1):
-        """Seconds to read nbytes in `requests` reads, `parallel` at a time, from where `path` is; None if not measured yet."""
+    def estimate(self, path, nbytes):
+        """Seconds to transfer nbytes from where `path` is (not the waits before each read: see above); None if not measured yet."""
         e = self.found.get(self.location(path))
-        if e is None:
-            return None
-        return requests * e["latency"] / max(1, parallel) + nbytes / e["rate"]
+        return None if e is None else nbytes / e["rate"]
+
+    @staticmethod
+    def is_slow(e):
+        """What was measured (as in `found`; None: nothing) counts as slow."""
+        return e is not None and e["rate"] < SLOW_RATE
 
     def observe(self, path, nbytes, requests, parallel, seconds):
-        """A read was done: the estimate moves halfway (on a log scale) to what it took."""
+        """A read was done: the estimate moves halfway (on a log scale) to what it took, the wait and the rate each by its share of
+        the time expected (so that slow small reads, nearly all waiting, don't make the transfer rate look slow)."""
         with self.lock:
             e = self.found.get(self.location(path))
             if e is None or seconds <= 0:
                 return
-            predicted = requests * e["latency"] / max(1, parallel) + nbytes / e["rate"]
-            f = min(10.0, max(0.1, seconds / max(predicted, 1e-6))) ** 0.5
-            e["latency"] *= f
-            e["rate"] /= f
+            waiting = requests * e["latency"] / max(1, parallel)
+            predicted = max(waiting + nbytes / e["rate"], 1e-6)
+            f = min(10.0, max(0.1, seconds / predicted)) ** 0.5
+            share = min(1.0, waiting / predicted)
+            e["latency"] *= f ** share
+            e["rate"] /= f ** (1 - share)
 
     def due(self, path):
         """Not measured yet (or not for PROBE_INTERVAL), and not being measured now."""
@@ -2951,8 +3135,13 @@ def lof_data_start(path):
     return _LOF_STARTS[key]
 
 
+WHOLE_FILE = "file"      # a RawPlane's `block` for a plane `at` bytes into the file itself (a TIFF's: see load_tiff)
+
+
 def raw_start(path, page):
     """Where a RawPlane's pixels start in its file."""
+    if page.block == WHOLE_FILE:
+        return page.at
     return (lof_data_start(path) if page.block is None else lif_block_start(path, page.block)) + page.at
 
 
@@ -4797,6 +4986,9 @@ class XlefViewer:
         self.enlarge_method = self.settings.get("enlarge_method", "mitchell")     # (zoomed-in pixels: see ENLARGE_METHODS)
         if self.enlarge_method not in ENLARGE_METHODS:
             self.enlarge_method = "mitchell"
+        self.roi_manager = None              # the ROI Manager window, while it is open (see RoiManager)
+        self.roi_over = self.roi_tip = None  # the outline under the mouse (on the image, or in the manager's list), and its name's note
+        self.pending_rois = {}               # normcase(image's path) -> ROI files dropped with it, loaded once it is open (see on_drop)
         self.asking_download = False         # (the download question is open: see _full_res_allowed)
         self.on_demand = False               # "Download on demand" picked: zooming in on any section downloads what it needs, unasked,
         self.on_demand_step = None           # at this resolution (None: full; else a pyramid copy's 1/step), until the viewer closes
@@ -4855,6 +5047,8 @@ class XlefViewer:
         fm = tk.Menu(menu, tearoff=0, postcommand=self._update_file_menu)
         self.file_menu = fm
         fm.add_command(label="Open (recent or browse)...", accelerator="Ctrl+O", command=self.ask_open)
+        fm.add_command(label="Load ImageJ ROIs (.roi, .zip)...", command=self.ask_rois)
+        fm.add_command(label="Save annotations as ImageJ ROIs (.zip)...", command=self.save_rois)
         fm.add_command(label="Export image (PNG, JPEG, TIFF, SVG)...", command=self.export_image)
         fm.add_command(label="Save view as PNG (as on screen)...", command=self.save_view)
         fm.add_command(label=PYRAMID_MENU, command=self.make_pyramids_command)
@@ -4868,6 +5062,8 @@ class XlefViewer:
         vm = tk.Menu(menu, tearoff=0)
         vm.add_command(label="Fit to window", accelerator="Home", command=self.fit)
         vm.add_command(label="Actual pixels (1:1)", command=lambda: self.zoom_to(1.0))
+        vm.add_separator()
+        vm.add_command(label="ROI Manager", command=self.open_roi_manager)
         menu.add_cascade(label="View", menu=vm)
         # (a menu of its own, to be found easily; a command straight on the menu bar would not show on macOS, whose menu bar has only menus)
         um = tk.Menu(menu, tearoff=0)
@@ -5554,6 +5750,8 @@ class XlefViewer:
             if isinstance(w, tk.Toplevel):
                 w.configure(background=PAL["bg"])
         self._tree_tag_colors()
+        if self.roi_manager is not None:
+            self.roi_manager.colors()
         self.show_view_mode()
         self._style_z_buttons()
         self.set_tool(self.tool)
@@ -5566,8 +5764,197 @@ class XlefViewer:
     def on_drop(self, event):
         names = self.root.tk.splitlist(event.data)
         if names:
-            self.root.after(10, lambda: self.open_xlef(names[0]))
+            self.root.after(10, lambda: self.files_dropped(names))
         return event.action
+
+    def files_dropped(self, names):
+        """Files dragged onto the window: ImageJ ROI files (.roi, .zip) are laid over the image on show, or over the one image dropped with
+        them once it is open; the others are opened (several TIFFs at once; else the first)."""
+        rois = [f for f in names if f.lower().endswith(imagej_tiff.ROI_EXTENSIONS)]
+        others = [f for f in names if f not in rois]
+        tiffs = [f for f in others if imagej_tiff.is_tiff(f)]
+        images = tiffs if tiffs and len(tiffs) == len(others) else others[:1]
+        if rois and not images:
+            self.load_rois(rois)
+            return
+        if rois and len(images) == 1:
+            self.pending_rois[os.path.normcase(os.path.normpath(images[0]))] = rois
+        for f in images:
+            self.open_xlef(f)
+        if rois and len(images) > 1:
+            messagebox.showinfo("ImageJ ROIs", "Several images were dropped with the ROI files, so which one they belong to can't be told.\n\n"
+                                               "Show the image, then drop its ROI files on the window.", parent=self.root)
+
+    def _tiff_opened(self, pid):
+        """A TIFF was just opened: ROI files dropped with it are loaded; else, if its folder has some, the status line says how."""
+        if self._pending_rois(pid):
+            return
+        entry = next(iter(self._entries_of(pid).values()), None)
+        note = getattr(entry, "tiff_note", None)
+        if entry is not None and not entry.annotations:
+            n = len(imagej_tiff.rois_beside(self.projects[pid]["path"]))
+            if n:
+                note = " ".join(filter(None, [note, f"Its folder has {n} ROI or .zip file{'s' * (n != 1)}: drag the ones you want onto the "
+                                                    "image, or File > Load ImageJ ROIs."]))
+        if note:
+            self._say_when_shown(entry, f"{self.projects[pid]['name']}: {note}")
+
+    def _say_when_shown(self, entry, text, tries=240):
+        """Put `text` in the status line once `entry`, if it is the image on show, has been read (until then the line tells how far the
+        reading is, and would write over it); not at all if another image is shown first."""
+        if self.img is not None and self.img.entry is not entry:
+            return
+        if self.img is not None and not self.img.complete(self.z) and tries:
+            self.root.after(250, lambda: self._say_when_shown(entry, text, tries - 1))
+            return
+        self.root.after(100, lambda: self.status.config(text=text) if self.img is None or self.img.entry is entry else None)
+
+    def _pending_rois(self, pid):
+        """Load the ROI files that were dropped together with this project's image. True if there were any."""
+        files = self.pending_rois.pop(os.path.normcase(os.path.normpath(self.projects[pid]["path"])), None)
+        entry = next(iter(self._entries_of(pid).values()), None)
+        if not files or entry is None:
+            return False
+        self.load_rois(files, entry)
+        return True
+
+    def ask_rois(self, entry=None):
+        """File > Load ImageJ ROIs (or an image's right-click menu): pick one or more ROI files; the dialog starts in the image's folder."""
+        entry = entry or (self.img.entry if self.img is not None else None)
+        if not self._rois_fit(entry):
+            return
+        files = filedialog.askopenfilenames(parent=self.root, title=f"ImageJ ROIs to lay over {entry.name}",
+                                            initialdir=os.path.dirname(entry.side_source[0]),
+                                            filetypes=[("ImageJ ROIs", "*.zip *.roi"), ("All files", "*.*")])
+        if files:
+            self.load_rois(list(files), entry)
+
+    def save_rois(self, entry=None):
+        """File > Save annotations as ImageJ ROIs (or an image's right-click menu): its annotations as they are now, into a .zip that
+        ImageJ's ROI Manager opens (and this viewer loads). Any image's, a LAS X one's too. It is a copy: Save all still keeps the
+        annotations with the image."""
+        entry = entry or (self.img.entry if self.img is not None else None)
+        shown = [a for a in entry.annotations if a.visible] if entry is not None and entry.ann_um else []
+        shapes = annotation_shapes(entry, shown) if shown else []
+        if not shapes:
+            messagebox.showinfo("ImageJ ROIs", "Open an image that has annotations first." if entry is None else
+                                f"{entry.name} has no annotations to save.", parent=self.root)
+            return
+        files = entry.all_files()
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title=f"Save {entry.name}'s annotations as ImageJ ROIs", defaultextension=".zip",
+            initialdir=os.path.dirname(files[0]) if files else None, initialfile=f"{file_stem(entry.name)}_ROIs.zip",
+            filetypes=[("ImageJ ROIs", "*.zip")])
+        if not path:
+            return
+        try:
+            names = imagej_tiff.write_rois(path, shapes)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("ImageJ ROIs", f"Not saved: {e}", parent=self.root)
+            return
+        self.status.config(text=f"{entry.name}: {len(names)} annotation{'s' * (len(names) != 1)} saved as ImageJ ROIs in "
+                                f"{os.path.basename(path)} (open it in ImageJ with the image: File > Open, or drag it in)")
+
+    def _rois_fit(self, entry):
+        """Whether ImageJ ROIs can be laid over `entry`; if not, says why."""
+        if entry is None:
+            messagebox.showinfo("ImageJ ROIs", "Open the image they belong to first, then drop the ROI files on it.", parent=self.root)
+            return False
+        if entry.side_source is None or not entry.ann_um or not entry.width:
+            messagebox.showinfo("ImageJ ROIs", f"ImageJ ROIs can be laid over a TIFF or an Olympus .vsi image, but {entry.name} is "
+                                + ("in a LAS X experiment, whose files have no place for them." if entry.side_source is None
+                                   else "an image without a size or pixel size."), parent=self.root)
+            return False
+        return True
+
+    def load_rois(self, files, entry=None):
+        """Lay the outlines in these ImageJ ROI files over `entry` (default: the image on show), as annotations: added to the ones there
+        (an outline that is there already is left out), undone by one Undo, and kept by Save in the image's sidecar.
+        Each file is read in a thread of its own, however small: one that is online-only on a file server (its OneDrive has to download it
+        first) can keep a read waiting for minutes, or for good, and the window must not wait with it. The files are added together once
+        all are in; after ROI_WAIT seconds, those that are in, the user is told of the others, and each is added if it comes after all."""
+        entry = entry or (self.img.entry if self.img is not None else None)
+        if not self._rois_fit(entry):
+            return
+        waiting, started, told = {}, time.monotonic(), []
+
+        def read(f, out):
+            try:
+                out["cloud"] = bool(getattr(os.stat(f), "st_file_attributes", 0) & _CLOUD_ONLY_ATTRS)
+                out["got"] = imagej_tiff.read_rois(f)
+            except Exception as e:                  # (a bad file: said, with the others' outlines still loaded)
+                out["error"] = e
+        for f in files:
+            waiting[f] = {}
+            threading.Thread(target=read, args=(f, waiting[f]), daemon=True).start()
+
+        def poll():
+            if self._item_of(entry) is None:        # (the image was closed meanwhile)
+                return
+            late = time.monotonic() - started > ROI_WAIT
+            ready = [f for f, out in waiting.items() if "got" in out or "error" in out]
+            if ready and (late or len(ready) == len(waiting)):
+                self._add_rois(entry, [(f, waiting.pop(f)) for f in ready])
+            if not waiting:
+                return
+            names = ", ".join(os.path.basename(f) for f in waiting)
+            if late and not told:
+                told.append(True)
+                cloud = any(out.get("cloud") for out in waiting.values())
+                self.status.config(text=f"Still waiting for {names}")
+                messagebox.showwarning("ImageJ ROIs", f"Not read yet: {names}\n\n" + (
+                    "It is online-only on the computer that shares it, whose OneDrive has to download it first and isn't answering. On that "
+                    "computer, check that OneDrive is running and signed in, then right-click the file > Always keep on this device."
+                    if cloud else "The drive it is on isn't answering.")
+                    + "\n\nYou can go on working: it is loaded if it arrives while this image is open.", parent=self.root)
+            elif not told and time.monotonic() - started > 0.5:
+                self.status.config(text=f"Reading {names} ...")
+            self.root.after(1000 if told else 50, poll)
+        poll()
+
+    def _add_rois(self, entry, read):
+        """The outlines read from ROI files ([(file, {"got": read_rois' answer} or {"error": why not})]), added to `entry`: see load_rois."""
+        shapes, skipped, failed = [], [], []
+        for f, out in read:
+            if "error" in out:
+                failed.append(f"{os.path.basename(f)}: {out['error']}")
+                continue
+            shapes += out["got"][0]
+            skipped += out["got"][1]
+        w, h = entry.width, entry.height
+        outside = [sh for sh in shapes if not any(0 <= x <= w and 0 <= y <= h for x, y in sh["points"])]
+        if outside and not messagebox.askokcancel(
+                "ImageJ ROIs", f"{len(outside)} of the {len(shapes)} outlines {'is' if len(outside) == 1 else 'are'} entirely outside "
+                f"{entry.name} ({w} x {h} pixels), so they may have been drawn on another image, or on it at another size.\n\nLoad them anyway?",
+                parent=self.root):
+            return
+        new = without_repeats(entry, roi_annotations(entry, shapes))
+        if new:
+            entry.undo = getattr(entry, "undo", [])[-49:] + [[Annotation(a.attrs, a.verts) for a in entry.annotations]]    # (see _remember)
+            self.history = self.history[-199:] + [("ann", entry)]
+            entry.annotations.extend(new)
+            if not self.show_annotations.get():
+                self.show_annotations.set(True)
+                self.on_annotations_toggle()
+            if self.img is not None and self.img.entry is entry:
+                self._changed()
+            else:
+                entry.annotations_changed = True
+                self._label_item(self._item_of(entry))
+                self._update_annotations_check()
+        if shapes:
+            self.open_roi_manager()
+        again = len(shapes) - len(new)
+        names = [a.label for a in new if a.label]
+        self._say_when_shown(entry, f"{entry.name}: {len(new)} ImageJ outline{'s' * (len(new) != 1)} loaded"
+                           + (f" ({', '.join(names[:6])}{', ...' if len(names) > 6 else ''})" if names else "")
+                           + (f", {again} there already" if again else "") + (". Save all keeps them with the image." if new else ""))
+        if skipped or failed:
+            kinds = sorted({why for _, why in skipped})
+            messagebox.showwarning("ImageJ ROIs", "\n".join(
+                failed + ([f"{len(skipped)} ROI{'s' * (len(skipped) != 1)} can't be shown here ({', '.join(kinds)}): "
+                           + ", ".join(n for n, _ in skipped[:8]) + (", ..." if len(skipped) > 8 else "")] if skipped else [])),
+                parent=self.root)
 
     # --- settings
 
@@ -5820,8 +6207,8 @@ class XlefViewer:
     def _ask_open_file(self, details):
         return ask_open_file(
             self.root, self.settings["recent_files"], title="Open a Leica experiment", noun="experiment",
-            filetypes=[("Leica experiment or Olympus .vsi", "*.xlef *.xlif *.lif *.vsi"), ("Leica experiment", "*.xlef *.xlif *.lif"),
-                       ("Olympus cellSens", "*.vsi"), ("All files", "*.*")],
+            filetypes=[("Leica, Olympus or TIFF", "*.xlef *.xlif *.lif *.vsi *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
+                       ("Olympus cellSens", "*.vsi"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
             columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False),
                      ("folder", "Folder", 420, "w", True), ("when", "Modified", 130, "w", False)],
             details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None,
@@ -5838,7 +6225,14 @@ class XlefViewer:
             if os.path.normcase(project["path"]) == os.path.normcase(path):
                 self.tree.selection_set(pid)
                 self.tree.see(pid)
+                if project.get("root") is not None:        # (else once it is read: see _experiment_read)
+                    self._pending_rois(pid)
                 return
+        if imagej_tiff.is_tiff(path) and needs_asking_all([path]) and not messagebox.askokcancel(
+                "Download from OneDrive?", f"{os.path.basename(path)} is online-only: opening it downloads all of it "
+                f"({size_text(os.path.getsize(path))}).", parent=self.root):
+            self.pending_rois.pop(os.path.normcase(path), None)
+            return
         if offer_copy and path.lower().endswith(".lif"):  # (saved as an .xlef before, see save_as_xlef: that copy can be edited)
             copy_path = self._xlef_copy_of(path)
             if copy_path:
@@ -5883,6 +6277,7 @@ class XlefViewer:
         if placeholder is not None and self.tree.exists(placeholder):
             self.tree.delete(placeholder)
         if error is not None:
+            self.pending_rois.pop(os.path.normcase(path), None)
             self.tree.delete(pid)
             self.projects.pop(pid)
             self.thumb_grid.set_items(self._grid_rows_all(), message="No images" if self.projects else "Open an experiment", keep=True)
@@ -5913,6 +6308,8 @@ class XlefViewer:
         elif self.img is None:
             self.show_message("Select an image" if mine else "No images in this experiment")
             self._start_slide(pid)
+        if experiment.tiff:
+            self._tiff_opened(pid)
         if self.projects[pid].get("offer_pyramids") and not experiment.read_only:
             self.root.after(800, lambda: self._offer_pyramids(pid))        # (after the first image has begun to load)
 
@@ -6285,7 +6682,7 @@ class XlefViewer:
 
     def _is_lif_project(self, pid):
         root = self.projects.get(pid, {}).get("root")
-        return root is not None and root.read_only and not root.vsi
+        return root is not None and root.read_only and not root.vsi and not root.tiff
 
     def save_as_xlef_command(self):
         """File > Save as .xlef...: for the .lif of the selected row, or the only experiment open."""
@@ -6870,7 +7267,8 @@ class XlefViewer:
         root = self.projects[pid].get("root")
         if root is None or not root.read_only:
             return self.projects[pid]["name"]
-        return self.projects[pid]["name"] + ("   (.vsi)" if root.vsi else "   (.lif: read only)")      # (a .vsi's edits: in its sidecar)
+        return self.projects[pid]["name"] + ("   (.vsi)" if root.vsi else "   (TIFF)" if root.tiff else "   (.lif: read only)")   # (a .vsi's
+        # or TIFF's edits: in its sidecar)
 
     def _grid_rows_all(self):
         """The thumbnail grid's rows: each open project under a heading of its own (a line across, its name), then its folders and
@@ -7252,7 +7650,24 @@ class XlefViewer:
         self.status.config(text=note.split("\n")[0])
         messagebox.showinfo("Zoomed-out brightness corrected", note, parent=self.root)     # (once per bit depth, ever: worth a box)
 
+    def _remember_view(self):
+        """The zoom and place of the image on show, kept with its section for when it is shown again (see _restore_view), until its
+        project is closed."""
+        if self.glide is not None:                      # (still gliding: where it was going)
+            self._set_zoom(self.glide["target"], self.glide["x"], self.glide["y"])
+        fitted = self.scale <= self.fit_scale * (1 + 1e-6)
+        self.img.entry.view = None if fitted else (self.scale, self.cx, self.cy, self.pixel_grid)
+
+    def _restore_view(self):
+        """The image just opened as it was when last left; all of it in view the first time, or if it was then."""
+        self.fit(redraw=False)
+        if self.img.entry.view is not None:
+            self.scale, self.cx, self.cy, self.pixel_grid = self.img.entry.view
+            self.clamp_view()
+
     def _close_image(self):
+        if self.img:
+            self._remember_view()
         self.generation += 1
         self.overview_token += 1
         self.overview_prefetch = None
@@ -7276,7 +7691,8 @@ class XlefViewer:
         self.rotate_button.configure(state=tk.DISABLED)
         self.last_view_rgb = self.base_view = None
         self.shrunk.clear()
-        self.selected = self.ann_drag = self.hover_ann = None
+        self.selected = self.ann_drag = self.hover_ann = self.roi_over = None
+        self._hide_roi_tip()
         self._each_canvas(lambda: self.canvas.delete("all"))
         self.cursor_label.config(text="")
         self._show_cursor_values([])
@@ -7373,7 +7789,11 @@ class XlefViewer:
         """Show `entry`. full_res_ok: may its large online-only full-resolution files be downloaded when zooming in needs them (True:
         agreed to already; None: ask then; False: no)."""
         self.full_res_ok = full_res_ok
-        entry.full_res_declined = False        # (Cancel in the download question lasts until the section is opened again)
+        if self.img is not None and self.img.entry is entry:
+            self._remember_view()
+        if entry.view is None:
+            entry.full_res_declined = False    # (Cancel in the download question lasts until the section is opened again; one that opens
+            #                                     zoomed in, as it was left, doesn't ask again just for being clicked on)
         self._download_first(next((i for i, x in self.entries.items() if x is entry), None))
         if entry.warning:
             self.root.after_idle(lambda: self._warn_about(entry))
@@ -7403,6 +7823,7 @@ class XlefViewer:
         self.flip_one_check.configure(state=tk.NORMAL)
         self.rotate_one.set(self._section_flipped(entry, "rotated"))
         self.rotate_button.configure(state=tk.NORMAL)
+        self._restore_view()            # (here too: separated channels may be laid out anew next, which looks at whether all is in view)
         self._build_channel_controls()
         self._update_annotations_check()
         if entry.nz > 1 or getattr(entry, "vsi_efi", None):
@@ -7418,7 +7839,7 @@ class XlefViewer:
         else:
             self.z_frame.pack_forget()
         self._style_z_buttons()
-        self.fit(redraw=False)
+        self._restore_view()
         if instant and self.img.complete(self.z):
             self.loading = False
             self.redraw()
@@ -8075,7 +8496,7 @@ class XlefViewer:
         """For the thumbnail grid: None (Show annotations off, or nothing to draw on this image's thumbnail), else a value that changes
         with any of its visible annotations (texts left out: at thumbnail size their words would cover the picture)."""
         e = self.entries.get(item)
-        if e is None or not e.pixel_um or not e.width or not e.height or not self.show_annotations.get():
+        if e is None or not e.ann_um or not e.width or not e.height or not self.show_annotations.get():
             return None
         key = tuple((tuple(a.attrs.items()), tuple(a.verts)) for a in e.annotations if a.visible and a.kind != "text")
         return key or None
@@ -8089,14 +8510,14 @@ class XlefViewer:
         layer = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
         sx, sy = w * k / e.width, h * k / e.height
-        um = 1e6 / e.pixel_um
+        um = 1e6 / e.ann_um
         for a in e.annotations:
             if not a.visible or a.kind == "text":
                 continue
             pts = [((e.width / 2 + x * um) * sx, (e.height / 2 + y * um) * sy) for x, y in a.points()]
             if not pts:
                 continue
-            if a.kind in ("rectangle", "ellipse") and len(pts) >= 3:
+            if a.kind in CLOSED and len(pts) >= 3:
                 pts.append(pts[0])
             try:
                 if len(pts) >= 2 and max(abs(p[0] - pts[0][0]) + abs(p[1] - pts[0][1]) for p in pts) >= 1:
@@ -8573,6 +8994,7 @@ class XlefViewer:
 
     def on_press(self, event):
         self.canvas.focus_set()
+        self._hide_roi_tip()
         if self.ann_press(event):
             return
         self.pan_start(event)
@@ -8595,18 +9017,21 @@ class XlefViewer:
     def _hover_handles(self, sx, sy):
         """The mouse at (sx, sy), or off the image (None): the hand pointer over a handle, the move pointer over an outline, and the
         handles of the shape or line under the mouse shown (hollow) when it isn't the selected one."""
-        on = sx is not None and self.img is not None and bool(self.img.entry.pixel_um) and self.show_annotations.get()
+        on = sx is not None and self.img is not None and bool(self.img.entry.ann_um) and self.show_annotations.get()
         grab = self._handle_at(sx, sy) if on else None
         hover = grab[1] if grab else self._hover_target(sx, sy) if on else None
         if hover is self.selected:
             hover = None
         over = None if grab is None else "move" if grab[0] == "move" else "handle"
+        self.point_at_roi((grab[1] if grab else self._hit(sx, sy)) if on else None)
+        if not on:
+            self._hide_roi_tip()
         if over != getattr(self, "over_handle", None):
             self.over_handle = over
             self._update_cursor()
         if hover is not getattr(self, "hover_ann", None):
             self.hover_ann = hover
-            self._draw_annotations()
+            self._each_canvas(self._draw_hover_handles)
 
     def pan_start(self, event):
         if self.glide is not None:
@@ -8633,6 +9058,7 @@ class XlefViewer:
         if not self.img:
             return
         self._hover_handles(event.x, event.y)
+        self._show_roi_tip(event.x_root, event.y_root)
         e = self.img.entry
         ix, iy = self.screen_to_image(event.x, event.y)
         if not (0 <= ix < e.width and 0 <= iy < e.height):
@@ -9283,10 +9709,9 @@ class XlefViewer:
         return self.drive_choices.get(SPEED.location(path))
 
     def _measured_slow(self, where):
-        """The drive or network share `where` (see StorageSpeed.location), as measured, counts as slow (by a typical sharper copy,
-        32 MB in 12 reads, as in _speed_note); False if not measured."""
-        e = SPEED.found.get(where)
-        return e is not None and e["latency"] * 12 + 32e6 / e["rate"] > LEVEL_BUDGET
+        """The drive or network share `where` (see StorageSpeed.location), as measured, counts as slow (it transfers less
+        than SLOW_RATE); False if not measured."""
+        return SPEED.is_slow(SPEED.found.get(where))
 
     def _ask_about_slow_drives(self):
         """A drive (or network share) that an open project is on was measured as slow: say so, once, and ask whether to optimize
@@ -9309,8 +9734,8 @@ class XlefViewer:
             self.asking_slow = True
             try:
                 answer = ask_choice(self.root, "Slow storage", (
-                    f"Reading from {name} is slow: {e['latency'] * 1000:.0f} ms per read, {e['rate'] / 1e6:.0f} MB/s "
-                    f"(measured {PROBE_ROUNDS} times just now, the middle result kept).\n\n"
+                    f"Reading from {name} is slow: {e['rate'] / 1e6:,.1f} MB/s (measured {PROBE_ROUNDS} times just now, the middle "
+                    f"result kept). A drive counts as slow below {SLOW_RATE / 1e6:.0f} MB/s.\n\n"
                     f"Optimize the viewer for it? Then, as you zoom in, the preview is shown enlarged up to {RELAXED_ENLARGE:g} times "
                     "before a sharper picture is read, and then only the part in view, so zooming stays quick; the picture is a "
                     "little softer at in-between zooms.\n\n"
@@ -9340,8 +9765,8 @@ class XlefViewer:
         def work():
             try:
                 e = SPEED.test(f)
-                text = (f"{name} tested again: {e['latency'] * 1000:.0f} ms per read, {e['rate'] / 1e6:.0f} MB/s, "
-                        + ("still slow" if self._measured_slow(where) else "fast"))
+                text = (f"{name} tested again: {e['rate'] / 1e6:,.1f} MB/s, " + ("still slow" if SPEED.is_slow(e) else "fast")
+                        + f" (slow is below {SLOW_RATE / 1e6:.0f} MB/s)")
             except OSError as err:
                 text = f"{name} couldn't be tested again: {err}"
             self.results.put(("progress", self.generation, text))      # (the status line, from the Tk loop)
@@ -9395,7 +9820,7 @@ class XlefViewer:
         if level_helps:
             level, n = pyr[0], len(img.entry.channels) * len(img.layers(self.z))     # (the max projection: every plane is read)
             f = level.files.get((img.layers(self.z)[0], 0)) or level.files.get((0, 0))
-            slow = self._slow(SPEED.estimate(f, level.width * level.height * n, 3 * n) if f else None, LEVEL_BUDGET, f)
+            slow = self._slow(SPEED.estimate(f, level.width * level.height * n) if f else None, LEVEL_BUDGET, f)
             if not slow:
                 return (pyr[1], level) if step >= pyr[1] else (step, None)
             if self.scale * shown <= RELAXED_ENLARGE:
@@ -9408,7 +9833,7 @@ class XlefViewer:
         return step, None
 
     def _slow_full(self, step, need):
-        """The full-resolution files are on slow storage (see _slow): judged by the drive, by a typical sharper copy (32 MB in 12 reads),
+        """The full-resolution files are on slow storage (see _slow): judged by the drive, by a typical sharper copy (32 MB),
         as Settings and the project's note say ("Fast storage: sharper pictures are read as soon as you zoom in"), not by this view's
         read. (Judged by the view's own read, a large window on a fast drive counted as slow: at 29% on a 2560 x 1440 screen a view is
         ~80 MB, over READ_BUDGET, so the preview stood in, with only the middle sharp, from the view before.)"""
@@ -9416,7 +9841,7 @@ class XlefViewer:
         if f is None:
             return False
         k = len(self.img.layers(self.z))           # (the max projection: every plane is read)
-        return self._slow(SPEED.estimate(f, 32e6 * k, 12 * k), LEVEL_BUDGET, f)
+        return self._slow(SPEED.estimate(f, 32e6 * k), LEVEL_BUDGET, f)
 
     def _probe_speed(self, entry):
         """Measure, in the background, the storage of this image's full-resolution files if it is due (see StorageSpeed)."""
@@ -9425,8 +9850,8 @@ class XlefViewer:
             threading.Thread(target=SPEED.probe, args=(f,), daemon=True).start()
 
     def _speed_note(self, path):
-        """For a project's note: the measured speed of the drive or network share it is on, and whether that counts as slow (by a
-        typical sharper copy, 32 MB in 12 reads: the real decision is made for each image, see _read_plan)."""
+        """For a project's note: the measured speed of the drive or network share it is on, and whether that counts as slow (see
+        SLOW_RATE: the real decision is made for each image, see _read_plan)."""
         where = SPEED.location(path).upper() or "this drive"
         e = SPEED.found.get(SPEED.location(path))
         mode = self.settings.get("reading", "auto")
@@ -9437,9 +9862,9 @@ class XlefViewer:
         speed = f"{e['latency'] * 1000:.0f} ms per read, {e['rate'] / 1e6:.0f} MB/s"
         if self._drive_choice(path) == "normal" and self._measured_slow(SPEED.location(path)):
             return f"Slow storage ({where} measured at {speed}), read normally as you chose (Settings: Ask again about slow drives)"
-        if self._slow(SPEED.estimate(path, 32e6, 12), LEVEL_BUDGET):
-            return (f"Slow storage ({where} measured at {speed}): previews are shown enlarged up to {RELAXED_ENLARGE:g} times\n"
-                    "before sharper pictures are read")
+        if self._measured_slow(SPEED.location(path)):
+            return (f"Slow storage ({where} measured at {speed}; slow is below {SLOW_RATE / 1e6:.0f} MB/s):\n"
+                    f"previews are shown enlarged up to {RELAXED_ENLARGE:g} times before sharper pictures are read")
         return f"Fast storage ({where} measured at {speed}): sharper pictures are read as soon as you zoom in"
 
     def test_drive_speed(self):
@@ -9487,7 +9912,8 @@ class XlefViewer:
         mode = self.settings.get("reading", "auto")
         ttk.Label(body, style="Muted.TLabel", justify=tk.LEFT, text=(
             "Each drive is timed 3 times, reading bits of a large file on it, and the middle result kept. It replaces what was\n"
-            "measured before: slow storage gets the preview enlarged further before sharper pictures are read."
+            f"measured before. A drive counts as slow if its transfer rate is below {SLOW_RATE / 1e6:.0f} MB/s, whatever its wait per read:\n"
+            "its previews are then shown enlarged further before sharper pictures are read."
             + ("" if mode == "auto" else f"\nNow in Settings: {READING_MODES[mode]} (the speed isn't used)"))).pack(anchor=tk.W)
         buttons = ttk.Frame(body)
         buttons.pack(fill=tk.X, pady=(10, 0))
@@ -9520,7 +9946,7 @@ class XlefViewer:
                 if e is None:
                     tree.insert("", tk.END, values=(root.rstrip("\\") or root, kind, "", "", note, was))
                     continue
-                slow = SPEED.estimate(root, 32e6, 12) > LEVEL_BUDGET
+                slow = SPEED.is_slow(e)
                 tree.insert("", tk.END, values=(root.rstrip("\\") or root, kind, *fmt(e), "slow" if slow else "fast", was))
             if not state["finished"]:
                 label.config(text=f"Testing {state['now'] or ''} ...  ({len(rows)} of {len(drives)} drives done)")
@@ -9880,6 +10306,8 @@ class XlefViewer:
     def _update_annotations_check(self):
         n = sum(a.visible for a in self.img.entry.annotations) if self.img else 0
         self.annotations_check.configure(text=f"Show annotations ({n or 'none'})")
+        if self.roi_manager is not None:
+            self.roi_manager.refresh_soon()
         if getattr(self, "thumb_grid", None) is not None:
             self.thumb_grid.refresh_overlays()      # (only those whose annotations changed are drawn again)
         changed = any(o.unsaved for o in self._all_objects())
@@ -9898,13 +10326,13 @@ class XlefViewer:
         """Metres from the image centre (annotation coordinates) -> canvas pixels."""
         e = self.img.entry
         cw, ch = self.canvas_size()
-        px, py = e.width / 2 + p[0] * 1e6 / e.pixel_um, e.height / 2 + p[1] * 1e6 / e.pixel_um
+        px, py = e.width / 2 + p[0] * 1e6 / e.ann_um, e.height / 2 + p[1] * 1e6 / e.ann_um
         return self._to_screen((px - self.cx) * self.scale + cw / 2, (py - self.cy) * self.scale + ch / 2)
 
     def screen_to_m(self, sx, sy):
         e = self.img.entry
         ix, iy = self.screen_to_image(sx, sy)
-        return (ix - e.width / 2) * e.pixel_um * 1e-6, (iy - e.height / 2) * e.pixel_um * 1e-6
+        return (ix - e.width / 2) * e.ann_um * 1e-6, (iy - e.height / 2) * e.ann_um * 1e-6
 
     def _handles(self, a):
         """The selected annotation's handles: [(name, screen point)]. Rectangle/ellipse: 4 corners and "rotate" (above the top edge);
@@ -9922,7 +10350,10 @@ class XlefViewer:
         return []
 
     def _draw_annotations(self):
+        self.roi_boxes = None               # (they may have changed: see _near)
         self._each_canvas(self._draw_annotations_here)
+        if self.roi_manager is not None:
+            self.roi_manager.refresh_soon()
         self._show_color()                  # (a text selected, or not: the color button shows text's color, or shapes')
 
     def _draw_annotations_here(self):
@@ -9942,7 +10373,7 @@ class XlefViewer:
                 t = c.create_text(*pts[0], text=a.text, fill=col, font=a.font, anchor=self._text_anchor(), tags=tags)
                 if a.attrs.get("showBorder") == "True":
                     c.create_rectangle(*c.bbox(t), outline=col, tags=tags)
-            elif a.kind in ("rectangle", "ellipse") and len(pts) >= 3:
+            elif a.kind in CLOSED and len(pts) >= 3:
                 c.create_polygon(*[v for p in pts for v in p], outline=col, fill="", width=2, tags=tags)
             elif len(pts) >= 2:
                 c.create_line(*[v for p in pts for v in p], fill=col, width=2, tags=tags,
@@ -9957,11 +10388,14 @@ class XlefViewer:
                     label = a.length_label()
                     if label:
                         c.create_text((x0 + x1) / 2 + 10, (y0 + y1) / 2, text=label, fill=col, font=a.font, anchor=tk.W, tags=tags)
+            if a.label and len(pts) >= 2:                # (an ImageJ outline's name, in its middle)
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                c.create_text((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, text=a.label, fill=col, font=ROI_LABEL_FONT, tags=tags)
         a = self.selected
         if a is not None and a in self.img.entry.annotations:
             k = self.img.entry.annotations.index(a)
             box = c.bbox(f"a{k}")
-            if box and a.kind in ("text", "other"):
+            if box and a.kind in ("text", "other", "polygon", "polyline"):
                 c.create_rectangle(box[0] - 3, box[1] - 3, box[2] + 3, box[3] + 3, outline="white", dash=(3, 3), tags="ann")
             for name, (x, y) in self._handles(a):
                 if name == "rotate":
@@ -9975,13 +10409,105 @@ class XlefViewer:
                 box = c.bbox(f"a{self.img.entry.annotations.index(g)}")
                 if box:
                     c.create_rectangle(box[0] - 4, box[1] - 4, box[2] + 4, box[3] + 4, outline="white", dash=(3, 3), tags="ann")
-        h = getattr(self, "hover_ann", None)
-        if h is not None and h is not a and h.visible and h in self.img.entry.annotations:
+        self._draw_hover_handles()
+        for s in self._selection():
+            if s.kind in ("polygon", "polyline"):    # (it has no handles: its own outline, not only the box, says which one it is)
+                self._draw_thick(s, 4, "ann")
+        self._draw_roi_over()
+
+    def _draw_hover_handles(self):
+        """The handles of the shape or line under the mouse (see _hover_handles), on the canvas being drawn: only these are drawn anew as
+        the mouse moves, not every annotation."""
+        c, h = self.canvas, getattr(self, "hover_ann", None)
+        c.delete("annhandle")
+        if not self.img or not self.show_annotations.get():
+            return
+        if h is not None and h is not self.selected and h.visible and h in self.img.entry.annotations:
             b = Annotation(h.attrs, h.verts)
             self._normalize_rotation(b)              # (where its handles will be once it is grabbed: see _handle_at)
             for name, (x, y) in self._handles(b):
                 if name != "rotate":                 # (hollow: not selected yet)
-                    c.create_rectangle(x - 4, y - 4, x + 4, y + 4, fill="", outline="white", width=2, tags="ann")
+                    c.create_rectangle(x - 4, y - 4, x + 4, y + 4, fill="", outline="white", width=2, tags=("ann", "annhandle"))
+
+    def _draw_thick(self, a, width, tags):
+        """The annotation's outline again, thicker, on the canvas being drawn."""
+        pts = [self.m_to_screen(p) for p in a.points()]
+        if a.kind in CLOSED and len(pts) >= 3:
+            self.canvas.create_polygon(*[v for p in pts for v in p], outline=a.color, fill="", width=width, tags=tags)
+        elif len(pts) >= 2:
+            self.canvas.create_line(*[v for p in pts for v in p], fill=a.color, width=width, tags=tags)
+
+    def _draw_roi_over(self):
+        """The outline the mouse is on (on the image, or in the ROI Manager's list), thicker, on the canvas being drawn."""
+        self.canvas.delete("annover")
+        a = self.roi_over
+        if a is None or not a.visible or not self.img or a not in self.img.entry.annotations or not self.show_annotations.get():
+            return
+        if a.kind == "text":
+            box = self.canvas.bbox(f"a{self.img.entry.annotations.index(a)}")
+            if box:
+                self.canvas.create_rectangle(box[0] - 3, box[1] - 3, box[2] + 3, box[3] + 3, outline=a.color, width=2, tags=("ann", "annover"))
+        else:
+            self._draw_thick(a, 5, ("ann", "annover"))
+
+    # --- ROIs: the manager window, and the names shown under the mouse
+
+    def open_roi_manager(self):
+        """The ROI Manager (View menu; it also opens when ImageJ ROIs are loaded): the window listing the annotations of the image on show."""
+        if self.roi_manager is None:
+            self.roi_manager = RoiManager(self)
+        else:
+            self.roi_manager.show()
+
+    def point_at_roi(self, a, in_list=False):
+        """The mouse is on annotation `a` (None: on none), on the image or (in_list) in the ROI Manager's list: drawn thicker on the image,
+        and its row colored in the list."""
+        if a is not self.roi_over:
+            self.roi_over = a
+            self._each_canvas(self._draw_roi_over)
+        if self.roi_manager is not None:
+            self.roi_manager.mark(a, scroll=not in_list)
+
+    def _show_roi_tip(self, x_root, y_root):
+        """The name of the outline under the mouse, beside the pointer. Outlines without a name of their own get a note only while the ROI
+        Manager is open (the name it lists them by); a text says what it is already."""
+        a = self.roi_over
+        if a is None or a.kind == "text" or not (a.label or self.roi_manager is not None):
+            self._hide_roi_tip()
+            return
+        if self.roi_tip is None:
+            self.roi_tip = PointerTip(self.root)
+        self.roi_tip.show(roi_name(self.img.entry, a), x_root, y_root)
+
+    def _hide_roi_tip(self):
+        if self.roi_tip is not None:
+            self.roi_tip.hide()
+            self.roi_tip = None
+
+    def _roi_box(self, a):
+        """(left, top, right, bottom) of an annotation, in image pixels."""
+        e = self.img.entry
+        k = 1e6 / e.ann_um
+        xs, ys = zip(*[(e.width / 2 + x * k, e.height / 2 + y * k) for x, y in a.points()])
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def go_to_roi(self, a, zoom=False):
+        """The view moved so that annotation `a` is in it: only if its middle is off the screen; with zoom, zoomed in (or out) on it."""
+        if self.img is None or a not in self.img.entry.annotations:
+            return
+        x0, y0, x1, y1 = self._roi_box(a)
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        left, top, right, bottom = self._view_corners()
+        if not zoom and left <= x <= right and top <= y <= bottom:
+            return
+        self._stop_glide()
+        if zoom:
+            cw, ch = self.canvas_size()
+            self.scale = min(0.6 * cw / max(x1 - x0, 1), 0.6 * ch / max(y1 - y0, 1), 4.0)
+            self.pixel_grid = False
+        self.cx, self.cy = x, y
+        self.clamp_view()
+        self.schedule_redraw(0)
 
     def _handle_at(self, sx, sy):
         """What a press at canvas point (sx, sy) grabs, whatever the tool, as (name, annotation), or None: a handle within 7 px (the
@@ -9991,7 +10517,7 @@ class XlefViewer:
         if grab is not None or not self.img or not self.show_annotations.get():
             return grab
         anns = self.img.entry.annotations
-        for a in ([self.selected] if self.selected in anns else []) + anns[::-1]:
+        for a in ([self.selected] if self.selected in anns else []) + [a for _, a in reversed(self._near(sx, sy))]:
             if a.visible and self._on_outline(a, sx, sy):
                 return "move", a
         return None
@@ -10002,7 +10528,7 @@ class XlefViewer:
         if a.kind == "text":
             box = self.canvas.bbox(f"a{self.img.entry.annotations.index(a)}")
             return bool(box) and box[0] - 3 <= sx <= box[2] + 3 and box[1] - 3 <= sy <= box[3] + 3
-        tol = 6 / self.scale * self.img.entry.pixel_um * 1e-6          # (6 screen px, in metres)
+        tol = 6 / self.scale * self.img.entry.ann_um * 1e-6          # (6 screen px, in metres)
         p = self.screen_to_m(sx, sy)
         if a.kind in ("rectangle", "ellipse"):
             ha, hb = a.half_size()
@@ -10014,7 +10540,7 @@ class XlefViewer:
                 g = (x / (ha or 1e-12)) ** 2 + (y / (hb or 1e-12)) ** 2 - 1
                 d = abs(g) / (2 * np.hypot(x / (ha or 1e-12) ** 2, y / (hb or 1e-12) ** 2) or 1e-30)
             return d <= tol
-        pts = a.points()
+        pts = a.outline()
         for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
             dx, dy = x1 - x0, y1 - y0
             t = min(max(((p[0] - x0) * dx + (p[1] - y0) * dy) / (dx * dx + dy * dy or 1), 0), 1)
@@ -10032,7 +10558,7 @@ class XlefViewer:
             for name, (x, y) in self._handles(a):
                 if np.hypot(sx - x, sy - y) <= 7:
                     return name, a
-        for a in reversed(anns):
+        for _, a in reversed(self._near(sx, sy)):
             if a is self.selected or not a.visible:
                 continue
             b = Annotation(a.attrs, a.verts)
@@ -10046,10 +10572,10 @@ class XlefViewer:
         """The unselected shape or line whose handles are shown while the mouse is over it (so that they can be found and grabbed, with
         any tool), or None: a shape whose box (an ellipse's too, as its corners are its handles) is within 10 px of (sx, sy), the
         smallest of several; else a line within 10 px."""
-        tol = 10 / self.scale * self.img.entry.pixel_um * 1e-6
+        tol = 10 / self.scale * self.img.entry.ann_um * 1e-6
         p = self.screen_to_m(sx, sy)
         best = None
-        for k, a in enumerate(self.img.entry.annotations):
+        for k, a in self._near(sx, sy):
             if a is self.selected or not a.visible or not self._handles(a):
                 continue
             if a.kind in ("rectangle", "ellipse"):
@@ -10065,13 +10591,39 @@ class XlefViewer:
                 best = min(best or (np.inf, 0), (0.0, -k))
         return None if best is None else self.img.entry.annotations[-best[1]]
 
+    def _near(self, sx, sy):
+        """[(index, annotation)] of those that canvas point (sx, sy) may be on: in (or within 14 px of) the box around them and their
+        handles; always the selected one (its rotate handle is farther out) and texts (as large as their letters on screen). The mouse
+        moves over an image with a thousand ROIs, and only these few are then looked at closely."""
+        anns = self.img.entry.annotations
+        kept = getattr(self, "roi_boxes", None)
+        if kept is None or kept[0] is not anns or len(kept[1]) != len(anns):
+            boxes = np.empty((len(anns), 4))
+            for k, a in enumerate(anns):
+                if a.kind in ("rectangle", "ellipse"):
+                    ha, hb = a.half_size()
+                    pts = [a.to_world(x, y) for x, y in ((-ha, -hb), (ha, -hb), (ha, hb), (-ha, hb))]
+                else:
+                    pts = a.points() if a.kind != "text" else []
+                boxes[k] = ((min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)) if pts
+                            else (-np.inf, -np.inf, np.inf, np.inf))
+            kept = self.roi_boxes = (anns, boxes)
+        b, tol = kept[1], 14 / self.scale * self.img.entry.ann_um * 1e-6
+        x, y = self.screen_to_m(sx, sy)
+        found = np.nonzero((b[:, 0] <= x + tol) & (b[:, 2] >= x - tol) & (b[:, 1] <= y + tol) & (b[:, 3] >= y - tol))[0].tolist()
+        out = [(k, anns[k]) for k in found]
+        sel = self.selected
+        if sel is not None and sel in anns and not any(a is sel for _, a in out):
+            out = sorted(out + [(anns.index(sel), sel)], key=lambda ka: ka[0])
+        return out
+
     def _hit(self, sx, sy):
         """The visible annotation at canvas point (sx, sy), or None: the smallest one containing it (shapes count by their inside),
         a line within 6 px, a text by its box; of several, the one drawn last (on top)."""
-        tol = 6 / self.scale * self.img.entry.pixel_um * 1e-6          # (6 screen px, in metres)
+        tol = 6 / self.scale * self.img.entry.ann_um * 1e-6          # (6 screen px, in metres)
         p = self.screen_to_m(sx, sy)
         best = None
-        for k, a in enumerate(self.img.entry.annotations):
+        for k, a in self._near(sx, sy):
             if not a.visible:
                 continue
             if a.kind == "text":
@@ -10087,7 +10639,12 @@ class XlefViewer:
                 if inside:
                     best = min(best or (np.inf, None), (ha * hb, -k))
                 continue
-            pts = a.points()
+            pts = a.outline()
+            if a.kind == "polygon":
+                inside, area = polygon_holds(pts, p)
+                if inside:
+                    best = min(best or (np.inf, None), (area / 4, -k))        # (a quarter, as the shapes' ha * hb)
+                    continue
             for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
                 dx, dy = x1 - x0, y1 - y0
                 t = min(max(((p[0] - x0) * dx + (p[1] - y0) * dy) / (dx * dx + dy * dy or 1), 0), 1)
@@ -10456,8 +11013,11 @@ class XlefViewer:
         tool: see _handle_at), else
         starts drawing (with a drawing tool), or selects an annotation and starts moving it (Select). True if it was taken (else the
         press pans the view)."""
-        if not self.img or not self.img.entry.pixel_um or not self.show_annotations.get():
+        if not self.img or not self.img.entry.ann_um or not self.show_annotations.get():
             return False
+        if self.tool == "measure" and not self.img.entry.pixel_um:
+            self.status.config(text=f"{self.img.entry.name} has no pixel size, so nothing can be measured on it (in ImageJ: Image > Properties)")
+            return True
         p = self.screen_to_m(event.x, event.y)
         shift = bool(event.state & 0x0001) and self.tool in (None, "select")
         grab = self._handle_at(event.x, event.y)
@@ -10592,7 +11152,7 @@ class XlefViewer:
         self.ann_drag = None
         e = self.img.entry
         if mode == "draw":
-            tiny = (np.hypot(*np.subtract(*a.points())) if a.kind in TWO_POINT else 2 * min(a.half_size())) * 1e6 / e.pixel_um * self.scale < 4
+            tiny = (np.hypot(*np.subtract(*a.points())) if a.kind in TWO_POINT else 2 * min(a.half_size())) * 1e6 / e.ann_um * self.scale < 4
             if tiny:                                # a click without a drag: no shape
                 e.annotations.remove(a)
                 self._forget_remember(e)
@@ -10899,8 +11459,10 @@ class XlefViewer:
                      + (f"\n\nDeleted: {', '.join(e.name for e in list(deleted.values())[:5])}"
                         f"{' and more' if n_del > 5 else ''}. Their files go to the Recycle Bin (on a network drive, which has "
                         f"none: into a \"Deleted by XLEF viewer\" folder in the experiment's folder)." if n_del else ""))
-            vsi_note = (f"The edits of {len(side)} section{'s' * (len(side) != 1)} of Olympus .vsi files go into a small file next to "
-                        f"each .vsi (named like it, ending in {VSI_EDITS_SUFFIX}); the .vsi itself is never changed." if side else "")
+            kinds = " and ".join(k for k, there in (("TIFF", any(e.tiff for _, e in side)), ("Olympus .vsi", any(e.vsi for _, e in side)))
+                                 if there)
+            vsi_note = (f"The edits of {len(side)} image{'s' * (len(side) != 1)} in {kinds} files go into a small file next to each "
+                        f"(named like it, ending in {VSI_EDITS_SUFFIX}); the image file itself is never changed." if side else "")
             if not what and side:
                 text = vsi_note
             else:
@@ -10915,10 +11477,11 @@ class XlefViewer:
         failed = []
         by_vsi = {}
         for item, e in side:
-            by_vsi.setdefault(os.path.normcase(e.vsi[0]), []).append(e)
+            by_vsi.setdefault(os.path.normcase(e.side_source[0]), []).append(e)
         for key, mine in by_vsi.items():
-            vsi = mine[0].vsi[0]
-            together = [x for x in self.entries.values() if x.vsi and os.path.normcase(x.vsi[0]) == key]    # (every open scene of it)
+            vsi = mine[0].side_source[0]
+            together = [x for x in self.entries.values() if x.side_source and os.path.normcase(x.side_source[0]) == key]   # (every open
+            # scene of it)
             try:
                 write_vsi_edits(vsi, together)
                 for e in together:
@@ -11301,6 +11864,10 @@ class XlefViewer:
                 menu.add_command(label="Download higher resolution images...", command=lambda: self.download_higher_res(item))
             if self.entries[item].nz > 1 and not self.entries[item].problem:
                 menu.add_command(label="Z-stack view (side views, 3D)...", command=lambda: self.open_stack_view(self.entries[item]))
+            if self.entries[item].side_source and not self.entries[item].problem:
+                menu.add_command(label="Load ImageJ ROIs...", command=lambda: self.ask_rois(self.entries[item]))
+            if self.entries[item].ann_um and self.entries[item].annotations:
+                menu.add_command(label="Save annotations as ImageJ ROIs...", command=lambda: self.save_rois(self.entries[item]))
             pyramid = self._section_pyramid_label(self.entries[item])
             if pyramid is not None:
                 add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])
@@ -11359,7 +11926,7 @@ class XlefViewer:
             files = self.entries[item].all_files()
             if not files:
                 return None
-            return files[0] if files[0].lower().endswith(".lif") else os.path.dirname(files[0])
+            return files[0] if files[0].lower().endswith(".lif") or self.entries[item].tiff else os.path.dirname(files[0])
         if item in self.projects:
             return self.projects[item]["path"]
         target = self._disk_location(item)
@@ -11560,6 +12127,10 @@ class XlefViewer:
         if entry is not None and entry.vsi:
             messagebox.showinfo("Can't delete", "This is a scanned region of an Olympus .vsi file, which this viewer never changes.",
                                 parent=self.root)
+            return
+        if entry is not None and entry.tiff:
+            messagebox.showinfo("Can't delete", "This is a TIFF opened by itself, not part of an experiment: right-click its project to "
+                                                "close it, or delete the file in Windows Explorer.", parent=self.root)
             return
         if entry is not None and entry.read_only:
             messagebox.showinfo("Can't delete", "This image is in a .lif file, which this viewer only reads.\n\n"
@@ -12034,7 +12605,7 @@ class XlefViewer:
     def _exportable_annotations(self):
         """The image's annotations an export can include: the visible ones (it needs the pixel size to place them)."""
         e = self.img.entry if self.img else None
-        return [a for a in e.annotations if a.visible] if e is not None and e.pixel_um else []
+        return [a for a in e.annotations if a.visible] if e is not None and e.ann_um else []
 
     def _export_shapes(self, step, x0, y0, w, h):
         """The visible annotations as image_export's shapes, in the exported picture's pixels (the part from (x0, y0), w x h at `step`,
@@ -12050,7 +12621,7 @@ class XlefViewer:
         anchor = self._text_anchor()
 
         def place(p):
-            px, py = e.width / 2 + p[0] * 1e6 / e.pixel_um, e.height / 2 + p[1] * 1e6 / e.pixel_um
+            px, py = e.width / 2 + p[0] * 1e6 / e.ann_um, e.height / 2 + p[1] * 1e6 / e.ann_um
             return image_export.orient_point((px - x0) / step, (py - y0) / step, w, h, q, flipped)
 
         shapes = []
@@ -12062,7 +12633,7 @@ class XlefViewer:
             if a.kind == "text":
                 shapes.append(dict(text, x=pts[0][0], y=pts[0][1], text=a.text, anchor=anchor,
                                    border=a.attrs.get("showBorder") == "True"))
-            elif a.kind in ("rectangle", "ellipse") and len(pts) >= 3:
+            elif a.kind in CLOSED and len(pts) >= 3:
                 shapes.append({"kind": "polygon", "points": pts, "color": col, "width": 2 * k})
             elif len(pts) >= 2:
                 shapes.append({"kind": "line", "points": pts, "color": col, "width": 2 * k})
@@ -12083,6 +12654,10 @@ class XlefViewer:
                     label = a.length_label()
                     if label:
                         shapes.append(dict(text, x=(xa + xb) / 2 + 10 * k, y=(ya + yb) / 2, text=label, anchor="w"))
+            if a.label and len(pts) >= 2:
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                shapes.append(dict(text, x=(min(xs) + max(xs)) / 2, y=(min(ys) + max(ys)) / 2, text=a.label, anchor="c",
+                                   size=max(1.0, ROI_LABEL_FONT[1] * pt * k), bold=True))
         return shapes
 
     def _export_steps(self, area):
@@ -12151,7 +12726,7 @@ class XlefViewer:
                                "and text, editable e.g. in Illustrator or Inkscape.")
         else:
             ann_check.configure(state=tk.DISABLED)
-            Tooltip(ann_check, "This image has no annotations shown." if e.pixel_um else
+            Tooltip(ann_check, "This image has no annotations shown." if e.ann_um else
                                "This image's pixel size isn't known, so its annotations can't be placed.")
         ttk.Label(body, text="Format").grid(row=4, column=0, sticky="nw", padx=(0, 12), pady=(8, 0))
         fmt_box = ttk.Frame(body)
@@ -12244,11 +12819,13 @@ class XlefViewer:
             step, x0, y0, w, h = state["steps"][res.current()]
             ext = image_export.FORMATS[fmt.get()]
             suffix = "" if area.get() == "whole" else "_view"
+            if e.tiff and not suffix:
+                suffix = "_export"                  # (never the TIFF's own name)
             folder = self.settings.get("export_folder") or os.path.dirname(getattr(e, "xlif_path", "") or "") or None
             path = filedialog.asksaveasfilename(parent=dlg, title="Export as", defaultextension=ext, initialdir=folder,
                                                 initialfile=f"{file_stem(e.name)}{suffix}{ext}",
                                                 filetypes=[(dict(self.EXPORT_FORMATS)[fmt.get()], "*" + ext)])
-            if not path:
+            if not path or self._is_open_file(path, dlg):
                 return
             q = jpeg_quality() or self.JPEG_QUALITY
             self.settings.update(export_area=area.get(), export_scale_bar=bar.get(), export_format=fmt.get(),
@@ -12277,6 +12854,25 @@ class XlefViewer:
         self._keep_on_screen(dlg)
         self.export_dialog = dlg                # (for tests)
         return dlg
+
+    def _is_open_file(self, path, parent):
+        """True (and says so) if `path` is a file of an image or experiment open here: an export is a picture (8-bit color, contrast
+        applied), and written over the original it would destroy its data."""
+        name = os.path.basename(path).lower()
+        mine = {f for e in self.entries.values() for f in e.all_files()} | {p["path"] for p in self.projects.values()}
+        for f in mine:
+            if os.path.basename(f).lower() != name:
+                continue
+            try:
+                same = os.path.samefile(f, path)        # (also by another route to it: a drive letter, or the server's name)
+            except OSError:
+                same = os.path.normcase(os.path.abspath(f)) == os.path.normcase(os.path.abspath(path))
+            if same:
+                messagebox.showerror("Export", f"{os.path.basename(path)} is the original image, open in the viewer.\n\nAn export is an 8-bit "
+                                               "color picture, so writing it there would destroy the original data. Choose another name.",
+                                     parent=parent)
+                return True
+        return False
 
     def _run_export(self, path, fmt, step, x0, y0, w, h, scale_bar, quality=JPEG_QUALITY, shapes=()):
         """Write the export in a thread, with a window showing how far it has got and a Cancel button: the channels switched on read a
@@ -12379,11 +12975,275 @@ class XlefViewer:
             self.last_view_rgb = tiled
         path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".png", filetypes=[("PNG", "*.png")],
                                             initialfile=f"{self.img.entry.name}.png")
-        if path:
+        if path and not self._is_open_file(path, self.root):
             self.last_view_rgb.save(path)
 
     def run(self):
         self.root.mainloop()
+
+
+class RoiManager:
+    """A floating window listing the annotations (ImageJ ROIs, and the others) of the image on show by name, like ImageJ's ROI Manager. A
+    click selects one on the image (several with Ctrl or Shift), moving the view there if it is off screen; a double-click zooms to it.
+    What is selected, or under the mouse, on the image is so in the list too, and the other way round. The box on top keeps only the rows
+    whose name has all the words typed. A click on a column's heading sorts by it, another the other way round, a third puts the list back
+    in the image's order (kept in the settings)."""
+
+    TYPES = {"rectangle": "Rectangle", "ellipse": "Oval", "line": "Line", "measure": "Measured line", "arrow": "Arrow", "text": "Text",
+             "polygon": "Polygon", "polyline": "Open line", "other": "Other"}
+    MARKED = {"dark": ("#6b5a1e", "#ffffff"), "light": ("#ffe08a", "#000000")}         # (the row under the mouse: background, text)
+
+    def __init__(self, viewer):
+        self.viewer = viewer
+        root = viewer.root
+        self.rows = {}              # the list's rows -> annotations
+        self.row_of = {}            # id(annotation) -> row
+        self.shown = self.marked = self.job = None
+        self.ours = ()              # the rows selected by refresh, not by the user
+        win = self.win = tk.Toplevel(root)
+        win.title("ROI Manager")
+        win.transient(root)                 # (kept above the viewer)
+        win.configure(background=PAL["bg"])
+        win.minsize(200, 200)
+        win.geometry(on_screen_geometry(root, viewer.settings.get("roi_manager_geometry") or
+                                        f"280x420+{root.winfo_rootx() + max(root.winfo_width() - 320, 0)}+{root.winfo_rooty() + 90}"))
+        top = ttk.Frame(win)
+        top.pack(fill=tk.X, padx=6, pady=(6, 4))
+        ttk.Label(top, text="Search").pack(side=tk.LEFT)
+        self.search = tk.StringVar(win)
+        self.box = ttk.Entry(top, textvariable=self.search)
+        self.box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=4)
+        self.clear = ttk.Button(top, text="✕", width=3, command=lambda: self.search.set(""))
+        self.clear.pack(side=tk.LEFT)
+        self.count = ttk.Label(win, style="Muted.TLabel", anchor=tk.W)
+        self.count.pack(fill=tk.X, padx=6)
+        bar = ttk.Frame(win)
+        bar.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=6)
+        self.rename_button = ttk.Button(bar, text="Rename...", command=self.rename)
+        self.rename_button.pack(side=tk.LEFT)
+        self.delete_button = ttk.Button(bar, text="Delete", command=self.delete)
+        self.delete_button.pack(side=tk.LEFT, padx=(6, 0))
+        middle = ttk.Frame(win)
+        middle.pack(fill=tk.BOTH, expand=True, padx=6, pady=(2, 0))
+        t = self.tree = ttk.Treeview(middle, columns=("type",), selectmode="extended")
+        self._headings()
+        t.column("#0", width=170, minwidth=80)
+        t.column("type", width=80, minwidth=40, stretch=False)
+        scroll = ttk.Scrollbar(middle, command=t.yview)
+        t.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        t.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.search.trace_add("write", lambda *_: self.refresh())
+        t.bind("<<TreeviewSelect>>", self._picked)
+        t.bind("<ButtonRelease-1>", self._clicked)
+        t.bind("<Double-Button-1>", self._double)
+        t.bind("<Motion>", lambda e: viewer.point_at_roi(self.rows.get(t.identify_row(e.y)), in_list=True))
+        t.bind("<Leave>", lambda e: viewer.point_at_roi(None, in_list=True))
+        t.bind("<Delete>", lambda e: self.delete())
+        t.bind("<F2>", lambda e: self.rename())
+        self.box.bind("<Escape>", lambda e: (self.search.set(""), "break")[1])
+        self.box.bind("<Return>", lambda e: self._first())
+        self.box.bind("<Down>", lambda e: self._first())
+        win.bind(f"<{SHORTCUT}-z>", lambda e: viewer.undo_annotation())
+        win.bind(f"<{SHORTCUT}-f>", lambda e: self.box.focus_set())
+        win.bind("<Configure>", self._moved)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        if viewer.dnd_files:
+            win.drop_target_register(viewer.dnd_files)
+            win.dnd_bind("<<Drop>>", viewer.on_drop)
+        self.colors()
+        self.refresh()
+
+    def show(self):
+        if self.win.state() == "iconic":
+            self.win.deiconify()
+        self.win.lift()
+        self.refresh_soon()
+
+    def close(self):
+        if self.job is not None:
+            self.win.after_cancel(self.job)
+        self.viewer.roi_manager = None
+        self.viewer.point_at_roi(None)
+        self.viewer._save_settings()
+        self.win.destroy()
+
+    def _moved(self, event):
+        if event.widget is self.win and self.win.state() == "normal":
+            self.viewer.settings["roi_manager_geometry"] = self.win.geometry()         # (written with the other settings)
+
+    def colors(self):
+        back, text = self.MARKED[self.viewer.theme]
+        self.tree.tag_configure("marked", background=back, foreground=text)
+
+    # --- the list
+
+    HEADINGS = {"#0": "Name", "type": "Type"}
+
+    def _order(self):
+        """(the column sorted by: a key of HEADINGS, or None for the image's order; whether the other way round)"""
+        order = self.viewer.settings.get("roi_manager_sort")
+        if isinstance(order, (list, tuple)) and len(order) == 2 and order[0] in self.HEADINGS:
+            return order[0], bool(order[1])
+        return None, False
+
+    def _headings(self):
+        """The columns' headings, with an arrow on the one sorted by."""
+        by, down = self._order()
+        for c, text in self.HEADINGS.items():
+            self.tree.heading(c, text=text + ((" ▼" if down else " ▲") if c == by else ""), anchor=tk.W,
+                              command=lambda c=c: self.sort_by(c))
+
+    def sort_by(self, column):
+        """A heading was clicked: sorted by it; by it already, the other way round; then in the image's order again."""
+        by, down = self._order()
+        self.viewer.settings["roi_manager_sort"] = ([column, False] if by != column else [column, True] if not down else None)
+        self._headings()
+        self.shown = None                           # (listed anew, from the top)
+        self.refresh()
+
+    def _sorted(self, rows):
+        """[(annotation, name)] in the order chosen: names by the numbers in them ("cell 9" before "cell 10"), types then by name."""
+        by, down = self._order()
+        if by is None:
+            return rows
+
+        def name_key(row):
+            return [int(p) if k % 2 else p for k, p in enumerate(re.split(r"(\d+)", row[1].casefold()))]
+        rows = sorted(rows, key=name_key, reverse=down and by == "#0")
+        if by == "type":
+            rows.sort(key=lambda row: self.TYPES.get(row[0].kind, row[0].kind).casefold(), reverse=down)
+        return rows
+
+    def _annotations(self):
+        img = self.viewer.img
+        return img.entry.annotations if img is not None and img.entry.ann_um else []
+
+    def refresh_soon(self):
+        """refresh, once things have settled (asked for with every drawing of the annotations: while panning, dragging...)."""
+        if self.job is None:
+            self.job = self.win.after(40, self.refresh)
+
+    def refresh(self):
+        """The list and its selection as the image on show has them now."""
+        if self.job is not None:
+            self.win.after_cancel(self.job)
+            self.job = None
+        viewer, t = self.viewer, self.tree
+        if viewer.ann_drag:                         # (being moved or drawn: once it is let go of)
+            self.refresh_soon()
+            return
+        anns = self._annotations()
+        entry = viewer.img.entry if viewer.img is not None else None
+        words = self.search.get().casefold().split()
+        rows = [(a, roi_name(entry, a)) for a in anns]
+        shown = self._sorted([(a, name) for a, name in rows if all(w in name.casefold() for w in words)])
+        now = (id(entry), [(id(a), name, a.kind) for a, name in shown])
+        if now != self.shown:
+            top = t.yview()[0] if self.shown is not None and self.shown[0] == now[0] else 0
+            self.shown = now
+            t.delete(*t.get_children())
+            self.rows = {t.insert("", tk.END, text=name, values=(self.TYPES.get(a.kind, a.kind),)): a for a, name in shown}
+            self.row_of = {id(a): i for i, a in self.rows.items()}
+            self.marked = None
+            self.ours = ()                          # (emptied here, not by the user: what is selected on the image stays so)
+            t.yview_moveto(top)
+            self.mark(viewer.roi_over, scroll=False)
+        self.count.configure(text="No image open" if entry is None else f"{entry.name}: " + (
+            f"{len(shown)} of {len(rows)}" if words else f"{len(rows) or 'no'} ROI{'s' * (len(rows) != 1)}"))
+        chosen = viewer._selection() if entry is not None else []
+        ids = tuple(self.row_of[id(a)] for a in chosen if id(a) in self.row_of)
+        if set(ids) != set(t.selection()):
+            self.ours = ids
+            t.selection_set(ids)
+            if ids:
+                t.see(ids[0])
+        self._buttons(chosen)
+
+    def _buttons(self, chosen):
+        self.delete_button.configure(state=tk.NORMAL if chosen else tk.DISABLED)
+        self.rename_button.configure(state=tk.NORMAL if self._nameable(chosen) else tk.DISABLED)
+
+    def _nameable(self, chosen):
+        """One that can be given a name: not a text (it is its own), nor a LAS X image's (LAS X's files have no place for names)."""
+        return len(chosen) == 1 and chosen[0].kind != "text" and self.viewer.img.entry.side_source is not None
+
+    def mark(self, a, scroll=True):
+        """Color the row of the annotation under the mouse (None: no row)."""
+        row = self.row_of.get(id(a)) if a is not None else None
+        if row == self.marked:
+            return
+        if self.marked is not None and self.tree.exists(self.marked):
+            self.tree.item(self.marked, tags=())
+        self.marked = row
+        if row is not None:
+            self.tree.item(row, tags=("marked",))
+            if scroll:
+                self.tree.see(row)
+
+    # --- what the user does in it
+
+    def _picked(self, event=None):
+        """The selection in the list changed: the same on the image (unless it came from there: see refresh)."""
+        ids = self.tree.selection()
+        if set(ids) == set(self.ours):
+            return
+        self.ours = ids
+        viewer = self.viewer
+        if viewer.img is None:
+            return
+        if not viewer.show_annotations.get():
+            viewer.show_annotations.set(True)
+            viewer.on_annotations_toggle()
+        chosen = [self.rows[i] for i in ids if i in self.rows]
+        viewer._set_selection(chosen)
+        viewer._draw_annotations()
+        self._buttons(chosen)
+        if len(chosen) == 1:
+            viewer.go_to_roi(chosen[0])
+
+    def _clicked(self, event):
+        """A click on the row selected already: its outline in view again."""
+        a = self.rows.get(self.tree.identify_row(event.y))
+        if a is not None and self.viewer._selection() == [a]:
+            self.viewer.go_to_roi(a)
+
+    def _double(self, event):
+        a = self.rows.get(self.tree.identify_row(event.y))
+        if a is not None:
+            self.viewer.go_to_roi(a, zoom=True)
+
+    def _first(self):
+        """Enter or Down in the search box: the first ROI found."""
+        rows = self.tree.get_children()
+        if rows:
+            self.tree.focus_set()
+            self.tree.focus(rows[0])
+            self.tree.selection_set(rows[0])
+        return "break"
+
+    def delete(self):
+        if self.viewer.img is not None:
+            self.viewer.delete_annotation()
+
+    def rename(self):
+        viewer = self.viewer
+        chosen = viewer._selection()
+        if not self._nameable(chosen):
+            return
+        a, entry = chosen[0], viewer.img.entry
+        name = simpledialog.askstring("Rename ROI", "Name:", initialvalue=roi_name(entry, a), parent=self.win)
+        if name is None or viewer.img is None or viewer.img.entry is not entry or a not in entry.annotations:
+            return
+        name = name.strip()
+        if name == a.label or (not a.label and name == roi_name(entry, a)):
+            return
+        viewer._remember()
+        if name:
+            a.attrs["roiLabel"] = name
+        else:
+            a.attrs.pop("roiLabel", None)           # (back to its place)
+        viewer._changed()
 
 
 class LutChooser:

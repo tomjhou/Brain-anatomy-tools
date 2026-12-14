@@ -32,7 +32,7 @@ The first time each app starts, it will do a lot of setting up: it first install
 
 ## 1. XLEF viewer
 
-A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Olympus `.vsi` files):
+A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Olympus `.vsi` files and ImageJ TIFFs):
 
 - **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only at the resolution needed for the current view.
   It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.
@@ -43,6 +43,10 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
 - **Export a picture** (the Export button) of the channels visible, as PNG, JPEG, TIFF, or SVG with a vector scale bar: the
   whole image or the view on screen, at the resolution you choose, with or without a scale bar.
 - **Annotate**: see the measuring lines, arrows, shapes and text added in LAS X, and add or edit your own.
+- **ImageJ TIFFs and ROIs**: open a TIFF saved by ImageJ/Fiji (channels, colors and contrast as in ImageJ), and drag one or more ROI
+  files (`.roi`, or the ROI Manager's `.zip`) onto it to see the outlines with their names. File > Load ImageJ ROIs does the same.
+  An ROI Manager window (also View > ROI Manager) lists them by name, to search, select, rename or delete them; click a column's heading to sort by it.
+  File > Save annotations as ImageJ ROIs writes them, as edited here, to a `.zip` that ImageJ opens.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
 - **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
 

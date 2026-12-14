@@ -108,6 +108,8 @@ def why_not(entry, is_online_only):
     """None if `entry` (an ImageEntry) can get a pyramid, else the reason it cannot (for the list the user is shown)."""
     if getattr(entry, "vsi", None):
         return "it is in an Olympus .vsi file, which has its own pyramid"
+    if getattr(entry, "tiff", None):
+        return "it is a TIFF opened by itself, not part of an experiment"
     if entry.read_only or entry.lif_block is not None:
         return "its data is inside a .lif file"
     if entry.problem:

@@ -15,6 +15,7 @@ import numpy as np
 
 import leica_images
 import neuroinfo_stack as ns
+import tiff_images
 
 PROJECT_FORMAT = "section-project"
 PROJECT_VERSION = 1
@@ -321,6 +322,10 @@ def image_header(path):
         return im.width, im.height, nc, px
 
 
+def is_tiff(path):
+    return tiff_images.is_tiff(path)
+
+
 def is_jpx(path):
     return path.lower().endswith(JPX_SUFFIXES)
 
@@ -331,14 +336,15 @@ def is_leica(path):
 
 
 def is_single(path):
-    """A file of one section (a .jp2, a .jpg or .png, or a Leica image): no scenes, its whole picture is the section's."""
-    return is_jp2(path) or is_plain_image(path) or is_leica(path)
+    """A file of one section (a .jp2, a .jpg, .png or .tif, or a Leica image): no scenes, its whole picture is the section's."""
+    return is_jp2(path) or is_plain_image(path) or is_tiff(path) or is_leica(path)
 
 
 def slide_name(path):
     """How a slide is named to the user: its file's name, or for a Leica image "<brain folder> / <image>" (all its .xlif files are
-    called alike, e.g. "section 1.xlif", in every brain's folder)."""
-    return leica_images.display_name(path) if is_leica(path) else os.path.basename(path)
+    called alike, e.g. "section 1.xlif", in every brain's folder), or a TIFF's with its folder if its name has no number ("sec_1 / Composite.tif")."""
+    return (leica_images.display_name(path) if is_leica(path) else tiff_images.display_name(path) if is_tiff(path)
+            else os.path.basename(path))
 
 
 def jpx_slide_info(path):
@@ -401,6 +407,9 @@ def scene_boxes(path):
     if is_plain_image(path):
         w, h = image_header(path)[:2]
         return [(0, 0, w, h)]
+    if is_tiff(path):
+        e = tiff_images.describe(path)
+        return [(0, 0, e.width, e.height)]
     return ns.czi_scenes(path)
 
 
@@ -426,6 +435,9 @@ def slide_info(path):
         chans = ([ns.ChannelInfo(name, rgb) for name, rgb in (("red", (255, 0, 0)), ("green", (0, 255, 0)), ("blue", (0, 0, 255)))]
                  if nc >= 3 else [ns.ChannelInfo("gray", (255, 255, 255))])
         return SlideInfo(path, 1, px, chans, os.path.getsize(path))
+    if is_tiff(path):
+        e = tiff_images.describe(path)
+        return SlideInfo(path, 1, e.pixel_um, [ns.ChannelInfo(name, rgb) for name, rgb in e.channels], e.size_bytes)
     boxes = ns.czi_scenes(path)
     with ns._czi_lock_for(path):
         cz = ns.czi_file(path)
@@ -487,22 +499,38 @@ def image_overview(path, max_px):
     """(gray, (x0, y0, k), RGB) of a JPEG or PNG section image, shrunk to at most max_px on a side. A brightfield picture (dark tissue on a
     light background, ns.is_brightfield_picture) has its gray turned round for outline detection, as a Leica brightfield scan's is;
     its RGB is as it looks."""
-    img = ns.read_section_image(path)
+    return picture_overview(ns.read_section_image(path), max_px)
+
+
+def tiff_overview(path, max_px):
+    """The same of a TIFF section image, its channels in their colors, from the reduced copy the aligner will show (tiff_images.reduced; a
+    little larger than OVERVIEW_PX, and taken as it is: shrinking it again by so little would only blur it)."""
+    e = tiff_images.describe(path)
+    img, kx, _ky = tiff_images.reduced(path)
+    gray, geo, rgb = picture_overview(img, max_px if max_px < OVERVIEW_PX else max(max_px, *img.shape[:2]),
+                                      None if tiff_images.may_be_brightfield(path) else [c for _name, c in e.channels])
+    return gray, (0.0, 0.0, geo[2] * kx), rgb
+
+
+def picture_overview(img, max_px, colors=None):
+    """image_overview of a picture already read. colors: its channels', if they are separate ones (else it is a color or gray picture)."""
     h, w = img.shape[:2]
     k = max(1.0, max(h, w) / max_px)
     pw, ph = max(1, round(w / k)), max(1, round(h / k))
-    small = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_AREA) if k > 1 else img
-    if small.ndim == 2:
-        small = small[:, :, None]
-    if ns.is_brightfield_picture(img):
+    small = img[:, :, None] if img.ndim == 2 else img
+    if k > 1:                                    # (a channel at a time: OpenCV takes at most four together)
+        small = np.stack([cv2.resize(small[:, :, c], (pw, ph), interpolation=cv2.INTER_AREA) for c in range(small.shape[2])], -1)
+    if colors is None and ns.is_brightfield_picture(img):
         mean = small.astype(np.float32).mean(2)
         bg = float(np.percentile(mean, 95))
         dark = np.clip((bg - mean) / max(bg, 1.0), 0, 1)
         hi = max(float(np.percentile(dark[dark > 0], 99.5)) if (dark > 0).any() else 1.0, 1e-6)
         gray = (np.clip(dark / hi, 0, 1) ** 0.6 * 255).astype(np.uint8)
+        if small.dtype != np.uint8:              # (12- or 16-bit: its white to white)
+            small = (np.clip(small / max(float(np.percentile(small, 99.5)), 1.0), 0, 1) * 255).astype(np.uint8)
         rgb = np.repeat(small, 3, 2) if small.shape[2] == 1 else small[:, :, :3].copy()
     else:
-        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255)] if small.shape[2] >= 3 else [(255, 255, 255)]
+        colors = colors or ([(255, 0, 0), (0, 255, 0), (0, 0, 255)] if small.shape[2] >= 3 else [(255, 255, 255)])
         gray, rgb = compose(small[:, :, :len(colors)].astype(np.float32), colors)
     return gray, (0.0, 0.0, float(w / pw)), np.ascontiguousarray(rgb)
 
@@ -510,6 +538,8 @@ def image_overview(path, max_px):
 def _overview_cache_file(path, max_px):
     st = os.stat(path)
     key = f"overview1|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{max_px}"
+    if is_tiff(path):                # (all its files, if there is one per channel)
+        key = f"overviewtiff1|{tiff_images.stamp(path)}|{max_px}"
     return os.path.join(CACHE_DIR, "ov_" + hashlib.sha1(key.encode()).hexdigest() + ".npz")
 
 
@@ -533,6 +563,7 @@ def overview(path, max_px=OVERVIEW_PX, color=False):
     rgb = None
     if gray is not None:             # (the gray picture was cached; only the color is missing)
         rgb = (leica_overview(path, max_px)[2] if is_leica(path) else image_overview(path, max_px)[2] if is_plain_image(path)
+               else tiff_overview(path, max_px)[2] if is_tiff(path)
                else ns.czi_slide_thumbnail(path, max_px, colors=colors)[2])
     elif is_leica(path):
         gray, geo, rgb = leica_overview(path, max_px)
@@ -546,6 +577,8 @@ def overview(path, max_px=OVERVIEW_PX, color=False):
         geo = (0.0, 0.0, float(2 ** r))
     elif is_plain_image(path):
         gray, geo, rgb = image_overview(path, max_px)
+    elif is_tiff(path):
+        gray, geo, rgb = tiff_overview(path, max_px)
     elif color:
         gray, geo, rgb = ns.czi_slide_thumbnail(path, max_px, colors=colors)
     else:
@@ -875,12 +908,15 @@ class Project:
 
     def folder(self):
         """The folder the project lives in: its file's, or (not saved yet) its first image's; "" if there is neither. (A Leica image's:
-        its LAS X project's folder, the .xlef's: its images are in folders below it.)"""
+        its LAS X project's folder, the .xlef's: its images are in folders below it. TIFFs': the folder all of theirs are in, as each section
+        may have its own, e.g. "sec_1/Composite.tif": tiff_home.)"""
         if self.path:
             return os.path.dirname(os.path.abspath(self.path))
         if not self.slides:
             return ""
         first = self.slides[0].path
+        if is_tiff(first):
+            return tiff_home([s.path for s in self.slides]) or os.path.dirname(os.path.abspath(first))
         return leica_images.project_root(first) if is_leica(first) else os.path.dirname(os.path.abspath(first))
 
     @property
@@ -935,7 +971,21 @@ class Project:
         first = self.slides[0].path
         if is_leica(first):              # (beside the .xlef, named after it and the brain's folder: one project per brain)
             return os.path.join(leica_images.project_root(first), leica_images.stack_name(first) + PROJECT_SUFFIX)
-        return os.path.join(os.path.dirname(os.path.abspath(first)), os.path.splitext(os.path.basename(first))[0] + PROJECT_SUFFIX)
+        here = os.path.dirname(os.path.abspath(first))
+        home = (tiff_home([s.path for s in self.slides]) or here) if is_tiff(first) else here
+        if _norm(home) != _norm(here):   # (TIFFs each in a folder of its own: named after the folder they are all in)
+            return os.path.join(home, (os.path.basename(home) or "sections") + PROJECT_SUFFIX)
+        return os.path.join(here, os.path.splitext(os.path.basename(first))[0] + PROJECT_SUFFIX)
+
+
+def tiff_home(paths):
+    """The folder that all these files are in or below (each section's TIFF may have a folder of its own); "" if there is none short of a
+    whole drive."""
+    try:
+        home = os.path.commonpath([os.path.dirname(os.path.abspath(p)) for p in paths])
+    except ValueError:                   # (different drives)
+        return ""
+    return home if os.path.dirname(home) != home else ""
 
 
 def projects_for_jpx(jpx_path):
@@ -1050,19 +1100,24 @@ def match_alignment(project):
     if not old:
         return {}, [], list(range(len(items)))
     old_px = float(old.get("pixel_um") or 1.0)
-    olds = []
+    olds, old_paths = [], []
     for o in old["sections"]:
         P = np.array(o["case_points"], float).reshape(-1, 2)
         base = os.path.basename((o.get("source_relative") or o.get("source_absolute") or o.get("name", "")).replace("\\", "/")).strip().lower()
+        source = o.get("source_relative") or o.get("source_absolute") or ""
+        old_paths.append(_norm(os.path.join(project.folder(), source)) if source else "")
         olds.append((base, np.column_stack([P[:, 0] / old_px, -P[:, 1] / old_px]) if len(P) else None))
     assign, taken = {}, set()
     groups = {}
     for n, (slide, poly, _) in enumerate(items):
         if slide is None:
             continue                                         # (a placeholder: nothing to match)
-        groups.setdefault(os.path.basename(slide.path).lower(), []).append(n)
-    for base, news in groups.items():
+        groups.setdefault(_norm(slide.path), []).append(n)
+    for path, news in groups.items():
+        base = os.path.basename(path).lower()
         cand = [i for i, (b, p) in enumerate(olds) if p is not None and (b == base or b.startswith(os.path.splitext(base)[0]))]
+        # (files called alike in different folders, e.g. sec_1/Composite.tif: each its own, or at least no other image's)
+        cand = [i for i in cand if old_paths[i] == path] or [i for i in cand if old_paths[i] not in groups]
         if not cand:
             continue
         polys = [items[n][1] for n in news] + [olds[i][1] for i in cand]
@@ -1170,7 +1225,7 @@ def reuse_info(project, stack):
     outlines = [(slide, np.asarray(p, float).copy()) for slide, p, _ in _order_items(project) if slide is not None]
     polys = [p for _, p in outlines]
     return {"snap": polys, "keys": [outline_key(p) for p in polys], "paths": [_norm(slide.path) for slide, _ in outlines],
-            "pixel_um": stack.pixel_um}
+            "pixel_um": ns.full_resolution(stack).pixel_um}
 
 
 def reuse_order(info, project, live_stack, new_stack):
@@ -1233,6 +1288,9 @@ def build_stack(project, margin=0.2):
     if project.alignment and project.alignment_key == project.fingerprint():
         stack = ns.stack_from_json(project.alignment, os.path.dirname(os.path.abspath(project.path or project.slides[0].path)))
         stack.channel_info = list(slide_info(project.slides[0].path).channels)
+        if is_tiff(project.slides[0].path) and len(stack.channel_info) != stack.channels:
+            raise ValueError(f"{slide_name(project.slides[0].path)} now has {len(stack.channel_info)} channel(s), but this project was aligned "
+                             f"with {stack.channels}: has one of its channels' TIFF files (--C00.tif, --C01.tif, ...) been added, moved or renamed?")
         stack.z_spacing_um = stack.z_spacing_um or project.z_spacing_um
         return stack
     infos = {}

@@ -1,4 +1,4 @@
-"""Step 1 of the workflow: find the sections on Zeiss .czi slide scans (several sections each) and .jp2 / .jpg / .png section images (one each).
+"""Step 1 of the workflow: find the sections on Zeiss .czi slide scans (several sections each) and .jp2 / .jpg / .png / .tif section images (one each).
 
 Three stages in one window, shown by a strip along the top:
   1. Load slides      - choose the .czi files (or open a saved project);
@@ -14,6 +14,7 @@ import hashlib
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -422,7 +423,7 @@ class SectionLoader:
         self.btn_back.config(state="normal" if n else "disabled")
         self.btn_next.config(text="Done: open in the alignment tool" if n == 2 else "Next")
         self.update_next_button()
-        self.var_help.set(("Choose the slide scans (.czi) and section images (.jp2, .jpg, .png) that hold your sections, or one .jpx stack on its own.",
+        self.var_help.set(("Choose the slide scans (.czi) and section images (.jp2, .jpg, .png, .tif) that hold your sections, or one .jpx stack on its own.",
                            "Set the threshold so that each section is tinted and debris is not, then accept the outlines.",
                            "Drag the pictures into the order of the sections along the brain.")[n])
         if n == 1:
@@ -445,7 +446,7 @@ class SectionLoader:
         ns.foreground_active(4.0)        # (the click is answered first: the background locating and picture-making wait for a moment)
         if self.stage == 0:
             if not self.project.slides:
-                messagebox.showinfo("No slides", "Add at least one .czi slide scan or .jp2 / .jpg / .png section image first.", parent=self.root)
+                messagebox.showinfo("No slides", "Add at least one .czi slide scan or .jp2 / .jpg / .png / .tif section image first.", parent=self.root)
                 return
             if self.project.is_jpx:                  # (its sections come with outlines: straight on to the order)
                 if not self.save_slide_list():
@@ -481,7 +482,8 @@ class SectionLoader:
     def build_load(self):
         f = ttk.Frame(self.body, padding=20)
         ttk.Label(f, text="Image files", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        ttk.Label(f, text="Add every file whose sections you want to align: a slide scan holds several, a .jp2, .jpg or .png holds one. "
+        ttk.Label(f, text="Add every file whose sections you want to align: a slide scan holds several, a .jp2, .jpg, .png or .tif holds one "
+                          "(TIFFs named --C00, --C01, ... are the channels of one section). "
                           "They are taken in the order listed.",
                   foreground="gray30").pack(anchor="w", pady=(0, 8))
         mid = ttk.Frame(f)
@@ -625,7 +627,13 @@ class SectionLoader:
         def work():
             out = []
             for p in todo:
-                info = sp.slide_info(p)
+                try:
+                    info = sp.slide_info(p)
+                except ValueError as e:
+                    if not sp.is_tiff(p):
+                        raise
+                    out.append((p, e, None))         # (a TIFF that can't be used, e.g. a z-stack: the others are still read)
+                    continue
                 out.append((p, info, ns.neuroinfo_check(p) if check_neuro and sp.is_jpx(p) else None))
             return out
 
@@ -636,7 +644,18 @@ class SectionLoader:
                 self.infos_failed = True                  # (Next must not stay grey for ever: the list can be corrected)
                 self.update_next_button()
                 return
+            bad = {p: e for p, e, _neuro in res if isinstance(e, ValueError)}
+            if bad:
+                # (taken off the list, except one whose sections were already found: that work is not thrown away)
+                self.project.slides = [s for s in self.project.slides if s.path not in bad or s.polygons]
+                kept = any(s.path in bad for s in self.project.slides)
+                self.infos_failed = kept
+                messagebox.showinfo("Can't use these TIFFs" if len(bad) > 1 else "Can't use this TIFF",
+                                    ("" if kept else "Not added:\n\n") + "\n\n".join(str(e) for e in list(bad.values())[:6])
+                                    + (f"\n\n... and {len(bad) - 6} more" if len(bad) > 6 else ""), parent=self.root)
             for p, info, neuro in res:
+                if p in bad:
+                    continue
                 self.infos[p] = info
                 if neuro is not None:
                     self.neuro[p] = neuro
@@ -668,7 +687,7 @@ class SectionLoader:
                 self.project.slides[i].pixel_um = float(value)
             self.refresh_slide_list()
 
-    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpg", ".jpeg", ".png", ".jpx", ".xml", ".xlef")      # what the Add images dialog offers first
+    DROPPABLE = (".czi", ".jp2", ".j2k", ".j2c", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".jpx", ".xml", ".xlef")      # what the Add images dialog offers first
 
     def enable_file_drop(self, widget):
         """Let files be dragged from Windows Explorer onto `widget` (the list of images): they are added as if chosen in Add images. Needs
@@ -693,10 +712,12 @@ class SectionLoader:
         paths = [p for p in dropped if os.path.isfile(p) and p.lower().endswith(self.DROPPABLE)]
         ignored = [p for p in dropped if p not in paths]
         if ignored:
-            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpg, .jpeg, .png, .jpx, Leica .xlef and NeuroInfo .xml files):\n\n"
+            messagebox.showinfo("Not added", "These can't be added (only .czi, .jp2, .j2k, .j2c, .jpg, .jpeg, .png, .tif, .tiff, .jpx, Leica .xlef and NeuroInfo .xml files):\n\n"
                                 + "\n".join(os.path.basename(p) or p for p in ignored[:10]) + ("\n..." if len(ignored) > 10 else ""), parent=self.root)
         if paths:
-            self.add_slides(sorted(paths, key=lambda p: os.path.basename(p).lower()))
+            # (by name; files called alike, e.g. each section's Composite.tif, by folder, sec_2 before sec_10)
+            self.add_slides(sorted(paths, key=lambda p: (os.path.basename(p).lower(),
+                                                         [(int(t), "") if t.isdigit() else (-1, t) for t in re.split(r"(\d+)", p.lower())])))
         return event.action
 
     def add_slides(self, paths=None):
@@ -708,8 +729,8 @@ class SectionLoader:
             paths = filedialog.askopenfilenames(
                 parent=self.root, title="Slide scans, section images, JPX stacks, or a NeuroInfo reconstruction (.xml)", initialdir=folder or None,
                 filetypes=[("Slide scans, section images, JPX stacks, Leica projects and NeuroInfo .xml",
-                            "*.czi *.jp2 *.j2k *.j2c *.jpg *.jpeg *.png *.jpx *.xlef *.xml"),
-                           ("Zeiss .czi", "*.czi"), ("JPEG 2000 section images", "*.jp2 *.j2k *.j2c"), ("JPEG / PNG section images", "*.jpg *.jpeg *.png"), ("JPX stack of sections", "*.jpx"),
+                            "*.czi *.jp2 *.j2k *.j2c *.jpg *.jpeg *.png *.tif *.tiff *.jpx *.xlef *.xml"),
+                           ("Zeiss .czi", "*.czi"), ("JPEG 2000 section images", "*.jp2 *.j2k *.j2c"), ("JPEG / PNG section images", "*.jpg *.jpeg *.png"), ("TIFF section images (ImageJ, OME, LAS X)", "*.tif *.tiff"), ("JPX stack of sections", "*.jpx"),
                            ("Leica LAS X project (its images are chosen in a list)", "*.xlef"),
                            ("NeuroInfo reconstruction .xml (its JPX and case file are found from it)", "*.xml"), ("All files", "*.*")])
         if not paths:
@@ -754,7 +775,11 @@ class SectionLoader:
         same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
         folder = folder or os.path.dirname(os.path.abspath(paths[0]))
         inside = lambda p, d: os.path.normcase(os.path.abspath(p)).startswith(os.path.normcase(os.path.abspath(d)) + os.sep)
-        refused = [p for p in paths if not (inside(p, folder) if sp.is_leica(p) else same(os.path.dirname(os.path.abspath(p)), folder))]
+        tiffs = [p for p in paths if sp.is_tiff(p)]
+        if tiffs and not self.project.path and all(sp.is_tiff(s.path) for s in self.project.slides):
+            # (each section's TIFF may have a folder of its own: the project will be saved in the one they are all in)
+            folder = sp.tiff_home([s.path for s in self.project.slides] + tiffs) or folder
+        refused = [p for p in paths if not (inside(p, folder) if sp.is_leica(p) or sp.is_tiff(p) else same(os.path.dirname(os.path.abspath(p)), folder))]
         if refused:
             messagebox.showinfo(
                 "Images from another folder",
@@ -765,8 +790,13 @@ class SectionLoader:
         known = {os.path.normcase(os.path.abspath(s.path)) for s in self.project.slides}
         for p in paths:
             p = os.path.normpath(p)
-            if p in refused or os.path.normcase(os.path.abspath(p)) in known:
+            if p in refused:
                 continue
+            if sp.is_tiff(p):                        # (files of one channel each: one section, whichever of them were chosen)
+                p = sp.tiff_images.first_of(p)
+            if os.path.normcase(os.path.abspath(p)) in known:
+                continue
+            known.add(os.path.normcase(os.path.abspath(p)))
             self.project.slides.append(sp.Slide(p))
         self.refresh_slide_list()
         self.update_title()
@@ -2620,7 +2650,7 @@ class SectionLoader:
             return f"{i + 1}   {os.path.splitext(sec.name)[0] if sec else ''}", f"#{key[1] + 1}"
         slide = self.project.slides[key[0]]
         # (the whole name: the grid fits it to the cell, with an ellipsis where it cuts: section_order.OrderGrid._fit)
-        return f"{i + 1}   {sp.slide_name(slide.path) if sp.is_leica(slide.path) else os.path.splitext(os.path.basename(slide.path))[0]}", f"#{key[1] + 1}"   # (#: its outline's number in tab 2)
+        return f"{i + 1}   {sp.slide_name(slide.path) if sp.is_leica(slide.path) else os.path.splitext(sp.slide_name(slide.path))[0] if sp.is_tiff(slide.path) else os.path.splitext(os.path.basename(slide.path))[0]}", f"#{key[1] + 1}"   # (#: its outline's number in tab 2)
 
     def order_new_placeholder(self, position):
         """A placeholder, a blank section, to go in the order: in a JPX project a section of the stack with a frame number of its own (its blank
@@ -2786,7 +2816,7 @@ class SectionLoader:
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    loader = SectionLoader(slides=[os.path.normpath(a) for a in argv if a.lower().endswith((".czi",) + sp.JP2_SUFFIXES + sp.IMAGE_SUFFIXES)])
+    loader = SectionLoader(slides=[os.path.normpath(a) for a in argv if a.lower().endswith((".czi",) + sp.JP2_SUFFIXES + sp.IMAGE_SUFFIXES + sp.tiff_images.TIFF_SUFFIXES)])
     return loader.run()
 
 

@@ -131,9 +131,26 @@ KEY_UNDO_GAP_S = 0.75
 ##################################################
 
 def _cache_path(src):
+    if src.lower().endswith(ns.TIFF_EXTENSIONS):      # (made in step 1 already, for finding the outlines)
+        import tiff_images
+        return tiff_images.reduced_file(src)
     st = os.stat(src)
     key = f"{os.path.abspath(src).lower()}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX_PX}"
     return os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".npz")
+
+
+def source_files(section):
+    """The files to ask about before a section's image is read (OneDrive): its source, or a TIFF's one per channel."""
+    tiff = section.source_path.lower().endswith(ns.TIFF_EXTENSIONS)
+    return ns.section_source_files(section) if tiff else [section.source_path]
+
+
+def source_label(path):
+    """How a section's source file is named to the user (a TIFF's with its folder, if the name alone says nothing: tiff_images)."""
+    if path.lower().endswith(ns.TIFF_EXTENSIONS):
+        import tiff_images
+        return tiff_images.display_name(path)
+    return os.path.basename(path)
 
 
 def preview_is_cached(src):
@@ -161,6 +178,9 @@ def load_preview(src):
         np.savez(tmp, img=img, kx=kx, ky=ky)
         os.replace(tmp, path)
         return img, kx, ky
+    if src.lower().endswith(ns.TIFF_EXTENSIONS):
+        import tiff_images
+        return tiff_images.reduced(src)
     full = ns.read_section_image(src)
     if full.ndim == 2:
         full = full[..., None]
@@ -840,6 +860,7 @@ class Aligner:
         self.saved_sig = None       # what stack_signature() was when the project was last written
         self.var_fit = tk.BooleanVar(self.root, True)          # fit the canvas to the sections when exporting a stack made in memory
         self.var_margin = tk.StringVar(self.root, "10")       # (the margin around them, %)
+        self.var_half = tk.BooleanVar(self.root, False)       # export a stack made in memory at half resolution
         self.var_spacing = tk.StringVar(self.root, "")        # distance between adjacent sections (um), written into the JPX
         self.var_spacing.trace_add("write", lambda *a: self.on_spacing())
         # (off unless chosen: only the sections that were edited are rendered again on export, and the rest are copied as they are,
@@ -1151,6 +1172,12 @@ class Aligner:
         ttk.Label(self.fit_row, text="%").pack(side=tk.LEFT)
         self.fit_row.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.fit_row.grid_remove()
+        self.half_row = ttk.Checkbutton(f, text="Half resolution", variable=self.var_half)     # (its pixel size is added: show_stack)
+        self.half_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.half_row.grid_remove()
+        Tooltip(self.half_row, "Write the JPX with pixels twice as large, each the average of 2 x 2 of the images': a quarter of the size, and "
+                "quicker. Needed for very big images (the JPX can't hold a section over 4 GB). The alignment is the same, and the images "
+                "themselves are not changed.")
 
         self.apply_advanced_mode()   # (all the widgets it shows or hides exist now)
 
@@ -1428,7 +1455,7 @@ class Aligner:
                     self.reuse_info = sp.reuse_info(proj, self.stack)
             if self.stack.z_spacing_um > 0:
                 proj.z_spacing_um = self.stack.z_spacing_um          # (entered here, or in step 3)
-            proj.alignment = ns.stack_json(self.stack, self.project_path)
+            proj.alignment = ns.stack_json(ns.full_resolution(self.stack), self.project_path)      # (the JPX may be at half resolution)
             proj.alignment_key = proj.fingerprint()
             proj.save(self.project_path)
             self.project_obj = proj
@@ -1676,7 +1703,7 @@ class Aligner:
             messagebox.showinfo(
                 "Source images this tool can't read",
                 f"{sum(1 for s in stack.sections if other_format(s))} of the {len(stack.sections)} sections "
-                "come from source images that are not JPEG 2000 or Zeiss .czi files:\n\n"
+                "come from source images that are not JPEG 2000, JPEG, PNG, TIFF or Zeiss .czi files:\n\n"
                 + "\n".join(unreadable[:6]) + ("\n..." if len(unreadable) > 6 else "")
                 + "\n\nFor those sections the picture is the JPX's own frame, their alignment can't be edited here, and "
                 "their outlines can. Exporting copies their frames unchanged.", parent=self.root)
@@ -1689,9 +1716,9 @@ class Aligner:
             self.var_status.set("")
             return
         need = [s for s in stack.sections if s.renderable and not preview_is_cached(s.source_path)]
-        online = [s for s in need if ns.is_online_only(s.source_path)]
+        online = [s for s in need if any(ns.is_online_only(f) for f in source_files(s))]
         if online:
-            size = sum(os.path.getsize(s.source_path) for s in online)
+            size = sum(os.path.getsize(f) for s in online for f in source_files(s) if ns.is_online_only(f))
             if not messagebox.askyesno(
                     "Download from OneDrive?",
                     f"{len(online)} section image(s) ({human_gb(size)}) are online-only in OneDrive and "
@@ -1727,6 +1754,12 @@ class Aligner:
             self.fit_row.grid_remove()
         else:
             self.fit_row.grid()
+        self.var_half.set(False)
+        if ns.can_halve(stack):
+            self.half_row.config(text=f"Half resolution ({stack.pixel_um * 2:.4g} \u00b5m per pixel)")
+            self.half_row.grid()
+        else:
+            self.half_row.grid_remove()
         # (a stack is shown with a .json only when it was made from a section project: its file, even when its name lacks the usual
         # ending, as a renamed one may; without this, nothing done here was saved into it, with no word said until the window closed)
         self.project_path = os.path.abspath(path) if path and (sp.is_project_path(path) or path.lower().endswith(".json")) else ""
@@ -2007,6 +2040,7 @@ class Aligner:
                         cached = preview_is_cached(s.source_path)
                         self.msgs.put(("status", f"{'Loading' if cached else 'Building (first time only)'} section {s.index + 1} of {len(stack.sections)}..."))
                         pv = load_preview(s.source_path)
+                        pv = (pv[0], pv[1] / stack.source_reduction, pv[2] / stack.source_reduction)    # (in the stack's pixels)
                 except Exception as e:
                     self.msgs.put(("status", f"Couldn't read section {s.index + 1}: {e}"))
                     continue
@@ -3859,6 +3893,27 @@ class Aligner:
             if exp is not st else np.zeros(2)
         self.export_shift = (np.asarray(moved, float),
                              np.array([(exp.canvas_w - st.canvas_w) / 2 * st.pixel_um, -(exp.canvas_h - st.canvas_h) / 2 * st.pixel_um]))
+        self.export_reduction = 1
+        if ns.can_halve(st):
+            half = self.var_half.get()
+            try:
+                size = ns.frame_bytes(exp)
+            except (OSError, ValueError):
+                size = 0                              # (the export says what is wrong with the file)
+            if not half and size >= ns.ENCODE_LIMIT:
+                if not messagebox.askokcancel(
+                        "Too big for full resolution",
+                        f"At full resolution each section is {exp.canvas_w} x {exp.canvas_h} px with {exp.channels} channels, {size / 1e9:.1f} GB "
+                        f"before compression. A JPX can be written with at most {ns.ENCODE_LIMIT / 1e9:.1f} GB per section.\n\n"
+                        f"Export at half resolution instead ({st.pixel_um * 2:.4g} \u00b5m per pixel)? The alignment is the same, and the "
+                        "images themselves are not changed.", parent=self.root):
+                    return
+                half = True
+                self.var_half.set(True)
+            if half:
+                exp = ns.half_resolution(exp)
+                self.export_reduction = exp.source_reduction
+                print(f"at half resolution: {exp.canvas_w} x {exp.canvas_h} px, {exp.pixel_um:g} um per pixel", flush=True)
         rerender_all = self.var_rerender.get() or not st.jpx_path   # (a stack made from slide scans has no frames to copy)
         todo = [s for s in st.sections if s.renderable and (rerender_all or s.dirty)]   # (others: frames copied as they are)
         if not st.changed:   # (also when "re-render unchanged sections too" would still write every image)
@@ -3893,10 +3948,10 @@ class Aligner:
             messagebox.showerror("Source images missing", "Can't re-render:\n" + "\n".join(missing),
                                  parent=self.root)
             return
-        online = [s for s in todo if ns.is_online_only(s.source_path)]
+        online = [s for s in todo if any(ns.is_online_only(f) for f in source_files(s))]
         if online and not messagebox.askyesno(
                 "Download from OneDrive?",
-                f"{len(online)} section image(s) ({human_gb(sum(os.path.getsize(s.source_path) for s in online))}) "
+                f"{len(online)} section image(s) ({human_gb(sum(os.path.getsize(f) for s in online for f in source_files(s) if ns.is_online_only(f)))}) "
                 "are online-only and will be downloaded to re-render them. Continue?", parent=self.root):
             return
         planned = "" if st.jpx_path else atlas_step5.planned_jpx_of(self)     # (named in Step 6 before this export)
@@ -4074,11 +4129,14 @@ class Aligner:
             s, ox, oy = keep_view
             px = self.stack.pixel_um
             keep_view = (s, ox - d[0] / px * s, oy + d[1] / px * s)
+        n, self.export_reduction = getattr(self, "export_reduction", 1), 1
+        if keep_view is not None and n > 1:           # (exported at half resolution: the same place, in pixels twice as large)
+            keep_view = (keep_view[0] * n, *keep_view[1:])
         # The exported file's frames are the sections in their order now (frame k = place k), whatever frames of the opened file they
         # were: the pictures already loaded are filed under the new numbers. (Kept under the old ones, a section moved since the stack
         # was opened showed another section's picture under its own outline.)
         renumber = {sec.frame: k for k, sec in enumerate(self.stack.sections)}
-        keep_previews = {renumber[f]: pv for f, pv in self.previews.items() if f in renumber}
+        keep_previews = {renumber[f]: (pv[0], pv[1] / n, pv[2] / n) for f, pv in self.previews.items() if f in renumber}
         keep_frames = {renumber[f] for f in self.frame_previews if f in renumber}
         try:
             stack = ns.open_stack(out)
@@ -4163,7 +4221,7 @@ class Aligner:
         st = self.stack
         rows = []
         for s in st.sections:
-            slide = os.path.basename(s.source_path) if s.source_path else "(placeholder)" if s.placeholder else "(source image not found)"
+            slide = source_label(s.source_path) if s.source_path else "(placeholder)" if s.placeholder else "(source image not found)"
             czi = s.source_path.lower().endswith(".czi")
             scene, where, slide_xy = "", "", ""
             if czi:
@@ -4836,7 +4894,7 @@ class Aligner:
         tab = ttk.Frame(parent)
         slides = {}
         for s in st.sections:
-            slides.setdefault(os.path.basename(s.source_path) if s.source_path else "(source image not found)", []).append(s)
+            slides.setdefault(source_label(s.source_path) if s.source_path else "(source image not found)", []).append(s)
         names = ["All sections"] + list(slides)
         has_raw = any(s.raw_points is not None for s in st.sections)
         left = ttk.Frame(tab, padding=6)

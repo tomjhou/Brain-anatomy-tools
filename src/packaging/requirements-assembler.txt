@@ -6,6 +6,7 @@ pillow==13.0.0
 imagecodecs==2026.10.10
 h5py==3.16.0
 czifile==2026.10.14
+tifffile==2026.10.15
 rasterio==1.5.2
 psutil==7.2.2
 pyinstaller==6.22.3

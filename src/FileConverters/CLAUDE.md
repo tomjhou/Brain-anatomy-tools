@@ -52,6 +52,19 @@
   Channels: red/green/blue, or one gray. A brightfield image (`ns.is_brightfield_picture`: light edge band) gets an inverted gray for
   detection (`sp.image_overview`) and is
   masked to its outline at render, like a Leica brightfield scan.
+- .tif/.tiff section images (2026-12-14): `tiff_images.py` is the one place the assembler reads TIFFs (tifffile; ImageJ composites, OME, LAS X):
+  `describe` (size, channels, colors, pixel size; ValueError for z / time stacks, several pictures, pixels not 8/16-bit), `read_image`, `reduced`
+  (the 2500 px copy both step 1 and the aligner use: a 4 GB file on a share is read once, a channel at a time). Single-section files like a .jp2
+  (`sp.is_tiff`, `ns.TIFF_EXTENSIONS`). LAS X's one-file-per-channel exports (`<name>--C0N.tif`) are ONE section, known by the first file
+  (`first_of`, applied in `add_slides`); its channels are whatever such files are in the folder now (`channel_files`), so caches are keyed by
+  `stamp` (all of them) and `render_section` refuses a channel count unlike the stack's. Pixel size: OME, ImageJ's unit, or per cm; never dots
+  per inch. Bit depth and values are kept. TIFFs may each be in a folder of their own (`sec_1/Composite.tif`): the project's folder is then the
+  one they are all in (`sp.tiff_home`), and `match_alignment` tells same-named images apart by path. A refused TIFF is taken off step 1's list.
+- Half-resolution export (2026-12-14; Export settings, only for stacks in memory with no .czi: `ns.can_halve`): the encoder takes at most 4 GB
+  per frame (`ns.ENCODE_LIMIT`; a 20x 4-channel composite is more), so `ns.half_resolution` makes a copy with pixel_um x 2, half the canvas and
+  `source_reduction` 2; everything in um is unchanged. Wherever source pixels are read for such a stack they are the reduced image's
+  (`render_section`, the aligner's previews' kx, ky). The JPX's alignment JSON has `source_reduction` (version 4); a section project keeps the
+  alignment in full-resolution pixels (`ns.full_resolution` in `save_project_state`).
 - Leica LAS X projects (.xlef), built in stages (2026-12-01: stages 1-3 done; stage 4's render is in, the export untested). `leica_images.py` is the one place
   the assembler reads Leica data: it calls src/xlef_viewer.py's reading (load_experiment / load_entry / pyramid_level /
   read_plane_whole / pyramid_to_original), so that code can be moved into it later. A Leica image is a slide known by its own

@@ -188,7 +188,7 @@ def choose():
             b.focus_set()
 
     card("Steps 1-3", "Load / detect / order images",
-         "Choose slide scans (.czi), find the sections on them, and put the sections in order. Or open a .jpx stack to reorder its sections.", "detect", True)
+         "Choose slide scans (.czi) or section images (.jp2, .tif, ...), find the sections on them, and put the sections in order. Or open a .jpx stack to reorder its sections.", "detect", True)
     card("Steps 4-5", "Align images, export JPX",
          "Line up the sections (step 4) and export the stack (step 5). Opens the sections from steps 1-3, or a JPX you already have.",
          "align", False)

@@ -10,7 +10,7 @@ for a run started some other way."""
 import importlib.util
 import sys
 
-REQUIRED = {"numpy": "numpy", "imagecodecs": "imagecodecs", "cv2": "opencv-python", "PIL": "pillow"}
+REQUIRED = {"numpy": "numpy", "imagecodecs": "imagecodecs", "cv2": "opencv-python", "PIL": "pillow", "tifffile": "tifffile"}
 OPTIONAL = {                                    # (each one's absence only turns something off: see where they are used)
     "h5py": "h5py",                             # NeuroInfo case files (.h5)
     "czifile": "czifile",                       # Zeiss .czi slide scans (steps 1-3)

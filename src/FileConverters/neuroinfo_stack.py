@@ -223,15 +223,17 @@ import imagecodecs  # noqa: E402
 import numpy as np  # noqa: E402
 
 DEFAULT_QUALITY_DB = 60.0
+ENCODE_LIMIT = 2 ** 32            # (bytes of one frame, uncompressed: imagecodecs.jpeg2k_encode takes no more)
 XMP_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
 # Private box holding this tool's JSON description of the stack
 JP2_EXTENSIONS = (".jp2", ".j2k", ".j2c", ".jpx")   # the section images this tool can re-render (others, e.g. Zeiss .czi, cannot)
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")   # a plain JPEG or PNG section image, one section each, re-rendered like a .jp2 (user, 2026-12-08)
+TIFF_EXTENSIONS = (".tif", ".tiff")   # a TIFF section image (tiff_images.py; its channels may be in files of their own), re-rendered like a .jp2 (user, 2026-12-14)
 LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_images.py), one section each, re-rendered like a .jp2
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
 SPACING_ROOM = 8          # (spaces before a missing distance (0) in the aligner data: room for one put in later, in place)
 JSON_FORMAT = "jhoulab-jpx-aligner"
-JSON_VERSION = 3   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces)
+JSON_VERSION = 4   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces; 4: a reduced resolution)
 
 
 class UserCanceled(Exception):
@@ -577,7 +579,7 @@ class Section:
         edited). A .czi source counts once its position on the slide is known (czi_origin, found by calibrate_czi). Otherwise the
         section only has its frame in the JPX, which is shown as it is; its outline can still be edited."""
         path = self.source_path.lower()
-        return bool(path) and (path.endswith(JP2_EXTENSIONS + IMAGE_EXTENSIONS + LEICA_EXTENSIONS)
+        return bool(path) and (path.endswith(JP2_EXTENSIONS + IMAGE_EXTENSIONS + TIFF_EXTENSIONS + LEICA_EXTENSIONS)
                                or (path.endswith(".czi") and self.czi_origin is not None))
 
     @property
@@ -665,6 +667,7 @@ class Stack:
     z_spacing_um: float = 0.0        # distance between adjacent sections (um): NeuroInfo's xmp:SizeZ in the JPX; 0 if not known
     unsaved: bool = False            # made in memory from slide scans (no JPX behind it yet): everything is still to be exported
     bit_depth: int = 16              # bits per pixel value of the JPX's pictures (from its first codestream: 8 or 16 mostly); the brightness range is 0 .. 2**bits - 1
+    source_reduction: int = 1        # exported at a lower resolution (half_resolution): its pixels are this many of the source images' across
     read_only: bool = False          # a JPX with no alignment data (no reconstruction file, no alignment of this tool's): to look at, not to edit or export
 
     def apply_pixel_size(self, new_um):
@@ -1140,7 +1143,8 @@ def stack_from_json(doc, folder, jpx_path=""):
         raise ValueError("Unrecognized alignment data (made by a newer version?)")
     stack = Stack(jpx_path, doc["canvas"][0], doc["canvas"][1], doc["channels"], doc["pixel_um"],
                   origin=doc.get("origin", ""), from_aligner=True, source_pixel_um=float(doc.get("source_pixel_um", 0.0)),
-                  z_spacing_um=float(doc.get("z_spacing_um", 0.0)), unsaved=not jpx_path)
+                  z_spacing_um=float(doc.get("z_spacing_um", 0.0)), unsaved=not jpx_path,
+                  source_reduction=max(int(doc.get("source_reduction", 1) or 1), 1))
     for i, d in enumerate(doc["sections"]):
         e = Edit(**d["edit"])
         stack.sections.append(Section(
@@ -1238,12 +1242,14 @@ def stack_json(stack, out_path):
     needs_v2 = any(not len(s.case_points) or not np.allclose(s.pivot_src, s.case_points.mean(0), atol=1e-4)
                    for s in stack.sections)
     # (version 3 only with pieces: an older version refuses the file rather than losing them unseen)
+    # (version 4 only at a reduced resolution: an older one would place the source images at half their size)
+    reduced = {"source_reduction": stack.source_reduction} if stack.source_reduction > 1 else {}
     return {
         "format": JSON_FORMAT,
-        "version": 3 if any(s.pieces or s.pieces_changed_at for s in stack.sections) else 2 if needs_v2 else 1,
+        "version": 4 if reduced else 3 if any(s.pieces or s.pieces_changed_at for s in stack.sections) else 2 if needs_v2 else 1,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "origin": stack.origin, "pixel_um": stack.pixel_um, "z_spacing_um": stack.z_spacing_um,
-        "source_pixel_um": stack.source_pixel_um,
+        "source_pixel_um": stack.source_pixel_um, **reduced,
         "canvas": [stack.canvas_w, stack.canvas_h], "channels": stack.channels,
         "sections": secs,
     }
@@ -2496,10 +2502,25 @@ def read_jp2_image(path):
         return imagecodecs.jpeg2k_decode(f.read(), numthreads=os.cpu_count() or 1)
 
 
+def reduce_image(img, n):
+    """An image (H x W x C or H x W) with every n x n pixels averaged into one (an incomplete row or column at the end is left out)."""
+    if n <= 1:
+        return img
+    a = img[:, :, None] if img.ndim == 2 else img
+    h, w = a.shape[0] // n, a.shape[1] // n
+    out = np.empty((h, w, a.shape[2]), a.dtype)
+    for c in range(a.shape[2]):
+        out[..., c] = cv2.resize(np.ascontiguousarray(a[:h * n, :w * n, c]), (w, h), interpolation=cv2.INTER_AREA)
+    return out
+
+
 def read_section_image(path):
-    """A single-section image file (.jp2 / .j2k / .j2c, .jpg / .jpeg, or .png) as an array (H x W x C or H x W): RGB or one gray channel (a
-    PNG's alpha channel is dropped, and a palette PNG made RGB)."""
+    """A single-section image file (.jp2 / .j2k / .j2c, .jpg / .jpeg, .png, or .tif / .tiff) as an array (H x W x C or H x W): RGB or one gray channel (a
+    PNG's alpha channel is dropped, and a palette PNG made RGB), or a .jp2's or TIFF's channels."""
     low = path.lower()
+    if low.endswith(TIFF_EXTENSIONS):
+        import tiff_images
+        return tiff_images.read_image(path)
     if low.endswith((".jpg", ".jpeg")):
         with open(path, "rb") as f:
             return imagecodecs.jpeg8_decode(f.read())          # (RGB, or one gray channel)
@@ -2513,21 +2534,29 @@ def read_section_image(path):
 
 
 def is_brightfield_picture(img):
-    """Whether a picture (H x W x C or H x W, 8-bit) looks like brightfield (dark tissue on a light background, e.g. a thionin
-    JPEG): the median of a thin band round its edge, averaged over the channels, is in the upper half of the range."""
-    a = img if img.ndim == 2 else img.mean(2)
+    """Whether a picture (H x W x C or H x W) looks like brightfield (dark tissue on a light background, e.g. a thionin
+    JPEG): the median of a thin band round its edge, averaged over the channels, is in the upper half of the range
+    (12-bit's, for a 16-bit picture with nothing above it: cameras write those)."""
+    a = img[:, :, None] if img.ndim == 2 else img
     h, w = a.shape[:2]
     b = max(1, min(h, w) // 50)
-    edge = np.concatenate([a[:b].ravel(), a[-b:].ravel(), a[:, :b].ravel(), a[:, -b:].ravel()])
-    top = 255.0 if img.dtype == np.uint8 else float(np.iinfo(img.dtype).max) if np.issubdtype(img.dtype, np.integer) else float(a.max() or 1.0)
+    edge = np.concatenate([p.reshape(-1, a.shape[2]).mean(1) for p in (a[:b], a[-b:], a[:, :b], a[:, -b:])])
+    if img.dtype == np.uint16:
+        top = 4095.0 if img.max() <= 4095 else 65535.0
+    else:
+        top = float(np.iinfo(img.dtype).max) if np.issubdtype(img.dtype, np.integer) else float(a.max() or 1.0)
     return float(np.median(edge)) > 0.5 * top
 
 
 def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, use_edit=True, timings=None):
-    """Full-resolution section image on the stack canvas (H x W x C). `timings`, a dict, is given the seconds spent reading the source
+    """Full-resolution section image on the stack canvas (H x W x C); `source`, if given, is it at the
+    stack's resolution (Stack.source_reduction). `timings`, a dict, is given the seconds spent reading the source
     ("read") and in placing it on the canvas ("warp") and blanking what is outside the outline ("mask")."""
     t_start = time.time()
     offset = (0.0, 0.0)
+    low_tiff = section.source_path.lower().endswith(TIFF_EXTENSIONS)
+    if low_tiff:
+        import tiff_images
     if source is None:
         if not section.source_path:
             raise FileNotFoundError(f"source image for {section.name} not found")
@@ -2539,9 +2568,15 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
             import leica_images
             source = leica_images.read_image(section.source_path)
         else:
-            source = read_section_image(section.source_path)
+            source = read_section_image(section.source_path) if stack.source_reduction <= 1 or not low_tiff else \
+                tiff_images.read_image(section.source_path, stack.source_reduction)      # (reduced as it is read: less memory)
+        if stack.source_reduction > 1 and not low_tiff:      # (never a .czi: half_resolution refuses those)
+            source = reduce_image(source, stack.source_reduction)
     if source.ndim == 2:
         source = source[..., None]
+    if low_tiff and source.shape[2] != stack.channels:
+        raise ValueError(f"{section.name} now has {source.shape[2]} channel(s), but the stack has {stack.channels}: has one of its channels' "
+                         "TIFF files (--C00.tif, --C01.tif, ...) been added, moved or renamed?")
     t_read = time.time()
     R, t = section.effective() if use_edit else (section.R, section.t)
     M = canvas_to_source_matrix(R, t, stack.pixel_um)
@@ -2559,6 +2594,8 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
         masked = leica_images.is_brightfield(leica_images.image(section.source_path))
     elif src.endswith(IMAGE_EXTENSIONS):        # (a brightfield JPEG or PNG likewise: its light background would frame the section)
         masked = is_brightfield_picture(source)
+    elif src.endswith(TIFF_EXTENSIONS):         # (and a brightfield TIFF; not one of several fluorescence channels)
+        masked = tiff_images.may_be_brightfield(section.source_path) and is_brightfield_picture(source)
     if masked and len(section.case_points) >= 3:
         # A slide scan holds more than one section (and debris); NeuroInfo's frames keep only what is inside the section's
         # outline, so everything outside the (possibly edited) outline is blanked here too. (So is a brightfield scan's white
@@ -2866,7 +2903,7 @@ def _online_only(path):
 
 
 def section_source_files(section):
-    """The files a section's full-resolution render reads: a Leica image's channel TIFFs, else its source file."""
+    """The files a section's full-resolution render reads: a Leica image's channel TIFFs, a TIFF's (one per channel, or itself), else its source file."""
     p = section.source_path or ""
     if not p:
         return []
@@ -2876,6 +2913,9 @@ def section_source_files(section):
             return sorted({f for (z, c), f in leica_images.image(p).files.items() if z == 0})   # (read_image reads plane 0)
         except Exception:
             return []
+    if p.lower().endswith(TIFF_EXTENSIONS):
+        import tiff_images
+        return tiff_images.channel_files(p)
     return [p]
 
 
@@ -3034,10 +3074,62 @@ def total_memory():
     return available_memory(total=True)
 
 
+def _tiff_source_bytes(stack):
+    """The memory that reading the biggest of the stack's TIFF images takes (0: none, or not known)."""
+    import tiff_images
+    most = 0
+    for path in {s.source_path for s in stack.sections if s.source_path.lower().endswith(TIFF_EXTENSIONS)}:
+        try:
+            i = tiff_images.describe(path)
+        except (OSError, ValueError):
+            continue
+        plane = i.width * i.height * i.sample_bytes
+        n = stack.source_reduction
+        most = max(most, plane * len(i.channels) if n <= 1 else plane + plane * len(i.channels) / n ** 2)
+    return most
+
+
+def frame_bytes(stack):
+    """The size of one of the stack's frames uncompressed, when its sections come from TIFFs; 0 if not (their sample size is not known
+    without reading them). ENCODE_LIMIT is the most an export can write."""
+    import tiff_images
+    paths = {s.source_path for s in stack.sections if s.source_path.lower().endswith(TIFF_EXTENSIONS)}
+    if not paths:
+        return 0
+    return stack.canvas_w * stack.canvas_h * stack.channels * max(tiff_images.describe(p).sample_bytes for p in paths)
+
+
+def can_halve(stack):
+    """Whether the stack can be exported at half resolution: one made in memory, so that every section is rendered from its image, and of
+    images of one section each (a .czi's section is found on its scan in the scan's own pixels)."""
+    real = [s for s in stack.sections if not s.placeholder]
+    return not stack.jpx_path and stack.source_reduction == 1 and bool(real) \
+        and all(s.renderable and not s.source_path.lower().endswith(".czi") for s in real)
+
+
+def half_resolution(stack):
+    """A copy of the stack with pixels twice as large. Lengths in it are in um, so its sections, outlines and edits are the same; only the
+    canvas has half as many pixels each way, and the source images are read at half size (source_reduction)."""
+    out = copy.copy(stack)
+    out.canvas_w, out.canvas_h = (stack.canvas_w + 1) // 2, (stack.canvas_h + 1) // 2
+    out.pixel_um, out.source_reduction = stack.pixel_um * 2, stack.source_reduction * 2
+    return out
+
+
+def full_resolution(stack):
+    """The stack in its source images' own pixels (itself, unless it is a reduced one): what a section project keeps."""
+    n = stack.source_reduction
+    if n <= 1:
+        return stack
+    out = copy.copy(stack)
+    out.canvas_w, out.canvas_h, out.pixel_um, out.source_reduction = stack.canvas_w * n, stack.canvas_h * n, stack.pixel_um / n, 1
+    return out
+
+
 def export_workers(stack, n_sections, parallel=None):
     """How many sections to render at once: `parallel` (the Settings' choice; EXPORT_PARALLEL if None), fewer if memory is short
     (EXPORT_CANVASES canvases of the stack each, plus the scene it is cut from); 1 if the free memory cannot be told."""
-    need = stack.canvas_w * stack.canvas_h * max(stack.channels, 1) * 2 * EXPORT_CANVASES + 2e9
+    need = stack.canvas_w * stack.canvas_h * max(stack.channels, 1) * 2 * EXPORT_CANVASES + max(2e9, _tiff_source_bytes(stack))
     avail = available_memory()
     if avail is None:
         return 1
@@ -3061,6 +3153,12 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         raise FileNotFoundError("Source images not found: " + ", ".join(missing))
     if fresh and len(todo) + sum(1 for s in stack.sections if s.placeholder) != len(stack.sections):
         raise ValueError("Some sections can't be rendered from their source images.")
+    if todo:                           # (a 20x ImageJ composite can be too big: said now, not after the first one was rendered)
+        size = frame_bytes(stack)
+        if size >= ENCODE_LIMIT:
+            raise ValueError(f"The sections are too big to export at this resolution: {stack.canvas_w} x {stack.canvas_h} px with {stack.channels} "
+                             f"channels is {size / 1e9:.1f} GB each, and the JPEG 2000 encoder takes at most {ENCODE_LIMIT / 1e9:.1f} GB. "
+                             "Fit the canvas to the sections, or export at half resolution (both in Export settings).")
     codestreams = []
     n_render = 0
 

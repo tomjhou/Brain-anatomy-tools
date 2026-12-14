@@ -16,7 +16,7 @@ def missing_files_dialog(parent, jpx_name, missing):
     text = (f"{jpx_name} comes from NeuroInfo, so this tool needs the files NeuroInfo wrote with it: the reconstruction .xml (the outlines "
             f"and where the sections are) and the case file (.h5).\n\nNot found beside the JPX: {missing}.\n\n"
             "Without them this JPX can't be aligned here: its sections can't be traced back to their source images.\n\n"
-            "If you still have the original slide scans (.czi) or section images (.jp2), load those instead: the tool then finds the outlines "
+            "If you still have the original slide scans (.czi) or section images (.jp2, .tif), load those instead: the tool then finds the outlines "
             "itself, and you go on to the order and the alignment from there (anything NeuroInfo had already aligned is not carried over).\n\n"
             "If the files exist but are somewhere else, choose Locate files.")
     ttk.Label(dlg, text=text, justify=tk.LEFT, padding=12, wraplength=560).pack(anchor="w")

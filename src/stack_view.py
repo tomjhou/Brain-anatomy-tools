@@ -11,6 +11,8 @@ else with numpy (slower). While the mouse moves, a coarser picture; a sharper on
     translucent        each voxel as bright as it is and as opaque as it is bright: brighter structures hide what is behind them
     surfaces           solid: each channel's surface where it gets brighter than its threshold (a slider each), in a copy blurred by
                        Smoothing; shaded by the surface's slant, lit from the eye. Where a surface is cut by the stack's edge, flat.
+                       The thresholds are either % of display (of each channel's shown levels) or x noise (noises above its
+                       background, both measured after Sharpen and Smoothing: the viewer's levels then don't matter; noise_copy).
 
 Sharpen: per channel an unsharp mask (the plane plus Amount times its detail, the plane less a Gaussian blur of Radius um), each
 plane on its own (x and y; z is left as it is, as ImageJ's Unsharp Mask does a stack), made in the background into a copy of that
@@ -53,6 +55,8 @@ BG = "#000000"
 MAX_RANGE = 10            # slices: the most planes either side that Range shows faintly over the plane
 SHARPEN_AMOUNT = (0.0, 5.0, 1.0)      # Sharpen: Amount slider (from, to, start): how much of the detail (image less its blur) is added
 SHARPEN_RADIUS = (0.2, 10.0, 1.0)     # ... Radius slider, um: the blur's Gaussian sigma (detail finer than this is boosted)
+NOISE_K = (1.0, 30.0, 5.0)            # Surface levels in "x noise": the slider (from, to, start), noises above the background
+NOISE_SPAN = (3.0, 40.0)              # ... the surfaces' copy then spans the background less 3 noises to the background plus 40
 NEAR_ALPHA = 0.5          # ... the nearest one's strength (screen blend); farther ones fall off in steps to 0 past the range
 SAVE_MS = 1500            # settings are saved to the .project3d file this long after the last change
 STALE_CHECK_MS = 400      # the distances window checks this often whether its numbers are still those of the settings now
@@ -151,17 +155,41 @@ def volume_8bit(vol, levels, side=VOLUME_3D):
 
 # --------------------------------------------------------------------------------------------------------------------------- 3D rays
 
-def _camera(rot, shape, spacing, out_w, out_h, zoom, perspective=False):
+def view_px_per_um(shape, spacing, out_w, out_h, zoom, perspective):
+    """Picture pixels per um at the depth of the point the view is aimed at (the middle of the picture; everywhere without
+    perspective)."""
+    nz, h, w = shape
+    r = float(np.linalg.norm(np.array([(w - 1) * spacing[0], (h - 1) * spacing[1], (nz - 1) * spacing[2]]) / 2)) or 1.0
+    m = min(out_w, out_h) / 2
+    if perspective:
+        return zoom * m / math.tan(math.radians(FOV / 2)) / (r / math.sin(math.radians(FOV / 2)))
+    return zoom * m / r
+
+
+def clamp_pan(pan, shape, spacing):
+    """pan (um, from the stack's centre) kept within the stack's bounding sphere: the eye then stays outside it."""
+    nz, h, w = shape
+    r = float(np.linalg.norm(np.array([(w - 1) * spacing[0], (h - 1) * spacing[1], (nz - 1) * spacing[2]]) / 2)) or 1.0
+    pan = np.asarray(pan, float)
+    n = float(np.linalg.norm(pan))
+    return pan * (r / n) if n > r else pan
+
+
+def _camera(rot, shape, spacing, out_w, out_h, zoom, perspective=False, pan=None):
     """The rays of the 3D picture, one per pixel (column j, row i): it starts at origin + j * du + i * dv (voxel coordinates x, y, z) and
     goes along dir0 + j * ddu + i * ddv (um, not normalised), in steps of step_um, at most `steps`. The stack is centred, seen along the
     view's z (into the screen) after `rot` (3 x 3, world -> view). spacing: (x, y, z) size of a voxel in um. Without perspective the rays
     are parallel (each its own start); with it they all start at the eye, FOV degrees across the stack's bounding sphere at zoom 1.
-    Returns (origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project): project(points um, relative to the stack's centre,
+    pan: (x, y, z) um, where the view is aimed (the middle of the picture, and what turning turns about) from the stack's centre;
+    None: the centre. Returns (origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project): project(points um, relative to the stack's centre,
     (n, 3)) -> picture (column, row), for the outline."""
     nz, h, w = shape
     sx, sy, sz = spacing
     half = np.array([(w - 1) * sx, (h - 1) * sy, (nz - 1) * sz]) / 2
     r = float(np.linalg.norm(half)) or 1.0                  # (the bounding sphere's radius, um)
+    pan = np.zeros(3) if pan is None else np.asarray(pan, float)
+    aim = half + pan                                        # (the point aimed at, um from voxel 0's centre)
+    reach = r + float(np.linalg.norm(pan))                  # (from there, the farthest part of the stack)
     inv = rot.T                                             # view -> world
     to_vox = np.array([1 / sx, 1 / sy, 1 / sz])
     right, down, ahead = inv[:, 0], inv[:, 1], inv[:, 2]
@@ -170,24 +198,24 @@ def _camera(rot, shape, spacing, out_w, out_h, zoom, perspective=False):
     if perspective:
         dist = r / math.sin(math.radians(FOV / 2))          # (the eye from the centre: the sphere just fits the view at zoom 1)
         f = zoom * min(cx, cy) / math.tan(math.radians(FOV / 2))   # (picture pixels per unit of tangent)
-        eye = half - ahead * dist
+        eye = aim - ahead * dist
         origin, du, dv = eye * to_vox, np.zeros(3), np.zeros(3)
         dir0, ddu, ddv = ahead - right * cx / f - down * cy / f, right / f, down / f
-        steps = int((dist + r) / step_um) + 2
+        steps = int((dist + reach) / step_um) + 2
 
         def project(p):
-            v = p @ rot.T
+            v = (p - pan) @ rot.T
             depth = np.maximum(v[:, 2] + dist, 1e-6)
             return np.stack([cx + f * v[:, 0] / depth, cy + f * v[:, 1] / depth], axis=1)
     else:
         ppu = zoom * min(cx, cy) / r                        # (picture pixels per um)
-        corner = -right * cx / ppu - down * cy / ppu - ahead * r
-        origin, du, dv = (corner + half) * to_vox, right / ppu * to_vox, down / ppu * to_vox
+        corner = -right * cx / ppu - down * cy / ppu - ahead * reach
+        origin, du, dv = (corner + aim) * to_vox, right / ppu * to_vox, down / ppu * to_vox
         dir0, ddu, ddv = ahead.copy(), np.zeros(3), np.zeros(3)
-        steps = int(2 * r / step_um) + 2
+        steps = int(2 * reach / step_um) + 2
 
         def project(p):
-            v = p @ rot.T
+            v = (p - pan) @ rot.T
             return np.stack([cx + ppu * v[:, 0], cy + ppu * v[:, 1]], axis=1)
     return origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project
 
@@ -339,6 +367,73 @@ def smoothed(vol, sigma_um, spacing):
         if vol[c].any():
             out[c] = np.clip(np.rint(ndimage.gaussian_filter(vol[c].astype(np.float32), sig, mode="nearest")), 0, 255)
     return out
+
+
+def background_noise(values, floor=None):
+    """The background and noise of intensities (any shape): the background the median, the noise a Gaussian's sigma from the spread
+    of the values below it (1.4826 times their median distance below it); both found again among the values no more than 3 noises
+    above the background, until that settles, so that bright structure, however much of it, isn't counted. Whole-number values
+    are first spread evenly within +-0.5 (whole numbers bias the spread). Where the background is clipped (a quarter or more of the
+    values at the lowest one, e.g. 0) the noise comes from the spread above the background instead. floor: that fraction if known
+    (from the stack before it was smoothed: smoothing hides it). Returns (background, noise, floor) (floor high: clipped, and the
+    numbers less sure)."""
+    v = np.asarray(values, np.float32).ravel()
+    if v.size > 4_000_000:                                  # (a regular sample is plenty, and quicker)
+        v = v[::v.size // 2_000_000]
+    if not v.size:
+        return 0.0, 1.0, 0.0
+    if floor is None:
+        floor = float(np.mean(v <= v.min()))
+    if np.array_equal(v, np.rint(v)):
+        v = v + np.random.default_rng(RANDOM_SEED).uniform(-0.5, 0.5, v.size).astype(np.float32)
+    upper = floor >= 0.25
+    keep, bg, noise = v, 0.0, 0.0
+    for _ in range(10):
+        bg = float(np.median(keep))
+        side = keep[keep > bg] - bg if upper else bg - keep[keep < bg]
+        noise = 1.4826 * float(np.median(side)) if side.size else 0.0
+        if noise <= 0:
+            break
+        new = v[v <= bg + 3 * noise]
+        if new.size == keep.size:
+            break
+        keep = new
+    if noise <= 0:
+        noise = float(v.std()) or 1.0
+    return bg, noise, floor
+
+
+def noise_copy(stack, b, h2, w2, sigma_um, spacing):
+    """Surfaces in "x noise": one channel's stack (nz, h, w), binned b x b in x and y to (nz, h2, w2) as the 3D copy is, blurred by
+    Smoothing (as smoothed() does), its background and noise measured (background_noise) after both, and put on a 0-255 scale
+    from the background less NOISE_SPAN[0] noises to the background plus NOISE_SPAN[1]: (copy uint8, background, noise, floor), the
+    background and noise in the stack's own units. A level of k noises is then (k + NOISE_SPAN[0]) * 255 / sum(NOISE_SPAN) there,
+    whatever the stack's brightness or the viewer's levels."""
+    nz = stack.shape[0]
+    sample = stack[:, ::4, ::4]
+    floor = float(np.mean(sample <= sample.min())) if sample.size else 0.0      # (clipped background: as read, before blurring)
+    a = np.empty((nz, h2, w2), np.float32)
+    for z in range(nz):
+        p = stack[z, :h2 * b, :w2 * b].astype(np.float32)
+        a[z] = p.reshape(h2, b, w2, b).mean(axis=(1, 3)) if b > 1 else p
+    if sigma_um > 0:
+        try:
+            from scipy import ndimage
+            sx, sy, sz = spacing
+            a = ndimage.gaussian_filter(a, (sigma_um / sz, sigma_um / sy, sigma_um / sx), mode="nearest")
+        except ImportError:
+            pass
+    bg, noise, floor = background_noise(a, floor)
+    lo, span = bg - NOISE_SPAN[0] * noise, (NOISE_SPAN[0] + NOISE_SPAN[1]) * noise
+    a -= lo
+    a *= 255.0 / span
+    np.clip(a, 0, 255, out=a)
+    return np.rint(a).astype(np.uint8), bg, noise, floor
+
+
+def noise_threshold(k):
+    """A level of k noises above the background, on noise_copy()'s 0-255 scale."""
+    return (float(k) + NOISE_SPAN[0]) * 255.0 / (NOISE_SPAN[0] + NOISE_SPAN[1])
 
 
 def unsharp(stack, amount, radius_px, cancel=None):
@@ -576,26 +671,27 @@ if numba is not None:
         return c, p[0] + t * dt[0], p[1] + t * dt[1], p[2] + t * dt[2]
 
 
-def _camera_on(rot, shape, spacing, out_w, out_h, zoom, perspective, canvas=None):
+def _camera_on(rot, shape, spacing, out_w, out_h, zoom, perspective, canvas=None, pan=None):
     """As _camera, for a picture of out_w x out_h that will be stretched to canvas (cw, ch) (a smaller one, drawn while the mouse
     moves): its pixels' rays are those through the same places as the full picture's, so that the two line up exactly. Its pixel j
     covers the canvas from j * cw / out_w to (j + 1) * cw / out_w: its centre is the canvas's pixel (j + 0.5) * cw / out_w - 0.5
     (as PIL stretches). canvas None, or the same size: _camera itself."""
     if canvas is None or tuple(canvas) == (out_w, out_h):
-        return _camera(rot, shape, spacing, out_w, out_h, zoom, perspective)
+        return _camera(rot, shape, spacing, out_w, out_h, zoom, perspective, pan)
     cw, ch = canvas
-    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project = _camera(rot, shape, spacing, cw, ch, zoom, perspective)
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, project = _camera(rot, shape, spacing, cw, ch, zoom, perspective, pan)
     ax, ay = cw / out_w, ch / out_h
     bx, by = 0.5 * ax - 0.5, 0.5 * ay - 0.5
     return (origin + bx * du + by * dv, du * ax, dv * ay, dir0 + bx * ddu + by * ddv, ddu * ax, ddv * ay, to_vox, steps, step_um,
             project)
 
 
-def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0, perspective=True, marks=None, canvas=None):
+def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0, perspective=True, marks=None, canvas=None,
+                   pan=None):
     """The surfaces picture of vol (as smoothed() gives it), (out_h, out_w, 3) uint8: see _surface_numba. thr: per channel, 0-255.
     marks: None, or (nc, nz, h, w) uint8: 1 selected pieces (drawn SELECTED), 2 the piece under the mouse (lighter). canvas: see
     _camera_on."""
-    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas)
+    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas, pan)
     colors = np.ascontiguousarray(colors, np.float32)
     thr = np.ascontiguousarray(thr, np.float32)
     sel_color = np.array(SELECTED, np.float32)
@@ -608,10 +704,10 @@ def render_surface(vol, brick, colors, thr, rot, spacing, out_w, out_h, zoom=1.0
     return _surface_numpy(vol, colors, thr, cam, out_w, out_h, marks, sel_color)
 
 
-def pick_surface(vol, brick, thr, rot, spacing, out_w, out_h, zoom, sx, sy, perspective=True):
+def pick_surface(vol, brick, thr, rot, spacing, out_w, out_h, zoom, sx, sy, perspective=True, pan=None):
     """The surface point seen at picture pixel (sx, sy) of render_surface(... out_w, out_h, zoom): (channel, (x, y, z) voxel
     coordinates, between voxels) or None."""
-    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective)
+    origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = _camera(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, pan)
     p = origin + sx * du + sy * dv
     e = dir0 + sx * ddu + sy * ddv
     dt = e / np.linalg.norm(e) * step_um * to_vox
@@ -642,7 +738,8 @@ def pieces(mask):
 
 
 N_RANDOM = 10000          # random points measured for the distances' chance comparison (see centroid_distances)
-RANDOM_SEED = 0           # always the same points: the same stack and levels give the same numbers each time
+RANDOM_SEED = 0
+CHANCE_DRAWS = 2000         # (samples of as many random points as objects, for the chance curve's 95% band)           # always the same points: the same stack and levels give the same numbers each time
 
 
 def _box_distances(points, mask, spacing):
@@ -787,10 +884,11 @@ def chance_comparison(gaps, random_gaps):
     return out
 
 
-def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True, canvas=None):
+def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.0, smooth=True, perspective=True, canvas=None,
+           pan=None):
     """The 3D picture of vol (nc, nz, h, w uint8) seen after rotation `rot` (world -> view), (out_h, out_w, 3) uint8. spacing: a
     voxel's (x, y, z) size in um. mode 0 translucent, 1 maximum intensity. canvas: see _camera_on."""
-    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas)
+    cam = _camera_on(rot, vol.shape[1:], spacing, out_w, out_h, zoom, perspective, canvas, pan)
     colors = np.ascontiguousarray(colors, np.float32)
     if numba is not None:
         origin, du, dv, dir0, ddu, ddv, to_vox, steps, step_um, _ = cam
@@ -800,9 +898,9 @@ def render(vol, colors, rot, spacing, out_w, out_h, zoom=1.0, mode=0, density=1.
     return _render_numpy(vol, colors, cam, out_w, out_h, mode, density)
 
 
-def box_lines(rot, shape, spacing, out_w, out_h, zoom=1.0, perspective=True):
+def box_lines(rot, shape, spacing, out_w, out_h, zoom=1.0, perspective=True, pan=None):
     """The stack's outline in the 3D picture: 12 lines ((x0, y0), (x1, y1)) in picture pixels; the first 4 those of plane 1's face."""
-    project = _camera(rot, shape, spacing, out_w, out_h, zoom, perspective)[-1]
+    project = _camera(rot, shape, spacing, out_w, out_h, zoom, perspective, pan)[-1]
     nz, h, w = shape
     half = np.array([(w - 1) * spacing[0], (h - 1) * spacing[1], (nz - 1) * spacing[2]]) / 2
     keys = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
@@ -812,6 +910,85 @@ def box_lines(rot, shape, spacing, out_w, out_h, zoom=1.0, perspective=True):
              ((0, 0, 1), (1, 0, 1)), ((1, 0, 1), (1, 1, 1)), ((1, 1, 1), (0, 1, 1)), ((0, 1, 1), (0, 0, 1)),
              ((0, 0, 0), (0, 0, 1)), ((1, 0, 0), (1, 0, 1)), ((1, 1, 0), (1, 1, 1)), ((0, 1, 0), (0, 1, 1))]
     return [(at[a], at[b]) for a, b in edges]
+
+
+def nice_length(x):
+    """The smallest of 1, 2, 5 x 10^k at least x (x > 0)."""
+    p = 10.0 ** math.floor(math.log10(x))
+    return next(m * p for m in (1, 2, 5, 10) if m * p >= x * (1 - 1e-9))
+
+
+def scale_marks(rot, shape, spacing, out_w, out_h, zoom=1.0, perspective=True, bar_frac=0.2, tick_px=40, pan=None):
+    """The 3D picture's scale: a bar, true at the depth of the view's middle (in perspective nearer parts look larger, farther
+    smaller), and um ticks along the three edges of the outline that meet at its near corner nearest the bottom left, counted from
+    that corner. The ticks are placed in 3D and drawn in the picture, so they shrink with depth as everything else does.
+    Returns {"bar_um", "bar_px", "step_um", "corner" (+-1, +-1, +-1 for x, y, z), "ticks": [(x0, y0, x1, y1, major)],
+    "labels": [(x, y, text)]}, in picture pixels."""
+    nz, h, w = shape
+    half = np.array([(w - 1) * spacing[0], (h - 1) * spacing[1], (nz - 1) * spacing[2]]) / 2
+    project = _camera(rot, shape, spacing, out_w, out_h, zoom, perspective, pan)[-1]
+    ppu = view_px_per_um(shape, spacing, out_w, out_h, zoom, perspective)     # (at the depth aimed at: the picture's middle)
+    want = max(bar_frac * out_w / ppu, 1e-6)
+    bar_um = nice_length(want)
+    if bar_um > want * 1.01:                                   # (the round length at most about bar_frac of the width)
+        bar_um = nice_length(bar_um * 0.4) if nice_length(bar_um * 0.4) <= want else nice_length(bar_um * 0.5)
+    out ={"bar_um": bar_um, "bar_px": bar_um * ppu, "ticks": [], "labels": []}
+    # (the corner: of the four nearer the eye, the one lowest and leftmost on screen)
+    corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], float)
+    depth = (corners * half) @ rot.T[:, 2]
+    scr = project(corners * half)
+    near = np.argsort(depth)[:4]
+    k = near[np.argmax(scr[near, 1] - scr[near, 0])]
+    corner = corners[k]
+    out["corner"] = tuple(int(v) for v in corner)
+    centre_px = project(np.zeros((1, 3)))[0]
+    step = nice_length(tick_px / ppu)
+    mant = round(step / 10 ** math.floor(math.log10(step) + 1e-9))
+    minor = step / (4 if mant == 2 else 5)
+    out["step_um"] = step
+    for a in range(3):
+        length = 2 * half[a]
+        if length <= 0:
+            continue
+        unit = np.zeros(3)
+        unit[a] = -corner[a]
+        start = corner * half
+        ends = project(np.array([start, start + unit * length]))
+        sdir = ends[1] - ends[0]
+        if np.hypot(*sdir) < 1e-6:
+            continue
+        sdir = sdir / np.hypot(*sdir)
+        normal = np.array([-sdir[1], sdir[0]])
+        mid = (ends[0] + ends[1]) / 2
+        if np.dot(normal, mid - centre_px) < 0:                # (ticks point away from the stack)
+            normal = -normal
+        n_minor = int(math.floor(length / minor + 1e-9))
+        ts = np.arange(n_minor + 1) * minor
+        pts = project(start + unit * ts[:, None])
+        gaps = np.hypot(*np.diff(pts, axis=0).T) if len(pts) > 1 else np.array([np.inf])
+        if gaps.max() * (step / minor) < 6:                    # (end-on: even the major ticks would crowd)
+            continue
+        show_minor = gaps.min() >= 5
+        majors = [i for i, t in enumerate(ts) if abs(t / step - round(t / step)) < 1e-6]
+        major_gap = min((np.hypot(*(pts[j] - pts[i])) for i, j in zip(majors, majors[1:])), default=np.inf)
+        labelled = major_gap >= 34
+        last = majors[-1]
+        for i, (t, p) in enumerate(zip(ts, pts)):
+            is_major = i in majors
+            if not is_major and not show_minor:
+                continue
+            q = p + normal * (6 if is_major else 3)
+            out["ticks"].append((float(p[0]), float(p[1]), float(q[0]), float(q[1]), is_major))
+            if is_major and labelled and i > 0:                # (0: once, at the corner, below)
+                lp = p + normal * 15
+                text = f"{t:g}" + (" um" if i == last and labelled else "")
+                out["labels"].append((float(lp[0]), float(lp[1]), text))
+    if out["ticks"]:
+        c0 = scr[k]
+        away = c0 - centre_px
+        away = away / (np.hypot(*away) or 1.0)
+        out["labels"].append((float(c0[0] + away[0] * 14), float(c0[1] + away[1] * 14), "0"))
+    return out
 
 
 def turn(rot, dx, dy, speed=0.01):
@@ -874,9 +1051,14 @@ class StackWindow:
         self.gain = tk.DoubleVar(value=0.0)                 # brightness, as a power of 2 (white level / 2 ** gain)
         self.mode = tk.StringVar(value="slices")
         self.style = tk.StringVar(value="translucent")
-        self.fine = tk.BooleanVar(value=True)               # 3D: drawn from a copy twice as detailed in x and y (when the stack is that big)
+        self.scale_on = tk.BooleanVar(value=True)           # 3D: the scale bar and the um ticks on the outline's near corner
+        self.scale_view = None                              # (what the 3D picture on screen was drawn with: for the scale)
+        self.fine = tk.BooleanVar(value=True)              # 3D: drawn from a copy twice as detailed in x and y (when the stack is that big)
         self.density = tk.DoubleVar(value=0.0)              # translucent: how much light is absorbed, as a power of 2
         self.thresh = [tk.DoubleVar(value=0.5) for _ in range(nc)]   # surfaces: each channel's, of its white level (0-1)
+        self.level_mode = tk.StringVar(value="display")     # surfaces' levels in: "display" (thresh, of the shown levels) or "noise"
+        self.noise_k = [tk.DoubleVar(value=NOISE_K[2]) for _ in range(nc)]   # ... "noise": each channel's, noises above the background
+        self.noise_stats = {}                               # (per channel (background, noise, floor) of the "noise" surfaces' copy)
         self.smooth_um = tk.DoubleVar(value=0.5)            # surfaces: the blur (Gaussian sigma, um) before thresholding
         self.surf = None                                    # (surfaces: (key, smoothed copy, its blocks))
         self.slice_show = tk.StringVar(value="images")      # slices: images, surfaces (cut through, solid) or both (images, outlined)
@@ -898,6 +1080,7 @@ class StackWindow:
         self.point = [entry.width // (2 * self.data.bin), entry.height // (2 * self.data.bin), min(max(z, 0), entry.nz - 1)]
         self.rot = self._start_rotation()
         self.zoom = 1.0
+        self.pan3 = np.zeros(3)                             # 3D: where the view is aimed, um from the stack's centre
         self.vol8 = None                                    # (the 3D view's copy: made when first needed, again when levels change)
         self.vol8_key = None
         self.luts = None
@@ -955,8 +1138,9 @@ class StackWindow:
         self.fine_check = ttk.Checkbutton(self.d3_bar, text="Finer detail (slower)" if can_fine else "Finer detail (already full)",
                                           variable=self.fine, command=self._levels_changed, state=tk.NORMAL if can_fine else tk.DISABLED)
         self.fine_check.pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Checkbutton(self.d3_bar, text="Scale", variable=self.scale_on, command=self._draw_scale).pack(side=tk.LEFT, padx=(12, 0))
         ttk.Button(self.d3_bar, text="Reset view", command=self.reset_view).pack(side=tk.LEFT, padx=(12, 0))
-        ttk.Label(self.d3_bar, text="Drag to turn, wheel to zoom, click to select" +("" if numba is not None else
+        ttk.Label(self.d3_bar, text="Drag to turn, Shift+drag or right-drag to pan, wheel to zoom, click to select" +("" if numba is not None else
                   "   (numba is not installed: drawn more slowly)"), style="Muted.TLabel").pack(side=tk.LEFT, padx=(12, 0))
 
         self.win.update_idletasks()             # (the Slices and 3D rows as tall as each other: switching doesn't resize the picture)
@@ -1080,8 +1264,15 @@ class StackWindow:
         lev = self._group(panel, "Surface levels")
         self.surf_widgets, self.surf_swatches, self.surf_chan = [], [], []
         lab = ttk.Label(lev, text="A surface where each channel is brighter than:", wraplength=width, justify=tk.LEFT)
-        lab.pack(anchor=tk.W, pady=(0, 4))
+        lab.pack(anchor=tk.W, pady=(0, 2))
         self.surf_widgets.append(lab)
+        row = ttk.Frame(lev)
+        row.pack(fill=tk.X, pady=(0, 2))
+        for text, value in (("% of display", "display"), ("x noise", "noise")):
+            rb = ttk.Radiobutton(row, text=text, value=value, variable=self.level_mode, command=self._level_mode_changed)
+            rb.pack(side=tk.LEFT, padx=(0, 10))
+            self.surf_widgets.append(rb)
+        self.level_vals, self.level_scales, self.noise_labels = [], [], []
         for c, ch in enumerate(self.entry.channels):
             r, g, b = (int(v * 255) for v in self.color(ch.lut))
             row = ttk.Frame(lev)
@@ -1091,15 +1282,22 @@ class StackWindow:
             self.surf_swatches.append((box, f"#{r:02x}{g:02x}{b:02x}", f"#{r // 3:02x}{g // 3:02x}{b // 3:02x}"))
             name = ttk.Label(row, text=ch.name)
             name.pack(side=tk.LEFT)
-            val = ttk.Label(row, text=f"{self.thresh[c].get():.0%}", anchor=tk.E)
+            val = ttk.Label(row, text="", anchor=tk.E)
             val.pack(side=tk.RIGHT)
+            self.level_vals.append(val)
 
-            def moved(_v, c=c, val=val):
-                val.config(text=f"{self.thresh[c].get():.0%}")
+            def moved(_v, c=c):
+                self._show_level(c)
                 self._moved()
-            scale = ttk.Scale(lev, from_=0.02, to=0.98, variable=self.thresh[c], length=width, command=moved)
-            scale.pack(fill=tk.X)
-            self.surf_chan.append([name, val, scale])       # (greyed too while its channel is off under Display: redraw)
+            holder = ttk.Frame(lev)                         # (the slider in use: % of display, or noises)
+            holder.pack(fill=tk.X)
+            pct = ttk.Scale(holder, from_=0.02, to=0.98, variable=self.thresh[c], length=width, command=moved)
+            kk = ttk.Scale(holder, from_=NOISE_K[0], to=NOISE_K[1], variable=self.noise_k[c], length=width, command=moved)
+            self.level_scales.append((pct, kk))
+            stat = ttk.Label(lev, text="", style="Muted.TLabel", wraplength=width, justify=tk.LEFT)
+            self.noise_labels.append((stat, holder))
+            self.surf_chan.append([name, val, pct, kk, stat])  # (greyed too while its channel is off under Display: redraw)
+        self._level_widgets()
         row = ttk.Frame(lev)
         row.pack(fill=tk.X, pady=(10, 0))
         lab = ttk.Label(row, text="Smoothing")
@@ -1110,8 +1308,10 @@ class StackWindow:
                            command=lambda _v: self.smooth_label.config(text=f"{self.smooth_um.get():.1f} um"))
         smooth.pack(fill=tk.X)
         smooth.bind("<ButtonRelease-1>", lambda _e: self._showing_surfaces() and self.redraw())   # (blurring takes a moment: once let go)
-        note = ttk.Label(lev, text="For 3D Surfaces and the slices' Surfaces. Smoothing dims the brightest parts: lower the levels "
-                                   "with it.", style="Muted.TLabel", wraplength=width, justify=tk.LEFT)
+        note = ttk.Label(lev, text="For 3D Surfaces and the slices' Surfaces. In % of display, Smoothing dims the brightest parts: "
+                                   "lower the levels with it. In x noise, each channel's background and noise are measured after "
+                                   "Sharpen and Smoothing, and the viewer's levels and Brightness don't matter.", style="Muted.TLabel",
+                         wraplength=width, justify=tk.LEFT)
         note.pack(anchor=tk.W, pady=(8, 0))
         self.surf_widgets += [lab, self.smooth_label, smooth, note]
 
@@ -1240,14 +1440,16 @@ class StackWindow:
         b = self.data.bin
         return {"channels": [ch.name for ch in self.entry.channels],
                 "on": [bool(v.get()) for v in self.on], "brightness": round(float(self.gain.get()), 3),
-                "mode": self.mode.get(), "style": self.style.get(), "finer": bool(self.fine.get()),
+                "mode": self.mode.get(), "style": self.style.get(), "finer": bool(self.fine.get()), "scale": bool(self.scale_on.get()),
                 "opacity": round(float(self.density.get()), 3), "slice_show": self.slice_show.get(),
-                "surface_levels": [round(float(v.get()), 4) for v in self.thresh], "smoothing_um": round(float(self.smooth_um.get()), 2),
+                "surface_levels": [round(float(v.get()), 4) for v in self.thresh], "level_mode": self.level_mode.get(),
+                "noise_levels": [round(float(v.get()), 2) for v in self.noise_k], "smoothing_um": round(float(self.smooth_um.get()), 2),
                 "sharpen": [{"on": bool(o.get()), "amount": round(float(a_.get()), 1), "radius_um": round(float(r.get()), 1)}
                             for o, a_, r in zip(self.sharp_on, self.sharp_amount, self.sharp_radius)],
                 "range": self.near_range.get(),
                 "point": [int(self.point[0] * b), int(self.point[1] * b), int(self.point[2])],      # (x, y in the image's pixels; z plane)
                 "rotation": [[round(float(v), 6) for v in row] for row in np.asarray(self.rot)], "zoom": round(float(self.zoom), 4),
+                "pan_um": [round(float(v), 3) for v in self.pan3],
                 "open_groups": [t for t, is_open in self.fold_open.items() if is_open()] if self.fold_open else None,
                 "analysis": dict(self.analysis_saved)}
 
@@ -1269,9 +1471,12 @@ class StackWindow:
             put(self.mode, "mode", str)
             put(self.style, "style", str)
             put(self.fine, "finer", bool)
+            put(self.scale_on, "scale", bool)
             put(self.density, "opacity")
             put(self.smooth_um, "smoothing_um")
             put(self.near_range, "range", str)
+            if st.get("level_mode") in ("display", "noise"):
+                self.level_mode.set(st["level_mode"])
             if st.get("slice_show") in ("images", "surfaces", "both"):
                 self._set_show(st["slice_show"])
             if same:                                         # (per channel: only if the channels are the ones saved)
@@ -1279,6 +1484,8 @@ class StackWindow:
                     v.set(bool(x))
                 for v, x in zip(self.thresh, st.get("surface_levels", [])):
                     v.set(float(x))
+                for v, x in zip(self.noise_k, st.get("noise_levels", [])):
+                    v.set(min(max(float(x), NOISE_K[0]), NOISE_K[1]))
                 for c, sh in enumerate(st.get("sharpen", [])[:len(self.sharp_on)]):
                     self.sharp_on[c].set(bool(sh.get("on", False)))
                     self.sharp_amount[c].set(float(sh.get("amount", SHARPEN_AMOUNT[2])))
@@ -1294,6 +1501,8 @@ class StackWindow:
                 self.rot = rot
             if "zoom" in st:
                 self.zoom = min(max(float(st["zoom"]), 0.3), 12)
+            if isinstance(st.get("pan_um"), list) and len(st["pan_um"]) == 3:
+                self.pan3 = np.array([float(v) for v in st["pan_um"]])
         except (TypeError, ValueError, tk.TclError):
             pass                                             # (what could be read is kept; the rest as it starts)
         return st
@@ -1309,7 +1518,7 @@ class StackWindow:
     def _watch_settings(self):
         """Every setting's change saves them (a moment later, see _save_soon)."""
         for v in [self.gain, self.mode, self.style, self.fine, self.density, self.smooth_um, self.near_range, self.slice_show,
-                  *self.on, *self.thresh, *self.sharp_on, *self.sharp_amount, *self.sharp_radius]:
+                  self.level_mode, *self.noise_k, *self.on, *self.thresh, *self.sharp_on, *self.sharp_amount, *self.sharp_radius]:
             v.trace_add("write", lambda *_a: self._save_soon())
 
     def _save_soon(self):
@@ -1408,6 +1617,7 @@ class StackWindow:
             box.config(bg=on if live else off)
             for wdg in widgets:
                 wdg.state(["!disabled"] if live else ["disabled"])
+            self._show_level(c)                             # (x noise: the numbers shown only while they are the settings' now)
         if not self.ready:
             return
         if self.mode.get() == "3d":
@@ -1444,8 +1654,61 @@ class StackWindow:
         return self.slice_show.get() != "images"
 
     def _thresholds(self):
-        """Per channel, its surface threshold on the 3D copy's 0-255 scale (999: none, the channel off)."""
+        """Per channel, its surface threshold on the surfaces' copy's 0-255 scale (999: none, the channel off). % of display: of the
+        3D copy (the shown levels); x noise: of noise_copy()'s scale."""
+        if self.level_mode.get() == "noise":
+            return [noise_threshold(k.get()) if on.get() else 999.0 for k, on in zip(self.noise_k, self.on)]
         return [float(t.get()) * 255 if on.get() else 999.0 for t, on in zip(self.thresh, self.on)]
+
+    def _level_text(self, c):
+        """Channel c's surface level as words: "35%", or "5.0 x noise (above 14.2)" (in the stack's units, once measured)."""
+        if self.level_mode.get() != "noise":
+            return f"{float(self.thresh[c].get()):.0%}"
+        k = float(self.noise_k[c].get())
+        st = self._noise_now(c)
+        return f"{k:.1f} x noise" + (f" (above {st[0] + k * st[1]:.1f})" if st else "")
+
+    def _noise_now(self, c):
+        """Channel c's (background, noise, floor) measured for the settings now, or None (not yet: the surfaces not made since)."""
+        got = self.noise_stats.get(c)
+        return got[1] if got is not None and self.surf is not None and got[0] == self.surf[0] == self._surface_key() else None
+
+    def _show_level(self, c):
+        """Channel c's level shown by its slider, and in x noise what it is in the stack's units."""
+        noise = self.level_mode.get() == "noise"
+        self.level_vals[c].config(text=f"{float(self.noise_k[c].get()):.1f} x" if noise else f"{float(self.thresh[c].get()):.0%}")
+        if not noise:
+            return
+        st = self._noise_now(c)
+        k = float(self.noise_k[c].get())
+        if st is None:
+            text = "Background and noise: measured when the surfaces are next drawn."
+        else:
+            bg, nz, floor = st
+            text = f"Background {bg:.1f}, noise {nz:.2f}: above {bg + k * nz:.1f}"
+            if floor > 0.2:
+                text += f". {floor:.0%} of it at its lowest value (clipped): the noise may be underestimated"
+        self.noise_labels[c][0].config(text=text)
+
+    def _level_widgets(self):
+        """The Surface levels' sliders for the mode in use (% of display, or noises), and in x noise each channel's noise line."""
+        noise = self.level_mode.get() == "noise"
+        for c, ((pct, kk), (stat, holder)) in enumerate(zip(self.level_scales, self.noise_labels)):
+            pct.pack_forget()
+            kk.pack_forget()
+            (kk if noise else pct).pack(fill=tk.X)
+            if noise:
+                stat.pack(anchor=tk.W, after=holder)
+            else:
+                stat.pack_forget()
+            self._show_level(c)
+
+    def _level_mode_changed(self):
+        """% of display <-> x noise: the sliders swapped, and the surfaces made again for it (if shown)."""
+        self.hover = None
+        self._level_widgets()
+        if self._showing_surfaces():
+            self.redraw()
 
     def _pieces(self, c):
         """Channel c's surfaces split into connected pieces (in the smoothed 3D copy, at its threshold now): (labels (nz, h, w), sizes)
@@ -1504,7 +1767,7 @@ class StackWindow:
         spacing = self._spacing()
         svol, brick = self._surface(vol, spacing)
         cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
-        hit = pick_surface(svol, brick, self._thresholds(), self.rot, spacing, cw, ch, self.zoom, ex, ey)
+        hit = pick_surface(svol, brick, self._thresholds(), self.rot, spacing, cw, ch, self.zoom, ex, ey, pan=self.pan3)
         if hit is None:
             return None
         c, (x, y, z) = hit
@@ -1833,15 +2096,39 @@ class StackWindow:
     def _surface(self, vol, spacing):
         """Surfaces: the 3D copy blurred by Smoothing, and its blocks (bricks()); made again when the copy or Smoothing changes."""
         sigma = round(float(self.smooth_um.get()), 1)
-        key = (self.vol8_key, sigma)
+        key = self._surface_key()
         if self.surf is None or self.surf[0] != key:
             self.surf = None
             self.hover = None                               # (its pieces will be numbered afresh)
-            self.status.config(text=f"Smoothing ({sigma:.1f} um) ...")
-            self.win.update_idletasks()
-            svol = smoothed(vol, sigma, spacing)
+            if key[0] == "noise":                           # (x noise: from the stack itself, not the 3D copy: see noise_copy)
+                self.status.config(text=f"Smoothing ({sigma:.1f} um) and measuring the noise ...")
+                self.win.update_idletasks()
+                svol = np.zeros(vol.shape, np.uint8)
+                b, (_nc, _nz, h2, w2) = self.vol8_bin, vol.shape
+                for c in range(vol.shape[0]):
+                    if self.on[c].get():
+                        svol[c], *st = noise_copy(self._chan(c), b, h2, w2, sigma, spacing)
+                        self.noise_stats[c] = (key, tuple(st))
+            else:
+                self.status.config(text=f"Smoothing ({sigma:.1f} um) ...")
+                self.win.update_idletasks()
+                svol = smoothed(vol, sigma, spacing)
             self.surf = (key, svol, bricks(svol))
+            if key[0] == "noise":
+                for c in range(len(self.level_vals)):
+                    self._show_level(c)
         return self.surf[1], self.surf[2]
+
+    def _surface_key(self):
+        """What the surfaces' copy is made from now: % of display: the 3D copy's (shown levels, Finer, Sharpen) and Smoothing; x noise:
+        the channels on, Finer, Sharpen and Smoothing (not the viewer's levels or Brightness)."""
+        sigma = round(float(self.smooth_um.get()), 1)
+        if self.level_mode.get() == "noise":
+            nc = len(self.on)
+            return ("noise", tuple(bool(v.get()) for v in self.on), bool(self.fine.get()),
+                    tuple(self._sharp_used(c) for c in range(nc)), sigma)
+        levels = self._shown_levels()
+        return ((tuple(levels), bool(self.fine.get()), tuple(self._sharp_used(c) for c in range(len(levels)))), sigma)
 
     def _moved(self):
         """A surface threshold moved: in 3D a coarse picture now, the sharp one once it stops; slices are quick to draw again."""
@@ -1860,9 +2147,7 @@ class StackWindow:
     def _surface_ready(self):
         """Whether the surfaces' smoothed copy is made for the settings now, and a surfaces picture has been drawn with it (the first
         one also waits for the drawing code to be compiled)."""
-        levels = self._shown_levels()
-        want = ((tuple(levels), bool(self.fine.get()), tuple(self._sharp_used(c) for c in range(len(levels)))),
-                round(float(self.smooth_um.get()), 1))
+        want = self._surface_key()
         return self.vol8 is not None and self.surf is not None and self.surf[0] == want and getattr(self, "surface_shown", False)
 
     def _banner(self, text):
@@ -1887,6 +2172,8 @@ class StackWindow:
         size = np.array(vol.shape[:0:-1]) * np.array(spacing)
         density = 32 * 2 ** float(self.density.get()) / float(np.linalg.norm(size))   # (per um: a fully bright voxel opaque in 1/32 of the way across)
         rot, zoom, colors, persp = self.rot.copy(), self.zoom, self._colors(), True
+        self.pan3 = clamp_pan(self.pan3, vol.shape[1:], spacing)
+        pan = self.pan3.copy()
         if self.style.get() == "surface":
             svol, brick = self._surface(vol, spacing)
             thr = self._thresholds()
@@ -1894,10 +2181,11 @@ class StackWindow:
 
             def draw(w, h, smooth):
                 return render_surface(svol, brick, colors, thr, rot, spacing, w, h, zoom, perspective=persp, marks=marks,
-                                      canvas=(cw, ch))
+                                      canvas=(cw, ch), pan=pan)
         else:
             def draw(w, h, smooth):
-                return render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=smooth, perspective=persp, canvas=(cw, ch))
+                return render(vol, colors, rot, spacing, w, h, zoom, mode, density, smooth=smooth, perspective=persp, canvas=(cw, ch),
+                              pan=pan)
         self.render_gen += 1
         gen = self.render_gen
         if not final:
@@ -1936,12 +2224,36 @@ class StackWindow:
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, anchor=tk.NW, image=self.photo)
-        for k, (a, b) in enumerate(box_lines(rot, self.vol8.shape[1:], spacing, cw, ch, zoom, persp)):
+        for k, (a, b) in enumerate(box_lines(rot, self.vol8.shape[1:], spacing, cw, ch, zoom, persp, self.pan3)):
             c.create_line(*a, *b, fill="#c08040" if k < 4 else BOX)
+        self.scale_view = (rot, self.vol8.shape[1:], spacing, cw, ch, zoom, persp, self.pan3.copy())
+        self._draw_scale()
         d = self.data
         self.status.config(text=f"{d.w * d.px_um:.0f} x {d.h * d.px_um:.0f} x {(d.entry.nz - 1) * (d.z_um or d.px_um):.0f} um, "
                            f"drawn from {self.vol8.shape[3]} x {self.vol8.shape[2]} x {self.vol8.shape[1]} voxels in {took * 1000:.0f} ms"
                            + ("" if final else " (coarse while moving)") + "   Orange edges: plane 1" + self._pieces_text())
+
+    def _draw_scale(self):
+        """The 3D picture's scale (scale_marks), over it, when Scale is ticked: the bar at the bottom left, true at the depth of the
+        stack's centre, and um ticks on the outline's near corner, which shrink with depth as the stack does."""
+        c = self.canvas
+        c.delete("scale")
+        if not self.scale_on.get() or self.scale_view is None or self.mode.get() != "3d":
+            return
+        rot, shape, spacing, cw, ch, zoom, persp, pan = self.scale_view
+        m = scale_marks(rot, shape, spacing, cw, ch, zoom, persp, pan=pan)
+        for x0, y0, x1, y1, major in m["ticks"]:
+            c.create_line(x0, y0, x1, y1, fill="#d0d0d0" if major else "#909090", tags="scale")
+        for x, y, text in m["labels"]:
+            c.create_text(x + 1, y + 1, text=text, fill="#000000", font=("Segoe UI", 8), tags="scale")
+            c.create_text(x, y, text=text, fill="#d0d0d0", font=("Segoe UI", 8), tags="scale")
+        x0, y = 16, ch - 18
+        x1 = x0 + m["bar_px"]
+        c.create_line(x0, y, x1, y, fill="#000000", width=6, tags="scale")
+        c.create_line(x0, y, x1, y, fill="#ffffff", width=3, tags="scale")
+        text = f"{m['bar_um']:g} um" + (" (at the depth of the view's middle)" if persp else "")
+        c.create_text(x0 + 1, y - 9, text=text, anchor=tk.SW, fill="#000000", font=("Segoe UI", 9), tags="scale")
+        c.create_text(x0, y - 10, text=text, anchor=tk.SW, fill="#ffffff", font=("Segoe UI", 9), tags="scale")
 
     # --- the mouse and keys
 
@@ -1950,7 +2262,7 @@ class StackWindow:
         return turn(turn(np.eye(3), -math.radians(30) / 0.01, 0), 0, -math.radians(25) / 0.01)
 
     def reset_view(self):
-        self.rot, self.zoom = self._start_rotation(), 1.0
+        self.rot, self.zoom, self.pan3 = self._start_rotation(), 1.0, np.zeros(3)
         self.redraw()
         self._save_soon()
 
@@ -2011,7 +2323,15 @@ class StackWindow:
         self.pan_from = (e.x, e.y, self._panel_at(e.x, e.y))
 
     def _pan(self, e):
-        """Shift, middle or right drag in the slices, zoomed in: moves the view (over a strip, only along the axis it shares with the plane)."""
+        """Shift, middle or right drag in the slices, zoomed in: moves the view (over a strip, only along the axis it shares with the plane).
+        In 3D: moves the stack with the mouse, across the screen (at the depth of the view's middle, which turning then turns about)."""
+        if self.pan_from is not None and self.ready and self.mode.get() == "3d":
+            x0, y0, _name = self.pan_from
+            self.pan_from = (e.x, e.y, None)
+            self._move_3d_view(e.x - x0, e.y - y0)
+            self.draw_3d(final=False)
+            self._settle()
+            return
         if self.pan_from is None or not self.ready or self.mode.get() != "slices" or self.sl_zoom <= 1 or not self.layout:
             return
         x0, y0, name = self.pan_from
@@ -2028,9 +2348,12 @@ class StackWindow:
         self.press_at = (e.x, e.y)
         self.press_shift = bool(getattr(e, "state", 0) & 0x0001)
         if self.mode.get() == "3d":
-            # (a click, the mouse not moving: selects pieces, as in the slices; a drag turns the stack)
+            # (a click, the mouse not moving: selects pieces, as in the slices; a drag turns the stack; Shift+drag pans it)
             self.drag = (e.x, e.y)
             self.pending_pick = "3d"
+            self.shift_press = {"panel": None, "panning": False} if self.press_shift else None
+            if self.press_shift:
+                self._pan_start(e)
             return
         name = self._panel_at(e.x, e.y)
         self.drag = name
@@ -2055,6 +2378,10 @@ class StackWindow:
                     return
                 self.pending_pick = None
                 self.hover = None
+            if getattr(self, "shift_press", None) is not None:  # (Shift held at the press: pans, as the right button does)
+                self.shift_press["panning"] = True
+                self._pan(e)
+                return
             x0, y0 = self.drag
             self.rot = turn(self.rot, e.x - x0, e.y - y0)
             self.drag = (e.x, e.y)
@@ -2104,11 +2431,31 @@ class StackWindow:
         if not self.closed and self.mode.get() == "3d":
             self.draw_3d(final=True)
 
+    def _view_ppu(self):
+        """3D: picture pixels per um at the depth of the view's middle, as drawn now."""
+        cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
+        return view_px_per_um(self._volume().shape[1:], self._spacing(), cw, ch, self.zoom, True)
+
+    def _move_3d_view(self, dx, dy, ppu=None):
+        """3D: the stack moved (dx, dy) screen pixels, as seen at the depth of the view's middle (the aim moved the other way, across
+        the screen); never aimed outside the stack's bounding sphere."""
+        ppu = ppu or self._view_ppu()
+        right, down = self.rot[0], self.rot[1]                # (the screen's axes, in the stack's um)
+        self.pan3 = clamp_pan(self.pan3 - (right * dx + down * dy) / ppu, self._volume().shape[1:], self._spacing())
+
     def _wheel(self, e):
         if not self.ready:
             return
         if self.mode.get() == "3d":
+            # (toward the mouse: what is under it, at the depth of the view's middle, stays under it)
+            old = self._view_ppu()
             self.zoom = min(max(self.zoom * (1.15 if e.delta > 0 else 1 / 1.15), 0.3), 12)
+            new = self._view_ppu()
+            cw, ch = max(10, self.canvas.winfo_width()), max(10, self.canvas.winfo_height())
+            mx, my = e.x - cw / 2, e.y - ch / 2
+            # (the aim moves toward the mouse by mouse offset x (1/old - 1/new) um; as a move of the stack, the other way, at the new scale)
+            k = new * (1 / old - 1 / new)
+            self._move_3d_view(-mx * k, -my * k, new)
             self.draw_3d(final=False)
             self._settle()
         elif getattr(e, "state", 0) & 0x0001:                # (Shift: zoom the slices)
@@ -2251,9 +2598,15 @@ class DistanceWindow:
             min_um3 = max(0.0, float(self.min_um3.get() or 0))
         except ValueError:
             min_um3 = self.min_um3.get()
-        levels = o._shown_levels()
-        return (t, a, min_um3, bool(o.fine.get()), tuple(bool(o.on[c].get()) for c in (t, a)), tuple(levels[c] for c in (t, a)),
-                tuple(o._sharp_used(c) for c in (t, a)), tuple(round(float(o.thresh[c].get()), 4) for c in (t, a)),
+        if o.level_mode.get() == "noise":                    # (x noise: the viewer's levels don't matter)
+            levels = ("noise",)
+            at = tuple(round(float(o.noise_k[c].get()), 2) for c in (t, a))
+        else:
+            shown = o._shown_levels()
+            levels = tuple(shown[c] for c in (t, a))
+            at = tuple(round(float(o.thresh[c].get()), 4) for c in (t, a))
+        return (t, a, min_um3, bool(o.fine.get()), tuple(bool(o.on[c].get()) for c in (t, a)), levels,
+                tuple(o._sharp_used(c) for c in (t, a)), at,
                 round(float(o.smooth_um.get()), 1), self._jitter_um())
 
     def _jitter_um(self):
@@ -2341,6 +2694,7 @@ class DistanceWindow:
         labels, other = got_t[0], got_a[0] > 0
         settings = {"inputs": self._inputs(), "target": self.names[t], "adjacent": self.names[a], "target_level": float(o.thresh[t].get()),
                     "adjacent_level": float(o.thresh[a].get()), "smoothing_um": round(float(o.smooth_um.get()), 1),
+                    "level_mode": o.level_mode.get(), "target_level_text": o._level_text(t), "adjacent_level_text": o._level_text(a),
                     "voxel_um": spacing, "min_um3": min_um3, "n_adjacent": int(len(got_a[1]) - 1)}
         min_vox = max(1, math.ceil(min_um3 / voxel - 1e-9))
         jitter_um = self._jitter_um()
@@ -2452,8 +2806,8 @@ class DistanceWindow:
             self.summary_text = (head + f"  Measured from each {r['target']} object's centroid.  {inside}  Median {np.median(gaps):.2f} um, "
                                  f"mean {gaps.mean():.2f} um, largest {gaps.max():.2f} um"
                                  + (f", deepest inside {gaps.min():.2f} um" if gaps.min() < 0 else "") +
-                                 f".\nLevels {r['target']} {r['target_level']:.0%}, "
-                                 f"{r['adjacent']} {r['adjacent_level']:.0%}; smoothing {r['smoothing_um']:.1f} um; voxels "
+                                 f".\nLevels {r['target']} {r.get('target_level_text') or format(r['target_level'], '.0%')}, "
+                                 f"{r['adjacent']} {r.get('adjacent_level_text') or format(r['adjacent_level'], '.0%')}; smoothing {r['smoothing_um']:.1f} um; voxels "
                                  f"{sx:.2f} x {sy:.2f} x {sz:.2f} um (distances are to about a voxel)." + self._chance_text(r))
         self.stale = full.get("inputs") != self._inputs()
         self._show_summary()
@@ -2481,6 +2835,34 @@ class DistanceWindow:
     def _redraw(self):
         if self.result is not None:
             self._draw(self._view())
+
+    @staticmethod
+    def chance_band(rnd, n, edges, draws=CHANCE_DRAWS, seed=RANDOM_SEED):
+        """The 95% range of each bin's count for n points drawn by chance: n of the random points' distances (rnd) drawn
+        (with replacement) `draws` times, each draw's histogram over edges; returns (low, high), the 2.5th and 97.5th percentiles of
+        each bin's count. What one sample of as many objects as were measured might show by chance alone."""
+        bins = len(edges) - 1
+        if not len(rnd) or n <= 0 or bins <= 0:
+            return np.zeros(bins), np.zeros(bins)
+        rng = np.random.default_rng(seed)
+        v = rnd[rng.integers(0, len(rnd), (draws, n))]
+        b = np.searchsorted(edges, v, side="right") - 1
+        b[v == edges[-1]] = bins - 1                           # (the last edge itself: in the last bin, as in hist)
+        b = np.where((b >= 0) & (b < bins), b, bins)           # (outside the edges: an extra bin, dropped)
+        counts = np.zeros((draws, bins + 1), int)
+        np.add.at(counts, (np.repeat(np.arange(draws), n), b.ravel()), 1)
+        return np.percentile(counts[:, :bins], 2.5, axis=0), np.percentile(counts[:, :bins], 97.5, axis=0)
+
+    def _chance_band(self, ax, rnd, n, edges, color):
+        """The 95% chance band (chance_band) as steps on the same bins: shaded behind the bars, its edges dotted over them."""
+        low, high = self.chance_band(rnd, n, edges)
+        if not len(low):
+            return
+        lo_s, hi_s = np.append(low, low[-1]), np.append(high, high[-1])
+        ax.fill_between(edges, lo_s, hi_s, step="post", color=color, alpha=0.22, linewidth=0, zorder=0.5,
+                        label=f"95% range by chance, {n} points")
+        for y in (lo_s, hi_s):
+            ax.step(edges, y, where="post", color=color, linewidth=0.8, linestyle=(0, (1, 2)), zorder=3)
 
     def _draw(self, r):
         from matplotlib.figure import Figure
@@ -2533,6 +2915,7 @@ class DistanceWindow:
                 if len(rnd):
                     out_r = rnd > 0
                     ax.hist(rnd[out_r], bins=edges, **dict(chance, weights=chance["weights"][out_r]))
+                    self._chance_band(ax, rnd, len(gaps), edges, line)
                     ax.legend(loc="upper left", fontsize=8, frameon=False, labelcolor=fg)
             ax.set_xscale("log")
             from matplotlib.ticker import FuncFormatter
@@ -2558,6 +2941,7 @@ class DistanceWindow:
                 ax.hist(gaps, bins=edges, color=color, edgecolor=bg, linewidth=0.5, label=f"{r['target']} objects")
                 if len(rnd):
                     ax.hist(rnd, bins=edges, **chance)
+                    self._chance_band(ax, rnd, len(gaps), edges, line)
                     ax.legend(loc="upper right", fontsize=8, frameon=False, labelcolor=fg)
                 if lo < 0:                                               # (the surface: inside to its left)
                     ax.axvline(0, color=fg, linewidth=0.8, linestyle=(0, (4, 3)))
@@ -2568,6 +2952,8 @@ class DistanceWindow:
         if self.stale:
             for patch in ax.patches:
                 patch.set_alpha(0.45)
+            for band in ax.collections:
+                band.set_alpha(0.12)
             ax.text(0.5, 0.55, "Stale: settings changed\nCalculate to update", transform=ax.transAxes, ha="center", va="center",
                     fontsize=13, color=fg, bbox={"facecolor": bg, "edgecolor": fg, "alpha": 0.9, "boxstyle": "round,pad=0.5"})
         fig.tight_layout()

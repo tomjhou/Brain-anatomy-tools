@@ -7651,12 +7651,14 @@ class XlefViewer:
         messagebox.showinfo("Zoomed-out brightness corrected", note, parent=self.root)     # (once per bit depth, ever: worth a box)
 
     def _remember_view(self):
-        """The zoom and place of the image on show, kept with its section for when it is shown again (see _restore_view), until its
-        project is closed."""
+        """The zoom and place of the image on show, and its plane (or Max / EFI), kept with its section for when it is shown again
+        (see _restore_view and show_entry), until its project is closed."""
         if self.glide is not None:                      # (still gliding: where it was going)
             self._set_zoom(self.glide["target"], self.glide["x"], self.glide["y"])
         fitted = self.scale <= self.fit_scale * (1 + 1e-6)
         self.img.entry.view = None if fitted else (self.scale, self.cx, self.cy, self.pixel_grid)
+        kind = self._z_kind()
+        self.img.entry.z_kept = (kind, self.z if kind == "plane" else self.z_max_plane)
 
     def _restore_view(self):
         """The image just opened as it was when last left; all of it in view the first time, or if it was then."""
@@ -7666,6 +7668,7 @@ class XlefViewer:
             self.clamp_view()
 
     def _close_image(self):
+        self.download_wait = False
         if self.img:
             self._remember_view()
         self.generation += 1
@@ -7803,7 +7806,11 @@ class XlefViewer:
         kept = self.kept_images.pop(entry, None)        # (seen recently, or loaded in the background: its picture is in memory)
         self._kept_changed()
         self._close_image()
-        plane = min(self.z_max_plane if self.z_mode != "plane" else self.z, entry.nz - 1)
+        kept_z = getattr(entry, "z_kept", None)
+        if kept_z is not None:                          # (shown before this session: its plane, or Max / EFI, as it was left)
+            self.z_mode, plane = kept_z[0], min(max(int(kept_z[1]), 0), entry.nz - 1)
+        else:                                           # (the first time: the plane, or Max / EFI, of the image shown before)
+            plane = min(self.z_max_plane if self.z_mode != "plane" else self.z, entry.nz - 1)
         self.z = self._z_for_mode(entry, self.z_mode, plane)                  # (a combined plane after the last: see OpenImage.max_z)
         instant = kept is not None and kept.has_all(self.z)
         if instant:
@@ -9361,6 +9368,7 @@ class XlefViewer:
         if detail:
             step, level = plan                    # (level: read from the pyramid's sharper copy, see _read_plan)
             self.sharp_level = level
+            self._set_download_wait(False)        # (set again below if this view waits on its download: _full_res_allowed)
             # The sharp view's pixels for this very view are still here (only the contrast, or a channel, changed): recolor them
             # at once instead of drawing the blurrier overview first and reading the files again (that blinked).
             (i0, j0, i1, j1), place = self._detail_rect(step, level)
@@ -9434,6 +9442,7 @@ class XlefViewer:
         if not detail:
             if not preview_only:
                 self.detail_pending = False
+                self._set_download_wait(False)    # (zoomed out: the pyramid is as sharp as the screen)
                 self._update_cursor()
             return
         if level is None and (self._full_res_gone(need) or not self._full_res_allowed()):
@@ -10250,6 +10259,7 @@ class XlefViewer:
             self._draw_scale_bar()
             self._draw_load_note()
             self._draw_hires_note_here()      # (still waiting for the sharper view: the note stays over the new picture)
+            self._draw_download_note_here()
         self._each_canvas(draw)
         self._update_status()
         self._tick("canvas", t0)
@@ -10698,6 +10708,7 @@ class XlefViewer:
             if item in self.download_queue and self.download_queue[0] != item:
                 self.download_queue.remove(item)
                 self.download_queue.insert(0, item)             # (the one being looked at comes next)
+            self._set_download_wait(True)
             return not_now(f"{e.name}: downloading its full resolution from OneDrive; the sharp view follows when it is in")
         if getattr(e, "full_res_declined", False) or self._no_ask(e):
             return not_now(f"{e.name}: full resolution not downloaded (online-only; right-click it to download)")
@@ -10708,6 +10719,7 @@ class XlefViewer:
             opt = next((o for o in self._download_options(item) if o["step"] == st), None)
             if opt is not None and opt["state"] in ("download", "auto"):
                 self.download_full_res([item], st)
+                self._set_download_wait(True)
                 what = "full resolution" if st is None else f"1/{st} resolution copy"
                 if st is not None:
                     e.full_res_declined = True      # (stops at that copy, as when it is picked in the question)
@@ -10905,11 +10917,43 @@ class XlefViewer:
             self.hires_note = True
             self._each_canvas(self._draw_hires_note_here)
 
+    def _download_note(self):
+        """While the view shown needs the section's full resolution and that is still downloading from OneDrive (download on
+        demand, or asked for): "Loading full resolution... downloading, 42%"; else ""."""
+        if not getattr(self, "download_wait", False) or self.img is None:
+            return ""
+        item = self._item_of(self.img.entry)
+        if item not in self.download_progress:
+            return ""
+        p = self.download_progress[item]
+        step = (self.download_what.get(item) or (None, None))[1]
+        what = "full resolution" if step is None else f"a 1/{step} resolution copy"
+        return f"Loading {what}...\n" + ("waiting to download" if p == "waiting" else f"downloading from OneDrive, {p}%")
+
+    def _set_download_wait(self, on):
+        """The view shown waits (or no longer) on its section's download: the banner over it (see _download_note)."""
+        if bool(getattr(self, "download_wait", False)) != on:
+            self.download_wait = on
+            self._each_canvas(self._draw_download_note_here)
+            self._each_canvas(self._draw_hires_note_here)
+
+    def _draw_download_note_here(self):
+        """The banner in the middle of the canvas (of each panel, channels separated)."""
+        c = self.canvas
+        c.delete("dlnote")
+        text = self._download_note()
+        if not text:
+            return
+        cw, ch = self.screen_size()
+        t = c.create_text(cw / 2, ch / 2, text=text, fill="#e0e0e0", font=("Segoe UI", 16), justify=tk.CENTER, tags="dlnote")
+        x0, y0, x1, y1 = c.bbox(t)
+        c.tag_lower(c.create_rectangle(x0 - 14, y0 - 8, x1 + 14, y1 + 8, fill="#202020", outline="#606060", tags="dlnote"), t)
+
     def _draw_hires_note_here(self):
         c = self.canvas
         c.delete("hiresnote")
-        if not getattr(self, "hires_note", False):
-            return
+        if not getattr(self, "hires_note", False) or self._download_note():
+            return                                      # (waiting on a download: its banner says it, in the same place)
         cw, ch = self.screen_size()
         done = getattr(self, "hires_progress", None)
         text = getattr(self, "hires_label", "Loading full resolution...") + (f" {int(100 * done)}%" if done else "")
@@ -11806,6 +11850,8 @@ class XlefViewer:
             self.download_stop.set()
         for i in self.download_queue:
             self.download_progress.pop(i, None)
+        if getattr(self, "download_wait", False):
+            self.root.after_idle(lambda: self._each_canvas(self._draw_download_note_here))
             self.download_eta.pop(i, None)
             self.download_what.pop(i, None)
             self._label_item(i)
@@ -11814,6 +11860,8 @@ class XlefViewer:
 
     def _downloaded(self, item):
         self.download_progress.pop(item, None)
+        if getattr(self, "download_wait", False):
+            self._each_canvas(self._draw_download_note_here)     # (its banner gone; the sharp view's read has its own note)
         self.download_eta.pop(item, None)
         what = self.download_what.pop(item, None)
         entry = self.entries.get(item)
@@ -12473,6 +12521,8 @@ class XlefViewer:
                         self.download_progress[data[0]] = data[1]
                         self.download_eta[data[0]] = data[2]
                         self._label_item(data[0])
+                        if getattr(self, "download_wait", False) and self.img is not None and self.img.entry is self.entries.get(data[0]):
+                            self._each_canvas(self._draw_download_note_here)
                     elif kind == "downloaded":
                         self._downloaded(data)
                     else:
@@ -13249,8 +13299,9 @@ class RoiManager:
 class LutChooser:
     """Right-click on a channel's swatch or slider: choose its colour map, as in LAS X's dialog. Left, LAS X's maps (LUT_ORDER) with a
     strip showing each; right, a colour picker (hue x saturation, and brightness) for any colour, stored as LAS X does, as
-    "Gradient (r,g,b)". The choice shows on the image at once; This section / All sections (the same channel in every section of
-    the project) applies it (undoable, written by Save); Cancel, or closing the window, puts the channel back as it was."""
+    "Gradient (r,g,b)". The choice shows on the image at once; This section / This sequence (the same channel in every section of
+    the LAS X folder it is in: "Sequence 001", say, not the slide's overview in "Additional Data") / All sections (... of the
+    project) applies it (undoable, written by Save); Cancel, or closing the window, puts the channel back as it was."""
 
     ROW, STRIP_W, SQUARE = 20, 100, 180
 
@@ -13317,6 +13368,13 @@ class LutChooser:
         buttons.pack(fill=tk.X)
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side=tk.RIGHT)
         ttk.Button(buttons, text="All sections", command=lambda: self.apply(True)).pack(side=tk.RIGHT, padx=(0, 6))
+        self.folder = self._folder()
+        if self.folder is not None:                 # (in a folder of the project, not at its top: else the same as All sections)
+            seq = ttk.Button(buttons, text="This sequence", command=lambda: self.apply("folder"))
+            seq.pack(side=tk.RIGHT, padx=(0, 6))
+            n = len(self._folder_entries())
+            Tooltip(seq, f"The same channel in every section of {viewer.tree.item(self.folder, 'text').strip() or 'this folder'} "
+                         f"({n} section{'s' * (n != 1)}), and not in the project's other folders (its slide overview, say).")
         ttk.Button(buttons, text="This section", command=lambda: self.apply(False)).pack(side=tk.RIGHT, padx=(0, 6))
         ttk.Label(buttons, text="Use for:").pack(side=tk.RIGHT, padx=(0, 8))
         win.protocol("WM_DELETE_WINDOW", self.cancel)
@@ -13364,15 +13422,41 @@ class LutChooser:
         r, g, b = (round(c * 255) for c in colorsys.hsv_to_rgb(self.hs[0], self.hs[1], float(self.value.get()) / 100))
         self._show(f"Gradient ({r},{g},{b})")
 
+    def _folder(self):
+        """The list's item for the LAS X folder (a "Sequence 001") this section is in, or None if it is at the top of its project."""
+        v = self.v
+        item = v._item_of(self.entry)
+        parent = v.tree.parent(item) if item else ""
+        return parent if parent and parent not in v.projects else None
+
+    def _folder_entries(self):
+        """The sections in that folder (in its own folders too)."""
+        v = self.v
+        if self.folder is None:
+            return []
+        under = set()
+
+        def walk(node):
+            for child in v.tree.get_children(node):
+                under.add(child)
+                walk(child)
+        walk(self.folder)
+        return [e for i, e in v.entries.items() if i in under]
+
     def apply(self, everywhere):
-        """Use the choice for this section, or for the same channel of every section of this project (an image whose channel has the
-        map already is left as it is). Undoable (Ctrl+Z), and written into each image's .xlif by Save. (A channel's name is changed
-        elsewhere: double-click it above its swatch, see XlefViewer.rename_channel.)"""
+        """Use the choice for this section; for the same channel of every section of its folder ("folder": a LAS X sequence); or of
+        every section of this project (True). An image whose channel has the map already is left as it is. Undoable (Ctrl+Z), and
+        written into each image's .xlif by Save. (A channel's name is changed elsewhere: double-click it above its swatch, see
+        XlefViewer.rename_channel.)"""
         name = self.ch.lut
         changes = [(self.entry, self.i, self.original)] if name != self.original else []
         if everywhere:
-            pid = self.v._project_of(self.v._item_of(self.entry))
-            for e in self.v._entries_of(pid).values() if pid else []:
+            if everywhere == "folder":
+                others = self._folder_entries()
+            else:
+                pid = self.v._project_of(self.v._item_of(self.entry))
+                others = list(self.v._entries_of(pid).values()) if pid else []
+            for e in others:
                 if e is not self.entry and len(e.channels) > self.i and e.channels[self.i].lut != name:
                     changes.append((e, self.i, e.channels[self.i].lut))
                     e.channels[self.i].lut = name

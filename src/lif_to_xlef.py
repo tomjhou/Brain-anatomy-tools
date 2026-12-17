@@ -67,6 +67,35 @@ def paths_in(lif_path, parent):
         n += 1
 
 
+RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+def named_paths(parent, name):
+    """(the new .xlef, its folder) for a copy named `name` in folder `parent`: <parent>/<name>/<name>.xlef, the folder and the
+    experiment named alike, as LAS X lays one out. If `parent` is itself an empty folder called <name> (made in the dialog for it),
+    the copy goes straight into it. ValueError, saying why, for a name Windows doesn't allow, or a folder <name> there with files
+    in it already."""
+    name = (name or "").strip()
+    if name.lower().endswith(".xlef"):
+        name = name[:-5].rstrip()
+    if not name:
+        raise ValueError("Type a name for the copy.")
+    bad = sorted(set(BAD_CHARS.findall(name)))
+    if bad:
+        raise ValueError(f"A name can't have {' '.join(bad)} in it (Windows doesn't allow them in file names).")
+    if name.endswith(".") or name.split(".")[0].lower() in RESERVED:
+        raise ValueError(f"\"{name}\" can't be a file name on Windows" + (" (it can't end with a dot)." if name.endswith(".") else "."))
+    parent = os.path.abspath(parent)
+    if os.path.basename(parent).lower() == name.lower() and os.path.isdir(parent) and not os.listdir(parent):
+        return os.path.join(parent, name + ".xlef"), parent
+    folder = os.path.join(parent, name)
+    if os.path.isfile(folder):
+        raise ValueError(f"There is a file called \"{name}\" in {parent} already. Pick another name.")
+    if os.path.isdir(folder) and os.listdir(folder):
+        raise ValueError(f"There is a folder called \"{name}\" in {parent} with files in it already. Pick another name.")
+    return os.path.join(folder, name + ".xlef"), folder
+
+
 def existing_copy(lif_path):
     """The .xlef made from this .lif earlier (target_paths), or None."""
     xlef, _ = target_paths(lif_path)

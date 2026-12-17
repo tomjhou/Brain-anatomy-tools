@@ -6734,14 +6734,25 @@ class XlefViewer:
         self._save_settings()
 
     def _ask_xlef_target(self, lif_path):
-        """A dialog for the folder to put the copy in (proposed: the .lif's own); the copy goes in a new folder in it named after the
-        .lif, as LAS X lays out an experiment (see lif_to_xlef.paths_in). (the new .xlef, its folder), or None if cancelled."""
-        stem = os.path.splitext(os.path.basename(lif_path))[0]
-        chosen = filedialog.askdirectory(parent=self.root, title=f"Save as .xlef: choose the folder to make the new folder \"{stem}\" in",
-                                         initialdir=os.path.dirname(os.path.abspath(lif_path)), mustexist=True)
-        if not chosen:
-            return None
-        return lif_to_xlef.paths_in(lif_path, chosen)
+        """A Save dialog for the copy's place and name (proposed: the .lif's folder and name). The copy is a new folder of that name
+        holding <name>.xlef, the folder and the experiment named alike, as LAS X lays one out (see lif_to_xlef.named_paths). A name
+        Windows doesn't allow, or a folder of that name with files in it, is refused, saying why, and asked again. (the new .xlef,
+        its folder), or None if cancelled."""
+        here = os.path.dirname(os.path.abspath(lif_path))
+        name = os.path.splitext(os.path.basename(lif_path))[0]
+        while True:
+            chosen = filedialog.asksaveasfilename(
+                parent=self.root, title="Save as .xlef: the name for the copy's folder and its .xlef", initialdir=here,
+                initialfile=name, defaultextension=".xlef", filetypes=[("LAS X experiment", "*.xlef")], confirmoverwrite=False)
+            if not chosen:
+                return None
+            here, name = os.path.dirname(os.path.abspath(chosen)), os.path.basename(chosen)
+            if name.lower().endswith(".xlef"):
+                name = name[:-5]
+            try:
+                return lif_to_xlef.named_paths(here, name)
+            except ValueError as e:
+                messagebox.showerror("Save as .xlef", str(e), parent=self.root)
 
     def save_as_xlef(self, pid):
         """Ask where (the folder to put the copy's own new folder in, see _ask_xlef_target), then save .lif project `pid` as an .xlef
@@ -6904,10 +6915,11 @@ class XlefViewer:
         return failed
 
     def _open_copy_instead(self, pid, xlef_path):
-        """Close .lif project `pid` (nothing in it is saved: it is only read) and open its .xlef copy."""
+        """Close .lif project `pid` (nothing in it is saved: it is only read) and open its .xlef copy, offered pyramids as any .xlef
+        opened is (a .lif can't have them made: it never was)."""
         if pid in self.projects:
             self.close_project(pid, ask=False)
-        self.open_xlef(xlef_path, offer_pyramids=False)
+        self.open_xlef(xlef_path)
 
     def _measure_sizes(self, pid):
         """The size of each of the project's images at full resolution (its channel TIFFs), read in the background from the file
@@ -8503,10 +8515,18 @@ class XlefViewer:
         flipped = bool(entry.flipped if notes[0] is None else notes[0])
         return flipped, int(entry.rotated if notes[1] is None else notes[1]) % 4
 
+    @staticmethod
+    def _turn_first(flipped, q):
+        """A stored (flipped, quarter turns) as the turn that comes first, before the flip: the picture is the same (a flip then a turn
+        is the turn the other way, then the flip)."""
+        return (-q) % 4 if flipped else q
+
     def _orientation_words(self, entry, long=False):
-        """A section's own flip and turn, as words after its name ("flipped", "rotated 90°", both), or "" for neither."""
+        """A section's own turn and flip, as words after its name ("rotated 90°", "flipped", both: the turn first, then the flip, as
+        the picture is made), or "" for neither."""
         flipped, q = self._orientation(entry)
-        words = ["flipped" + (" left for right" if long else "")] * flipped + [f"rotated {q * 90}°"] * bool(q)
+        q = self._turn_first(flipped, q)
+        words = [f"rotated {q * 90}°"] * bool(q) + [("then " if long and q else "") + "flipped" + (" left for right" if long else "")] * flipped
         return (" and " if long else ", ").join(words)
 
     def _thumb_orient(self, item):
@@ -8516,7 +8536,8 @@ class XlefViewer:
         if e is None:
             return False, 0, ""
         flipped, q = self._orientation(e)
-        badge = ", ".join(["flipped"] * flipped + [f"{q * 90}°"] * bool(q))
+        first = self._turn_first(flipped, q)
+        badge = ", ".join([f"{first * 90}°"] * bool(first) + ["flipped"] * flipped)
         return bool(self.flip_x.get()) ^ flipped, (-q) % 4 if flipped else q, badge
 
     def _thumb_ann_key(self, item):
@@ -8629,6 +8650,11 @@ class XlefViewer:
         if not self.img:
             return
         e = self.img.entry
+        if kind == "flipped" and self.rotate_one.get() % 2:
+            # (turned a quarter: the flip mirrors the picture as it is on the screen, left for right, i.e. after the turn. Stored
+            # as "flipped, then turned": the same picture is the flip then the turn the other way, so the turn becomes that)
+            self.rotate_one.set((-self.rotate_one.get()) % 4)
+            self.on_flip_one_toggle("rotated")
         on = self.flip_one.get() if kind == "flipped" else self.rotate_one.get() % 4
         if self._flip_in_files():
             setattr(e, kind, on)
@@ -8667,8 +8693,10 @@ class XlefViewer:
         return bool(self.flip_x.get()) ^ (shown and bool(self.flip_one.get()))
 
     def _quarter(self):
-        """The view's turn, in quarter turns clockwise (0-3), applied before the mirror of _flipped. The section is flipped by its own
-        "Flip this section" first, then turned by Rotate +90°, then mirrored by "Flip all sections": with its own flip, the turn goes
+        """The view's turn, in quarter turns clockwise (0-3), applied before the mirror of _flipped. As stored (see write_flip), the
+        section is flipped by its own "Flip this section" first, then turned by Rotate +90°, then mirrored by "Flip all sections"
+        (clicking Flip this section on a section turned a quarter mirrors it as it is on the screen: the stored turn is reversed then,
+        see on_flip_one_toggle; the words for it are the turn first: see _turn_first). With its own flip, the turn goes
         the other way before that mirror (a mirror then a turn is the turn the other way, then the mirror), so that each click of
         Rotate +90° turns the picture clockwise on the screen (counterclockwise only with "Flip all sections": all of it mirrored)."""
         if self.img is None:

@@ -1352,6 +1352,8 @@ class Annotation:
 
 
 ROI_WAIT = 12            # s to wait for an ImageJ ROI file before saying that it isn't coming (see XlefViewer.load_rois)
+MEASURE_FONT_SCALE = 1.3      # a measuring line's length is written this much larger than its font size (see measure_label)
+MEASURE_GAP = 7               # screen px between a measuring line and its length
 ROI_LABEL_FONT = ("Arial", 11, "bold")       # an ImageJ outline's name
 
 
@@ -1442,8 +1444,8 @@ def _write_text(path, new_text, bom):
 ELEMENT_NAME = re.compile(r'(<Element\b[^>]*?\bName=")([^"]*)(")')
 OPEN_WITH_PROGID = "JhouLab.BrainAnatomyTools.XlefViewer.File"     # as in register_file_types.ps1
 OPEN_WITH_CLASSES = r"Software\Classes"                             # (under HKEY_CURRENT_USER; for tests: another key)
-AUTO_UPDATE_NOTE = ("Applies to all the Brain-anatomy-tools apps on this computer. If an experiment is open, the viewer doesn't restart:\n"
-                    "the new version runs the next time it starts. Off: the menu only says that updates are available.")
+AUTO_UPDATE_NOTE = ("Applies to all the Brain-anatomy-tools apps on this computer. Once it is downloaded, you choose to restart now or later;\n"
+                    "if an experiment is open, the viewer doesn't offer to restart: the new version runs the next time it starts. Off: the menu only says that updates are available.")
 RESTART_NOTICE_MS = 1000          # how long "Restarting the viewer..." shows before an update's restart (see XlefViewer._restart)
 OPEN_WITH_NOTE = ("Add: allows user to open with XLEF viewer by right-clicking .xlef, .xlif or .lif files in Windows Explorer.\n"
                   "The viewer adds (or repairs) this itself when it starts, unless you remove it here.")
@@ -2475,6 +2477,24 @@ def roi_name(entry, a):
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     return (f"{max(0, round(entry.height / 2 + (min(ys) + max(ys)) / 2 * k)):04d}-"
             f"{max(0, round(entry.width / 2 + (min(xs) + max(xs)) / 2 * k)):04d}")
+
+
+def measure_label(a, start, end, k=1.0):
+    """A measuring line's length: (its text, its font, the middle of its box), the box beside the line (not on it), MEASURE_GAP from it,
+    on the side above it (right of an upright one); `start`, `end`: its ends on screen, or in a picture whose pixels are 1/k screen
+    pixels (an export: the text is k times larger there)."""
+    name, size, weight = a.font
+    font = (name, int(round(size * MEASURE_FONT_SCALE)) or 1, weight)
+    text = a.length_label()
+    f = tkfont.Font(font=font)
+    w, h = f.measure(text) * k, f.metrics("linespace") * k
+    (x0, y0), (x1, y1) = start, end
+    d = max(np.hypot(x1 - x0, y1 - y0), 1e-9)
+    nx, ny = (y1 - y0) / d, -(x1 - x0) / d          # (across the line)
+    if ny > 1e-6 or (abs(ny) <= 1e-6 and nx < 0):
+        nx, ny = -nx, -ny                           # (up, or right)
+    out = MEASURE_GAP * k + (abs(nx) * w + abs(ny) * h) / 2      # (from the middle of the box to its edge, across the line)
+    return text, font, ((x0 + x1) / 2 + nx * out, (y0 + y1) / 2 + ny * out)
 
 
 def annotation_shapes(entry, annotations):
@@ -5624,7 +5644,7 @@ class XlefViewer:
             box = ttk.LabelFrame(pages["Files"], text="Updates", padding=(10, 6))
             box.pack(fill=tk.X, pady=(10, 0))
             auto = tk.BooleanVar(dlg, app_update.auto_update_enabled())
-            ttk.Checkbutton(box, text="Download updates automatically at start-up, then restart", variable=auto,
+            ttk.Checkbutton(box, text="Download updates automatically at start-up, then offer to restart", variable=auto,
                             command=lambda: app_update.set_auto_update(auto.get())).pack(anchor=tk.W)
             ttk.Label(box, text=AUTO_UPDATE_NOTE, style="Muted.TLabel", justify=tk.LEFT).pack(anchor=tk.W, pady=(2, 0))
         ttk.Button(outer, text="Close", command=dlg.destroy).pack(anchor=tk.E, pady=(10, 0))
@@ -6002,7 +6022,7 @@ class XlefViewer:
     def _start_auto_update(self):
         app_update.AutoUpdate(self.root, {"busy": lambda: getattr(self, "updating", False), "blocked": self._auto_blocked,
                                           "status": self._auto_status, "keep_open": self._auto_keep_open, "failed": self._auto_failed,
-                                          "restart": self._auto_restart}).start()
+                                          "restart": self._auto_restart, "app": "viewer"}).start()
 
     def _auto_blocked(self):
         """True while a question or a window of the viewer's is up (the update waits for it): a message box, a dialog that has the input
@@ -10395,9 +10415,9 @@ class XlefViewer:
                     if a.attrs.get("showLineEnds") == "True":
                         for x, y in pts:
                             c.create_line(x - nx, y - ny, x + nx, y + ny, fill=col, width=2, tags=tags)
-                    label = a.length_label()
-                    if label:
-                        c.create_text((x0 + x1) / 2 + 10, (y0 + y1) / 2, text=label, fill=col, font=a.font, anchor=tk.W, tags=tags)
+                    if a.length_label():
+                        label, font, (lx, ly) = measure_label(a, pts[0], pts[1])
+                        c.create_text(lx, ly, text=label, fill=col, font=font, anchor=tk.CENTER, tags=tags)
             if a.label and len(pts) >= 2:                # (an ImageJ outline's name, in its middle)
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
                 c.create_text((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2, text=a.label, fill=col, font=ROI_LABEL_FONT, tags=tags)
@@ -12701,9 +12721,9 @@ class XlefViewer:
                     if a.attrs.get("showLineEnds") == "True":
                         for x, y in pts:
                             shapes.append({"kind": "line", "points": [(x - nx, y - ny), (x + nx, y + ny)], "color": col, "width": 2 * k})
-                    label = a.length_label()
-                    if label:
-                        shapes.append(dict(text, x=(xa + xb) / 2 + 10 * k, y=(ya + yb) / 2, text=label, anchor="w"))
+                    if a.length_label():
+                        label, _, (lx, ly) = measure_label(a, (xa, ya), (xb, yb), k)
+                        shapes.append(dict(text, x=lx, y=ly, text=label, anchor="center", size=text["size"] * MEASURE_FONT_SCALE))
             if a.label and len(pts) >= 2:
                 xs, ys = [p[0] for p in pts], [p[1] for p in pts]
                 shapes.append(dict(text, x=(min(xs) + max(xs)) / 2, y=(min(ys) + max(ys)) / 2, text=a.label, anchor="c",

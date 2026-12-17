@@ -641,6 +641,7 @@ def start_auto_update(root, button, helpers):
         "keep_open": lambda: ("the atlas is still downloading (" + helpers["atlas_download_running"]() + "), and restarting would stop it")
                       if (helpers or {}).get("atlas_download_running", lambda: None)() else None,
         "restart": restart_now,
+        "app": "browser",
         "failed": failed,
     }).start()
 
@@ -736,7 +737,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
 
         def update_found(changes):
             """The check at launch found newer commits: the Check for updates button becomes the Update available one (its dialog lists them and asks).
-            With "Download updates automatically" on they are downloaded at once instead, without a question, and the browser restarts; with it off
+            With "Download updates automatically" on they are downloaded at once instead, without a question, and the browser offers to restart; with it off
             nothing else is shown."""
             update_button.idle_text = f"Update available ({len(changes)} change{'s' if len(changes) != 1 else ''})"
             if str(update_button.cget("state")) != "disabled":

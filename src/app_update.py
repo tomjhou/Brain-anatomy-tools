@@ -561,13 +561,15 @@ def failure_text(message):
 
 
 class AutoUpdate(_OnWindow):
-    """With the setting on, at launch, once watch_for_update has found changes: downloads them without a dialog, then restarts the app. Every
+    """With the setting on, at launch, once watch_for_update has found changes: downloads them without a dialog, then asks whether to restart
+    the app now or later (see ask_restart). Every
     app gives it its own hooks, so that the same logic serves them all:
       busy()        -> True while the user has started an update of their own (nothing is done then);
       blocked()     -> True while a dialog has the input (the update waits: it would end the dialog's window);
       status(text)  -> shows `text` where the app says an update is available (a button, a menu), or restores the usual text for None;
       keep_open()   -> None, or why the app must not be restarted now (the atlas is downloading): it stays as it is, the new version runs at the next start;
       restart()     -> ends this run and starts the app again;
+      app           -> (optional) what the app is called in the restart question ("viewer", "browser"...; default "app");
       failed(text)  -> (optional) the update could not be applied (e.g. changes in the apps' folder clash with it): `text` says why, for the
                        app to show where it says an update is available (without the hook: status(None), and only the console says why).
     Once the user has used Check for updates in this run (MANUAL), it stands down: their answers decide (a No is not overruled by a download
@@ -626,7 +628,11 @@ class AutoUpdate(_OnWindow):
                     hooks["status"]("Updated: restart to use it")
                     print(f"Updated. Not restarting now: {reason}. The new version runs the next time the app starts.")
                     return
-                hooks["restart"]()
+                if self.ask_restart():
+                    hooks["restart"]()
+                else:
+                    hooks["status"]("Updated: restart to use it")
+                    print("Updated. Restart later was chosen: the new version runs the next time the app starts.")
                 return
             self.later(300, self.step)
         except Exception as e:
@@ -635,6 +641,52 @@ class AutoUpdate(_OnWindow):
                 self._failed(f"{type(e).__name__}: {e}")
             except Exception:
                 pass
+
+    def ask_restart(self):
+        """The update is in place: "Restart now" or "Restart later" (also Escape, or closing the question). True for now. Over the
+        window that has the input (the app's own, or a dialog of it), on its monitor."""
+        import tkinter as tk
+        from tkinter import ttk
+        owner = self.root.grab_current() or self.root
+        app = self.hooks.get("app", "app")
+        dlg = tk.Toplevel(owner)
+        dlg.withdraw()
+        dlg.title("Update downloaded")
+        dlg.transient(owner)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=f"A new version of the {app} was downloaded.\n\nRestart the {app} now to use it? Unsaved changes are asked about "
+                             f"first.\nRestart later: the new version runs the next time the {app} starts.", justify=tk.LEFT,
+                  wraplength=420).pack(anchor=tk.W)
+        answer = []
+
+        def pick(now):
+            answer.append(now)
+            dlg.destroy()
+        bar = ttk.Frame(body)
+        bar.pack(fill=tk.X, pady=(14, 0))
+        later = ttk.Button(bar, text="Restart later", command=lambda: pick(False))
+        later.pack(side=tk.RIGHT)
+        now = ttk.Button(bar, text="Restart now", command=lambda: pick(True))
+        now.pack(side=tk.RIGHT, padx=(0, 6))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        dlg.bind("<Escape>", lambda e: pick(False))
+        dlg.bind("<Return>", lambda e: pick(True))
+        self.dialog = dlg                                       # (for tests)
+        try:
+            import screen_area
+            screen_area.center_over(dlg, owner, vertical=0.4)
+        except Exception:                                       # (not found: over the window's top left)
+            dlg.geometry(f"+{owner.winfo_rootx() + 80}+{owner.winfo_rooty() + 80}")
+        dlg.deiconify()
+        now.focus_set()
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
+        owner.wait_window(dlg)
+        return bool(answer and answer[0])
 
     def _failed(self, message):
         if self.hooks.get("failed"):

@@ -147,7 +147,7 @@ def _update_buttons(root, header, app_update):
         if UPDATES["changes"] and app_update.auto_update_enabled() and not UPDATES["auto_tried"]:
             UPDATES["auto_tried"] = True
             app_update.AutoUpdate(root, {"busy": lambda: str(button.cget("state")) == "disabled", "blocked": blocked, "status": status,
-                                         "keep_open": lambda: None, "restart": restart_now, "failed": failed}).start()
+                                         "keep_open": lambda: None, "restart": restart_now, "failed": failed, "app": "assembler"}).start()
     root.after(500, wait)
 
 

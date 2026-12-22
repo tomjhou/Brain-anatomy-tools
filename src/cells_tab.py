@@ -26,6 +26,9 @@ DETAILS = {"best": "Best (full resolution)", "fast": "Fast (half resolution)"}
 FINDS = {-2: "Far fewer", -1: "Fewer", 0: "Normal", 1: "More", 2: "Far more"}
 DETAIL_UM = {"best": 0.3, "fast": 0.6}       # the largest pixel searched in: finer images are shrunk to it, by a whole number
 SURE, DOUBTFUL, CHOSEN = "#ffff00", "#ff9020", "#ffffff"
+OUTSIDE = "#a0a0a0"          # cells of a size outside the limits (not red: too like the pink of some included ones)
+EXCLUDED = 0.25              # how opaque their outlines are
+LIMIT = "#ff3030"            # those limits, in the histogram
 # Channels compared: SURE for cells labelled in all of them; these, in turn, for those in one, or in some. (Not the channels' own colors: an
 # outline in green doesn't show on a green image.)
 PART = ["#30e0ff", "#ff70ff", "#80ff60", "#ffb060", "#b8a0ff", "#ff6060", "#a0a0a0"]
@@ -37,6 +40,70 @@ DASH_DRAWN = (2, 2) if os.name == "nt" else DASH      # as they come out: Window
 FAR = (0.4, 0.08, 0.08)      # other planes' cells: how opaque in the next plane, how much less in each one farther, and at least
 MOVING = 1000                # dots drawn (in all panels) while the view moves
 IDLE_CLOSE_S = 600           # Cellpose gives back the graphics card's memory after this long unused
+
+
+class Sizes(tk.Canvas):
+    """How many cells there are of each size (diameter, in um), those to check apart, and the two limits of the sizes wanted, to be
+    dragged. moved(which, value): one was, to a whole number of um (which: 0 the smallest, 1 the largest)."""
+    HEIGHT, FOOT = 84, 14
+
+    def __init__(self, parent, moved):
+        super().__init__(parent, width=WRAP, height=self.HEIGHT, background="#181818", highlightthickness=0)
+        self.keep_colors = True
+        self.moved, self.which, self.shown = moved, None, None
+        self.bind("<Configure>", lambda e: self.shown and self.show(*self.shown))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", lambda e: setattr(self, "which", None))
+        self.bind("<Motion>", lambda e: self.configure(cursor="sb_h_double_arrow" if self._near(e.x) is not None else ""))
+
+    def show(self, sizes, unsure, low, high):
+        """sizes: the diameters (an array); unsure: which are to be checked (as many booleans); low, high: the limits."""
+        self.shown = sizes, unsure, low, high
+        self.delete("all")
+        w, h = max(self.winfo_width(), 50), self.HEIGHT - self.FOOT
+        if self.which is None:                       # (not while a limit is dragged: the scale would move under the mouse)
+            self.end = max(45, high + 5)
+        n = int(self.end)
+        X = lambda um: 4 + um * (w - 8) / self.end
+        every = np.histogram(np.minimum(sizes, n - 0.5), n, (0, n))[0]
+        check = np.histogram(np.minimum(sizes[unsure], n - 0.5), n, (0, n))[0]
+        tall = (h - 14) / max(int(every.max()), 1)
+        for k in np.flatnonzero(every).tolist():
+            inside = low <= k < high
+            top = h - max(every[k] * tall, 1)
+            self.create_rectangle(X(k) + 0.5, top, X(k + 1) - 0.5, h, outline="", fill="#b8b8b8" if inside else "#585858")
+            if check[k]:
+                self.create_rectangle(X(k) + 0.5, h - max(check[k] * tall, 1), X(k + 1) - 0.5, h, outline="",
+                                      fill=DOUBTFUL if inside else "#7a4a1c")
+        self.create_line(4, h, w - 4, h, fill="#808080")
+        font = ("Segoe UI", 7)
+        for um in range(0, n + 1, 10 if self.end <= 70 else 20):
+            self.create_line(X(um), h, X(um), h + 3, fill="#808080")
+            self.create_text(X(um), h + 2, text=str(um) if um else "0 µm", anchor=tk.N if um else tk.NW, fill="#c0c0c0", font=font)
+        for um in (low, high):
+            self.create_line(X(um), 0, X(um), h, fill=LIMIT, width=2)
+            self.create_polygon(X(um) - 5, 0, X(um) + 5, 0, X(um), 8, fill=LIMIT, outline="")
+        self.create_text(w - 6, 9, text="to check", anchor=tk.NE, fill=DOUBTFUL, font=font)
+        self.create_text(w - 6, 20, text="others", anchor=tk.NE, fill="#b8b8b8", font=font)
+
+    def _um(self, x):
+        return (x - 4) * self.end / max(self.winfo_width() - 8, 1)
+
+    def _near(self, x, within=8):
+        if self.shown is None:
+            return None
+        far = [abs(self._um(x) - um) * (self.winfo_width() - 8) / self.end for um in self.shown[2:]]
+        return far.index(min(far)) if min(far) <= within else None
+
+    def _press(self, event):
+        self.which = self._near(event.x)
+
+    def _drag(self, event):
+        if self.which is not None and self.shown is not None:
+            um = round(self._um(event.x))
+            if um != self.shown[2 + self.which]:
+                self.moved(self.which, um)
 
 
 class Pixels:
@@ -161,6 +228,9 @@ class CellsTab(ttk.Frame):
         self.v = viewer
         self.tool = None                         # None, "select", "add", "draw" or "split"
         self.chosen = set()                      # ids of the selected cells
+        self.limits = {}                         # (the variables of the numbers in the panel, by their names in the settings)
+        self.excluded = False                    # (there are cells of a size outside the limits)
+        self.areas = {}                          # (the area of each outline: see _size)
         self.checked = None                      # the cell last checked, which may be deleted: "Next to check" goes on from there
         self.gesture = None                      # what the pressed mouse is doing: (kind, canvas, points)
         self.job = None                          # the Search, export or installation running: {"what", "stop", ...}
@@ -296,8 +366,20 @@ class CellsTab(ttk.Frame):
         self.far = tk.BooleanVar(self, self.settings.get("far", False))
         b = ttk.Checkbutton(box, text="Show other planes' cells, faded", variable=self.far, command=self._others_toggled)
         b.pack(anchor=tk.W, pady=(4, 0))
-        Tooltip(b, "In a z-stack: the outlines of cells not found in the plane on show too, fainter the more planes away they are. To "
-                   "see only: go to a cell's plane to select or change it.")
+        Tooltip(b, "In a z-stack: the outlines of cells not found in the plane on show too, fainter the more planes away they are. "
+                   "With Select on, click one to select it and bring the plane it is sharpest in into view.")
+
+        box = ttk.LabelFrame(self, text="Sizes", padding=6)
+        box.pack(fill=tk.X, pady=(8, 0))
+        self.sizes = Sizes(box, self._limit_moved)
+        self.sizes.pack(fill=tk.X)
+        Tooltip(self.sizes, "How many cells there are of each diameter (of a circle of the same area, in the plane where the cell is largest; for "
+                            "one found in several channels, the largest of them). Drag the red lines to set the sizes you want: cells outside "
+                            "them fade to a faint gray on the image, and searches leave them out. It is the same range as Size (µm) above.")
+        self.outside_button = ttk.Button(box, text="Delete those outside", command=self.delete_outside)
+        self.outside_button.pack(fill=tk.X, pady=(4, 0))
+        Tooltip(self.outside_button, "Delete the cells shown in faint gray: smaller or larger than the limits. Not those you kept, added or changed. "
+                                     "Undo brings them back.")
 
         box = ttk.LabelFrame(self, text="Compare channels", padding=6)
         box.pack(fill=tk.X, pady=(8, 0))
@@ -345,7 +427,7 @@ class CellsTab(ttk.Frame):
             value = min(max(int(self.settings.get(key, default)), low), high)
         except (TypeError, ValueError):
             value = default
-        var = tk.IntVar(self, value)
+        var = self.limits[key] = tk.IntVar(self, value)
 
         def changed():
             self.settings[key] = var.get()
@@ -383,6 +465,60 @@ class CellsTab(ttk.Frame):
 
     def _unsure(self, group):
         return cl.unsure(group, self.chs, self.min_planes())
+
+    def _range(self):
+        """The smallest and the largest diameter wanted, in um."""
+        low = self.min_um()
+        return low, max(self.max_um(), low + 1)
+
+    def _limit_moved(self, which, um):
+        low, high = self._range()
+        um = min(max(um, 3), 30, high - 1) if which == 0 else max(min(um, 100), 10, low + 1)
+        key = ("min_um", "max_um")[which]
+        if um != self.limits[key].get():
+            self.limits[key].set(um)
+            self.settings[key] = um
+            self._refresh()
+
+    def _size(self, group):
+        """A cell's diameter, in um: as a search measures it (see cell_outlines.cells_from), in the channel it is largest in."""
+        largest = 0.0
+        for c in group:
+            for p in c.out.values():
+                got = self.areas.get(id(p))
+                if got is None:
+                    if len(self.areas) > 200000:
+                        self.areas = {}
+                    got = self.areas[id(p)] = (p, cl.polygon_area(p))      # (p kept: its id stays its own)
+                largest = max(largest, got[1])
+        return 2 * float(np.sqrt(largest / np.pi)) * self.entry.pixel_um
+
+    def _outside(self, group):
+        """Of a size outside the limits, and not one the user had a say in."""
+        if not self.entry.pixel_um or any(c.by_hand for c in group):
+            return False
+        low, high = self._range()
+        return not low - 0.05 <= self._size(group) <= high + 0.05         # (an outline's area is a little off that of the pixels in it)
+
+    def delete_outside(self):
+        e = self._editable()
+        if e is not None:
+            out = [g for g in self._groups() if self._outside(g)]
+            gone = {c.id for g in out for c in g}
+            if gone:
+                self.change(e, [c for c in e.cells if c.id not in gone])
+                self.say(f"{len(out)} deleted. Undo brings them back.")
+
+    def _show_sizes(self, groups):
+        """The histogram, and how many cells are outside its limits."""
+        e = self.entry
+        low, high = self._range()
+        known = groups if e is not None and e.pixel_um else []
+        self.sizes.show(np.array([self._size(g) for g in known], float), np.array([self._unsure(g) for g in known], bool), low, high)
+        out = [self._size(g) < low for g in known if self._outside(g)]
+        self.excluded = bool(out)
+        self.outside_button.configure(state=tk.NORMAL if out else tk.DISABLED, text=(
+            f"Delete {sum(out):,} smaller, {len(out) - sum(out):,} larger" if out else "None outside the limits"))
 
     def _color(self, group):
         """The color of a cell's outline: by what it is labelled in, when channels are compared."""
@@ -499,6 +635,7 @@ class CellsTab(ttk.Frame):
         sel = self._chosen_groups()
         todo = [g for g in groups if self._unsure(g)]
         self._show_counts(groups, todo, len(sel))
+        self._show_sizes(groups)
         ready = e is not None and self.job is None
         self.find_button.configure(text="Stop" if self.job else "Find cells", command=self.stop if self.job else self.find,
                                    state=tk.NORMAL if e is not None or self.job else tk.DISABLED)
@@ -509,8 +646,8 @@ class CellsTab(ttk.Frame):
             b.configure(state=tk.NORMAL if on else tk.DISABLED)
         if self.comparing != bool(self.pair_row.winfo_manager()):
             self.pair_row.pack(fill=tk.X, pady=(4, 0)) if self.comparing else self.pair_row.pack_forget()
-        if (self.far.get() or self.ghosted) and e is not None:
-            self.v.schedule_redraw(0)                # (other planes' cells are part of the picture: see paint)
+        if (self.far.get() or self.excluded or self.ghosted) and e is not None:
+            self.v.schedule_redraw(0)                # (the faint cells are part of the picture: see paint)
         need = self.method() == "cellpose" and not cellpose_engine.installed(self.settings.get("cellpose_folder"))
         if need != bool(self.setup_button.winfo_manager()):
             self.setup_button.pack(side=tk.LEFT, padx=(4, 0)) if need else self.setup_button.pack_forget()
@@ -631,39 +768,49 @@ class CellsTab(ttk.Frame):
         return got[1]
 
     def _ghosts(self):
-        """The cells not in the plane on show, where they are nearest to it: ([(planes away, color, outline, dashed)], the farthest first; the
-        boxes around them)."""
+        """The cells drawn faintly: those of a size outside the limits; and, if wanted, those not in the plane on show, where they are nearest
+        to it. ([(how opaque, color, outline, dashed, cell)], the faintest first; the boxes around them)."""
         z = self.v.plane_seen()
-        if not self.far.get() or self._plane_shown() is None or z >= self.entry.nz:
-            return [], None
-        here = {g[0].id for g, _ in self._shown()[0]}
+        far = self.far.get() and self._plane_shown() is not None and z < self.entry.nz
+        shown = self._shown()[0]
         key = (id(self.entry), self.version, z, frozenset(self.chosen))
         if key not in self.ghosts:
             if any(k[:2] != key[:2] for k in self.ghosts) or len(self.ghosts) > 50:
                 self.ghosts = {}
             if len(self.boxes) > 200000:
                 self.boxes, self.stamps = {}, (None, {})
-            groups = self._groups()
-            if self.others.get():
-                groups = [[c] for c in self.entry.cells or [] if c.ch not in self.chs] + groups
-            items = []
-            for g in groups:
-                if g[0].id not in here:
-                    away, p = min(((abs(k - z), p) for c in g for k, p in c.out.items()), key=lambda q: q[0])
-                    items.append((away, self._shade(g), p, g[0].ch in self.chs and self._unsure(g)))
-            items.sort(key=lambda q: -q[0])
-            self.ghosts[key] = items, np.array([self._box(p) for _, _, p, _ in items]).reshape(-1, 4)
+            dashed = lambda g: g[0].ch in self.chs and self._unsure(g)
+            items = [(EXCLUDED, OUTSIDE, p, dashed(g), g) for g, p in shown if self._faint(g)] if self.excluded else []
+            if far:
+                here = {g[0].id for g, _ in shown}
+                groups = self._groups()
+                if self.others.get():
+                    groups = [[c] for c in self.entry.cells or [] if c.ch not in self.chs] + groups
+                most, less, least = FAR
+                for g in groups:
+                    if g[0].id not in here:
+                        away, p = min(((abs(k - z), p) for c in g for k, p in c.out.items()), key=lambda q: q[0])
+                        opaque = max(most - less * (away - 1), least)
+                        items.append((opaque * EXCLUDED if self.excluded and self._faint(g) else opaque, self._shade(g), p, dashed(g), g))
+            items.sort(key=lambda q: q[0])
+            self.ghosts[key] = items, np.array([self._box(p) for _, _, p, _, _ in items]).reshape(-1, 4)
         return self.ghosts[key]
+
+    def _faint(self, g):
+        """Drawn faintly, being of a size outside the limits; not while it is selected."""
+        return g[0].ch in self.chs and g[0].id not in self.chosen and self._outside(g)
 
     def _shade(self, g):
         """The color a cell's outline is drawn in, if not selected."""
         if g[0].ch not in self.chs:
             return self.v._swatch_color(g[0].ch)
+        if self._outside(g):
+            return OUTSIDE
         return self._color(g) if self.comparing else DOUBTFUL if self._unsure(g) else SURE
 
     def paint(self, ims, left, top, keep):
-        """The viewer's pictures of the view (one per panel, each at (left, top) on its canvas), about to be shown: with other planes' cells
-        blended into them (keep: into copies); None if there are none in view. (Tk's own lines can't be see-through, and its see-through
+        """The viewer's pictures of the view (one per panel, each at (left, top) on its canvas), about to be shown: with the faint
+        cells (see _ghosts) blended into them (keep: into copies); None if there are none in view. (Tk's own lines can't be see-through, and its see-through
         pictures are slow: with dotted outlines in them, panning fell to half the speed.)"""
         self.ghosted = False
         stamps = self._ghost_stamps(self.v.drag is not None or self.v.glide is not None) if self.entry is not None else None
@@ -677,7 +824,7 @@ class CellsTab(ttk.Frame):
         return out
 
     def _ghost_stamps(self, moving):
-        """Other planes' cells in view (see _ghosts), drawn: [(color, x, y, how opaque: a picture, its top left at (x, y) on the canvas)], the
+        """The faint cells in view (see _ghosts), drawn: [(color, x, y, how opaque: a picture, its top left at (x, y) on the canvas)], the
         farthest first. The pictures are kept: while the view is panned the outlines are the same, only elsewhere."""
         items, boxes = self._ghosts()
         if not items:
@@ -698,13 +845,12 @@ class CellsTab(ttk.Frame):
         if self.stamps[0] != sig or len(self.stamps[1]) > 20000:
             self.stamps = (sig, {})
         kept, colors, out = self.stamps[1], {}, []
-        most, less, least = FAR
         for k, (x, y) in zip(seen.tolist(), corners):
-            away, color, p, dashed = items[k]
+            opaque, color, p, dashed, _ = items[k]
             rgb = colors.get(color)
             if rgb is None:
                 rgb = colors[color] = tuple(c // 256 for c in self.winfo_rgb(color))
-            fill = round(255 * max(most - less * (away - 1), least))
+            fill = round(255 * opaque)
             key = (r, fill) if dots else (id(p), fill, dashed)             # (outlines are kept by self.boxes: an id stays its own)
             mask = kept.get(key)
             if mask is None:
@@ -788,6 +934,8 @@ class CellsTab(ttk.Frame):
             color = self._shade(g)
             if mine and g[0].id in self.chosen:
                 color = CHOSEN
+            elif color == OUTSIDE and mine:
+                continue                             # (faint: part of the picture, see _ghosts)
             elif dots:
                 marks.append((color, (x - r, y - r, x + r, y + r)))
                 continue
@@ -802,6 +950,18 @@ class CellsTab(ttk.Frame):
         hits = [items[k] for k in np.flatnonzero((boxes[:, 0] <= x) & (x <= boxes[:, 2]) & (boxes[:, 1] <= y) & (y <= boxes[:, 3]))]
         hits = [(cl.polygon_area(p), g[0].id, g) for g, p in hits if g[0].ch in self.chs and cl.holds(p, x, y)]
         return min(hits)[2] if hits else None
+
+    def _ghost_at(self, x, y):
+        """Of the cells of other planes, if shown (see _ghosts): the one at image point (x, y), the nearest plane's if several; or None."""
+        if not self.far.get():
+            return None
+        items, boxes = self._ghosts()
+        z, hits = self.v.plane_seen(), []
+        for k in np.flatnonzero((boxes[:, 0] <= x) & (x <= boxes[:, 2]) & (boxes[:, 1] <= y) & (y <= boxes[:, 3])).tolist():
+            p, g = items[k][2], items[k][4]
+            if g[0].ch in self.chs and cl.holds(p, x, y):
+                hits.append((min(abs(q - z) for c in g for q in c.out), cl.polygon_area(p), g[0].id, g))
+        return min(hits)[3] if hits else None
 
     # --- the mouse and keys on the image
 
@@ -837,12 +997,17 @@ class CellsTab(ttk.Frame):
             return False
         x, y = self.v.screen_to_image(event.x, event.y)
         if self.tool == "select":
-            hit = self._at(x, y)
+            hit, plane = self._at(x, y), None
             shift = bool(event.state & 0x0001)
+            if hit is None:
+                hit = self._ghost_at(x, y)
+                plane = hit[0].z if hit is not None else None
             if hit is not None:
                 ids = {c.id for c in hit}
                 self.chosen = (self.chosen - ids if ids <= self.chosen else self.chosen | ids) if shift else ids
                 self._refresh()
+                if plane is not None and ids <= self.chosen:         # (its plane comes into view, the place staying where it is)
+                    self.v.travel_to(self.v.cx, self.v.cy, self.v.scale, plane)
                 return True
             if not shift:
                 self.chosen.clear()

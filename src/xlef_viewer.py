@@ -5471,7 +5471,7 @@ class XlefViewer:
         c.bind("<Button-4>", lambda e: self.on_wheel(e, 120))
         c.bind("<Button-5>", lambda e: self.on_wheel(e, -120))
         c.bind("<Motion>", self.on_motion)
-        c.bind("<Leave>", lambda e: self._hover_handles(None, None))
+        c.bind("<Leave>", lambda e: (self._hover_handles(None, None), self.analysis.call("hover", None)))
         c.bind("<Double-Button-1>", self.ann_double)
         for b in (2, 3):          # the middle and right buttons always move the view, whatever the tool
             c.bind(f"<ButtonPress-{b}>", self.pan_start)
@@ -9411,6 +9411,7 @@ class XlefViewer:
             return
         self._hover_handles(event.x, event.y)
         self._show_roi_tip(event.x_root, event.y_root)
+        self.analysis.call("hover", event)
         e = self.img.entry
         ix, iy = self.screen_to_image(event.x, event.y)
         if not (0 <= ix < e.width and 0 <= iy < e.height):

@@ -90,7 +90,9 @@ import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
+import cells                # (cells marked in the Analysis panel, and their file beside the image)
 import image_export         # (Export: PNG, JPEG, TIFF or SVG of the picture, see XlefViewer.export_image)
+from analysis_panel import AnalysisPanel
 from color_button import ColorButton
 from tooltip import Tooltip, place_on_monitor, monitor_area, tip_window, show_tip_window, watch_pointer
 
@@ -631,6 +633,9 @@ class ImageEntry:
                                  # RawPlane, when they are all in one .lof file or a block of a .lif (see _raw_planes)
         self.annotations = []    # what was drawn on the image in LAS X (Annotation objects, hidden ones too, as in the file)
         self.annotations_changed = False     # edited in the viewer and not saved yet
+        self.cells = None        # cells.Cell objects marked on it (Analysis panel), None until their file was looked for
+        self.cells_error = None  # why that file couldn't be read: nothing may then be saved over it
+        self.cells_changed = False           # (saved in a file of their own, for every kind of image: see cells.cells_path)
         self.stage_um = None     # (x, y) of the image's CENTRE on the microscope stage, um (its <Tile PosX/PosY>), to place it on the slide
         self.saved_name = name   # its name in the file (self.name may be a rename not saved yet)
         self.parent_file = None  # the .xlef/.xlcf whose <Children> refer to this image's .xlif (None: unknown)
@@ -676,14 +681,18 @@ class ImageEntry:
 
     @property
     def edited(self):
-        """Changed in the viewer since it was read (whether or not that can be saved: see unsaved)."""
+        """Changed in the viewer since it was read (whether or not that can be saved: see unsaved), its cells apart."""
         return (self.annotations_changed or self.name != self.saved_name or self.luts_changed or self.contrast_changed
                 or self.flip_changed or self.channel_names_changed)
 
     @property
-    def unsaved(self):
+    def unsaved_edits(self):
         """Changed, and Save would write it: into its .xlif, or a .vsi's into its sidecar (a .lif's are only for viewing)."""
         return (not self.read_only or self.sidecar is not None) and self.edited
+
+    @property
+    def unsaved(self):
+        return self.unsaved_edits or self.cells_changed
 
     def all_files(self):
         return sorted(set(self.files.values()))
@@ -1727,6 +1736,10 @@ def plan_disk_rename(item, new_name):
                 nf = os.path.join(os.path.dirname(f), new_name + b[len(old):])
                 free(f, nf)
                 moves.append((f, nf))
+        for extra in (cells.SUFFIX, cells.SUFFIX + ".bak"):         # (the cells marked on it go with it)
+            if os.path.exists(own + extra):
+                free(own + extra, new_own + extra)
+                moves.append((own + extra, new_own + extra))
         text, _ = _read_text(own)
         own_text = with_element_name(_retarget(text, os.path.dirname(own), {os.path.normcase(a): b for a, b in moves}), new_name)
         moves.append((own, new_own))
@@ -1822,8 +1835,10 @@ def experiment_home(container):
 
 def owned_files(xlif_path):
     """Every file an image's .xlif brings with it: itself, its channel TIFFs (or .lof), and what it refers to in turn (LAS X's reduced
-    copies, _pmd_N, each an .xlif with TIFFs of its own; histograms). Read from the references, not guessed from names."""
+    copies, _pmd_N, each an .xlif with TIFFs of its own; histograms), and the cells marked on it. Read from the references, not guessed
+    from names."""
     out, todo = [], [os.path.normpath(xlif_path)]
+    todo += [p for p in (todo[0] + cells.SUFFIX, todo[0] + cells.SUFFIX + ".bak") if os.path.exists(p)]
     while todo:
         path = todo.pop()
         if any(os.path.normcase(path) == os.path.normcase(p) for p in out):
@@ -5060,6 +5075,34 @@ class XlefViewer:
         elif self.settings["recent_files"]:
             self.root.after(200, self.ask_open)
 
+    # --- the Analysis panel (analysis_panel.py), and what its tabs use of this module, which they can't import (it runs as __main__)
+
+    style_toggle, is_online_only = staticmethod(style_toggle), staticmethod(is_online_only)
+    messagebox = property(lambda self: messagebox)          # (looked up when used: counted, see _CountedMessagebox)
+
+    @staticmethod
+    def read_plane_whole(entry, z, c):
+        return read_plane_whole(entry, z, c)
+
+    @staticmethod
+    def file_stem(name):
+        return file_stem(name)
+
+    def toggle_analysis(self, show=None):
+        """The Analysis button (and View > Analysis panel): the panel beside the channels shown, or put away (show: which; None: the
+        other). What it marked on the image shows only with the panel."""
+        show = not self.analysis.shown if show is None else show
+        self.analysis.call("tool_off", all=True)
+        if show:
+            self.analysis.pack(side=tk.RIGHT, fill=tk.Y, padx=(4, 0), pady=4, before=self.side)
+            self.analysis.call("image_shown", all=True)
+        else:
+            self.analysis.pack_forget()
+        self._each_canvas(lambda: self.canvas.delete("cells", "cellsdraw"))
+        self.settings["analysis_panel"] = show
+        style_toggle(self.analysis_button, show)
+        self._draw_annotations()
+
     # --- layout
 
     def _build(self):
@@ -5084,6 +5127,7 @@ class XlefViewer:
         vm.add_command(label="Actual pixels (1:1)", command=lambda: self.zoom_to(1.0))
         vm.add_separator()
         vm.add_command(label="ROI Manager", command=self.open_roi_manager)
+        vm.add_command(label="Analysis panel (find cells)", command=self.toggle_analysis)
         menu.add_cascade(label="View", menu=vm)
         # (a menu of its own, to be found easily; a command straight on the menu bar would not show on macOS, whose menu bar has only menus)
         um = tk.Menu(menu, tearoff=0)
@@ -5224,6 +5268,10 @@ class XlefViewer:
         Tooltip(export_button, "Save a picture of this image, with the channels switched on in their colors and contrast, as PNG, "
                                "JPEG, TIFF or SVG: the whole image or the view on screen, at the resolution you choose, with or "
                                "without a scale bar")
+        self.analysis_button = ColorButton(bar, text="Analysis", bd=2, padx=8, pady=1, cursor="hand2", command=self.toggle_analysis)
+        self.analysis_button.pack(side=tk.RIGHT, padx=(0, 6))
+        Tooltip(self.analysis_button, "The Analysis panel: find cells in this image, correct them by hand, count and measure them. Click again "
+                                      "to put it away, with the outlines it draws.")
         self.flip_x = tk.BooleanVar(value=self.settings.get("flip_left_right", False))
         flip_check = ttk.Checkbutton(bar, text="Flip all sections", variable=self.flip_x, command=self.on_flip_toggle)
         flip_check.pack(side=tk.RIGHT, padx=(0, 8))
@@ -5236,7 +5284,7 @@ class XlefViewer:
         # Right of the image: the channels side by side (checkbox, name, vertical black/white slider, Auto), then the buttons for all.
         view_row = ttk.Frame(right)
         view_row.pack(fill=tk.BOTH, expand=True)
-        side = ttk.Frame(view_row)
+        side = self.side = ttk.Frame(view_row)
         side.pack(side=tk.RIGHT, fill=tk.Y, padx=4, pady=4)        # (packed before the image, so a narrow window shrinks the image)
         self.split_button = ttk.Button(side, text="Merge channels" if self.settings.get("separate_channels", True) else "Separate channels",
                                        command=self.toggle_split)
@@ -5346,11 +5394,16 @@ class XlefViewer:
         self.cursor_label.pack(side=tk.LEFT)
         self.cursor_values = []                      # ([tk.Label per channel], the channels' colors they were made for)
 
+        self.tool_press = False                      # (the mouse was pressed on the image for the Analysis panel's tool)
+        self.analysis = AnalysisPanel(view_row, self)
         self._bind_view_canvas(self.canvas)
-        self.root.bind("<Delete>", lambda e: None if isinstance(e.widget, (tk.Entry, tk.Text)) else self.delete_annotation())
+        self.root.bind("<Delete>", lambda e: None if isinstance(e.widget, (tk.Entry, tk.Text)) or self.analysis.call("delete_key")
+                       else self.delete_annotation())
         self.root.bind(f"<{SHORTCUT}-z>", lambda e: None if isinstance(e.widget, tk.Text) else self.undo_annotation())
-        self.root.bind("<Escape>", lambda e: (setattr(self, "selected", None), self.set_tool(None), self._draw_annotations()))
+        self.root.bind("<Escape>", lambda e: (setattr(self, "selected", None), self.analysis.call("escape"), self.set_tool(None),
+                                              self._draw_annotations()))
         self.set_tool(None)
+        self.toggle_analysis(bool(self.settings.get("analysis_panel", False)))
         self.root.bind(f"<{SHORTCUT}-o>", lambda e: self.ask_open())
         self.root.bind("<Home>", lambda e: None if isinstance(e.widget, tk.Entry) else self.fit())
         for k in range(1, 10):
@@ -5775,6 +5828,8 @@ class XlefViewer:
         self.show_view_mode()
         self._style_z_buttons()
         self.set_tool(self.tool)
+        self.analysis.call("colors", all=True)
+        style_toggle(self.analysis_button, self.analysis.shown)
         if self.img:
             for i in range(len(self.ch_widgets)):
                 self._show_channel_state(i)
@@ -6045,6 +6100,8 @@ class XlefViewer:
         never ended by an update), or pyramids being made. The update is then in place, and runs the next time the viewer starts."""
         if getattr(self, "pyramid_job", None) is not None:
             return "pyramids are being made"
+        if self.analysis.jobs():
+            return f"it is busy {self.analysis.jobs()[0][0]}"
         if self.projects:
             return "an experiment is open"
         return None
@@ -6170,6 +6227,10 @@ class XlefViewer:
         if self.xlef_job is not None and not asked and not messagebox.askyesno(
                 "Quit", "A .lif is being saved as .xlef. Stop that and quit? (What has been written is taken back.)", parent=self.root):
             return
+        jobs = [what for what, _, _ in self.analysis.jobs()]
+        if jobs and not asked and not messagebox.askyesno("Quit", f"The viewer is busy {jobs[0]}. Stop that and quit?", parent=self.root):
+            return
+        self.analysis.call("close", all=True)
         if self.pyramid_job is not None:               # (stopped, and what it had written taken back, before the window goes)
             self.pyramid_job.cancel.set()
             self.pyramid_thread.join(10)
@@ -6716,7 +6777,8 @@ class XlefViewer:
         """The images of .lif project `pid` changed while it was viewed (annotations, color maps, contrast, flips: kept only for
         viewing, as nothing is written into a .lif), by item."""
         return {i: e for i, e in self._entries_of(pid).items()
-                if e.annotations_changed or e.luts_changed or e.contrast_changed or e.flip_changed or e.channel_names_changed}
+                if e.annotations_changed or e.luts_changed or e.contrast_changed or e.flip_changed or e.channel_names_changed
+                or e.cells or (e.cells is None and os.path.exists(cells.cells_path(e)))}
 
     def _xlef_copy_of(self, lif_path):
         """The .xlef this .lif was saved as (where Save as .xlef put it, remembered in the settings; or the default place beside it,
@@ -6902,6 +6964,12 @@ class XlefViewer:
                 steps.append(("flip", lambda: write_flip(target, e.flipped, e.rotated)))
             if e.channel_names_changed:
                 steps.append(("channel names", lambda: write_channel_names(target, [c.name for c in e.channels])))
+            if e.cells or e.cells is None:          # (those saved beside the .lif, too: a file of their own beside the copy)
+                def copy_cells():
+                    marked = e.cells if e.cells is not None else cells.read(cells.cells_path(e), (e.width, e.height))
+                    if marked:
+                        cells.write(target + cells.SUFFIX, marked, (e.width, e.height), [c.name for c in e.channels])
+                steps.append(("cells", copy_cells))
             for what, step in steps:            # (each run here, before the next image: the lambdas use this one's e and target)
                 try:
                     step()
@@ -7186,7 +7254,9 @@ class XlefViewer:
         obj = self.projects[item].get("root") if item in self.projects else (self.entries.get(item) or self.folders.get(item))
         if obj is None:
             return []
-        what = []
+        what = ["cells"] if getattr(obj, "cells_changed", False) else []
+        if isinstance(obj, ImageEntry) and not obj.unsaved_edits:       # (a .lif's other changes are only for viewing)
+            return what
         if obj.name != obj.saved_name:
             what.append(f"renamed (was \"{obj.saved_name}\")")
         if getattr(obj, "annotations_changed", False):
@@ -7718,6 +7788,7 @@ class XlefViewer:
                 self.img.close()
         self._stop_glide()
         self.img = None
+        self.analysis.call("image_shown", all=True)
         self._show_loaded()
         self.photo = None
         self.flip_one.set(False)
@@ -7879,6 +7950,7 @@ class XlefViewer:
             self.z_frame.pack_forget()
         self._style_z_buttons()
         self._restore_view()
+        self.analysis.call("image_shown", all=True)
         if instant and self.img.complete(self.z):
             self.loading = False
             self.redraw()
@@ -8041,6 +8113,7 @@ class XlefViewer:
                                         lambda text: font.measure(text) <= slider_width - 4)     # (a ttk.Label is a few pixels wider than its text)
 
     def _build_channel_controls(self):
+        self.analysis.call("channels_changed", all=True)
         for w in self.ch_frame.winfo_children():
             w.destroy()
         self.ch_widgets = []
@@ -9050,18 +9123,24 @@ class XlefViewer:
     def on_press(self, event):
         self.canvas.focus_set()
         self._hide_roi_tip()
-        if self.ann_press(event):
+        self.tool_press = bool(self.analysis.call("press", event))
+        if self.tool_press or self.ann_press(event):
             return
         self.pan_start(event)
 
     def on_drag(self, event):
-        if self.ann_drag:
+        if self.tool_press:
+            self.analysis.call("drag", event)
+        elif self.ann_drag:
             self.ann_motion(event)
         else:
             self.pan_move(event)
 
     def on_release(self, event):
-        if self.ann_drag:
+        if self.tool_press:
+            self.tool_press = False
+            self.analysis.call("release", event)
+        elif self.ann_drag:
             self.ann_release(event)
         else:
             if self.drag and abs(event.x - self.drag[0]) < 4 and abs(event.y - self.drag[1]) < 4 and self._selection():
@@ -9072,7 +9151,8 @@ class XlefViewer:
     def _hover_handles(self, sx, sy):
         """The mouse at (sx, sy), or off the image (None): the hand pointer over a handle, the move pointer over an outline, and the
         handles of the shape or line under the mouse shown (hollow) when it isn't the selected one."""
-        on = sx is not None and self.img is not None and bool(self.img.entry.ann_um) and self.show_annotations.get()
+        on = (sx is not None and self.img is not None and bool(self.img.entry.ann_um) and self.show_annotations.get()
+              and self.analysis.call("cursor") is None)          # (its tool has the mouse)
         grab = self._handle_at(sx, sy) if on else None
         hover = grab[1] if grab else self._hover_target(sx, sy) if on else None
         if hover is self.selected:
@@ -10418,6 +10498,7 @@ class XlefViewer:
         """The image's annotations on top of it, in image coordinates (they move and zoom with it); text and line widths stay the same
         size on screen. The selected one gets its handles."""
         c = self.canvas
+        self.analysis.call("draw", c)
         c.delete("ann")
         if not self.img or not self.show_annotations.get():
             return
@@ -10931,9 +11012,10 @@ class XlefViewer:
         """The pointer over the image: an hourglass while an image loads or a sharper view of it is read, a hand over an annotation's
         handle and the move arrows over its outline (they can be grabbed, whatever the tool), else the tool's."""
         busy = self.loading or getattr(self, "detail_pending", False)
+        tool = self.analysis.call("cursor") if hasattr(self, "analysis") else None
         for c in self.canvases:
             over = getattr(self, "over_handle", None)
-            c.configure(cursor="watch" if busy else "hand2" if over == "handle" else "fleur" if over == "move" or self.tool is None
+            c.configure(cursor="watch" if busy else tool if tool else "hand2" if over == "handle" else "fleur" if over == "move" or self.tool is None
                         else "arrow" if self.tool == "select" else "crosshair")
         self._hires_note_timer()
 
@@ -11056,7 +11138,8 @@ class XlefViewer:
 
     def set_tool(self, tool):
         """Choose a tool (None: none, dragging moves the view). It stays chosen for one annotation after another (its button again, or
-        Escape, to go back to none)."""
+        Escape, to go back to none). The Analysis panel's tool, if one was chosen, is put away."""
+        self.analysis.call("tool_off", all=True)
         self.tool = tool
         for name, b in self.tool_buttons.items():
             on = name == tool
@@ -11261,6 +11344,9 @@ class XlefViewer:
 
     def ann_double(self, event):
         """Double-click: edit a text's words; elsewhere, fit the image to the window."""
+        if self.analysis.call("cursor") is not None:             # (its tool: two quick clicks are two clicks)
+            self.on_press(event)
+            return
         a = self._hit(event.x, event.y) if self.img and self.show_annotations.get() else None
         if a is not None and a.kind == "text":
             answer = ask_text(self.root, "Edit text", a.text, color=a.color)
@@ -11300,6 +11386,12 @@ class XlefViewer:
                     self._label_item(self._item_of(e))
                     self._update_annotations_check()
                 self.status.config(text=f"Undone: an annotation change on {e.name}")
+                return
+            if kind == "analysis":                               # (the Analysis panel's: what, and how to undo it)
+                e, what, undo = data
+                if not undo():
+                    continue
+                self.status.config(text=f"Undone: {what} on {e.name}")
                 return
             if kind == "move":
                 item, parent, index = data
@@ -11455,7 +11547,7 @@ class XlefViewer:
             jobs.append(("an export (what it has written is deleted)", self.export_job.set))
         if self.pyramid_job is not None:
             jobs.append(("making pyramids (what it has written is taken back)", self.pyramid_job.cancel.set))
-        return jobs
+        return jobs + [(what, stop) for what, stop, reads in self.analysis.jobs() if reads]
 
     def _files_free_for_moving(self):
         """Before Save moves or renames files on disk (a rename with "Also rename the files and folders on disk", dragged images,
@@ -11523,6 +11615,14 @@ class XlefViewer:
         deleted = {i: e for i, e in self.deleted.items() if self.home.get(i) in only}
         if not items and not deleted:
             return
+        everything = items                              # (cells are written apart, into files of their own: see _save_cells)
+        items = [(i, o) for i, o in items if not isinstance(o, ImageEntry) or o.unsaved_edits]
+        if not items and not deleted:
+            self._save_cells(only)
+            for item, _ in everything:
+                self._label_item(item)
+            self._update_annotations_check()
+            return
         # A .vsi's sections: all their edits go into its sidecar at once (see write_vsi_edits); everything else into LAS X's files.
         side = [(i, o) for i, o in items if isinstance(o, ImageEntry) and o.sidecar is not None]
         items_lasx = [(i, o) for i, o in items if not (isinstance(o, ImageEntry) and o.sidecar is not None)]
@@ -11566,6 +11666,10 @@ class XlefViewer:
             self.save_warned = True
         if (structure or (renames and on_disk)) and not self._files_free_for_moving():
             return                      # (nothing written yet: the jobs that hold files open weren't stopped)
+        # (first, as moving files ends with reading the projects again; and only now, as a search stopped just above gives its cells)
+        if not self._save_cells(only) and (structure or (renames and on_disk)):
+            self._update_annotations_check()
+            return
         failed = []
         by_vsi = {}
         for item, e in side:
@@ -11644,7 +11748,7 @@ class XlefViewer:
                 except Exception as err:
                     failed.append(f"{o.saved_name} -> {o.name}: {err}")
         items = items_all
-        for item, _ in items:
+        for item, _ in items + everything:
             self._label_item(item)
         self._update_annotations_check()
         if self.img is not None and self.img.entry in {o for _, o in side}:
@@ -11666,12 +11770,37 @@ class XlefViewer:
                 e.annotations_changed = False
             reread |= {self._project_of(i) for i, _ in renames} - {None}
         if reread:
-            self.history = [h for h in self.history if h[0] in ("ann", "lut", "range", "chname")]
+            gone = {id(e) for i, e in self.entries.items() if self._project_of(i) in reread}
+            self.history = [h for h in self.history if h[0] in ("ann", "lut", "range", "chname")
+                            or (h[0] == "analysis" and id(h[1][0]) not in gone)]
         for pid in [p for p in self.projects if p in reread]:      # (paths or contents changed: read those experiments again)
             path = self.projects[pid]["path"]
             self.close_project(pid, ask=False)
             if pid not in closing:
                 self.open_xlef(path, offer_pyramids=False)
+
+    def _save_cells(self, only):
+        """Write the cells changed in the projects `only`, each image's into a file beside it (see cells.cells_path); LAS X's files are not
+        touched. False if any could not be written (said so; they stay unsaved)."""
+        failed, saved = [], []
+        for item, e in self.entries.items():
+            if not e.cells_changed or self._project_of(item) not in only:
+                continue
+            path = cells.cells_path(e)
+            try:
+                if e.cells_error:
+                    raise ValueError(e.cells_error)
+                cells.write(path, e.cells, (e.width, e.height), [c.name for c in e.channels])
+                e.cells_changed = False
+                saved.append(path)
+            except Exception as err:
+                failed.append(f"{e.name}: {err}")
+        if saved:
+            self.status.config(text=f"Saved the cells of {len(saved)} image{'s' * (len(saved) != 1)}, next to "
+                                    f"{'it' if len(saved) == 1 else 'them'} ({os.path.basename(saved[0])}{', ...' * (len(saved) > 1)})")
+        if failed:
+            messagebox.showerror("Some cells not saved", "The cells of these could not be saved:\n\n" + "\n".join(failed), parent=self.root)
+        return not failed
 
     # --- the cloud after a name: what it means, and downloading full resolution
 

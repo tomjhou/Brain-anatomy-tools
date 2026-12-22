@@ -264,7 +264,7 @@ class CellsTab(ttk.Frame):
         self.engine, self.engine_used = None, 0.0
         self.chs = (0,)                          # the channel on show; or the channels compared
         self.grouped, self.measured = None, {}   # (their cells, matched: see _groups; and what cells.match keeps)
-        self.version, self.index = 0, None       # (bumped when anything drawn changes; what is where, for the plane on show)
+        self.version, self.index = 0, (None, {})       # (bumped when anything drawn changes; what is where, for the plane on show)
         self.ghosts, self.boxes = {}, {}         # (other planes' cells, for each plane shown: see _ghosts; and the box around each outline)
         self.stamps = (None, {})                 # (their outlines drawn, for the zoom on show: see _ghost_stamps)
         self.ghosted = False                     # (some are in the picture on show: see paint)
@@ -342,12 +342,14 @@ class CellsTab(ttk.Frame):
         self.tool_buttons = {}
         again = " Click it again, or press Escape, to go back to moving the view."
         for tool, text, tip in (
-                ("select", "Select", "Click a cell to select it; Shift+click, or drag a box, for several." + again),
+                ("select", "Select", "Click a cell to select it; Shift+click, or drag a box, for several." + again
+                                    + " That also deselects the cells."),
                 ("add", "Add", "Click on a cell that was missed: it is outlined for you, by the method chosen above, in all its planes." + again),
                 ("draw", "Draw", "Drag around a cell to outline it by hand, in this plane. Around the middle of the selected cell, it replaces "
-                                 "that cell's outline in this plane." + again),
+                                 "that cell's outline in this plane. When channels are matched, it is of the channel in whose panel you draw; "
+                                 "elsewhere, you are asked which." + again),
                 ("split", "Split", "Drag a line across a cell that is really two: it is cut along it, in all its planes." + again)):
-            b = ColorButton(row, text=text, bd=2, padx=7, pady=1, cursor="hand2", command=lambda t=tool: self.set_tool(None if self.tool == t else t))
+            b = ColorButton(row, text=text, bd=2, padx=7, pady=1, cursor="hand2", command=lambda t=tool: self._tool_clicked(t))
             b.pack(side=tk.LEFT, padx=(0, 2), fill=tk.X, expand=True)
             Tooltip(b, tip)
             self.tool_buttons[tool] = b
@@ -914,30 +916,43 @@ class CellsTab(ttk.Frame):
         """The plane on show; None for a picture made of all of them (Max, EFI)."""
         return self.v.z if self.v._z_kind() == "plane" else None
 
-    def _shown(self):
+    def _own(self, canvas):
+        """The channel compared whose panel this canvas is; None if it is of another, or of all of them mixed."""
+        v = self.v
+        ch = v.panel_channels[v.canvases.index(canvas)] if canvas in v.canvases else None
+        return ch if self.comparing and ch in self.chs else None
+
+    @staticmethod
+    def _own_first(g, own):
+        return g if own is None or len(g) < 2 else sorted(g, key=lambda c: c.ch != own)
+
+    def _shown(self, own=None):
         """What can be drawn: [(cell, its outline)], and the boxes around them (n x 4), in image pixels; a cell as a list, one per channel it
         is labelled in (see _groups). In a single plane, the cells seen there; in a picture made of all the planes, every cell, as in the
-        plane it is sharpest in. One found in several channels has the outline of the first of them (that has one there)."""
+        plane it is sharpest in. One found in several channels has its outline in channel `own` (see _own), else in the first of them that
+        has one there; where there is no such channel, a selected one has all its outlines."""
         z = self._plane_shown()
         away = set()
         if z is not None and self.v.glide is not None:            # (on its way to a cell, maybe in another plane: that cell is seen all the way)
             seen, away = self.v.plane_seen(), self.chosen
             z = seen if seen < self.entry.nz else z
         key = (id(self.entry), self.version, z, frozenset(away))
-        if self.index is None or self.index[0] != key:
+        if self.index[0] != key:
+            self.index = (key, {})
+        if own not in self.index[1]:
             groups = self._groups()
             if self.others.get():
                 groups = [[c] for c in self.entry.cells or [] if c.ch not in self.chs] + groups     # (these on top)
             items = []
             for g in groups:
-                p = next((c.out[c.z if z is None else z] for c in g if z is None or z in c.out), None)
-                if p is None and g[0].id in away:
-                    p = g[0].out[g[0].z]
-                if p is not None:
-                    items.append((g, p))
+                cells = self._own_first(g, own)
+                ps = [c.out[c.z if z is None else z] for c in cells if z is None or z in c.out]
+                if not ps and g[0].id in away:
+                    ps = [cells[0].out[cells[0].z]]
+                items += [(g, p) for p in (ps if own is None and g[0].id in self.chosen else ps[:1])]
             boxes = np.array([self._box(p) for _, p in items]).reshape(-1, 4)
-            self.index = (key, items, boxes)
-        return self.index[1], self.index[2]
+            self.index[1][own] = items, boxes
+        return self.index[1][own]
 
     def _box(self, p):
         """The box around an outline (outlines never change, so it is worked out once)."""
@@ -946,15 +961,16 @@ class CellsTab(ttk.Frame):
             got = self.boxes[id(p)] = (p, (*p.min(axis=0).tolist(), *p.max(axis=0).tolist()))         # (p kept: its id stays its own)
         return got[1]
 
-    def _ghosts(self):
+    def _ghosts(self, own=None):
         """The cells drawn faintly: those outside the limits; and, if wanted, those not in the plane on show, where they are nearest
-        to it. ([(how opaque, color, outline, dashed, cell)], the faintest first; the boxes around them)."""
+        to it (in channel own, if as near there: see _own). ([(how opaque, color, outline, dashed, cell)], the faintest first; the boxes
+        around them)."""
         z = self.v.plane_seen()
         far = self.far.get() and self._plane_shown() is not None and z < self.entry.nz
-        shown = self._shown()[0]
-        key = (id(self.entry), self.version, z, frozenset(self.chosen))
+        shown = self._shown(own)[0]
+        key = (id(self.entry), self.version, z, frozenset(self.chosen), own)
         if key not in self.ghosts:
-            if any(k[:2] != key[:2] for k in self.ghosts) or len(self.ghosts) > 50:
+            if any(k[:2] != key[:2] for k in self.ghosts) or len(self.ghosts) > 150:
                 self.ghosts = {}
             if len(self.boxes) > 200000:
                 self.boxes, self.stamps = {}, (None, {})
@@ -968,7 +984,7 @@ class CellsTab(ttk.Frame):
                 most, less, least = FAR
                 for g in groups:
                     if g[0].id not in here:
-                        away, p = min(((abs(k - z), p) for c in g for k, p in c.out.items()), key=lambda q: q[0])
+                        away, p = min(((abs(k - z), p) for c in self._own_first(g, own) for k, p in c.out.items()), key=lambda q: q[0])
                         opaque = max(most - less * (away - 1), least)
                         items.append((opaque * EXCLUDED if self.excluded and self._faint(g) else opaque, self._shade(g), p, dashed(g), g))
             items.sort(key=lambda q: q[0])
@@ -995,20 +1011,23 @@ class CellsTab(ttk.Frame):
         cells (see _ghosts) blended into them (keep: into copies); None if there are none in view. (Tk's own lines can't be see-through, and its see-through
         pictures are slow: with dotted outlines in them, panning fell to half the speed.)"""
         self.ghosted = False
-        stamps = self._ghost_stamps(self.v.drag is not None or self.v.glide is not None) if self.entry is not None else None
-        if not stamps:
+        if self.entry is None:
+            return None
+        moving, owns = self.v.drag is not None or self.v.glide is not None, [self._own(c) for c in self.v.canvases]
+        stamps = {own: self._ghost_stamps(moving, own) or [] for own in dict.fromkeys(owns)}
+        if not any(stamps.values()):
             return None
         self.ghosted = True
         out = [pic.copy() for pic in ims] if keep else ims
-        for pic in out:
-            for color, x, y, mask in stamps:
+        for pic, own in zip(out, owns):
+            for color, x, y, mask in stamps[own]:
                 pic.paste(color, (x - left, y - top), mask)
         return out
 
-    def _ghost_stamps(self, moving):
+    def _ghost_stamps(self, moving, own):
         """The faint cells in view (see _ghosts), drawn: [(color, x, y, how opaque: a picture, its top left at (x, y) on the canvas)], the
         farthest first. The pictures are kept: while the view is panned the outlines are the same, only elsewhere."""
-        items, boxes = self._ghosts()
+        items, boxes = self._ghosts(own)
         if not items:
             return None
         v = self.v
@@ -1074,28 +1093,28 @@ class CellsTab(ttk.Frame):
             c.cells_drawn = None
             return
         moving = v.drag is not None or v.glide is not None
-        key = (id(e), self.version, v.plane_seen(), v.scale, v.cx, v.cy, v.screen_size(), v._quarter(), v._flipped(), len(v.canvases), moving)
+        key = (id(e), self.version, v.plane_seen(), v.scale, v.cx, v.cy, v.screen_size(), v._quarter(), v._flipped(), len(v.canvases), moving, self._own(c))
         if getattr(c, "cells_drawn", None) == key and c.find_withtag("cells"):
             return
         c.delete("cells")
         c.cells_drawn = key
-        if key not in self.strokes:                  # (worked out once: every channel's panel shows the same, if it is of the same size)
-            same = lambda k: k[:6] + k[7:]
+        if key not in self.strokes:                  # (worked out once for the panels that show the same, if of the same size)
+            same = lambda k: k[:6] + k[7:-1]
             self.strokes = {k: s for k, s in self.strokes.items() if same(k) == same(key)}
-            self.strokes[key] = self._strokes(moving)
+            self.strokes[key] = self._strokes(moving, key[-1])
         dots, lines = self.strokes[key]
         for color, box in dots:
             c.create_rectangle(box, fill=color, outline="", tags="cells")
         for color, width, dash, xy in lines:
             c.create_polygon(xy, outline=color, fill="", width=width, dash=dash, tags="cells")
 
-    def _strokes(self, moving):
+    def _strokes(self, moving, own):
         """The cells in view as they are drawn: ([(color, box)], a dot for each, when there are too many or they are too small for
         outlines; [(color, line width, dash, canvas points)]). moving: the view is being dragged or zoomed: at most MOVING dots,
         so that it stays smooth, and all of them once it is still."""
         v = self.v
         x0, y0, x1, y1 = v._view_corners()
-        items, boxes = self._shown()
+        items, boxes = self._shown(own)
         if not items:
             return [], []
         seen = np.flatnonzero((boxes[:, 2] > x0) & (boxes[:, 0] < x1) & (boxes[:, 3] > y0) & (boxes[:, 1] < y1))
@@ -1124,20 +1143,20 @@ class CellsTab(ttk.Frame):
             out.append((color, 3 if color == CHOSEN else 2, DASH if unsure else (), self._to_canvas(p).ravel().tolist()))
         return marks, out
 
-    def _at(self, x, y):
-        """The cell (see _groups) at image point (x, y), the smallest if several; or None."""
-        items, boxes = self._shown()
+    def _at(self, x, y, canvas):
+        """The cell (see _groups) at image point (x, y), as drawn on that canvas, the smallest if several; or None."""
+        items, boxes = self._shown(self._own(canvas))
         if not items:
             return None
         hits = [items[k] for k in np.flatnonzero((boxes[:, 0] <= x) & (x <= boxes[:, 2]) & (boxes[:, 1] <= y) & (y <= boxes[:, 3]))]
         hits = [(cl.polygon_area(p), g[0].id, g) for g, p in hits if g[0].ch in self.chs and cl.holds(p, x, y)]
         return min(hits)[2] if hits else None
 
-    def _ghost_at(self, x, y):
+    def _ghost_at(self, x, y, canvas):
         """Of the cells of other planes, if shown (see _ghosts): the one at image point (x, y), the nearest plane's if several; or None."""
         if not self.far.get():
             return None
-        items, boxes = self._ghosts()
+        items, boxes = self._ghosts(self._own(canvas))
         z, hits = self.v.plane_seen(), []
         for k in np.flatnonzero((boxes[:, 0] <= x) & (x <= boxes[:, 2]) & (boxes[:, 1] <= y) & (y <= boxes[:, 3])).tolist():
             p, g = items[k][2], items[k][4]
@@ -1155,6 +1174,16 @@ class CellsTab(ttk.Frame):
         self.tool = tool
         self.colors()
         self.v._update_cursor()
+
+    def _tool_clicked(self, tool):
+        """A tool's button: on; or, if it was on, off. Select switched off deselects too: a selected cell is never drawn faintly, so
+        whether the limits leave it out couldn't be seen."""
+        if self.tool != tool:
+            self.set_tool(tool)
+        elif tool == "select":
+            self.escape()
+        else:
+            self.set_tool(None)
 
     def tool_off(self):
         if self.tool is not None:
@@ -1179,10 +1208,10 @@ class CellsTab(ttk.Frame):
             return False
         x, y = self.v.screen_to_image(event.x, event.y)
         if self.tool == "select":
-            hit, plane = self._at(x, y), None
+            hit, plane = self._at(x, y, event.widget), None
             shift = bool(event.state & 0x0001)
             if hit is None:
-                hit = self._ghost_at(x, y)
+                hit = self._ghost_at(x, y, event.widget)
                 plane = hit[0].z if hit is not None else None
             if hit is not None:
                 ids = {c.id for c in hit}
@@ -1228,16 +1257,16 @@ class CellsTab(ttk.Frame):
         ends = np.array([self.v.screen_to_image(*p) for p in pts])
         if kind == "box":
             (x0, y0), (x1, y1) = ends.min(axis=0), ends.max(axis=0)
-            items, _ = self._shown()
+            items, _ = self._shown(self._own(c))
             for g, p in items:
                 x, y = cl.centroid(p)
                 if g[0].ch in self.chs and x0 <= x <= x1 and y0 <= y <= y1:
                     self.chosen |= {c.id for c in g}
             self._refresh()
         elif kind == "draw":
-            self._drawn(ends, c)
+            self._drawn(ends, c, pts, (event.x_root, event.y_root))
         else:
-            self._split(*ends)
+            self._split(*ends, c)
 
     # --- corrections
 
@@ -1253,40 +1282,92 @@ class CellsTab(ttk.Frame):
                  + (" (Separate channels, at the top right, shows them side by side)." if self.v.panel_channels == [None] else "."))
         return None
 
-    def _drawn(self, p, canvas):
+    def _drawn(self, p, canvas, pts, at):
+        """An outline was drawn: p, in image pixels; pts, on the canvas. at: where the mouse is, on the screen."""
         e = self._editable()
-        p = np.clip(p, 0, (e.width, e.height)) if e is not None else p
-        if e is None or len(p) < 3 or cl.polygon_area(p) * self.v.scale ** 2 < 30:      # (a slip of the mouse)
+        if e is None or len(p) < 3:
             return
-        ch = self._channel_at(canvas)
-        if ch is None:
+        p = np.clip(p, 0, (e.width, e.height))
+        if cl.polygon_area(p) * self.v.scale ** 2 < 30:                  # (a slip of the mouse, most likely)
+            self.say("That outline is too small to add. Zoom in to draw it.")
             return
-        z = self._plane_shown()
-        z = min(self.v.z_max_plane, e.nz - 1) if z is None else z
-        sel = self._chosen_groups()
-        old = next((c for c in sel[0] if c.ch == ch), None) if len(sel) == 1 else None
-        if old is not None and cl.holds(p, *cl.centroid(old.out.get(z, old.out[old.z]))):
-            new = old.changed(out={**old.out, z: p}, edited=True, ok=True)
-            self.change(e, [new if c is old else c for c in e.cells])
-            self.say(f"The selected cell's outline in plane {z + 1} was replaced.")
+        own = self._own(canvas) if self.comparing else self.chs[0]
+        if own is not None:
+            self._add_drawn(e, p, (own,))
             return
-        id = cl.next_id(e.cells)
-        self.chosen = {id}
-        self.change(e, e.cells + [cl.Cell(id, ch, z, {z: p}, src=cl.DRAWN)])
+        # (which channel is it labelled in? The outline stays on screen while a menu asks)
+        canvas.create_polygon([v for q in pts for v in q], outline=CHOSEN, fill="", width=2, tags="cellsdraw")
+        self.say("Which channel is this cell labelled in?")
+        menu, picked = tk.Menu(self, tearoff=False), []
+
+        def pick(chs):
+            picked.append(chs)
+            canvas.delete("cellsdraw")
+            if e is self.entry:
+                self._add_drawn(e, p, chs)
+
+        def closed():
+            if not picked:
+                canvas.delete("cellsdraw")
+                self.say("The outline was not added, as no channel was picked.")
+            menu.destroy()
+        menu.add_command(label="Labelled in:", state=tk.DISABLED)
+        for ch in self.chs:
+            menu.add_command(label=self._names([ch]), command=lambda ch=ch: pick((ch,)))
+        menu.add_command(label="Both" if len(self.chs) == 2 else "All of them", command=lambda chs=self.chs: pick(chs))
+        menu.add_separator()
+        menu.add_command(label="Don't add it")
+        waits = self.tk.call("tk", "windowingsystem") != "x11"           # (elsewhere, tk_popup returns once the menu is closed)
+        if not waits:
+            menu.bind("<Unmap>", lambda event: self.after(100, closed) if event.widget is menu else None)
+        try:
+            menu.tk_popup(*at)
+        finally:
+            menu.grab_release()
+            if waits:
+                self.after(100, closed)                                  # (what was picked is run first)
+
+    def _add_drawn(self, e, p, chs):
+        """Outline p, drawn by hand, is a cell of channels chs; or, around the middle of the selected cell, its new outline there."""
+        shown, sel = self._plane_shown(), self._chosen_groups()
+        last = min(self.v.z_max_plane, e.nz - 1)
+        old = {c.ch: c for c in sel[0] if c.ch in chs} if len(sel) == 1 else {}
+        plane = lambda c: c.z if shown is None else shown                # (a picture of all planes shows a cell as in its own)
+        if not any(cl.holds(p, *cl.centroid(c.out.get(plane(c), c.out[c.z]))) for c in old.values()):
+            old = {}
+        id, new = cl.next_id(e.cells), {}
+        for ch in chs:
+            c = old.get(ch)
+            if c is not None:
+                new[c.id] = c.changed(out={**c.out, plane(c): p}, edited=True, ok=True)
+            else:
+                z = next((plane(o) for o in old.values()), last if shown is None else shown)
+                new[id] = cl.Cell(id, ch, z, {z: p}, src=cl.DRAWN)
+                id += 1
+        if len(chs) > 1:                             # (one cell, whatever else is near)
+            ids = set(new)
+            new = {i: c.changed(ok=True, bright=(), same=set(c.same) | ids - {i}, apart=set(c.apart) - ids) for i, c in new.items()}
+        z = next(iter(new.values())).z if shown is None else shown
+        self.chosen = set(new)
+        there = {c.id for c in e.cells}
+        self.change(e, [new.get(c.id, c) for c in e.cells] + [c for i, c in new.items() if i not in there])
         self._choose_whole()
-        self.say(f"Cell added in {self._names([ch])}" + (f", plane {z + 1}." if e.nz > 1 else "."))
+        if old:
+            self.say(f"The selected cell's outline in {self._names(chs)}" + (f", plane {z + 1}," if e.nz > 1 else "") + " was replaced.")
+        else:
+            self.say(f"Cell added in {self._names(chs)}" + (f", plane {z + 1}." if e.nz > 1 else "."))
 
     def _choose_whole(self):
         """Select all of each selected cell: in every channel it is matched in."""
         self.chosen = {c.id for g in self._chosen_groups() for c in g}
         self._refresh()
 
-    def _split(self, a, b):
+    def _split(self, a, b, canvas):
         e = self._editable()
         if e is None:
             return
         parts, gone, id = [], [], cl.next_id(e.cells)
-        for c in self._at(*((a + b) / 2)) or []:                  # (in each channel it is labelled in)
+        for c in self._at(*((a + b) / 2), canvas) or []:                  # (in each channel it is labelled in)
             two = cl.split(c, a, b, id + len(parts))
             if two is not None:
                 parts += two
@@ -1628,7 +1709,7 @@ class CellsTab(ttk.Frame):
         ch = self._channel_at(canvas)
         if ch is None:
             return
-        if any(c.ch == ch for c in self._at(x, y) or []):
+        if any(c.ch == ch for c in self._at(x, y, canvas) or []):
             self.say("There is a cell here already.")
             return
         planes = self._planes_to_search(e)

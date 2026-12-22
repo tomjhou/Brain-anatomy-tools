@@ -54,6 +54,10 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   cells labelled only around the nucleus (an optional download of about 4 GB, offered when you first use it; quick only with an NVIDIA
   graphics card; its model was made with images licensed for non-commercial use), and *Simple*, for bright, filled, well separated cells
   on any computer. Save all keeps the cells in a file of their own beside the image (`.cells.json`); LAS X's files are not changed.
+  To count double-labelled cells, choose "Shown channels, matched" as the channel: Find cells then searches each channel switched on (less
+  a nuclear stain) and matches the outlines, giving the cells labelled in both, or in one only, each in its own color. A cell found in
+  one channel but bright in the other as well is marked for you to check. In a z-stack, the outlines of cells in other planes can be shown
+  too, fainter the more planes away they are.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
 - **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
 

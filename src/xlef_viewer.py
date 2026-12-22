@@ -129,6 +129,11 @@ ZOOM_LAND = 0.008            # the glide jumps the rest of the way once within t
 ZOOM_SETTLE = 0.12           # s after the glide ends, with no click meanwhile, before the view is drawn properly (sharp pixels, reads)
 KEPT_OVERLAYS = 4            # at most this many sharp views kept in memory drawn over the preview at once (see _sharp_kept)
 ZOOM_STEP = 1.25             # zoom per wheel click
+TRAVEL_LEAST, TRAVEL_MORE, TRAVEL_MOST = 0.4, 0.3, 1.6      # s: the view travelling to another place (see travel_path): at least, more per
+                                                            # screen of way, and at most
+TRAVEL_PLANES = 0.6          # s at least, when it also goes to another plane
+TRAVEL_BETWEEN = 3           # planes blended through on the way to another, at most
+TRAVEL_RHO = 2 ** 0.5        # how far it draws back on a long way (more: farther)
 MOVING_PAUSE = 0.25          # s without a wheel click or drag before the view counts as at rest (see XlefViewer._moving)
 FINER_CROP_BYTES = 32e6      # a compressed plane is decoded whole anyway: a view of it is kept finer than the zoom needs (up to full resolution)
                              # while it takes no more than this per channel, so that zooming further in needs no new reading
@@ -634,6 +639,7 @@ class ImageEntry:
         self.annotations = []    # what was drawn on the image in LAS X (Annotation objects, hidden ones too, as in the file)
         self.annotations_changed = False     # edited in the viewer and not saved yet
         self.cells = None        # cells.Cell objects marked on it (Analysis panel), None until their file was looked for
+        self.cells_saved = None  # those in that file, as last read or written
         self.cells_error = None  # why that file couldn't be read: nothing may then be saved over it
         self.cells_changed = False           # (saved in a file of their own, for every kind of image: see cells.cells_path)
         self.stage_um = None     # (x, y) of the image's CENTRE on the microscope stage, um (its <Tile PosX/PosY>), to place it on the slide
@@ -693,6 +699,10 @@ class ImageEntry:
     @property
     def unsaved(self):
         return self.unsaved_edits or self.cells_changed
+
+    def cells_note(self):
+        """How its cells differ from those saved, e.g. "3 deleted, 9 kept"."""
+        return cells.changes(self.cells_saved, self.cells, [c.name for c in self.channels])
 
     def all_files(self):
         return sorted(set(self.files.values()))
@@ -3428,9 +3438,10 @@ def make_luts(channels, settings):
     return luts
 
 
-def composite(arrays, luts):
-    """The arrays (one per channel, same shape, or None) mixed into an RGB uint8 image by their lookup tables (additive)."""
-    shape = next((a.shape for a in arrays if a is not None), (1, 1))
+def composite(arrays, luts, shape=(1, 1)):
+    """The arrays (one per channel, same shape, or None) mixed into an RGB uint8 image by their lookup tables (additive); black, of
+    the shape given, if there are none."""
+    shape = next((a.shape for a in arrays if a is not None), shape)
     planes = [None, None, None]
     for a, lut in zip(arrays, luts):
         if a is None or lut is None:
@@ -3449,11 +3460,48 @@ def composite(arrays, luts):
     return out
 
 
+def travel_path(start, end, size):
+    """The way from one view to another, to be followed by eye: views are (cx, cy, scale), size the canvas's. (view(p), seconds): the
+    view at fraction p (0 to 1) of the way, and how long to take. A place within about a screen, at the same zoom, is panned to; for
+    one farther away, or at another zoom, the view also draws back on the way as far as needed for the picture to pass at a steady
+    pace (van Wijk & Nuij 2003, "Smooth and efficient zooming and panning"): at one zoom it would only be a blur."""
+    (x0, y0, s0), (x1, y1, s1) = start, end
+    dx, dy = x1 - x0, y1 - y0
+    d, across = float(np.hypot(dx, dy)), min(size)
+    w0, w1 = across / s0, across / s1                       # (image pixels across the view, at either end)
+    zoom = float(np.log(w1 / w0))
+    if abs(zoom) < 0.05 and abs(dx) * s0 <= size[0] and abs(dy) * s0 <= size[1]:
+        def at(p):
+            return p, w0 * float(np.exp(zoom * p))
+        length = d / w0
+    elif d * s0 < 1:
+        def at(p):
+            return p, w0 * float(np.exp(zoom * p))
+        length = abs(zoom) / TRAVEL_RHO
+    else:
+        r2 = TRAVEL_RHO ** 2
+        r0 = -float(np.arcsinh((w1 ** 2 - w0 ** 2 + (r2 * d) ** 2) / (2 * w0 * r2 * d)))
+        r1 = -float(np.arcsinh((w1 ** 2 - w0 ** 2 - (r2 * d) ** 2) / (2 * w1 * r2 * d)))
+        length = (r1 - r0) / TRAVEL_RHO
+
+        def at(p):
+            r = r0 + (r1 - r0) * p
+            return w0 / r2 * float(np.cosh(r0) * np.tanh(r) - np.sinh(r0)) / d, w0 * float(np.cosh(r0) / np.cosh(r))
+
+    def view(p):
+        if p >= 1:
+            return end
+        u, w = at(p * p * (3 - 2 * p))                      # (setting off and arriving gently)
+        return x0 + dx * u, y0 + dy * u, across / w
+    return view, min(TRAVEL_LEAST + TRAVEL_MORE * length, TRAVEL_MOST)
+
+
 def mix_panels(arrays, luts, panels):
     """composite() once per canvas: all channels together (panels == [None]), or each channel in `panels` on its own (separated)."""
     if panels == [None]:
         return [composite(arrays, luts)]
-    return [composite([a if i == c else None for i, a in enumerate(arrays)], [t if i == c else None for i, t in enumerate(luts)])
+    shape = next((a.shape for a in arrays if a is not None), (1, 1))        # (a channel still being read: black, as large as the others)
+    return [composite([a if i == c else None for i, a in enumerate(arrays)], [t if i == c else None for i, t in enumerate(luts)], shape)
             for c in panels]
 
 
@@ -5102,6 +5150,7 @@ class XlefViewer:
         self.settings["analysis_panel"] = show
         style_toggle(self.analysis_button, show)
         self._draw_annotations()
+        self.schedule_redraw(0)                 # (some of what it marks is part of the picture: see cells_tab.paint)
 
     # --- layout
 
@@ -7254,9 +7303,10 @@ class XlefViewer:
         obj = self.projects[item].get("root") if item in self.projects else (self.entries.get(item) or self.folders.get(item))
         if obj is None:
             return []
-        what = ["cells"] if getattr(obj, "cells_changed", False) else []
+        marked = [f"cells ({obj.cells_note() or 'changed'})"] if getattr(obj, "cells_changed", False) else []
         if isinstance(obj, ImageEntry) and not obj.unsaved_edits:       # (a .lif's other changes are only for viewing)
-            return what
+            return marked
+        what = []
         if obj.name != obj.saved_name:
             what.append(f"renamed (was \"{obj.saved_name}\")")
         if getattr(obj, "annotations_changed", False):
@@ -7266,7 +7316,7 @@ class XlefViewer:
                      + ["flip"] * (obj.flipped != obj.saved_flipped) + ["rotation"] * (obj.rotated != obj.saved_rotated))
         if getattr(obj, "order_changed", False):
             what.append("the order of what it holds")
-        return what
+        return what + marked
 
     def _unsaved_tip(self, item, event):
         """The pointer on a row's red * (or !): a note saying what isn't saved yet (or what is missing). True if it is on one."""
@@ -7279,7 +7329,10 @@ class XlefViewer:
         what = self._unsaved_what(item)
         notes = [self._missing_files_note(item) + "."] if item in self.item_missing else []
         if self._is_unsaved(item):
-            notes.append("Unsaved changes" + (": " + ", ".join(what) if what else "") + ".\nSave writes them into LAS X's files.")
+            obj = self.entries.get(item)
+            notes.append("Unsaved changes" + (": " + ", ".join(what) if what else "") + (
+                ".\nSave writes them into a file beside the image." if obj is not None and not obj.unsaved_edits else
+                ".\nSave writes them into LAS X's files."))
         if self.tree_tip is None:
             self.tree_tip = PointerTip(self.tree)
         self.tree_tip.show("\n".join(notes), event.x_root, event.y_root)
@@ -7755,7 +7808,9 @@ class XlefViewer:
     def _remember_view(self):
         """The zoom and place of the image on show, and its plane (or Max / EFI), kept with its section for when it is shown again
         (see _restore_view and show_entry), until its project is closed."""
-        if self.glide is not None:                      # (still gliding: where it was going)
+        if self.glide is not None and "view" in self.glide:         # (still on its way: where it was going)
+            self.cx, self.cy, self.scale = self.glide["view"](1)
+        elif self.glide is not None:
             self._set_zoom(self.glide["target"], self.glide["x"], self.glide["y"])
         fitted = self.scale <= self.fit_scale * (1 + 1e-6)
         self.img.entry.view = None if fitted else (self.scale, self.cx, self.cy, self.pixel_grid)
@@ -8832,8 +8887,13 @@ class XlefViewer:
     def on_resize(self):
         if self.photo is None and getattr(self, "canvas_message", ""):
             self.show_message(self.canvas_message)          # (kept in the middle)
+        going = self.glide["goal"] if self.glide is not None and "goal" in self.glide else None
         self._stop_glide()
-        if self.img:
+        if self.img and going is not None:          # (on its way to another place, see travel_to: still there, from where it is)
+            self.clamp_view()
+            self.redraw(preview_only=True)
+            self.travel_to(*going)
+        elif self.img:
             at_fit = abs(self.scale - self.fit_scale) < 1e-9
             self.clamp_view()
             if at_fit:
@@ -8864,6 +8924,10 @@ class XlefViewer:
             return
         if self.img is None:
             return
+        if self.glide is not None and "view" in self.glide:         # (on its way somewhere, see travel_to: the zoom starts from here)
+            self._stop_glide()
+            if self.base_view["z"] != self.z:
+                self.redraw(preview_only=True)       # (a picture of this plane to zoom)
         g = self.glide
         goal = g["target"] if g is not None else self.scale
         if d > 0 and goal >= MAX_ZOOM - 1e-9:
@@ -8907,6 +8971,152 @@ class XlefViewer:
         if self.glide is not None:
             self.glide = None
             self.schedule_redraw(0)
+
+    def travel_to(self, cx, cy, scale, z=None):
+        """The view taken to image point (cx, cy) at zoom `scale`, slowly enough to see which way it goes (see travel_path); and to plane z,
+        if given, blending through the planes between on the way (as when focusing), as another plane all at once looks like another
+        place. At once, if there is no picture to do it with."""
+        if self.img is None:
+            return
+        was = self.plane_seen()
+        self._stop_glide()
+        turn = z is not None and z != self.z
+
+        def go_to_z():
+            if turn:
+                self.z_var.set(z + 1)
+                self.on_z(z + 1)
+        start = (self.cx, self.cy, self.scale)
+        self.cx, self.cy, self.scale = cx, cy, scale
+        self.clamp_view()
+        end = (self.cx, self.cy, self.scale)
+        luts = make_luts(self.img.entry.channels, self.ch_settings)
+        first, last = was, z if turn else self.z
+        if (first == last and np.allclose(start, end, rtol=0, atol=1e-6)) or not self._can_glide() or all(t is None for t in luts):
+            go_to_z()
+            self.schedule_redraw(0)
+            return
+        self.pixel_grid = False
+        self.cx, self.cy, self.scale = start
+        view, seconds = travel_path(start, end, self.canvas_size())
+        if first != last:
+            seconds = max(seconds, min(TRAVEL_PLANES + 0.05 * abs(last - first), 1.0))
+        views = [view(k / 20) for k in range(21)]
+        g = {"view": view, "goal": (cx, cy, scale), "seconds": seconds, "p": 0.0, "img": self.img, "z": last, "from": first, "views": views,
+             "planes": [(0.0, first, self._travel_patches(first, views, luts, first == last))]}
+        self.glide = g                              # (from here on, nothing else draws: see redraw)
+        go_to_z()
+        if self.redraw_job:                         # (not before it is there)
+            self.root.after_cancel(self.redraw_job)
+            self.redraw_job = None
+        if first != last:
+            nz = self.img.entry.nz
+            step = 1 if last > first else -1
+            between = list(range(first + step, last, step)) if first < nz and last < nz else []
+            between = [k for k in between if self.img.has_all(k)]
+            if len(between) > TRAVEL_BETWEEN:       # (evenly spread)
+                between = [between[round((k + 0.5) * len(between) / TRAVEL_BETWEEN - 0.5)] for k in range(TRAVEL_BETWEEN)]
+            if self.img.has_all(last):
+                g["planes"] += [(abs(k - first) / abs(last - first), k, self._travel_patches(k, views, luts, k == last)) for k in between + [last]]
+        g["t"] = time.perf_counter()
+        self.glide_job = self.root.after(0, self._travel_frame)
+
+    def plane_seen(self):
+        """The plane on show; on the way to another one (see travel_to), the one the picture is nearest to by now."""
+        g = self.glide
+        if g is None or g.get("from", self.z) == self.z or self.img is None or len(g["planes"]) < 2:
+            return self.z if g is None or "from" not in g or len(g["planes"]) > 1 else g["from"]
+        if max(g["from"], g["z"]) >= self.img.entry.nz:             # (from a picture made of all the planes)
+            return g["from"] if self._travel_part() < 0.5 else g["z"]
+        return round(g["from"] + (g["z"] - g["from"]) * self._travel_part())
+
+    def _travel_part(self):
+        """How much of the way between the planes is behind (0 to 1): gently at both ends."""
+        p = min(self.glide["p"], 1.0)
+        return p * p * (3 - 2 * p)
+
+    def _travel_patches(self, z, views, luts, ends):
+        """Plane z for the way through `views`, from the previews in memory: [(a PIL image per canvas, image pixels per its pixel, its left,
+        its top)]: all that comes into view, no larger than a few screens; and (ends) then, if that made it coarser, the last view."""
+        img, e, st = self.img, self.img.entry, self.img.ov_step
+        ovs = [img.overviews.get((z, c)) if t is not None else None for c, t in enumerate(luts)]
+        if any(o is None and t is not None for o, t in zip(ovs, luts)):
+            return []
+        cw, ch = self.canvas_size()
+
+        def patch(views, most):
+            i0, j0 = (max(0, int(min(v[k] - n / 2 / v[2] for v in views) // st)) for k, n in ((0, cw), (1, ch)))
+            i1, j1 = (int(max(v[k] + n / 2 / v[2] for v in views) // st) + 2 for k, n in ((0, cw), (1, ch)))
+            by = 1
+            while (min(i1, e.width // st) - i0) * (min(j1, e.height // st) - j0) > most * by * by:
+                by *= 2
+            crops = [None if o is None else np.ascontiguousarray(o[j0:j1:by, i0:i1:by]) for o in ovs]
+            if any(a is not None and not a.size for a in crops):
+                return None, by
+            return ([Image.fromarray(rgb) for rgb in mix_panels(crops, luts, list(self.panel_channels))], st * by, i0 * st, j0 * st), by
+        whole, by = patch(views, max(600_000, cw * ch))
+        last = patch(views[-1:], 2_000_000)[0] if by > 1 and ends else None
+        return [p for p in (whole, last) if p is not None]
+
+    def _travel_frame(self):
+        """One picture on the way (see travel_to), as _glide_frame's of the zoom."""
+        self.glide_job = None
+        g = self.glide
+        if g is None:
+            return
+        now = time.perf_counter()
+        g["p"] += min(now - g["t"], 0.05) / g["seconds"]           # (at most 0.05 s: after a pause, e.g. a picture drawn, no jump)
+        g["t"] = now
+        ended = g["img"] is not self.img or g["z"] != self.z or not self._can_glide()        # (e.g. the z slider moved: there at once)
+        if g["img"] is self.img:
+            self.cx, self.cy, self.scale = g["goal"] if ended else g["view"](g["p"])
+            self.clamp_view()
+        if ended or g["p"] >= 1:
+            self._stop_glide()
+            return
+        if g["planes"][-1][1] != self.z and self.img.has_all(self.z):          # (the plane was still being read when it set off)
+            g["planes"] = [(self._travel_part(), *g["planes"][-1][1:]), (1.0, self.z, self._travel_patches(
+                self.z, g["views"], make_luts(self.img.entry.channels, self.ch_settings), True))]
+            g["t"] = time.perf_counter()
+        self._moving()
+        self._draw_glide()
+        self.root.update_idletasks()
+        if self.glide is g:
+            self.glide_job = self.root.after(1, self._travel_frame)
+
+    def _travel_pictures(self, cw, ch):
+        """The view now, on the way (see travel_to), a picture per canvas: of the plane it is passing, or of two blended."""
+        g, b, part = self.glide, self.base_view, self._travel_part()
+        planes = g["planes"]
+        k = next((k for k in range(len(planes) - 1, 0, -1) if planes[k][0] <= part), 0)
+        mix = min(max((part - planes[k][0]) / max(planes[k + 1][0] - planes[k][0], 1e-6), 0.0), 1.0) if k + 1 < len(planes) else 0.0
+        left, top = self.cx - cw / 2 / self.scale, self.cy - ch / 2 / self.scale
+
+        def picture(plane, panel):
+            _, z, patches = plane
+            frame = Image.new("RGB", (cw, ch), self.canvas_rgb)
+            layers = [(ims[panel], (1 / (self.scale * f), (left - x0) / f, 1 / (self.scale * f), (top - y0) / f))
+                      for ims, f, x0, y0 in patches if panel < len(ims)]
+            if b["z"] == z:                         # (sharper, where it set off)
+                layers.append((b["ims"][panel], self._base_map(b, cw, ch)))
+            rects = [self._glide_rect(m, im.width, im.height, cw, ch) for im, m in layers]
+            under = max((n for n, r in enumerate(rects) if r == (0, 0, cw, ch)), default=0)         # (what is wholly covered isn't drawn)
+            for (im, m), r in list(zip(layers, rects))[under:]:
+                self._glide_paste(frame, im, m, cw, ch, r)
+            return frame
+        out = []
+        for panel in range(len(b["ims"])):
+            frame = picture(planes[k], panel)
+            if mix > 0.004:
+                frame = Image.blend(frame, picture(planes[k + 1], panel), mix)
+            out.append(self._orient_picture(frame) if self._flipped() or self._quarter() else frame)
+        return out
+
+    def _base_map(self, b, cw, ch):
+        """Where the last picture drawn properly falls in the view now, as (ax, bx, ay, by): see _draw_glide."""
+        a = b["scale"] / self.scale
+        return (a, (self.cx - b["cx"] - cw / 2 / self.scale) * b["scale"] + cw / 2 - b["left"],
+                a, (self.cy - b["cy"] - ch / 2 / self.scale) * b["scale"] + ch / 2 - b["top"])
 
     def _glide_frame(self):
         """One picture of the glide: the zoom taken a step closer to where the clicks asked for (exponentially, ZOOM_GLIDE), the
@@ -8954,11 +9164,14 @@ class XlefViewer:
         e = self.img.entry
         t0 = time.perf_counter()
         times = {}
+        if not hasattr(self, "canvas_rgb"):
+            self.canvas_rgb = tuple(v // 256 for v in self.root.winfo_rgb(self.canvas.cget("background")))
+        if "view" in (self.glide or {}):            # (on the way to another place: see travel_to)
+            frames = self._travel_pictures(cw, ch)
+            return self._put_glide(frames, times, self._lap(times, "way", t0))
         # Each picture placed as (ax, bx, ay, by): its pixel (u, v) = (ax * X + bx, ay * Y + by) at screen point (X, Y) of the view
         # now (unflipped).
-        a = b["scale"] / self.scale
-        base_map = (a, (self.cx - b["cx"] - cw / 2 / self.scale) * b["scale"] + cw / 2 - b["left"],
-                    a, (self.cy - b["cy"] - ch / 2 / self.scale) * b["scale"] + ch / 2 - b["top"])
+        base_map = self._base_map(b, cw, ch)
         W, H = b["ims"][0].size
         base_rect = self._glide_rect(base_map, W, H, cw, ch)
         image_rect = (max(0, round(-self.cx * self.scale + cw / 2)), max(0, round(-self.cy * self.scale + ch / 2)),
@@ -8967,8 +9180,6 @@ class XlefViewer:
         if base_rect is None or (base_rect[0] > image_rect[0] or base_rect[1] > image_rect[1] or base_rect[2] < image_rect[2]
                                  or base_rect[3] < image_rect[3]):
             bd = self._backdrop()               # (the picture on screen doesn't cover the image in view: zooming out)
-        if not hasattr(self, "canvas_rgb"):
-            self.canvas_rgb = tuple(v // 256 for v in self.root.winfo_rgb(self.canvas.cget("background")))
         sharp = []
         if bd is not None:
             for kept in self._sharp_kept(mixed_only=True):
@@ -9008,6 +9219,12 @@ class XlefViewer:
                 frame = self._orient_picture(frame)
                 t0 = self._lap(times, "flip", t0)
             frames.append(frame)
+        return self._put_glide(frames, times, t0)
+
+    def _put_glide(self, frames, times, t0):
+        """(For _draw_glide) its pictures, put on the canvases."""
+        frames = self.analysis.call("paint", frames, 0, 0, False) or frames
+        t0 = self._lap(times, "cells", t0)
         photos = self.glide_photos
         for k, frame in enumerate(frames):
             if k < len(photos) and (photos[k].width(), photos[k].height()) == frame.size:
@@ -9471,6 +9688,8 @@ class XlefViewer:
             self._hist_refresh()
             return
         self._hist_refresh()
+        if self.glide is not None and "view" in self.glide:
+            return                              # (on its way to another place, see travel_to: drawn when there)
         n = len(self.img.entry.channels)
         luts = make_luts(self.img.entry.channels, self.ch_settings)
         s = self.img.ov_step
@@ -9736,7 +9955,7 @@ class XlefViewer:
     def _held_back(self):
         """While the wheel is zooming (smooth zoom, see _glide_frame): sharper pixels coming in for an earlier view aren't drawn
         between two steps (a drawing more, ~100 ms at full screen: that gap twice the others), but once at rest (see _at_rest)."""
-        if self._smooth_zoom() and time.monotonic() < self.moving_until:
+        if (self._smooth_zoom() or self.glide is not None) and time.monotonic() < self.moving_until:
             self.owed_redraw = True
             return True
         return False
@@ -10356,13 +10575,14 @@ class XlefViewer:
         with the view they are of, as the picture the zoom's glide is made from (base_view, see _draw_glide). A PhotoImage of the
         same size as the new picture is reused (pasted into: ~20 ms less at full screen than making a new one)."""
         self.base_view = {"ims": ims, "left": left, "top": top, "scale": self.scale, "cx": self.cx, "cy": self.cy,
-                          "size": self.canvas_size(), "img": self.img}
+                          "size": self.canvas_size(), "img": self.img, "z": self.z}
         if self._flipped() or self._quarter():      # (turned and mirrored as the view is: see _to_screen)
             left, top = self._orient_place(left, top, ims[0].width, ims[0].height)
             ims = [self._orient_picture(im) for im in ims]
         self.fast_shown, self.fast_now = self.fast_now, False
         self.last_view = (ims, left, top, self.screen_size(), self.panel_cols)
         self.last_view_rgb = ims[0]
+        ims = self.analysis.call("paint", ims, left, top, True) or ims          # (what is blended into them: see cells_tab.paint)
         t0 = time.perf_counter()
         old = getattr(self, "photos", None) or []
         photos = []
@@ -11084,6 +11304,8 @@ class XlefViewer:
         c.delete("hiresnote")
         if not getattr(self, "hires_note", False) or self._download_note():
             return                                      # (waiting on a download: its banner says it, in the same place)
+        if self.glide is not None and "view" in self.glide:
+            return                                      # (on its way to another place, see travel_to: it would be in the way)
         cw, ch = self.screen_size()
         done = getattr(self, "hires_progress", None)
         text = getattr(self, "hires_label", "Loading full resolution...") + (f" {int(100 * done)}%" if done else "")
@@ -11655,6 +11877,14 @@ class XlefViewer:
                                  if there)
             vsi_note = (f"The edits of {len(side)} image{'s' * (len(side) != 1)} in {kinds} files go into a small file next to each "
                         f"(named like it, ending in {VSI_EDITS_SUFFIX}); the image file itself is never changed." if side else "")
+            changed = [o for _, o in everything if getattr(o, "cells_changed", False)]
+            marked = len(changed)
+            if marked:
+                vsi_note += ("\n\n" if vsi_note else "") + (
+                    f"The detected cells of {marked} image{'s' * (marked != 1)} go into a file of their own next to {'it' if marked == 1 else 'each'} "
+                    f"(named like it, ending in {cells.SUFFIX}):\n"
+                    + "\n".join(f"• {o.name}: {o.cells_note() or 'changed'}" for o in changed[:6])
+                    + (f"\n• and {marked - 6} more" if marked > 6 else ""))
             if not what and side:
                 text = vsi_note
             else:
@@ -11782,7 +12012,7 @@ class XlefViewer:
     def _save_cells(self, only):
         """Write the cells changed in the projects `only`, each image's into a file beside it (see cells.cells_path); LAS X's files are not
         touched. False if any could not be written (said so; they stay unsaved)."""
-        failed, saved = [], []
+        failed, saved, notes = [], [], []
         for item, e in self.entries.items():
             if not e.cells_changed or self._project_of(item) not in only:
                 continue
@@ -11790,13 +12020,15 @@ class XlefViewer:
             try:
                 if e.cells_error:
                     raise ValueError(e.cells_error)
+                notes.append(e.cells_note())
                 cells.write(path, e.cells, (e.width, e.height), [c.name for c in e.channels])
-                e.cells_changed = False
+                e.cells_changed, e.cells_saved = False, e.cells
                 saved.append(path)
             except Exception as err:
                 failed.append(f"{e.name}: {err}")
         if saved:
-            self.status.config(text=f"Saved the cells of {len(saved)} image{'s' * (len(saved) != 1)}, next to "
+            self.status.config(text=f"Saved the cells of {len(saved)} image{'s' * (len(saved) != 1)}"
+                                    f"{f': {notes[0]}' if len(saved) == 1 and notes[0] else ''}, next to "
                                     f"{'it' if len(saved) == 1 else 'them'} ({os.path.basename(saved[0])}{', ...' * (len(saved) > 1)})")
         if failed:
             messagebox.showerror("Some cells not saved", "The cells of these could not be saved:\n\n" + "\n".join(failed), parent=self.root)

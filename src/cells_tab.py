@@ -6,9 +6,10 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk, filedialog
+from tkinter import font as tkfont, ttk, filedialog
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 import cellpose_engine
 import cells as cl
@@ -25,7 +26,15 @@ DETAILS = {"best": "Best (full resolution)", "fast": "Fast (half resolution)"}
 FINDS = {-2: "Far fewer", -1: "Fewer", 0: "Normal", 1: "More", 2: "Far more"}
 DETAIL_UM = {"best": 0.3, "fast": 0.6}       # the largest pixel searched in: finer images are shrunk to it, by a whole number
 SURE, DOUBTFUL, CHOSEN = "#ffff00", "#ff9020", "#ffffff"
+# Channels compared: SURE for cells labelled in all of them; these, in turn, for those in one, or in some. (Not the channels' own colors: an
+# outline in green doesn't show on a green image.)
+PART = ["#30e0ff", "#ff70ff", "#80ff60", "#ffb060", "#b8a0ff", "#ff6060", "#a0a0a0"]
+NUCLEAR = ("dapi", "hoechst", "draq", "topro", "to-pro")      # (in a channel's name: every cell has a nucleus, so it isn't compared)
 MANY = 1500                  # more outlines than this on screen (in all channels' panels) are drawn as dots: Tk is slow with so many
+WRAP = 290                   # width of the texts that change, in pixels
+DASH = (4, 3)                # of the outlines of cells to check: pixels drawn, and left out
+DASH_DRAWN = (2, 2) if os.name == "nt" else DASH      # as they come out: Windows has only a few patterns of its own, and draws the nearest
+FAR = (0.4, 0.08, 0.08)      # other planes' cells: how opaque in the next plane, how much less in each one farther, and at least
 MOVING = 1000                # dots drawn (in all panels) while the view moves
 IDLE_CLOSE_S = 600           # Cellpose gives back the graphics card's memory after this long unused
 
@@ -152,11 +161,17 @@ class CellsTab(ttk.Frame):
         self.v = viewer
         self.tool = None                         # None, "select", "add", "draw" or "split"
         self.chosen = set()                      # ids of the selected cells
+        self.checked = None                      # the cell last checked, which may be deleted: "Next to check" goes on from there
         self.gesture = None                      # what the pressed mouse is doing: (kind, canvas, points)
         self.job = None                          # the Search, export or installation running: {"what", "stop", ...}
         self.engine, self.engine_used = None, 0.0
+        self.chs = (0,)                          # the channel on show; or the channels compared
+        self.grouped, self.measured = None, {}   # (their cells, matched: see _groups; and what cells.match keeps)
         self.version, self.index = 0, None       # (bumped when anything drawn changes; what is where, for the plane on show)
-        self.strokes = None                      # (what draw draws, for the view on show)
+        self.ghosts, self.boxes = {}, {}         # (other planes' cells, for each plane shown: see _ghosts; and the box around each outline)
+        self.stamps = (None, {})                 # (their outlines drawn, for the zoom on show: see _ghost_stamps)
+        self.ghosted = False                     # (some are in the picture on show: see paint)
+        self.strokes = {}                        # (what draw draws, for the view on show)
         self.messages = queue.Queue()
         self._build()
 
@@ -189,10 +204,11 @@ class CellsTab(ttk.Frame):
         self.form.pack(fill=tk.X)
         self.form.columnconfigure(1, weight=1)
         ttk.Label(self.form, text="Channel").grid(row=0, column=0, sticky=tk.W, pady=1)
-        self.ch_box = ttk.Combobox(self.form, state="readonly", width=25)
+        self.ch_box = ttk.Combobox(self.form, state="readonly", width=25, postcommand=self._list_channels)
         self.ch_box.grid(row=0, column=1, sticky=tk.EW, pady=1, padx=(6, 0))
         self.ch_box.bind("<<ComboboxSelected>>", self._channel_picked)
-        Tooltip(self.ch_box, "The channel to find cells in. Each channel has cells of its own.")
+        Tooltip(self.ch_box, "The channel to find cells in. Each channel has cells of its own. The last choice takes the channels switched on now "
+                             "(less a nuclear stain, e.g. DAPI): Find cells then searches each of them, one after the other, and matches the cells.")
         self.method = self._choice(1, "Method", "method", METHODS, "cellpose",
                                    "Cellpose: a neural network that outlines cells of most shapes, also those labelled only around the nucleus, "
                                    "and touching ones. A separate download (about 6.5 GB); quick only with an NVIDIA card.\n"
@@ -220,8 +236,7 @@ class CellsTab(ttk.Frame):
         self.setup_button = ttk.Button(row, text="Set up Cellpose...", command=self.set_up)
         self.setup_button.pack(side=tk.LEFT, padx=(4, 0))
         Tooltip(self.find_button, "Replaces the cells found here before in this channel, but not those you added, changed or kept.")
-        self.note = ttk.Label(self, text="", wraplength=290, justify=tk.LEFT, style="Muted.TLabel")
-        self.note.pack(fill=tk.X, pady=(6, 0))
+        self.note = self._message(3, style="Muted.TLabel")
 
         box = ttk.LabelFrame(self, text="Correct by hand", padding=6)
         box.pack(fill=tk.X, pady=(8, 0))
@@ -247,7 +262,7 @@ class CellsTab(ttk.Frame):
         undo = ttk.Button(row, text="Undo", width=7, command=self.v.undo_annotation)
         for b, tip in ((self.merge_button, "Make the selected cells one"),
                        (self.keep_button, "The selected cells are right: no longer marked to check, and left alone by a new search"),
-                       (self.delete_button, "Delete the selected cells (or press Delete)"), (undo, "Undo the last change (Ctrl+Z)")):
+                       (self.delete_button, "Delete the selected cells (or press Delete)"), (undo, "Undo the last change (Ctrl+Z), and go back to the cell it was to")):
             b.pack(side=tk.LEFT, padx=(0, 2), fill=tk.X, expand=True)
             Tooltip(b, tip)
 
@@ -261,28 +276,68 @@ class CellsTab(ttk.Frame):
         ttk.Label(row, text="planes").pack(side=tk.LEFT, padx=(4, 0))
         row = ttk.Frame(box)
         row.pack(fill=tk.X, pady=(4, 0))
+        self.previous_button = ttk.Button(row, text="Previous to check", command=lambda: self.next_doubtful(-1))
+        self.previous_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        Tooltip(self.previous_button, "Go back to the last cell before this one that is still to check, e.g. one you passed over")
         self.next_button = ttk.Button(row, text="Next to check", command=self.next_doubtful)
-        self.next_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        Tooltip(self.next_button, "Go to the next cell to check, in the plane it is sharpest in. Then Keep or Delete goes on to the one after.")
-        self.drop_button = ttk.Button(row, text="Delete all to check", command=self.delete_doubtful)
-        self.drop_button.pack(side=tk.LEFT, padx=(4, 0))
+        self.next_button.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+        Tooltip(self.next_button, "Go to the next cell to check, in the plane it is sharpest in")
+        self.drop_button = ttk.Button(box, text="Delete all to check", command=self.delete_doubtful)
+        self.drop_button.pack(fill=tk.X, pady=(4, 0))
+        self.go_on = tk.BooleanVar(self, True)                       # (not remembered: on at every start, as asked for)
+        b = ttk.Checkbutton(box, text="Go to the next after Keep or Delete", variable=self.go_on)
+        b.pack(anchor=tk.W, pady=(4, 0))
+        Tooltip(b, "Once a cell to check is kept, deleted or marked as labelled in both, move to the next one. Off: the view stays where it is, "
+                   "until you click Next to check. On again each time the viewer starts.")
         self.others = tk.BooleanVar(self, self.settings.get("others", False))
         b = ttk.Checkbutton(box, text="Show other channels' cells too", variable=self.others, command=self._others_toggled)
         b.pack(anchor=tk.W, pady=(4, 0))
         Tooltip(b, "In those channels' colors, to see which cells are labelled in both")
+        self.far = tk.BooleanVar(self, self.settings.get("far", False))
+        b = ttk.Checkbutton(box, text="Show other planes' cells, faded", variable=self.far, command=self._others_toggled)
+        b.pack(anchor=tk.W, pady=(4, 0))
+        Tooltip(b, "In a z-stack: the outlines of cells not found in the plane on show too, fainter the more planes away they are. To "
+                   "see only: go to a cell's plane to select or change it.")
 
-        self.count = ttk.Label(self, text="", wraplength=290, justify=tk.LEFT)
-        self.count.pack(fill=tk.X, pady=(8, 0))
+        box = ttk.LabelFrame(self, text="Compare channels", padding=6)
+        box.pack(fill=tk.X, pady=(8, 0))
+        self.match_button = ttk.Button(box, text="Match shown channels", command=self.compare_shown)
+        self.match_button.pack(fill=tk.X)
+        Tooltip(self.match_button, "Match the cells already found in the channels switched on now (less a nuclear stain, e.g. DAPI): outlines "
+                                   "in two channels that overlap by half or more are one cell. Pick a single channel above to go back.")
+        self.pair_row = ttk.Frame(box)
+        self.both_button = ttk.Button(self.pair_row, text="In both", command=self.pair)
+        self.apart_button = ttk.Button(self.pair_row, text="Separate", command=self.separate)
+        for b, tip in ((self.both_button, "The selected cell is labelled in the other channel too: outlined there as here. Or, with two cells of "
+                                          "different channels selected: they are one cell."),
+                       (self.apart_button, "The outlines matched here are different cells")):
+            b.pack(side=tk.LEFT, padx=(0, 2), fill=tk.X, expand=True)
+            Tooltip(b, tip)
+        self.legend = ttk.Frame(self)
+        self.legend.pack(fill=tk.X, pady=(8, 0))
+        self.legend_rows = []
+        self.count = self._message(2, pady=0)
         row = ttk.Frame(self)
         row.pack(fill=tk.X, pady=(4, 0))
         self.export_button = ttk.Button(row, text="Export...", command=self.export)
         self.export_button.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        Tooltip(self.export_button, "All channels' cells: as a table (.csv) with each one's place, size and mean brightness in every channel, or as "
+        Tooltip(self.export_button, "All channels' cells: as a table (.csv) with each one's place, size and mean brightness in every channel (and, with "
+                                    "channels compared, which it is labelled in), or as "
                                     "ImageJ ROIs (.zip)")
         self.clear_button = ttk.Button(row, text="Clear", command=self.clear)
         self.clear_button.pack(side=tk.LEFT, padx=(4, 0))
         Tooltip(self.clear_button, "Delete all of this channel's cells, added ones too (Undo brings them back)")
         self.colors()
+
+    def _message(self, lines, pady=(6, 0), **kw):
+        """A label for texts that change, with room for so many lines, and as wide as they can get, whatever it says: so that the buttons
+        below stay where they are (they are clicked without looking), and the image beside the panel keeps its size."""
+        box = ttk.Frame(self)
+        box.pack(fill=tk.X, pady=pady)
+        ttk.Frame(box, width=WRAP, height=lines * tkfont.nametofont("TkDefaultFont").metrics("linespace") + 2).grid(row=0, column=0)
+        label = ttk.Label(box, text="", wraplength=WRAP, justify=tk.LEFT, **kw)
+        label.grid(row=0, column=0, sticky=tk.NW)
+        return label
 
     def _number(self, row, key, default, low, high, tip):
         """A small number, set with its arrows (so it is always a valid one), remembered in the settings. Returns its getter."""
@@ -311,41 +366,115 @@ class CellsTab(ttk.Frame):
         return self.v.img.entry if self.v.img is not None else None
 
     @property
-    def ch(self):
-        return max(self.ch_box.current(), 0)
+    def comparing(self):
+        return len(self.chs) > 1
+
+    def _names(self, chs=None):
+        return " + ".join(self.entry.channels[c].name for c in (self.chs if chs is None else chs))
+
+    def _groups(self):
+        """The cells of the channel on show, each in a list of its own; or of the channels compared, one list for the same cell in several
+        (see cells.match). Kept until the cells or the channels change."""
+        cells = self.entry.cells if self.entry is not None and self.entry.cells else []
+        if self.grouped is None or self.grouped[0] is not cells or self.grouped[1] != self.chs:
+            groups = cl.match(cells, self.chs, self.measured)
+            self.grouped = (cells, self.chs, groups, {c.id: g for g in groups for c in g})
+        return self.grouped[2]
+
+    def _unsure(self, group):
+        return cl.unsure(group, self.chs, self.min_planes())
+
+    def _color(self, group):
+        """The color of a cell's outline: by what it is labelled in, when channels are compared."""
+        if len(group) == len(self.chs):
+            return SURE
+        bits = sum(1 << self.chs.index(c.ch) for c in group)
+        single = bits & (bits - 1) == 0
+        # (one channel: the first colors, in the channels' order; then the combinations)
+        at = bits.bit_length() - 1 if single else len(self.chs) + [b for b in range(3, 1 << len(self.chs)) if b & (b - 1)].index(bits)
+        return PART[at % len(PART)]
 
     def _others_toggled(self):
-        self.settings["others"] = self.others.get()
+        self.settings["others"], self.settings["far"] = self.others.get(), self.far.get()
         self._refresh()
+
+    def _shown_channels(self):
+        """The channels switched on, less a nuclear stain."""
+        if self.entry is None:
+            return ()
+        return tuple(k for k, (c, st) in enumerate(zip(self.entry.channels, self.v.ch_settings))
+                     if st["on"] and not any(n in c.name.lower() for n in NUCLEAR))
+
+    def _list_channels(self):
+        """The choices of channel, as they are now (the last: those switched on, compared)."""
+        e = self.entry
+        values = [f"{k + 1}  {c.name}" for k, c in enumerate(e.channels)] if e is not None else []
+        if len(values) > 1:
+            now = self._shown_channels()
+            values.append("Shown channels, matched" + (f": {self._names(now)}" if len(now) > 1 else ""))
+        self.ch_box.configure(values=values)
+        if e is not None and self.chs[-1] < len(e.channels):
+            self.ch_box.set(f"{self._names()}, matched" if self.comparing else values[self.chs[0]])
 
     def _channel_picked(self, event=None):
-        self.settings["channel"] = self.ch_box.get().split("  ", 1)[-1]
+        at = self.ch_box.current()
         self.ch_box.selection_clear()
         self.v.canvas.focus_set()
+        if 0 <= at < len(self.entry.channels):
+            self._set_channels((at,))
+        elif at >= 0:
+            self.compare_shown()
+
+    def _set_channels(self, chs):
+        names = [self.entry.channels[c].name for c in chs]
+        self.settings["compare"] = names if len(chs) > 1 else None
+        if len(chs) == 1:
+            self.settings["channel"] = names[0]
+        self.chs = tuple(chs)
         self.chosen.clear()
+        self._list_channels()
         self._refresh()
 
+    def compare_shown(self):
+        """Compare the channels switched on now (kept until picked again: switching one off to look at another changes nothing). Cells found
+        in them before are matched at once."""
+        if self.entry is None:
+            return
+        chs = self._shown_channels()
+        if len(chs) < 2:
+            self._list_channels()
+            self.say("Switch on the channels to compare first, two or more (click their numbers above the sliders). A nuclear stain, e.g. "
+                     "DAPI, is left out.")
+            return
+        self._set_channels(chs)
+        without = [c for c in chs if not any(x.ch == c for x in self.entry.cells or [])]
+        if without:
+            self.say(f"No cells yet in {self._names(without)}. Find cells searches {self._names()}, one after the other, and matches the cells.")
+        else:
+            self._look_elsewhere(self.entry)
+
     def channels_changed(self):
-        at = self.ch_box.current()
-        self.ch_box.configure(values=[f"{k + 1}  {c.name}" for k, c in enumerate(self.entry.channels)] if self.entry else [])
-        if self.entry and 0 <= at < len(self.entry.channels):
-            self.ch_box.current(at)
+        self._list_channels()
         self.version += 1                            # (other channels' cells are in those channels' colors)
 
     def image_shown(self):
         """Another image is on show (or none): its cells, read from their file the first time; the channel of the same name as before."""
         self.chosen.clear()
+        self.checked = None
         self.gesture = None
         e = self.entry
         self.ch_box.set("")
-        self.channels_changed()
+        self.chs = (0,)
         if e is not None:
             names = [c.name for c in e.channels]
             want = self.settings.get("channel")
-            stain = next((k for k, n in enumerate(names) if "dapi" not in n.lower() and "hoechst" not in n.lower()), 0)
-            self.ch_box.current(names.index(want) if want in names else stain)
+            stain = next((k for k, n in enumerate(names) if not any(m in n.lower() for m in NUCLEAR)), 0)
+            both = self.settings.get("compare") or []
+            self.chs = (tuple(sorted(names.index(n) for n in both)) if len(both) > 1 and all(n in names for n in both)
+                        else (names.index(want) if want in names else stain,))
             if getattr(self.v, 'analysis', None) is not None and self.v.analysis.shown:              # (not read for a panel that isn't on show)
                 self.load(e)
+        self.channels_changed()
         if self.job is None:
             self.say(getattr(e, "cells_error", None) or "")
         self._refresh()
@@ -354,7 +483,7 @@ class CellsTab(ttk.Frame):
         if e.cells is None:
             e.cells, e.cells_error = [], None
             try:
-                e.cells = cl.read(cl.cells_path(e), (e.width, e.height))
+                e.cells = e.cells_saved = cl.read(cl.cells_path(e), (e.width, e.height))
             except ValueError as err:               # (left as it is: nothing may be saved over it)
                 e.cells_error = f"{err}. Move or rename that file to mark cells on this image afresh."
 
@@ -365,27 +494,61 @@ class CellsTab(ttk.Frame):
         """The counts, the buttons that can be used, and the picture, after any change."""
         self.version += 1
         e = self.entry
-        mine = [c for c in e.cells if c.ch == self.ch] if e is not None and e.cells else []
-        self.chosen &= {c.id for c in mine}
-        unsure = sum(c.doubtful(self.min_planes()) for c in mine)
-        if e is None:
-            self.count.configure(text="No image open")
-        else:
-            what = f"{len(mine)} cell{'s' * (len(mine) != 1)}" + (f", {unsure} of them to check" if unsure else "") if mine else "no cells marked"
-            self.count.configure(text=f"{e.channels[self.ch].name if e.channels else ''}: {what}"
-                                      + (f"\n{len(self.chosen)} selected" if self.chosen else ""))
+        groups = self._groups()
+        self.chosen &= set(self.grouped[3])
+        sel = self._chosen_groups()
+        todo = [g for g in groups if self._unsure(g)]
+        self._show_counts(groups, todo, len(sel))
         ready = e is not None and self.job is None
         self.find_button.configure(text="Stop" if self.job else "Find cells", command=self.stop if self.job else self.find,
                                    state=tk.NORMAL if e is not None or self.job else tk.DISABLED)
-        for b, on in ((self.merge_button, len(self.chosen) > 1), (self.keep_button, self.chosen), (self.delete_button, self.chosen),
-                      (self.next_button, unsure), (self.drop_button, unsure), (self.clear_button, mine),
+        for b, on in ((self.merge_button, len(sel) > 1), (self.both_button, sel), (self.apart_button, any(len(g) > 1 for g in sel)), (self.keep_button, self.chosen), (self.delete_button, self.chosen),
+                      (self.next_button, todo), (self.previous_button, todo), (self.drop_button, todo), (self.clear_button, groups),
+                      (self.match_button, ready and len(e.channels) > 1),
                       (self.export_button, ready and e.cells)):
             b.configure(state=tk.NORMAL if on else tk.DISABLED)
+        if self.comparing != bool(self.pair_row.winfo_manager()):
+            self.pair_row.pack(fill=tk.X, pady=(4, 0)) if self.comparing else self.pair_row.pack_forget()
+        if (self.far.get() or self.ghosted) and e is not None:
+            self.v.schedule_redraw(0)                # (other planes' cells are part of the picture: see paint)
         need = self.method() == "cellpose" and not cellpose_engine.installed(self.settings.get("cellpose_folder"))
         if need != bool(self.setup_button.winfo_manager()):
             self.setup_button.pack(side=tk.LEFT, padx=(4, 0)) if need else self.setup_button.pack_forget()
         self.setup_button.configure(state=tk.DISABLED if self.job else tk.NORMAL)
         self.v._draw_annotations()
+
+    def _show_counts(self, groups, todo, chosen):
+        """Under the buttons: how many cells; when channels are compared, a line for each combination, with its outlines' color."""
+        for w in self.legend_rows:
+            w.destroy()
+        self.legend_rows = []
+        if self.entry is None:
+            self.count.configure(text="No image open")
+            return
+        text = [f"{len(todo)} of them to check"] if todo else []
+        if self.comparing:
+            kinds = {}
+            for g in groups:
+                kinds.setdefault(tuple(c.ch for c in g), []).append(g)
+            for c in self.chs:
+                kinds.setdefault((c,), [])
+            kinds.setdefault(self.chs, [])
+            for chs, of in sorted(kinds.items(), key=lambda k: (-len(k[0]), k[0])):
+                row = ttk.Frame(self.legend)
+                row.pack(fill=tk.X)
+                color = self._color(of[0]) if of else SURE if chs == self.chs else PART[self.chs.index(chs[0]) % len(PART)]
+                swatch = tk.Frame(row, width=12, height=12, background=color, highlightthickness=1, highlightbackground="#606060")
+                swatch.keep_colors = True
+                swatch.pack(side=tk.LEFT, padx=(0, 6))
+                ttk.Label(row, text=f"{self._names(chs)}{' only' if len(chs) == 1 else ''}: {len(of)}").pack(side=tk.LEFT)
+                self.legend_rows.append(row)
+            text.insert(0, f"{len(groups)} different cell{'s' * (len(groups) != 1)}" + (f", {text.pop(0)}" if text else ""))
+        else:
+            name = self._names() if self.entry.channels else ""
+            text = [f"{name}: {len(groups)} cell{'s' * (len(groups) != 1)}" + (f", {text[0]}" if text else "") if groups else f"{name}: no cells marked"]
+        if chosen:
+            text.append(f"{chosen} selected")
+        self.count.configure(text="\n".join(text))
 
     def change(self, e, cells):
         """Image e's cells are now `cells`: undoable, and written by the viewer's Save."""
@@ -394,7 +557,8 @@ class CellsTab(ttk.Frame):
         self._changed(e, cells)
 
     def _changed(self, e, cells):
-        e.cells, e.cells_changed = cells, True
+        e.cells = cells
+        e.cells_changed = bool(cl.changes(e.cells_saved, cells, [c.name for c in e.channels]))      # (not if all was undone)
         item = self.v._item_of(e)
         if item is not None:
             self.v._label_item(item)
@@ -402,10 +566,19 @@ class CellsTab(ttk.Frame):
         self._refresh()
 
     def undo(self, e):
-        """Undo the last change to image e's cells (the viewer's Undo came to it). False if there is none left."""
+        """Undo the last change to image e's cells (the viewer's Undo came to it). False if there is none left. If that was to one cell,
+        of the image on show, it is selected and the view goes back to it; the view stays if it was to several, or added one."""
         if not getattr(e, "cells_undo", None):
             return False
+        now = {id(c) for c in e.cells}
         self._changed(e, e.cells_undo.pop())
+        back = {c.id for c in e.cells if id(c) not in now}
+        if e is self.entry and self.v.analysis.shown and back:
+            groups = [g for g in self._groups() if any(c.id in back for c in g)]
+            if len(groups) == 1:
+                self._go_to(groups[0], "" if self._unsure(groups[0]) else "Undone.")
+            else:
+                self.say("Undone.")
         return True
 
     def _editable(self):
@@ -426,16 +599,136 @@ class CellsTab(ttk.Frame):
         return self.v.z if self.v._z_kind() == "plane" else None
 
     def _shown(self):
-        """What can be drawn: [(cell, its outline)], and the boxes around them (n x 4), in image pixels. In a single plane, the cells seen
-        there; in a picture made of all the planes, every cell, as in the plane it is sharpest in."""
-        key = (id(self.entry), self.version, z := self._plane_shown())
+        """What can be drawn: [(cell, its outline)], and the boxes around them (n x 4), in image pixels; a cell as a list, one per channel it
+        is labelled in (see _groups). In a single plane, the cells seen there; in a picture made of all the planes, every cell, as in the
+        plane it is sharpest in. One found in several channels has the outline of the first of them (that has one there)."""
+        z = self._plane_shown()
+        away = set()
+        if z is not None and self.v.glide is not None:            # (on its way to a cell, maybe in another plane: that cell is seen all the way)
+            seen, away = self.v.plane_seen(), self.chosen
+            z = seen if seen < self.entry.nz else z
+        key = (id(self.entry), self.version, z, frozenset(away))
         if self.index is None or self.index[0] != key:
-            cells = [c for c in self.entry.cells or [] if (c.ch == self.ch or self.others.get()) and (z is None or z in c.out)]
-            cells.sort(key=lambda c: c.ch == self.ch)               # (the chosen channel's on top)
-            items = [(c, c.out[c.z if z is None else z]) for c in cells]
-            boxes = np.array([(*p.min(axis=0), *p.max(axis=0)) for _, p in items]).reshape(-1, 4)
+            groups = self._groups()
+            if self.others.get():
+                groups = [[c] for c in self.entry.cells or [] if c.ch not in self.chs] + groups     # (these on top)
+            items = []
+            for g in groups:
+                p = next((c.out[c.z if z is None else z] for c in g if z is None or z in c.out), None)
+                if p is None and g[0].id in away:
+                    p = g[0].out[g[0].z]
+                if p is not None:
+                    items.append((g, p))
+            boxes = np.array([self._box(p) for _, p in items]).reshape(-1, 4)
             self.index = (key, items, boxes)
         return self.index[1], self.index[2]
+
+    def _box(self, p):
+        """The box around an outline (outlines never change, so it is worked out once)."""
+        got = self.boxes.get(id(p))
+        if got is None:
+            got = self.boxes[id(p)] = (p, (*p.min(axis=0).tolist(), *p.max(axis=0).tolist()))         # (p kept: its id stays its own)
+        return got[1]
+
+    def _ghosts(self):
+        """The cells not in the plane on show, where they are nearest to it: ([(planes away, color, outline, dashed)], the farthest first; the
+        boxes around them)."""
+        z = self.v.plane_seen()
+        if not self.far.get() or self._plane_shown() is None or z >= self.entry.nz:
+            return [], None
+        here = {g[0].id for g, _ in self._shown()[0]}
+        key = (id(self.entry), self.version, z, frozenset(self.chosen))
+        if key not in self.ghosts:
+            if any(k[:2] != key[:2] for k in self.ghosts) or len(self.ghosts) > 50:
+                self.ghosts = {}
+            if len(self.boxes) > 200000:
+                self.boxes, self.stamps = {}, (None, {})
+            groups = self._groups()
+            if self.others.get():
+                groups = [[c] for c in self.entry.cells or [] if c.ch not in self.chs] + groups
+            items = []
+            for g in groups:
+                if g[0].id not in here:
+                    away, p = min(((abs(k - z), p) for c in g for k, p in c.out.items()), key=lambda q: q[0])
+                    items.append((away, self._shade(g), p, g[0].ch in self.chs and self._unsure(g)))
+            items.sort(key=lambda q: -q[0])
+            self.ghosts[key] = items, np.array([self._box(p) for _, _, p, _ in items]).reshape(-1, 4)
+        return self.ghosts[key]
+
+    def _shade(self, g):
+        """The color a cell's outline is drawn in, if not selected."""
+        if g[0].ch not in self.chs:
+            return self.v._swatch_color(g[0].ch)
+        return self._color(g) if self.comparing else DOUBTFUL if self._unsure(g) else SURE
+
+    def paint(self, ims, left, top, keep):
+        """The viewer's pictures of the view (one per panel, each at (left, top) on its canvas), about to be shown: with other planes' cells
+        blended into them (keep: into copies); None if there are none in view. (Tk's own lines can't be see-through, and its see-through
+        pictures are slow: with dotted outlines in them, panning fell to half the speed.)"""
+        self.ghosted = False
+        stamps = self._ghost_stamps(self.v.drag is not None or self.v.glide is not None) if self.entry is not None else None
+        if not stamps:
+            return None
+        self.ghosted = True
+        out = [pic.copy() for pic in ims] if keep else ims
+        for pic in out:
+            for color, x, y, mask in stamps:
+                pic.paste(color, (x - left, y - top), mask)
+        return out
+
+    def _ghost_stamps(self, moving):
+        """Other planes' cells in view (see _ghosts), drawn: [(color, x, y, how opaque: a picture, its top left at (x, y) on the canvas)], the
+        farthest first. The pictures are kept: while the view is panned the outlines are the same, only elsewhere."""
+        items, boxes = self._ghosts()
+        if not items:
+            return None
+        v = self.v
+        x0, y0, x1, y1 = v._view_corners()
+        seen = np.flatnonzero((boxes[:, 2] > x0) & (boxes[:, 0] < x1) & (boxes[:, 3] > y0) & (boxes[:, 1] < y1))
+        if not len(seen):
+            return None
+        across = float(np.median(boxes[seen, 2] - boxes[seen, 0])) * v.scale
+        dots = across < 5 or len(seen) > MANY
+        if dots and moving:
+            seen = seen[::-(-len(seen) // MOVING)]
+        a, b = self._to_canvas(boxes[seen, :2]), self._to_canvas(boxes[seen, 2:])
+        r = min(max(across / 4, 1), 3)
+        corners = (np.floor((a + b) / 2 - r) if dots else np.floor(np.minimum(a, b)) - 2).astype(int).tolist()
+        sig = (v.scale, v._quarter(), v._flipped())
+        if self.stamps[0] != sig or len(self.stamps[1]) > 20000:
+            self.stamps = (sig, {})
+        kept, colors, out = self.stamps[1], {}, []
+        most, less, least = FAR
+        for k, (x, y) in zip(seen.tolist(), corners):
+            away, color, p, dashed = items[k]
+            rgb = colors.get(color)
+            if rgb is None:
+                rgb = colors[color] = tuple(c // 256 for c in self.winfo_rgb(color))
+            fill = round(255 * max(most - less * (away - 1), least))
+            key = (r, fill) if dots else (id(p), fill, dashed)             # (outlines are kept by self.boxes: an id stays its own)
+            mask = kept.get(key)
+            if mask is None:
+                mask = kept[key] = Image.new("L", (round(2 * r) + 1,) * 2, fill) if dots else self._outline_mask(p, fill, dashed)
+            out.append((rgb, x, y, mask))
+        return out
+
+    def _outline_mask(self, p, fill, dashed):
+        """One outline at the zoom on show, drawn as Tk draws those of the plane on show, on a picture just large enough (2 pixels around)."""
+        q = self._to_canvas(p)
+        q = np.concatenate([q, q[:1]])
+        q -= np.floor(q.min(axis=0)) - 2
+        w, h = (np.ceil(q.max(axis=0)) + 3).astype(int).tolist()
+        im = Image.new("L", (w, h), 0)
+        pen = ImageDraw.Draw(im)
+        if not dashed:
+            pen.line(q.ravel().tolist(), fill=fill, width=2)
+            return im
+        along = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(q, axis=0).T))])       # (how far along the outline each point is)
+        start = np.arange(0, along[-1], sum(DASH_DRAWN))
+        ends = np.stack([start, np.minimum(start + DASH_DRAWN[0] - 1, along[-1])], axis=1)
+        for line in np.stack([np.interp(ends, along, q[:, 0]), np.interp(ends, along, q[:, 1])], axis=2).reshape(-1, 4).tolist():
+            pen.line(line, fill=fill, width=2)
+        return im
 
     def _to_canvas(self, p):
         """Image points (n x 2) -> canvas points."""
@@ -453,14 +746,16 @@ class CellsTab(ttk.Frame):
             c.cells_drawn = None
             return
         moving = v.drag is not None or v.glide is not None
-        key = (id(e), self.version, v.z, v.scale, v.cx, v.cy, v.screen_size(), v._quarter(), v._flipped(), len(v.canvases), moving)
+        key = (id(e), self.version, v.plane_seen(), v.scale, v.cx, v.cy, v.screen_size(), v._quarter(), v._flipped(), len(v.canvases), moving)
         if getattr(c, "cells_drawn", None) == key and c.find_withtag("cells"):
             return
         c.delete("cells")
         c.cells_drawn = key
-        if self.strokes is None or self.strokes[0] != key:       # (worked out once: every channel's panel shows the same)
-            self.strokes = (key, *self._strokes(moving))
-        _, dots, lines = self.strokes
+        if key not in self.strokes:                  # (worked out once: every channel's panel shows the same, if it is of the same size)
+            same = lambda k: k[:6] + k[7:]
+            self.strokes = {k: s for k, s in self.strokes.items() if same(k) == same(key)}
+            self.strokes[key] = self._strokes(moving)
+        dots, lines = self.strokes[key]
         for color, box in dots:
             c.create_rectangle(box, fill=color, outline="", tags="cells")
         for color, width, dash, xy in lines:
@@ -485,27 +780,27 @@ class CellsTab(ttk.Frame):
         if dots and moving:
             step = -(-len(seen) * len(v.canvases) // MOVING)
             seen, middles = seen[::step], middles[::step]
-        least, marks, out = self.min_planes(), [], []
+        marks, out = [], []
         for k, (x, y) in zip(seen, middles):
-            cell, p = items[k]
-            mine = cell.ch == self.ch
-            unsure = mine and cell.doubtful(least)
-            color = v._swatch_color(cell.ch) if not mine else DOUBTFUL if unsure else SURE
-            if mine and cell.id in self.chosen:
+            g, p = items[k]
+            mine = g[0].ch in self.chs
+            unsure = mine and self._unsure(g)
+            color = self._shade(g)
+            if mine and g[0].id in self.chosen:
                 color = CHOSEN
             elif dots:
                 marks.append((color, (x - r, y - r, x + r, y + r)))
                 continue
-            out.append((color, 3 if color == CHOSEN else 2, (4, 3) if unsure else (), self._to_canvas(p).ravel().tolist()))
+            out.append((color, 3 if color == CHOSEN else 2, DASH if unsure else (), self._to_canvas(p).ravel().tolist()))
         return marks, out
 
     def _at(self, x, y):
-        """The chosen channel's cell at image point (x, y), the smallest if several; or None."""
+        """The cell (see _groups) at image point (x, y), the smallest if several; or None."""
         items, boxes = self._shown()
         if not items:
             return None
         hits = [items[k] for k in np.flatnonzero((boxes[:, 0] <= x) & (x <= boxes[:, 2]) & (boxes[:, 1] <= y) & (y <= boxes[:, 3]))]
-        hits = [(cl.polygon_area(p), c.id, c) for c, p in hits if c.ch == self.ch and cl.holds(p, x, y)]
+        hits = [(cl.polygon_area(p), g[0].id, g) for g, p in hits if g[0].ch in self.chs and cl.holds(p, x, y)]
         return min(hits)[2] if hits else None
 
     # --- the mouse and keys on the image
@@ -545,7 +840,8 @@ class CellsTab(ttk.Frame):
             hit = self._at(x, y)
             shift = bool(event.state & 0x0001)
             if hit is not None:
-                self.chosen = self.chosen ^ {hit.id} if shift else {hit.id}
+                ids = {c.id for c in hit}
+                self.chosen = (self.chosen - ids if ids <= self.chosen else self.chosen | ids) if shift else ids
                 self._refresh()
                 return True
             if not shift:
@@ -553,7 +849,7 @@ class CellsTab(ttk.Frame):
                 self._refresh()
             self.gesture = ("box", event.widget, [(event.x, event.y)])
         elif self.tool == "add":
-            self.add_at(x, y)
+            self.add_at(x, y, event.widget)
         else:
             self.gesture = (self.tool, event.widget, [(event.x, event.y)])
         return True
@@ -586,26 +882,42 @@ class CellsTab(ttk.Frame):
         if kind == "box":
             (x0, y0), (x1, y1) = ends.min(axis=0), ends.max(axis=0)
             items, _ = self._shown()
-            for cell, p in items:
+            for g, p in items:
                 x, y = cl.centroid(p)
-                if cell.ch == self.ch and x0 <= x <= x1 and y0 <= y <= y1:
-                    self.chosen.add(cell.id)
+                if g[0].ch in self.chs and x0 <= x <= x1 and y0 <= y <= y1:
+                    self.chosen |= {c.id for c in g}
             self._refresh()
         elif kind == "draw":
-            self._drawn(ends)
+            self._drawn(ends, c)
         else:
             self._split(*ends)
 
     # --- corrections
 
-    def _drawn(self, p):
+    def _channel_at(self, canvas):
+        """The channel that a cell added on this canvas is for: the one on show; when channels are compared, the one in whose panel it is.
+        None, and says so, if that isn't one of them."""
+        if not self.comparing:
+            return self.chs[0]
+        ch = self.v.panel_channels[self.v.canvases.index(canvas)] if canvas in self.v.canvases else None
+        if ch in self.chs:
+            return ch
+        self.say(f"Do that in the panel of the channel the cell is labelled in: {' or '.join(self._names([c]) for c in self.chs)}"
+                 + (" (Separate channels, at the top right, shows them side by side)." if self.v.panel_channels == [None] else "."))
+        return None
+
+    def _drawn(self, p, canvas):
         e = self._editable()
         p = np.clip(p, 0, (e.width, e.height)) if e is not None else p
         if e is None or len(p) < 3 or cl.polygon_area(p) * self.v.scale ** 2 < 30:      # (a slip of the mouse)
             return
+        ch = self._channel_at(canvas)
+        if ch is None:
+            return
         z = self._plane_shown()
         z = min(self.v.z_max_plane, e.nz - 1) if z is None else z
-        old = next((c for c in e.cells if c.id in self.chosen), None) if len(self.chosen) == 1 else None
+        sel = self._chosen_groups()
+        old = next((c for c in sel[0] if c.ch == ch), None) if len(sel) == 1 else None
         if old is not None and cl.holds(p, *cl.centroid(old.out.get(z, old.out[old.z]))):
             new = old.changed(out={**old.out, z: p}, edited=True, ok=True)
             self.change(e, [new if c is old else c for c in e.cells])
@@ -613,39 +925,106 @@ class CellsTab(ttk.Frame):
             return
         id = cl.next_id(e.cells)
         self.chosen = {id}
-        self.change(e, e.cells + [cl.Cell(id, self.ch, z, {z: p}, src=cl.DRAWN)])
-        self.say("Cell added" + (f" in plane {z + 1}." if e.nz > 1 else "."))
+        self.change(e, e.cells + [cl.Cell(id, ch, z, {z: p}, src=cl.DRAWN)])
+        self._choose_whole()
+        self.say(f"Cell added in {self._names([ch])}" + (f", plane {z + 1}." if e.nz > 1 else "."))
+
+    def _choose_whole(self):
+        """Select all of each selected cell: in every channel it is matched in."""
+        self.chosen = {c.id for g in self._chosen_groups() for c in g}
+        self._refresh()
 
     def _split(self, a, b):
         e = self._editable()
         if e is None:
             return
-        cell = self._at(*((a + b) / 2))
-        parts = cl.split(cell, a, b, cl.next_id(e.cells)) if cell is not None else None
-        if parts is None:
+        parts, gone, id = [], [], cl.next_id(e.cells)
+        for c in self._at(*((a + b) / 2)) or []:                  # (in each channel it is labelled in)
+            two = cl.split(c, a, b, id + len(parts))
+            if two is not None:
+                parts += two
+                gone.append(c)
+        if not parts:
             self.say("To split a cell, drag a line across it, from outside it on one side to outside it on the other.")
             return
         self.chosen = {c.id for c in parts}
-        self.change(e, [c for c in e.cells if c is not cell] + parts)
+        self.change(e, [c for c in e.cells if c not in gone] + parts)
+
+    def _chosen_groups(self):
+        """The selected cells, each as a list (see _groups)."""
+        self._groups()
+        found = {id(g): g for g in (self.grouped[3].get(i) for i in sorted(self.chosen)) if g is not None}
+        return list(found.values())
 
     def _chosen_cells(self):
-        return [c for c in self.entry.cells or [] if c.id in self.chosen] if self.entry is not None else []
+        return [c for g in self._chosen_groups() for c in g]
 
     def merge(self):
+        """The selected cells made one, in each channel they are labelled in."""
         e, sel = self._editable(), self._chosen_cells()
-        if e is not None and len(sel) > 1:
-            one = cl.merge(sel, cl.next_id(e.cells))
-            self.chosen = {one.id}
-            self.change(e, [c for c in e.cells if c not in sel] + [one])
+        if e is None or len(self._chosen_groups()) < 2:
+            return
+        made, gone, id = [], [], cl.next_id(e.cells)
+        for ch in self.chs:
+            of = [c for c in sel if c.ch == ch]
+            if len(of) > 1:
+                made.append(cl.merge(of, id + len(made)))
+                gone += of
+        if not made:
+            self.say("These are of different channels: \"In both\" makes them one cell.")
+            return
+        self.chosen = {c.id for c in made} | {c.id for c in sel if c not in gone}
+        self.change(e, [c for c in e.cells if c not in gone] + made)
+        self._choose_whole()
+
+    def pair(self):
+        """"In both": the selected cells, of different channels, are one; or the one selected is labelled in the other channel too."""
+        e, sel = self._editable(), self._chosen_groups()
+        if e is None or not self.comparing or not sel:
+            return
+        cells, add = [c for g in sel for c in g], []
+        on = len(sel) == 1 and self._unsure(sel[0])
+        if len(sel) > 1:
+            if len({c.ch for c in cells}) < len(cells):
+                self.say("A cell can have only one outline in each channel: select one of each, or Merge those of the same channel.")
+                return
+        else:
+            lacking = [ch for ch in self.chs if ch not in {c.ch for c in cells}]
+            to = lacking if len(lacking) < 2 else cl.missed(sel[0], self.chs)
+            if not to:
+                self.say("It is matched in all the channels compared already." if not lacking else
+                         f"In which channel? Use Add or Draw in its panel: {' or '.join(self._names([c]) for c in lacking)}.")
+                return
+            id = cl.next_id(e.cells)
+            add = [cells[0].changed(id=id + k, ch=ch, src=cl.ADDED, same=(), apart=()) for k, ch in enumerate(to)]
+        ids = {c.id for c in cells + add}
+        new = {c.id: c.changed(ok=True, bright=(), same=set(c.same) | ids - {c.id}, apart=set(c.apart) - ids) for c in cells + add}
+        self.chosen = ids
+        self.change(e, [new.get(c.id, c) for c in e.cells] + [new[c.id] for c in add])
+        if on:
+            self._was_checked(cells[0], "Labelled in both.")
+
+    def separate(self):
+        """The selected cells' outlines in the different channels are different cells."""
+        e = self._editable()
+        if e is None:
+            return
+        new = {}
+        for g in self._chosen_groups():
+            ids = {c.id for c in g}
+            if len(g) > 1:
+                new.update((c.id, c.changed(ok=True, same=set(c.same) - ids, apart=set(c.apart) | ids - {c.id})) for c in g)
+        if new:
+            self.change(e, [new.get(c.id, c) for c in e.cells])
 
     def keep(self):
-        e, sel = self._editable(), self._chosen_cells()
+        e, sel = self._editable(), self._chosen_groups()
         if e is None or not sel:
             return
-        on = len(sel) == 1 and sel[0].doubtful(self.min_planes())
-        self.change(e, [c.changed(ok=True) if c in sel else c for c in e.cells])
+        on, ids = len(sel) == 1 and self._unsure(sel[0]), {c.id for g in sel for c in g}
+        self.change(e, [c.changed(ok=True) if c.id in ids else c for c in e.cells])
         if on:
-            self.next_doubtful(after=sel[0])
+            self._was_checked(sel[0][0], "Kept.")
 
     def delete_key(self):
         """The Delete key: the selected cells', unless none of this tab's tools is chosen and an annotation is selected."""
@@ -653,25 +1032,24 @@ class CellsTab(ttk.Frame):
 
     def delete(self):
         """Delete the selected cells. True if there were any."""
-        e, sel = self._editable(), self._chosen_cells()
+        e, sel = self._editable(), self._chosen_groups()
         if e is None or not sel:
             return False
-        on = len(sel) == 1 and sel[0].doubtful(self.min_planes())
-        self.change(e, [c for c in e.cells if c not in sel])
+        on, ids = len(sel) == 1 and self._unsure(sel[0]), {c.id for g in sel for c in g}
+        self.change(e, [c for c in e.cells if c.id not in ids])
         if on:
-            self.next_doubtful(after=sel[0])
+            self._was_checked(sel[0][0], "Deleted.")
         return True
 
     def clear(self):
         e = self._editable()
         if e is not None:
-            self.change(e, [c for c in e.cells if c.ch != self.ch])
+            self.change(e, [c for c in e.cells if c.ch not in self.chs])
             self.say("Undo brings them back.")
 
     def _doubtful(self):
-        """The chosen channel's cells to check, in strips across the image, so that the next is usually near."""
-        least = self.min_planes()
-        return sorted((c for c in self.entry.cells or [] if c.ch == self.ch and c.doubtful(least)), key=self._place)
+        """The cells to check, in strips across the image, so that the next is usually near."""
+        return sorted((g for g in self._groups() if self._unsure(g)), key=lambda g: self._place(g[0]))
 
     @staticmethod
     def _place(c):
@@ -681,35 +1059,51 @@ class CellsTab(ttk.Frame):
     def delete_doubtful(self):
         e = self._editable()
         if e is not None:
-            gone = {c.id for c in self._doubtful()}
+            todo = self._doubtful()
+            gone = {c.id for g in todo for c in g}
             self.change(e, [c for c in e.cells if c.id not in gone])
-            self.say(f"{len(gone)} deleted. Undo brings them back.")
+            self.say(f"{len(todo)} deleted. Undo brings them back.")
 
-    def next_doubtful(self, after=None):
+    def _was_checked(self, cell, what):
+        """A cell to check was kept or deleted: on to the next, or (as ticked) the view stays there, and "Next to check" goes on from it."""
+        self.checked = cell
+        if self.go_on.get() and self._doubtful():
+            self.chosen.clear()                      # (so that it goes on from this one)
+            self.next_doubtful()
+            return
+        self.say(what + (" \"Next to check\" goes on." if self._doubtful() else " None left to check."))
+
+    def next_doubtful(self, way=1):
+        """To the next cell to check after the one selected (or last checked), or the one before it (way -1); round again at the end."""
         if self.entry is None:
             return
         todo = self._doubtful()
-        after = after or next(iter(self._chosen_cells()), None)
+        after = next(iter(self._chosen_cells()), self.checked)
         if not todo:
             self.chosen.clear()
             self.say("None left to check.")
             self._refresh()
             return
         at = self._place(after) if after is not None else None
-        cell = next((c for c in todo if at is not None and self._place(c) > at), todo[0])
+        if way < 0:
+            group = next((g for g in reversed(todo) if at is not None and self._place(g[0]) < at), todo[-1])
+        else:
+            group = next((g for g in todo if at is not None and self._place(g[0]) > at), todo[0])
         if self.tool is None:
             self.set_tool("select")                  # (so that Delete, and clicks, are for cells)
-        self.chosen = {cell.id}
+        self._go_to(group)
+
+    def _go_to(self, group, text=""):
+        """Select a cell and take the view to it, in the plane it is sharpest in; saying `text`, or why it is to be checked."""
+        cell = self.checked = group[0]
+        self.chosen = {c.id for c in group}
+        elsewhere = cl.missed(group, self.chs)
+        self.say(text or f"Found in {self._names([c.ch for c in group])}, but {self._names(elsewhere)} is bright here too. \"In both\" if it is labelled "
+                 "there; Keep if not." if elsewhere else "Seen in few planes. Keep it, or Delete it.")
         v = self.v
-        if self.entry.nz > 1 and v.z != cell.z:
-            v.z_var.set(cell.z + 1)
-            v.on_z(cell.z + 1)
-        v._stop_glide()
-        v.scale = max(v.scale, 60 / (2 * max(cell.radius, 1)))      # (at least 60 pixels across on screen)
-        v.cx, v.cy = cell.center
-        v.clamp_view()
-        v.schedule_redraw(0)
         self._refresh()
+        v.travel_to(*cell.center, max(v.scale, 60 / (2 * max(cell.radius, 1))),      # (at least 60 pixels across on screen)
+                    cell.z if self.entry.nz > 1 else None)
 
     # --- finding cells
 
@@ -726,7 +1120,7 @@ class CellsTab(ttk.Frame):
         if not e.pixel_um:
             self.say("This image has no pixel size, so there is no telling how large a cell is in it.")
             return None
-        files = {e.files.get((z, self.ch)) for z in planes} - {None}
+        files = {e.files.get((z, ch)) for z in planes for ch in self.chs} - {None}
         away = sum(self.v.is_online_only(f) for f in files)
         if away:
             self.say(f"{away} of the files needed are online-only in OneDrive. Download them first: right-click the image in the list > Download "
@@ -741,9 +1135,9 @@ class CellsTab(ttk.Frame):
             return None
         return e
 
-    def _detector(self):
+    def _detector(self, method):
         """The function that finds cells in a stack: see cells_simple.detect."""
-        if self.method() == "simple":
+        if method == "simple":
             import cells_simple
             return cells_simple.detect
         folder = self.settings["cellpose_folder"]
@@ -782,60 +1176,119 @@ class CellsTab(ttk.Frame):
         return ((x0, y0, x1, y1), lambda a, b, c, d: any(bx[0] < c and bx[2] > a and bx[1] < d and bx[3] > b for bx in boxes),
                 lambda x, y: any(cl.holds(p, x, y) for p in shapes))
 
-    def _start(self, e, planes, box, wanted, params, then, what="finding cells"):
+    def _start(self, e, ch, method, planes, box, wanted, params, then, what="finding cells", prefix=""):
         def say(kind, value):
-            self.messages.put((kind, value))
-        s = Search(e, Pixels(e, self.v.read_plane_whole), self._detector(), self.ch, planes, box, wanted, params, say)
-        self.job = {"what": what, "stop": s.stop, "then": then, "entry": e, "cellpose": self.method() == "cellpose", "thread": s.thread}
+            self.messages.put((kind, prefix + value if kind == "text" else value))
+        s = Search(e, Pixels(e, self.v.read_plane_whole), self._detector(method), ch, planes, box, wanted, params, say)
+        self.job = {"what": what, "stop": s.stop, "then": then, "entry": e, "cellpose": method == "cellpose", "thread": s.thread}
         cold = self.job["cellpose"] and self.engine.process is None
-        self.say("Starting Cellpose (some 10 seconds the first time)..." if cold else "Finding cells...")
+        self.say(prefix + ("Starting Cellpose (some 10 seconds the first time)..." if cold else "Finding cells..."))
         self._refresh()
         s.thread.start()
         self.after(50, self._poll)
 
     def find(self):
+        """Look for cells in the channel on show; or in each of the channels compared, one after the other, and then match them."""
         planes = self._planes_to_search(self.entry) if self.entry is not None else []
         e = self._ready(planes)
         area = self._area(e) if e is not None else None
         if area is None:
             return
         box, wanted, inside = area
-        params, ch, method = self._params(e), self.ch, self.method()
+        params, chs, method = self._params(e), self.chs, self.method()
         mpx = (box[2] - box[0]) * (box[3] - box[1]) / 1e6 * len(planes) / params["scale"] ** 2
         rate = self.settings.get("seconds_per_mpx", {}).get(method, 2.1 if method == "cellpose" else 0.1)
-        minutes = mpx * rate / 60
+        minutes = mpx * rate / 60 * len(chs)
         if minutes > 10 and not self.v.messagebox.askokcancel(
-                "Find cells", f"This will take about {minutes:.0f} minutes" + (" with an NVIDIA card, and much longer without one" if method ==
-                "cellpose" and "seconds_per_mpx" not in self.settings else "") + ". You can go on working in the viewer, and stop it at any time "
-                "(what it has found by then stays).\n\nA smaller area, one plane, or Detail: Fast takes less.", parent=self.v.root):
+                "Find cells", f"This will take about {minutes:.0f} minutes" + (f" for the {len(chs)} channels" if len(chs) > 1 else "")
+                + (" with an NVIDIA card, and much longer without one" if method == "cellpose" and "seconds_per_mpx" not in self.settings else "")
+                + ". You can go on working in the viewer, and stop it at any time (what it has found by then stays).\n\nA smaller area, one "
+                "plane, or Detail: Fast takes less.", parent=self.v.root):
             return
+        counts = []
 
-        def then(s):
+        def start(k):
+            prefix = f"{e.channels[chs[k]].name} ({k + 1} of {len(chs)}): " if len(chs) > 1 else ""
+            self._start(e, chs[k], method, planes, box, wanted, params, lambda s: then(s, k), prefix=prefix)
+
+        def then(s, k):
             if s.searched_mpx > 5:
                 self.settings.setdefault("seconds_per_mpx", {})[method] = round(s.seconds / s.searched_mpx, 3)
-            found = [c for c in s.found if inside(*c.center)]
             if s.covered:
-                new, n = cl.add_detected(e.cells, found, ch, lambda x, y: s.was_covered(x, y) and inside(x, y), planes)
+                new, n = cl.add_detected(e.cells, [c for c in s.found if inside(*c.center)], chs[k],
+                                         lambda x, y: s.was_covered(x, y) and inside(x, y), planes)
+                counts.append(n)
                 self.change(e, new)
-            stopped = s.stop.is_set()
-            self.say(("Stopped. " if stopped else "") + ("Nothing was changed." if not s.covered else "No cells found." if not n else
-                                                         f"{n} cell{'s' * (n != 1)} found. Not saved yet: Save all writes them."))
-        self._start(e, planes, box, wanted, params, then)
+            if s.stop.is_set():
+                self.say("Stopped. " + (f"{sum(counts)} cells found by then." if counts else "Nothing was changed."))
+            elif k + 1 < len(chs):
+                start(k + 1)
+            elif len(chs) > 1 and e is self.entry and chs == self.chs:
+                self._look_elsewhere(e)
+            else:
+                n = sum(counts)
+                self.say("No cells found." if not n else f"{n} cell{'s' * (n != 1)} found. Not saved yet: Save all writes them.")
+        start(0)
 
-    def add_at(self, x, y):
+    def _look_elsewhere(self, e):
+        """Having matched the channels compared: which of the cells found in only some of them are bright in the others too, to be checked by
+        eye (see cells.bright_elsewhere)."""
+        if self.job is not None:
+            return
+        chs, groups = self.chs, list(self._groups())
+        files = {e.files.get((z, c)) for g in groups for z in [g[0].z] for c in chs} - {None}
+        if not groups:
+            self.say("No cells found.")
+            return
+        if any(self.v.is_online_only(f) for f in files):
+            self.say("Matched. Not looked for cells missed in one channel but bright there: some of the image's files are online-only in OneDrive.")
+            return
+
+        def work(say, stop):
+            def progress(done, of):
+                if stop.is_set():
+                    raise Stopped()
+                if done % 50 == 0:
+                    say(f"Comparing channels: {100 * done // max(of, 1)}%")
+            pixels = Pixels(e, self.v.read_plane_whole)
+            try:
+                return cl.bright_elsewhere(groups, chs, pixels.box, e.width, e.height, progress)
+            finally:
+                pixels.planes.clear()
+
+        def then(bright):
+            if bright is None:
+                self.say("Stopped: the cells are matched, but not looked for in the other channels.")
+                return
+            # (what was known of channels not compared now stays; cells changed meanwhile are new ones, and left as they are)
+            looked, cells = {c for g in groups for c in g}, []
+            for c in e.cells:
+                now = tuple(sorted({x for x in c.bright if x not in chs} | set(bright[c.id]))) if c in looked else c.bright
+                cells.append(c if now == c.bright else c.changed(bright=now))
+            if any(a is not b for a, b in zip(cells, e.cells)):
+                self._changed(e, cells)
+            n = sum(bool(cl.missed(g, chs)) and self._unsure(g) for g in self._groups()) if chs == self.chs else 0
+            self.say("Cells matched." + (f" {n} found in one channel only {'is' if n == 1 else 'are'} bright in another too: go through them with "
+                                         "Next to check." if n else ""))
+        self._background("comparing channels", work, then, entry=e)
+
+    def add_at(self, x, y, canvas):
         """Add the cell at image point (x, y): the area around it searched, and the cell found there taken."""
         e = self.entry
         if self.job is not None:
             self.say("Wait until the search is done, or stop it.")
             return
-        if self._at(x, y) is not None:
+        ch = self._channel_at(canvas)
+        if ch is None:
+            return
+        if any(c.ch == ch for c in self._at(x, y) or []):
             self.say("There is a cell here already.")
             return
         planes = self._planes_to_search(e)
         e = self._ready(planes)
         if e is None or not (0 <= x < e.width and 0 <= y < e.height):
             return
-        shown, ch = self._plane_shown(), self.ch
+        shown, method = self._plane_shown(), self.method()
         params = {**self._params(e), "min_um": 3}
         half = int(np.ceil(1.2 * params["max_um"] / params["px_um"])) // 4      # (the search adds a wide margin of its own)
         box = (max(0, int(x) - half), max(0, int(y) - half), min(e.width, int(x) + half), min(e.height, int(y) + half))
@@ -847,17 +1300,18 @@ class CellsTab(ttk.Frame):
         def then(s):
             c = pick(s)
             if c is None and not s.stop.is_set() and s.params["more"] < 2:       # (a faint one: once more, less choosy)
-                self._start(e, planes, box, lambda *t: True, {**params, "more": 2}, then, "outlining a cell")
+                self._start(e, ch, method, planes, box, lambda *t: True, {**params, "more": 2}, then, "outlining a cell")
                 return
             if c is None:
                 self.say("" if s.stop.is_set() else "No cell was recognized there. Draw outlines it by hand.")
                 return
             c = c.changed(id=cl.next_id(e.cells), src=cl.ADDED)
-            if ch == self.ch and e is self.entry:
+            if ch in self.chs and e is self.entry:
                 self.chosen = {c.id}
             self.change(e, e.cells + [c])
+            self._choose_whole()
             self.say("Cell added" + (f", seen in {len(c.out)} plane{'s' * (len(c.out) != 1)}." if e.nz > 1 else "."))
-        self._start(e, planes, box, lambda *t: True, params, then, "outlining a cell")
+        self._start(e, ch, method, planes, box, lambda *t: True, params, then, "outlining a cell")
 
     def _poll(self):
         """What the job running says (see Search), shown; its end."""
@@ -1027,7 +1481,7 @@ class CellsTab(ttk.Frame):
         if not path:
             return
         self.settings["export_folder"] = os.path.dirname(path)
-        cells, least = list(e.cells), self.min_planes()
+        cells, chs, groups, least = list(e.cells), self.chs, self._groups(), self.min_planes()
         if path.lower().endswith(".zip"):
             import imagej_tiff
             try:
@@ -1051,7 +1505,7 @@ class CellsTab(ttk.Frame):
                     say(f"Measuring cells: {done} of {of}")
             pixels = Pixels(e, self.v.read_plane_whole)
             try:
-                cl.write_csv(path, cells, e, least, pixels.box, progress)
+                cl.write_csv(path, cells, e, chs, groups, least, pixels.box, progress)
             finally:
                 pixels.planes.clear()
             return True

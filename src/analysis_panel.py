@@ -20,18 +20,66 @@ import cells_tab
 TABS = [cells_tab.CellsTab]
 
 
+class Scrolled(ttk.Frame):
+    """Holds a tab (kind(parent, viewer)), with a scrollbar when it is too high for the window. There is always room for the scrollbar:
+    the panel's width, and so the image's, stays the same whether it is there or not."""
+
+    def __init__(self, parent, kind, viewer):
+        super().__init__(parent)
+        self.canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, width=1, height=1, yscrollincrement=1)
+        self.bar = ttk.Scrollbar(self, orient=tk.VERTICAL, command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.tab = kind(self.canvas, viewer)
+        self.item = self.canvas.create_window(0, 0, window=self.tab, anchor=tk.NW)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, self.bar.winfo_reqwidth()))
+        self.over = False
+        self.canvas.bind("<Configure>", self._fit)
+        self.tab.bind("<Configure>", self._fit)
+        self.winfo_toplevel().bind("<MouseWheel>", self._wheel, add="+")
+
+    def width(self):
+        return self.tab.winfo_reqwidth() + self.bar.winfo_reqwidth()
+
+    def _fit(self, event=None):
+        w, room, need = self.canvas.winfo_width(), self.canvas.winfo_height(), self.tab.winfo_reqheight()
+        if room <= 1:                                # (not laid out yet)
+            return
+        self.canvas.itemconfigure(self.item, width=w)            # (its height is its own: it is told here when that changes)
+        self.canvas.configure(scrollregion=(0, 0, w, max(room, need)))
+        self.over = need > room
+        if self.over:
+            self.bar.place(relx=1, rely=0, relheight=1, anchor=tk.NE)
+        else:
+            self.bar.place_forget()
+            self.canvas.yview_moveto(0)
+
+    def _wheel(self, event):
+        if self.over and str(event.widget).startswith(str(self.canvas)) and event.widget.winfo_class() not in ("TCombobox", "TSpinbox"):
+            self.canvas.yview_scroll(round(-event.delta / 120 * 60), "units")
+
+
 class AnalysisPanel(ttk.Frame):
     def __init__(self, parent, viewer):
         super().__init__(parent)
         self.viewer = viewer
         self.book = ttk.Notebook(self)
         self.book.pack(fill=tk.BOTH, expand=True)
-        self.tabs = []
+        self.tabs, self.holders = [], []
         for kind in TABS:
-            tab = kind(self.book, viewer)
-            self.book.add(tab, text=kind.TITLE)
-            self.tabs.append(tab)
+            holder = Scrolled(self.book, kind, viewer)
+            self.book.add(holder, text=kind.TITLE)
+            self.tabs.append(holder.tab)
+            self.holders.append(holder)
+        # (as wide as its tabs need, but as high as there is room for: in a low window a tab that needs more would take it from the image,
+        # which would be drawn anew in another size each time a text in the tab got longer)
+        self.pack_propagate(False)
+        self._fit()
+        self.bind("<Map>", lambda e: self._fit())
         self.book.bind("<<NotebookTabChanged>>", lambda e: (self.call("tool_off", all=True), viewer._draw_annotations()))
+
+    def _fit(self):
+        self.update_idletasks()
+        self.configure(width=max(h.width() for h in self.holders) + 4, height=1)        # (4: the notebook's own edges)
 
     @property
     def shown(self):

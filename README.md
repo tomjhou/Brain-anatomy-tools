@@ -57,8 +57,8 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   To count double-labelled cells, choose "Shown channels, matched" as the channel: Find cells then searches each channel switched on (less
   a nuclear stain) and matches the outlines, giving the cells labelled in both, or in one only, each in its own color. A cell found in
   one channel but bright in the other as well is marked for you to check. In a z-stack, the outlines of cells in other planes can be shown
-  too, fainter the more planes away they are. A histogram shows the cells' sizes: drag its limits to mark those too small or too large,
-  and delete them all at once.
+  too, fainter the more planes away they are. A histogram shows the cells' sizes, or how bright each channel is inside
+  them: drag its limits to fade those too small, too large or too dim, and delete them all at once.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
 - **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
 

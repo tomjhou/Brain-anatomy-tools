@@ -26,7 +26,7 @@ DETAILS = {"best": "Best (full resolution)", "fast": "Fast (half resolution)"}
 FINDS = {-2: "Far fewer", -1: "Fewer", 0: "Normal", 1: "More", 2: "Far more"}
 DETAIL_UM = {"best": 0.3, "fast": 0.6}       # the largest pixel searched in: finer images are shrunk to it, by a whole number
 SURE, DOUBTFUL, CHOSEN = "#ffff00", "#ff9020", "#ffffff"
-OUTSIDE = "#a0a0a0"          # cells of a size outside the limits (not red: too like the pink of some included ones)
+OUTSIDE = "#a0a0a0"          # cells outside the limits of size or brightness (not red: too like the pink of some included ones)
 EXCLUDED = 0.25              # how opaque their outlines are
 LIMIT = "#ff3030"            # those limits, in the histogram
 # Channels compared: SURE for cells labelled in all of them; these, in turn, for those in one, or in some. (Not the channels' own colors: an
@@ -42,58 +42,68 @@ MOVING = 1000                # dots drawn (in all panels) while the view moves
 IDLE_CLOSE_S = 600           # Cellpose gives back the graphics card's memory after this long unused
 
 
-class Sizes(tk.Canvas):
-    """How many cells there are of each size (diameter, in um), those to check apart, and the two limits of the sizes wanted, to be
-    dragged. moved(which, value): one was, to a whole number of um (which: 0 the smallest, 1 the largest)."""
-    HEIGHT, FOOT = 84, 14
+class Histogram(tk.Canvas):
+    """How many cells there are of each size or brightness, those to check apart, and the limits of what is wanted, to be dragged: the
+    smallest, and the largest if there is one. moved(which, value): one was (which: 0 the smallest, 1 the largest)."""
+    HEIGHT, FOOT = 74, 14
 
     def __init__(self, parent, moved):
         super().__init__(parent, width=WRAP, height=self.HEIGHT, background="#181818", highlightthickness=0)
         self.keep_colors = True
-        self.moved, self.which, self.shown = moved, None, None
+        self.moved, self.which, self.shown, self.limits = moved, None, None, ()
         self.bind("<Configure>", lambda e: self.shown and self.show(*self.shown))
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._drag)
-        self.bind("<ButtonRelease-1>", lambda e: setattr(self, "which", None))
+        self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Motion>", lambda e: self.configure(cursor="sb_h_double_arrow" if self._near(e.x) is not None else ""))
 
-    def show(self, sizes, unsure, low, high):
-        """sizes: the diameters (an array); unsure: which are to be checked (as many booleans); low, high: the limits."""
-        self.shown = sizes, unsure, low, high
+    def show(self, values, unsure, limits, end, bar, tick, step, unit=""):
+        """values: the cells' (an array); unsure: which are to be checked (as many booleans); limits: one or two; end: of the scale; bar,
+        tick: from one bar, and one number under them, to the next; step: the limits are dragged to multiples of this."""
+        self.shown = values, unsure, limits, end, bar, tick, step, unit
         self.delete("all")
         w, h = max(self.winfo_width(), 50), self.HEIGHT - self.FOOT
         if self.which is None:                       # (not while a limit is dragged: the scale would move under the mouse)
-            self.end = max(45, high + 5)
-        n = int(self.end)
-        X = lambda um: 4 + um * (w - 8) / self.end
-        every = np.histogram(np.minimum(sizes, n - 0.5), n, (0, n))[0]
-        check = np.histogram(np.minimum(sizes[unsure], n - 0.5), n, (0, n))[0]
+            self.end = end
+        end, self.limits, self.step = self.end, limits, step
+        n = max(int(np.ceil(end / bar)), 1)
+        X = lambda v: 4 + v * (w - 8) / end
+        last = (n - 0.5) * bar
+        every = np.histogram(np.minimum(values, last), n, (0, n * bar))[0]
+        check = np.histogram(np.minimum(values[unsure], last), n, (0, n * bar))[0]
         tall = (h - 14) / max(int(every.max()), 1)
         for k in np.flatnonzero(every).tolist():
-            inside = low <= k < high
-            top = h - max(every[k] * tall, 1)
-            self.create_rectangle(X(k) + 0.5, top, X(k + 1) - 0.5, h, outline="", fill="#b8b8b8" if inside else "#585858")
+            inside = limits[0] <= (k + 0.5) * bar and (len(limits) < 2 or (k + 0.5) * bar < limits[1])
+            x0, x1 = X(k * bar) + 0.5, X(min((k + 1) * bar, end)) - 0.5
+            self.create_rectangle(x0, h - max(every[k] * tall, 1), x1, h, outline="", fill="#b8b8b8" if inside else "#585858")
             if check[k]:
-                self.create_rectangle(X(k) + 0.5, h - max(check[k] * tall, 1), X(k + 1) - 0.5, h, outline="",
-                                      fill=DOUBTFUL if inside else "#7a4a1c")
+                self.create_rectangle(x0, h - max(check[k] * tall, 1), x1, h, outline="", fill=DOUBTFUL if inside else "#7a4a1c")
         self.create_line(4, h, w - 4, h, fill="#808080")
         font = ("Segoe UI", 7)
-        for um in range(0, n + 1, 10 if self.end <= 70 else 20):
-            self.create_line(X(um), h, X(um), h + 3, fill="#808080")
-            self.create_text(X(um), h + 2, text=str(um) if um else "0 µm", anchor=tk.N if um else tk.NW, fill="#c0c0c0", font=font)
-        for um in (low, high):
-            self.create_line(X(um), 0, X(um), h, fill=LIMIT, width=2)
-            self.create_polygon(X(um) - 5, 0, X(um) + 5, 0, X(um), 8, fill=LIMIT, outline="")
+        for k in range(int(end / tick) + 1):
+            x = X(k * tick)
+            self.create_line(x, h, x, h + 3, fill="#808080")
+            if x < w - 12:
+                self.create_text(x, h + 2, text=f"{k * tick:,}" if k else f"0 {unit}".strip(), anchor=tk.N if k else tk.NW, fill="#c0c0c0", font=font)
+        for v in limits:
+            self.create_line(X(v), 0, X(v), h, fill=LIMIT, width=2)
+            self.create_polygon(X(v) - 5, 0, X(v) + 5, 0, X(v), 8, fill=LIMIT, outline="")
         self.create_text(w - 6, 9, text="to check", anchor=tk.NE, fill=DOUBTFUL, font=font)
         self.create_text(w - 6, 20, text="others", anchor=tk.NE, fill="#b8b8b8", font=font)
 
-    def _um(self, x):
+    def tell(self, text):
+        """These words instead of a histogram."""
+        self.shown = self.which = None
+        self.delete("all")
+        self.create_text(8, self.HEIGHT / 2, text=text, anchor=tk.W, fill="#c0c0c0", font=("Segoe UI", 8), width=WRAP - 16)
+
+    def _value(self, x):
         return (x - 4) * self.end / max(self.winfo_width() - 8, 1)
 
     def _near(self, x, within=8):
         if self.shown is None:
             return None
-        far = [abs(self._um(x) - um) * (self.winfo_width() - 8) / self.end for um in self.shown[2:]]
+        far = [abs(self._value(x) - v) * (self.winfo_width() - 8) / self.end for v in self.limits]
         return far.index(min(far)) if min(far) <= within else None
 
     def _press(self, event):
@@ -101,9 +111,22 @@ class Sizes(tk.Canvas):
 
     def _drag(self, event):
         if self.which is not None and self.shown is not None:
-            um = round(self._um(event.x))
-            if um != self.shown[2 + self.which]:
-                self.moved(self.which, um)
+            v = round(self._value(event.x) / self.step) * self.step
+            if v != self.limits[self.which]:
+                self.moved(self.which, v)
+
+    def _release(self, event):
+        if self.which is not None:
+            self.which = None
+            if self.shown is not None:
+                self.show(*self.shown)               # (its scale may have to be another now)
+
+
+def round_step(v):
+    """1, 2 or 5 times a power of ten: the nearest at or above v (at least 1)."""
+    v = max(float(v), 1.0)
+    ten = 10 ** int(np.floor(np.log10(v)))
+    return int(next(k * ten for k in (1, 2, 5, 10) if k * ten >= v * 0.999))
 
 
 class Pixels:
@@ -229,7 +252,11 @@ class CellsTab(ttk.Frame):
         self.tool = None                         # None, "select", "add", "draw" or "split"
         self.chosen = set()                      # ids of the selected cells
         self.limits = {}                         # (the variables of the numbers in the panel, by their names in the settings)
-        self.excluded = False                    # (there are cells of a size outside the limits)
+        self.excluded = False                    # (there are cells outside the limits of size or brightness)
+        self.measure = None                      # what the histogram shows: None, the cells' sizes; or a channel's name: their brightness in it
+        self.dimmest = {}                        # {channel: the least brightness wanted}, of those on show that have a limit
+        self.levels, self.level_of = {}, {}      # (each cell's brightness: see _level; and by its outline)
+        self.levels_for, self.level_error, self.measuring = None, None, None     # (the image they are of; why not; the thread measuring)
         self.areas = {}                          # (the area of each outline: see _size)
         self.checked = None                      # the cell last checked, which may be deleted: "Next to check" goes on from there
         self.gesture = None                      # what the pressed mouse is doing: (kind, canvas, points)
@@ -369,16 +396,25 @@ class CellsTab(ttk.Frame):
         Tooltip(b, "In a z-stack: the outlines of cells not found in the plane on show too, fainter the more planes away they are. "
                    "With Select on, click one to select it and bring the plane it is sharpest in into view.")
 
-        box = ttk.LabelFrame(self, text="Sizes", padding=6)
+        self.measure_box = ttk.Combobox(self, values=["Size"], state="readonly", width=28)
+        self.measure_box.current(0)
+        self.measure_box.bind("<<ComboboxSelected>>", self._measure_picked)
+        Tooltip(self.measure_box, "What the histogram shows, and Delete goes by. Brightness: outlines around nothing much, which Cellpose finds "
+                                  "where a channel is dim, are far dimmer than the cells labelled in it. Limits you set for one stay when you "
+                                  "look at another.")
+        box = ttk.LabelFrame(self, labelwidget=self.measure_box, padding=6)
         box.pack(fill=tk.X, pady=(8, 0))
-        self.sizes = Sizes(box, self._limit_moved)
+        self.sizes = Histogram(box, self._limit_moved)
         self.sizes.pack(fill=tk.X)
-        Tooltip(self.sizes, "How many cells there are of each diameter (of a circle of the same area, in the plane where the cell is largest; for "
-                            "one found in several channels, the largest of them). Drag the red lines to set the sizes you want: cells outside "
-                            "them fade to a faint gray on the image, and searches leave them out. It is the same range as Size (µm) above.")
+        Tooltip(self.sizes, "How many cells there are of each size or brightness. Drag the red lines to set what you want: cells outside them fade "
+                            "to a faint gray on the image.\n"
+                            "Size: the diameter of a circle of the same area, in the plane where the cell is largest; for one found in several "
+                            "channels, the largest of them. Searches leave out those outside; it is the same range as Size (µm) above.\n"
+                            "Brightness: the mean inside the outline, in the plane the cell is sharpest in. Each channel has its own limit, "
+                            "for all images in the same folder. A cell found in two channels but too dim in one counts as in the other only.")
         self.outside_button = ttk.Button(box, text="Delete those outside", command=self.delete_outside)
         self.outside_button.pack(fill=tk.X, pady=(4, 0))
-        Tooltip(self.outside_button, "Delete the cells shown in faint gray: smaller or larger than the limits. Not those you kept, added or changed. "
+        Tooltip(self.outside_button, "Delete the cells outside the limits shown here. Not those you kept, added or changed. "
                                      "Undo brings them back.")
 
         box = ttk.LabelFrame(self, text="Compare channels", padding=6)
@@ -472,6 +508,15 @@ class CellsTab(ttk.Frame):
         return low, max(self.max_um(), low + 1)
 
     def _limit_moved(self, which, um):
+        """A limit was dragged in the histogram."""
+        ch = self._measured_channel()
+        if ch is not None:
+            place, um = self._limit_place(), max(int(um), 0)
+            kept = dict(self.settings.get("dimmest") or {})
+            mine = {**kept.pop(place, {}), self.entry.channels[ch].name: um}
+            self.settings["dimmest"] = {**dict(list(kept.items())[-49:]), place: mine}      # (of the folders used last)
+            self._refresh()
+            return
         low, high = self._range()
         um = min(max(um, 3), 30, high - 1) if which == 0 else max(min(um, 100), 10, low + 1)
         key = ("min_um", "max_um")[which]
@@ -493,32 +538,166 @@ class CellsTab(ttk.Frame):
                 largest = max(largest, got[1])
         return 2 * float(np.sqrt(largest / np.pi)) * self.entry.pixel_um
 
-    def _outside(self, group):
+    def _wrong_size(self, group):
         """Of a size outside the limits, and not one the user had a say in."""
         if not self.entry.pixel_um or any(c.by_hand for c in group):
             return False
         low, high = self._range()
         return not low - 0.05 <= self._size(group) <= high + 0.05         # (an outline's area is a little off that of the pixels in it)
 
+    def _outside(self, group):
+        """Of a size outside the limits, or too dim in every channel it was found in; and not one the user had a say in."""
+        return self._wrong_size(group) or len(self._dim(group)) == len(group)
+
+    # (brightness: each channel's cells are judged by their own limit, as channels differ. A cell found in two, but too dim in one of them,
+    # is shown, and left by Delete, as one found in the other only)
+
+    def _limit_place(self):
+        """Where the limits of brightness are kept: for each folder of images, as other experiments have other exposures."""
+        return os.path.dirname(cl.cells_path(self.entry))
+
+    def _limit(self, ch):
+        """The least brightness wanted of the cells found in channel ch; 0: any."""
+        try:
+            return max(int(self.settings["dimmest"][self._limit_place()][self.entry.channels[ch].name]), 0)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return 0
+
+    def _dim(self, group):
+        """The cells of a group (one per channel) that are too dim in their channel; none if the user had a say in it."""
+        if not self.dimmest or any(c.by_hand for c in group):
+            return []
+        return [c for c in group if c.ch in self.dimmest and self._level(c) < self.dimmest[c.ch]]
+
+    def _level(self, c):
+        """The mean brightness of a cell's channel inside its outline, in the plane it is sharpest in; not a number if not known (yet)."""
+        got = self.levels.get(id(c))
+        if got is None:
+            v = self.level_of.get(self._level_key(c))      # (a cell changed in another way is a new one, of the same outline)
+            if v is None:
+                return float("nan")
+            got = self.levels[id(c)] = (c, v)
+        return got[1]
+
+    @staticmethod
+    def _level_key(c):
+        return c.ch, c.z, c.out[c.z].tobytes()
+
+    def _measured_channel(self):
+        """The channel whose brightness the histogram shows; None: it shows sizes."""
+        return next((ch for ch in self.chs if self.entry is not None and ch < len(self.entry.channels)
+                     and self.entry.channels[ch].name == self.measure), None)
+
+    def _measure_picked(self, event=None):
+        at = self.measure_box.current()
+        self.measure = None if at <= 0 else self.entry.channels[self.chs[at - 1]].name
+        self.measure_box.selection_clear()
+        self.v.canvas.focus_set()
+        self.level_error = None                      # (tried again)
+        self.sizes.which = None
+        self._refresh()
+
+    def _measure_levels(self, groups):
+        """Have the brightness of the cells it isn't known of measured, in a thread, if it is needed: it is on show, or has a limit."""
+        e, on = self.entry, self._measured_channel()
+        if e is not self.levels_for:
+            self.levels, self.level_of, self.levels_for, self.level_error = {}, {}, e, None
+        if len(self.levels) > 100000:
+            self.levels = {}
+        if self.measuring is not None or self.level_error or e is None or not self.v.analysis.shown:
+            return
+        todo = [c for g in groups for c in g if (c.ch == on or c.ch in self.dimmest) and self._level_key(c) not in self.level_of
+                ] if on is not None or self.dimmest else []
+        if not todo:
+            return
+        if any(self.v.is_online_only(f) for f in {e.files.get((c.z, c.ch)) for c in todo} - {None}):
+            self.level_error = "Brightness not measured: some of the image's files are online-only in OneDrive."
+            return
+        stop, read = threading.Event(), self.v.read_plane_whole
+        job = self.measuring = {"stop": stop, "entry": e, "found": {}, "error": None}
+
+        def run():
+            pixels = Pixels(e, read)
+            try:
+                for c in sorted(todo, key=lambda c: (c.z, c.ch)):             # (plane by plane: a compressed one is decoded once)
+                    if stop.is_set():
+                        return
+                    x0, y0, m = cl.inside(c.out[c.z], e.width, e.height)
+                    job["found"][self._level_key(c)] = float(
+                        pixels.box(c.z, c.ch, x0, y0, x0 + m.shape[1], y0 + m.shape[0])[m].mean()) if m.any() else float("nan")
+            except Exception as ex:
+                job["error"] = f"Brightness not measured: {ex or type(ex).__name__}"
+            finally:
+                pixels.planes.clear()
+        job["thread"] = threading.Thread(target=run, daemon=True)
+        job["thread"].start()
+        self.after(30, self._levels_ready)
+
+    def _levels_ready(self):
+        job = self.measuring
+        if job["thread"].is_alive():
+            if job["entry"] is not self.entry:
+                job["stop"].set()
+            self.after(50, self._levels_ready)
+            return
+        self.measuring = None
+        if job["entry"] is self.levels_for:
+            self.level_of.update(job["found"])
+            self.level_error = job["error"]
+        self._refresh()
+
     def delete_outside(self):
+        """Delete what the histogram on show leaves out."""
         e = self._editable()
         if e is not None:
-            out = [g for g in self._groups() if self._outside(g)]
-            gone = {c.id for g in out for c in g}
+            ch = self._measured_channel()
+            if ch is None:
+                out = [g for g in self._groups() if self._wrong_size(g)]
+                gone = {c.id for g in out for c in g}
+            else:
+                out = [c for g in self._groups() for c in self._dim(g) if c.ch == ch]
+                gone = {c.id for c in out}
             if gone:
                 self.change(e, [c for c in e.cells if c.id not in gone])
-                self.say(f"{len(out)} deleted. Undo brings them back.")
+                self.say(f"{len(out):,} deleted{f' in {e.channels[ch].name}' if ch is not None else ''}. Undo brings them back.")
 
-    def _show_sizes(self, groups):
+    def _show_measure(self, groups):
         """The histogram, and how many cells are outside its limits."""
         e = self.entry
+        self.dimmest = {ch: self._limit(ch) for ch in self.chs if self._limit(ch)} if e is not None else {}
+        self._measure_levels(groups)
+        names = [f"Brightness in {e.channels[c].name}" for c in self.chs if c < len(e.channels)] if e is not None else []
+        self.measure_box.configure(values=["Size"] + names)
+        ch = self._measured_channel()
+        self.measure_box.current(0 if ch is None else 1 + self.chs.index(ch))
+        self.excluded = e is not None and any(self._outside(g) for g in groups)
+        if ch is not None:
+            return self._show_levels(groups, ch)
         low, high = self._range()
         known = groups if e is not None and e.pixel_um else []
-        self.sizes.show(np.array([self._size(g) for g in known], float), np.array([self._unsure(g) for g in known], bool), low, high)
-        out = [self._size(g) < low for g in known if self._outside(g)]
-        self.excluded = bool(out)
+        end = max(45, high + 5)
+        self.sizes.show(np.array([self._size(g) for g in known], float), np.array([self._unsure(g) for g in known], bool), (low, high),
+                        end, 1, 10 if end <= 70 else 20, 1, "µm")
+        out = [self._size(g) < low for g in known if self._wrong_size(g)]
         self.outside_button.configure(state=tk.NORMAL if out else tk.DISABLED, text=(
             f"Delete {sum(out):,} smaller, {len(out) - sum(out):,} larger" if out else "None outside the limits"))
+
+    def _show_levels(self, groups, ch):
+        mine = [(self._level(c), self._unsure(g)) for g in groups for c in g if c.ch == ch]
+        values = np.array([v for v, _ in mine], float)
+        known = np.isfinite(values)
+        off = lambda text: self.outside_button.configure(state=tk.DISABLED, text=text)
+        if len(mine) and known.sum() < len(mine) / 2 and (self.measuring is not None or self.level_error):
+            self.sizes.tell(self.level_error or "Measuring the cells' brightness...")
+            return off("Delete those dimmer")
+        values, unsure, limit = values[known], np.array([u for _, u in mine], bool)[known], self._limit(ch)
+        end = max(float(np.percentile(values, 99.5)) * 1.1 if len(values) else 0, limit * 1.1, 20.0)
+        self.sizes.show(values, unsure, (limit,), end, end / 50, round_step(end / 5), round_step(end / 300))
+        n = sum(c.ch == ch for g in groups for c in self._dim(g))
+        if n:
+            self.outside_button.configure(state=tk.NORMAL, text=f"Delete {n:,} dimmer than {limit:,}")
+        else:
+            off("None dimmer than the limit" if limit else "Drag the red line to set a limit")
 
     def _color(self, group):
         """The color of a cell's outline: by what it is labelled in, when channels are compared."""
@@ -635,7 +814,7 @@ class CellsTab(ttk.Frame):
         sel = self._chosen_groups()
         todo = [g for g in groups if self._unsure(g)]
         self._show_counts(groups, todo, len(sel))
-        self._show_sizes(groups)
+        self._show_measure(groups)
         ready = e is not None and self.job is None
         self.find_button.configure(text="Stop" if self.job else "Find cells", command=self.stop if self.job else self.find,
                                    state=tk.NORMAL if e is not None or self.job else tk.DISABLED)
@@ -768,7 +947,7 @@ class CellsTab(ttk.Frame):
         return got[1]
 
     def _ghosts(self):
-        """The cells drawn faintly: those of a size outside the limits; and, if wanted, those not in the plane on show, where they are nearest
+        """The cells drawn faintly: those outside the limits; and, if wanted, those not in the plane on show, where they are nearest
         to it. ([(how opaque, color, outline, dashed, cell)], the faintest first; the boxes around them)."""
         z = self.v.plane_seen()
         far = self.far.get() and self._plane_shown() is not None and z < self.entry.nz
@@ -797,7 +976,7 @@ class CellsTab(ttk.Frame):
         return self.ghosts[key]
 
     def _faint(self, g):
-        """Drawn faintly, being of a size outside the limits; not while it is selected."""
+        """Drawn faintly, being outside the limits; not while it is selected."""
         return g[0].ch in self.chs and g[0].id not in self.chosen and self._outside(g)
 
     def _shade(self, g):
@@ -806,6 +985,9 @@ class CellsTab(ttk.Frame):
             return self.v._swatch_color(g[0].ch)
         if self._outside(g):
             return OUTSIDE
+        dim = self._dim(g)
+        if dim:
+            g = [c for c in g if c not in dim]
         return self._color(g) if self.comparing else DOUBTFUL if self._unsure(g) else SURE
 
     def paint(self, ims, left, top, keep):
@@ -1524,6 +1706,9 @@ class CellsTab(ttk.Frame):
         return [(self.job["what"], self.stop, self.job.get("entry") is not None)] if self.job else []
 
     def close(self):
+        if self.measuring is not None:
+            self.measuring["stop"].set()
+            self.measuring["thread"].join(5)
         if self.job is not None:
             self.job["stop"].set()
         if self.engine is not None:

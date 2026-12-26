@@ -329,17 +329,26 @@ def _add_subsets(path, depth, runs, opened, abc_core):
         _add_subsets(e.path, depth + 1, runs, opened, abc_core)
 
 
+def recent_folders(helpers, current):
+    """The folders for a dropdown: the ones used before, the latest first, with `current` in front if it is not among them."""
+    norm = lambda p: os.path.normcase(os.path.abspath(os.path.expanduser(p)))
+    items = [str(p) for p in helpers.get("load_recent_output_folders", list)()]
+    if current and norm(current) not in {norm(p) for p in items}:
+        items = [current] + items
+    return items
+
+
 class RunPicker:
     """A list of the saved runs in a folder, by name to start with (a click on the Run or the Saved heading sorts by that, and again the other way
     round): click one to highlight it (the one opened most recently starts highlighted), then OK (or Enter, or a double-click) to take it; Cancel (or Escape)
     to go back. Browse... picks a run folder from anywhere else with the system's dialog. A box above the list
-    narrows it to the names that hold what is typed. `result` is the chosen folder (a Path), or None."""
+    narrows it to the names that hold what is typed. The dropdown at the top lists the folders used before (Other folder... adds one), and
+    choosing one lists the runs in it instead, and is remembered at once, whether or not a run is then opened. `result` is the chosen run's folder
+    (a Path), or None; `opened_folder` is the last folder that could be listed (one on a drive that is not connected doesn't count)."""
 
     def __init__(self, parent, folder, helpers=None):
-        import queue
-        import threading
         self.result = None
-        self.folder = folder
+        self.folder = self.opened_folder = Path(folder)
         self.helpers = helpers or {}
         self.scanned = False                  # the folders have been looked into
         self.runs = []
@@ -351,7 +360,16 @@ class RunPicker:
         self.sort = ("name", False)           # (the heading sorted by, and whether it runs downward)
         body = ttk.Frame(top, padding=12)
         body.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(body, text=f"Saved runs in {folder}", font=("Segoe UI", 11)).pack(anchor="w")
+        row = ttk.Frame(body)
+        row.pack(fill=tk.X)
+        ttk.Label(row, text="Saved runs in:", font=("Segoe UI", 11)).pack(side=tk.LEFT)
+        ttk.Button(row, text="Other folder…", command=self.other_folder).pack(side=tk.RIGHT, padx=(8, 0))
+        self.var_folder = tk.StringVar(top, str(self.folder))
+        self.folder_box = ttk.Combobox(row, textvariable=self.var_folder, state="readonly", values=recent_folders(self.helpers, str(self.folder)))
+        self.folder_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
+        self.folder_box.bind("<<ComboboxSelected>>", self.folder_picked)
+        for wheel in ("<MouseWheel>", "<Button-4>", "<Button-5>"):         # (the wheel over the box would switch folders by accident)
+            self.folder_box.bind(wheel, lambda e: "break")
         row = ttk.Frame(body)
         row.pack(fill=tk.X, pady=(8, 6))
         ttk.Label(row, text="Filter:").pack(side=tk.LEFT)
@@ -374,13 +392,16 @@ class RunPicker:
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        # what the list is doing, or why it is empty: in the middle of the list, where it is seen (see say)
+        self.notice = tk.Label(frame, font=("Segoe UI", 15), background="white", foreground="#1f3f66", justify=tk.CENTER)
+        self.tree.bind("<Configure>", lambda e: self.notice.config(wraplength=max(e.width - 80, 200)), add="+")
         self.tree.tag_configure("incomplete", foreground="#a05000")
         self.tree.bind("<Double-Button-1>", self.double_clicked)
         self.menu = tk.Menu(top, tearoff=False)
         self.menu.add_command(label="Delete project folder and files…", command=self.delete_project)
         for press in (("<Button-3>", "<Button-2>", "<Control-Button-1>") if top.tk.call("tk", "windowingsystem") == "aqua" else ("<Button-3>",)):
             self.tree.bind(press, self.right_clicked)
-        self.var_status = tk.StringVar(top, "Looking for runs...")
+        self.var_status = tk.StringVar(top, "")
         ttk.Label(body, textvariable=self.var_status, foreground="gray30").pack(anchor="w", pady=(6, 0))
         buttons = ttk.Frame(body)
         buttons.pack(fill=tk.X, pady=(10, 0))
@@ -394,16 +415,65 @@ class RunPicker:
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.btn_ok.config(state="normal" if self.tree.selection() else "disabled"))
         top.transient(parent)
         entry.focus_set()
-        # the folders are looked into on a thread (a network drive can take a while), and the list is filled when that is done
-        self.found = queue.Queue()
         self.poll_id = None                   # (the next look at the queue: cancelled when the window closes, see close)
-        threading.Thread(target=lambda: self.found.put(scan_runs(folder)), daemon=True).start()
+        self.scan()
+
+    def scan(self):
+        """Look for the runs in `folder`, on a thread (a network drive can take a while); the list is filled when that is done. Each scan has a
+        queue of its own, so one still running for a folder that was switched away from can't fill the list."""
+        self.stop_polling()
+        self.scanned = False
+        self.problem = None                   # (why the folder could not be read, if it couldn't)
+        self.runs, self.shown = [], []
+        self.tree.delete(*self.tree.get_children())
+        self.btn_ok.config(state="disabled")
+        self.var_status.set("")
+        self.say(f"Looking for projects in\n{self.folder}\n…")
+        folder, found = self.folder, queue.Queue()
+        self.found = found
+
+        def look():
+            try:
+                os.scandir(folder).close()
+            except OSError as e:
+                found.put(([], e.strerror or str(e)))
+                return
+            found.put((scan_runs(folder), None))
+        threading.Thread(target=look, daemon=True).start()
         self.poll()
+
+    def say(self, text):
+        """Show `text` in the middle of the (empty) list; "" takes it away."""
+        self.notice.config(text=text)
+        if text:
+            self.notice.place(in_=self.tree, relx=0.5, rely=0.4, anchor="center")
+            self.notice.lift()
+        else:
+            self.notice.place_forget()
+
+    def folder_picked(self, event=None):
+        """A folder chosen in the dropdown: its runs are listed."""
+        self.folder_box.selection_clear()
+        chosen = Path(self.var_folder.get())
+        if chosen != self.folder:
+            self.folder = chosen
+            self.scan()
+
+    def other_folder(self):
+        """Other folder...: a folder that is not in the dropdown yet, added to it and listed."""
+        chosen = filedialog.askdirectory(parent=self.top, title="Choose a folder of saved runs", initialdir=str(self.folder))
+        if not chosen:
+            return
+        chosen = os.path.normpath(chosen)
+        if chosen not in self.folder_box["values"]:
+            self.folder_box.config(values=(chosen, *self.folder_box["values"]))
+        self.var_folder.set(chosen)
+        self.folder_picked()
 
     def poll(self):
         self.poll_id = None
         try:
-            self.runs = self.found.get_nowait()
+            self.runs, self.problem = self.found.get_nowait()
         except Exception:
             try:
                 self.poll_id = self.top.after(100, self.poll)
@@ -411,6 +481,9 @@ class RunPicker:
                 pass
             return
         self.scanned = True
+        if self.problem is None and self.folder != self.opened_folder:
+            self.opened_folder = self.folder
+            self.helpers.get("remember_recent_output_folder", lambda f: None)(self.folder)
         self.fill()
 
     def mark_sort(self):
@@ -476,8 +549,16 @@ class RunPicker:
             self.tree.focus(str(at))
             self.tree.see(str(at))
         self.btn_ok.config(state="normal" if self.shown else "disabled")
+        if self.problem:
+            self.say(f"Can't open this folder\n{self.folder}\n\n{self.problem}\nIf it is on a network drive, check that the drive is connected.")
+        elif not self.runs:
+            self.say("No saved projects in this folder.\n\nChoose another folder above, or use Browse… to pick a project folder from somewhere else.")
+        elif not self.shown:
+            self.say("No project's name matches the filter.")
+        else:
+            self.say("")
         if not self.runs:
-            self.var_status.set("No saved runs in this folder. Use Browse… to pick a run folder from somewhere else.")
+            self.var_status.set("")
         else:
             self.var_status.set(f"{len(self.shown)} of {len(self.runs)} projects" if text else f"{len(self.runs)} projects, subsets under the project they were made from.")
 
@@ -571,13 +652,16 @@ class RunPicker:
     def close(self):
         """Close the window, and the look at the folder scan's queue that is due (closed before the scan is done, its timer would still
         go off, for a command Tk already deleted with the window: "invalid command name ...poll")."""
+        self.stop_polling()
+        self.top.destroy()
+
+    def stop_polling(self):
         if self.poll_id is not None:
             try:
                 self.top.after_cancel(self.poll_id)
             except tk.TclError:
                 pass
             self.poll_id = None
-        self.top.destroy()
 
     def show(self):
         """Open it over its parent and wait for it to be closed; returns the chosen folder or None."""
@@ -753,12 +837,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     folder_var = tk.StringVar(root, str(out_folder))
 
     def recent_items():
-        typed = folder_var.get().strip().strip('"')
-        items = list(helpers["load_recent_output_folders"]())
-        norm = lambda p: os.path.normcase(os.path.abspath(os.path.expanduser(p)))
-        if typed and norm(typed) not in {norm(p) for p in items}:
-            items = [typed] + items
-        return items
+        return recent_folders(helpers, folder_var.get().strip().strip('"'))
 
     folder_box = ttk.Combobox(row, textvariable=folder_var, width=70, postcommand=lambda: folder_box.config(values=recent_items()))
     folder_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -799,7 +878,11 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         folder = committed_folder()
         if folder is None:
             return
-        chosen_path = RunPicker(root, folder, helpers).show()
+        picker = RunPicker(root, folder, helpers)
+        chosen_path = picker.show()
+        if picker.opened_folder != folder:                  # (switched in that window, even if then cancelled: this one follows, so it opens there again)
+            folder = picker.opened_folder
+            folder_var.set(str(folder))
         if chosen_path is None:
             return
         chosen_path = Path(chosen_path)

@@ -16,13 +16,14 @@ import queue
 import math
 import re
 import sys
+import textwrap
 from pathlib import Path
 import threading
 import time
 import types
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, messagebox
+from tkinter import colorchooser, ttk, messagebox
 
 import cv2
 import numpy as np
@@ -211,6 +212,23 @@ def light_rgb(t):
     return np.rint(out).astype(np.uint8)
 
 
+# The colors offered for a gene (a right click on its color bar or histogram), besides the theme's own scale and any other color.
+GENE_COLORS = (("Red", (225, 30, 30)), ("Orange", (240, 130, 0)), ("Green", (0, 160, 60)), ("Blue", (30, 100, 240)), ("Purple", (150, 60, 220)),
+               ("Magenta", (225, 0, 150)))
+
+
+def color_stops(color, dark):
+    """A gene's scale in one color: from a gray near the background (no expression) to `color` itself (the highest)."""
+    return ((0.0, (58, 58, 58) if dark else LIGHT_STOPS[0][1]), (1.0, tuple(int(v) for v in color)))
+
+
+def color_rgb(t, color, dark):
+    """The colors of color_stops for values t in 0..1."""
+    t = np.clip(np.asarray(t, dtype=float), 0.0, 1.0)[..., None]
+    low, high = (np.array(c, float) for _, c in color_stops(color, dark))
+    return np.rint(low + t * (high - low)).astype(np.uint8)
+
+
 def viridis_rgb(t):
     from matplotlib import colormaps
     return (colormaps["viridis"](np.clip(t, 0, 1))[:, :3] * 255).astype(np.uint8)
@@ -308,13 +326,19 @@ def ring_line(d):
     return max(1, int(round(0.15 * d)))
 
 
-def draw_ringed(img, px, py, rgb, ring, d):
+def ring_gap(d, ratio):
+    """The pixels between a dot `d` across and the inside of its circle, which is `ratio` times as wide as the dot (1: it touches it)."""
+    return int((ratio - 1.0) * d / 2 + 0.5)
+
+
+def draw_ringed(img, px, py, rgb, ring, d, ratio=1.0):
     """Dots of diameter `d` each with a circle round it (`ring`: the circle's color, for each point), outside the dot so that it covers nothing of
-    it. A later point is on top of an earlier one, dot and circle together: where cells are crowded, a circle does not hide the dot of a cell over it.
+    it: against it, or with a gap (`ratio`: the circle's inside, in dots' diameters) through which what is under it shows. A later point is on top of
+    an earlier one, dot and circle together: where cells are crowded, a circle does not hide the dot of a cell over it.
     (Solid also when the others are translucent: see-through, the circles of crowded cells pile up into one dark patch.)"""
     h, w = img.shape[:2]
-    t = ring_line(d)
-    D = d + 2 * t
+    t, gap = ring_line(d), ring_gap(d, ratio)
+    D = d + 2 * (gap + t)
     keep = (px >= -D) & (px < w + D) & (py >= -D) & (py < h + D)
     if not keep.all():
         px, py, rgb, ring = px[keep], py[keep], rgb[keep], ring[keep]
@@ -322,17 +346,21 @@ def draw_ringed(img, px, py, rgb, ring, d):
         return
     if D > BIG_DOT_PX:                                    # (very big dots, so few on screen: one by one)
         for X, Y, c, e in zip(px.tolist(), py.tolist(), rgb.tolist(), ring.tolist()):
-            cv2.circle(img, (X, Y), d // 2 + t, e, -1)
+            if gap:
+                cv2.ellipse(img, (X, Y), (d // 2 + gap + t // 2,) * 2, 0, 0, 360, e, t)
+            else:
+                cv2.circle(img, (X, Y), d // 2 + t, e, -1)
             cv2.circle(img, (X, Y), d // 2, c, -1)
         return
-    outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (D, D))
-    inner = np.zeros((D, D), np.uint8)
-    inner[t:t + d, t:t + d] = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
+    ellipse = lambda n: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (n, n))
+    outer = ellipse(D)
+    if gap:                                               # (a circle only: what is under the gap stays)
+        outer[t:D - t, t:D - t] &= 1 - ellipse(D - 2 * t)
     px, py = px + D, py + D
     # each point writes its number at its pixel (even: its circle; odd, one more: its dot), each grown by its own shape; the biggest wins
     lab = np.zeros((h + 2 * D, w + 2 * D), np.float32)
     lab[py, px] = 2 * np.arange(1, len(px) + 1, dtype=np.float32)
-    best = np.maximum(cv2.dilate(lab, outer), cv2.dilate(np.where(lab > 0, lab + 1, 0).astype(np.float32), inner))
+    best = np.maximum(cv2.dilate(lab, outer), cv2.dilate(np.where(lab > 0, lab + 1, 0).astype(np.float32), ellipse(d)))
     best = best[D:D + h, D:D + w]
     hit = best > 0
     n = best[hit].astype(np.int64)
@@ -627,6 +655,15 @@ class RangeSlider(tk.Canvas):
         self.low, self.high = max(self.low, 0.0), min(self.high, 1.0)
         self.draw()
         self.command(self.low, self.high)
+
+
+CIRCLE_SIZES = tuple(range(100, 201, 10))       # the Mixed view's circles: the width of a circle's inside, in percent of its dot's
+
+
+def bind_right_click(widget, fn):
+    """`fn(event)` at a right click (on a Mac also a click with the control key, and the button some mice send there)."""
+    for press in (("<Button-3>", "<Button-2>", "<Control-Button-1>") if widget.tk.call("tk", "windowingsystem") == "aqua" else ("<Button-3>",)):
+        widget.bind(press, fn, add="+")
 
 
 class HoverTip:
@@ -1565,7 +1602,7 @@ class PointCanvas:
             img[:] = bgcolor
             for lay, d in zip(layers, diameters):
                 x, y = lay["x"], lay["y"]
-                pm = (d + 2 * ring_line(d) if lay.get("ring") is not None else d) / scale
+                pm = (d + 2 * (ring_line(d) + ring_gap(d, lay.get("ring_ratio", 1.0))) if lay.get("ring") is not None else d) / scale
                 m = (x >= x_lo - pm) & (x <= x_hi + pm) & (y >= y_lo - pm) & (y <= y_hi + pm)
                 idx = np.flatnonzero(m)
                 if not len(idx):
@@ -1578,7 +1615,7 @@ class PointCanvas:
                     stamp_plus(img, px, py, rgb, d)
                     continue
                 if lay.get("ring") is not None:                              # (the Mixed view: a circle round each cell of the groups chosen)
-                    draw_ringed(img, px, py, rgb, lay["ring"][idx], d)
+                    draw_ringed(img, px, py, rgb, lay["ring"][idx], d, lay.get("ring_ratio", 1.0))
                     continue
                 if lay.get("marks") is not None and not self.moving:         # (a marker code for each cell: the group's shape; plain discs while the view moves)
                     self.draw_marked(img, px, py, rgb, lay["marks"][idx], d)
@@ -2497,18 +2534,28 @@ class UmapWindow(ExportsMixin):
         self.id_frame = ttk.LabelFrame(self.box, text="Group number(s)", padding=6)
         self.id_hint = ttk.Label(self.id_frame, text="One or more, separated by commas; numbers in parentheses, (888, 890), are one group, in one color (Enter):", foreground="gray30", wraplength=300)
         self.id_hint.pack(anchor="w")
+        self.id_rules = ""                                  # (what may be typed: see update_frames)
         self.var_ids = tk.StringVar(f, "")
         self.ids_by_level = {}                              # level -> the group numbers last typed for it (see on_level)
         e = ttk.Entry(self.id_frame, textvariable=self.var_ids)
         e.pack(fill=tk.X, pady=(2, 0))
         e.bind("<Return>", lambda ev: self.recolor())
         self.id_entry = e
+        for w in (self.id_hint, e):
+            HoverTip(w, lambda: textwrap.fill(self.id_rules, 60) if self.mode == "hybrid" else None)
         self.groups_button = ttk.Button(self.id_frame, text="Choose groups...", style="Side.TButton", command=self.open_groups_window)
         self.groups_button.pack(anchor="w", pady=(4, 0))
         HoverTip(self.groups_button, lambda: "Pick groups of any level from the taxonomy, in a tree: a box at every level, to color a group as one or each of its subgroups on its own."
                  if self.own is None else "Not available for a dataset of your own.")
         if self.own is not None:
             self.groups_button.state(["disabled"])
+        # Mixed only: the circles' size, and how to color them (see update_frames)
+        self.circle_row = ttk.Frame(self.id_frame)
+        self.var_circle = tk.IntVar(f, 0)                       # (a place in CIRCLE_SIZES)
+        self.circle_slider = self.add_slider(self.circle_row, 0, "Circle size:", self.var_circle, len(CIRCLE_SIZES), self.apply_circle_size, lambda i: f"{CIRCLE_SIZES[i]}%", None,
+                                             label_tip="The width of the circles, as a percentage of the cell's dot: at 100% a circle touches its dot, above that there is a gap between them.")
+        ttk.Label(self.circle_row, text="Right-click a group in the list below for its circle's color.", foreground="gray30", wraplength=300).grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(2, 0))
         # the gene box
         self.gene_frame = ttk.LabelFrame(self.box, text="Gene(s)", padding=6)
         self.gene_hint = ttk.Label(self.gene_frame, text=self.GENE_HINT, foreground="gray30", wraplength=300)
@@ -2548,6 +2595,7 @@ class UmapWindow(ExportsMixin):
         self.cbar.pack(fill=tk.X, pady=(6, 0))
         self.cbar_photo = None
         self.cbar.bind("<Button-1>", self.on_legend_click)
+        self.gene_color = None                 # the color chosen for a gene, (r, g, b); None: the theme's own scale (see choose_gene_color)
         self.gene_levels = (0.0, 1.0)          # the black and white levels of a gene, as fractions of its range (the slider under the color bar)
         self.multi_levels = {}                 # the same for each of several genes (gene number -> (low, high)): the sliders in the legend
         self.multi_sliders = []
@@ -2566,7 +2614,9 @@ class UmapWindow(ExportsMixin):
         for canvas in (self.hist, self.cbar):
             canvas.bind("<Motion>", lambda e: self.hist_pointer.__setitem__(0, e), add="+")          # (before the tips' own: they ask for the text as the pointer moves)
             canvas.hist_regions, canvas.hist_photos = canvas.__dict__.get("hist_regions", []), canvas.__dict__.get("hist_photos", [])
-            HoverTip(canvas, lambda c=canvas: self.hist_pointer[0] and self.histogram_readout(c, self.hist_pointer[0]))
+            HoverTip(canvas, lambda c=canvas: self.hist_pointer[0] and (self.histogram_readout(c, self.hist_pointer[0]) or (
+                "Right-click to choose the color." if c is self.cbar and self.one_gene_shown() else None)))
+            bind_right_click(canvas, self.gene_color_menu)
         HoverTip(self.cbar_slider, lambda: "Drag the black and white handles to set the lowest and the highest value of the color scale. "
                                         + ("The track is even." if self.cbar_slider.even else "The track is by the square root of the value: most of it is for the low values. ")
                                         + " Double-click to reset the handles to where they started.")
@@ -2590,6 +2640,7 @@ class UmapWindow(ExportsMixin):
         gsb.pack(side=tk.RIGHT, fill=tk.Y)
         self.group_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         self.group_canvas.bind("<Button-1>", self.on_group_list_click)
+        bind_right_click(self.group_canvas, self.circle_color_menu)
         self.group_canvas.bind("<Motion>", self.on_group_list_motion)
         self.group_canvas.bind("<Leave>", lambda e: self.show_legend_group(None))
         self.group_canvas.config(cursor="hand2")
@@ -2743,11 +2794,12 @@ class UmapWindow(ExportsMixin):
         self.level_frame.config(text="Group by" if self.mode in self.LIST_MODES else "Group by (hover)")
         if self.level_has_ids.get(self.level, True):                 # (what the box takes: the groups' numbers, or their names where they have no numbers)
             self.id_frame.config(text="Group number(s)")
-            self.id_hint.config(text=("Cells to circle: one or more" if self.mode == "hybrid" else "One or more") + ", separated by commas; numbers in parentheses, (888, 890), are one group, in one color. Another level: subclass:12 (Enter):")
+            self.id_rules = "One or more, separated by commas; numbers in parentheses, (888, 890), are one group, in one color. Another level: subclass:12 (Enter):"
         else:
             self.id_frame.config(text="Group name(s)")
-            self.id_hint.config(text=("Cells to circle: one or more names" if self.mode == "hybrid" else "One or more names") + " (a start will do: GABA, Glut), separated by commas; names in parentheses, (GABA, Glut), are one group (Enter):")
-        for w in (self.id_frame, self.gene_frame, self.select_bar, self.legend, self.group_list):
+            self.id_rules = "One or more names (a start will do: GABA, Glut), separated by commas; names in parentheses, (GABA, Glut), are one group (Enter):"
+        self.id_hint.config(text="Groups to circle, separated by commas (Enter):" if self.mode == "hybrid" else self.id_rules)          # (Mixed has two boxes and a list: short, the rest in a tip)
+        for w in (self.id_frame, self.circle_row, self.gene_frame, self.select_bar, self.legend, self.group_list):
             w.pack_forget()
         if self.mode == "single":
             self.id_frame.pack(fill=tk.X)
@@ -2756,6 +2808,7 @@ class UmapWindow(ExportsMixin):
             hybrid = self.mode == "hybrid"                          # (Mixed: both boxes, the groups to circle and one gene)
             if hybrid:
                 self.id_frame.pack(fill=tk.X, pady=(0, 8))
+                self.circle_row.pack(fill=tk.X, pady=(6, 0))
             self.gene_frame.config(text="Gene" if hybrid else "Gene(s)")
             self.gene_hint.config(text="One gene, for the color of the cells (Enter):" if hybrid else self.GENE_HINT)
             self.imputed_box.pack_forget()
@@ -3986,7 +4039,98 @@ class UmapWindow(ExportsMixin):
 
     def gene_rgb(self, t):
         """The colour of a gene's value (t in 0..1) in the theme chosen."""
+        if self.gene_color is not None:
+            return color_rgb(t, self.gene_color, self.var_theme.get() == "dark")
         return light_rgb(t) if self.var_theme.get() == "light" else viridis_rgb(t)
+
+    def one_gene_shown(self):
+        return self.mode in self.GENE_MODES and self.view_kind == "gene" and self.gene_cache is not None
+
+    def gene_color_menu(self, event):
+        """A right click on a single gene's color bar or histogram: the menu of the colors it can have, each with its scale."""
+        if not self.one_gene_shown() or self.busy:
+            return None
+        dark = self.var_theme.get() == "dark"
+        t = np.linspace(0, 1, 56)
+        menu = self.color_menu = tk.Menu(self.root, tearoff=False)
+        menu.pictures = []                                       # (kept: Tk shows a picture only while Python holds it)
+        menu.choice = tk.StringVar(menu, str(self.gene_color))
+
+        def add(label, color, ramp, command):
+            photo = ImageTk.PhotoImage(Image.fromarray(np.repeat(ramp[None, :, :], 12, axis=0)), master=menu)
+            menu.pictures.append(photo)
+            menu.add_radiobutton(label="  " + label, image=photo, compound=tk.LEFT, variable=menu.choice, value=str(color), command=command)
+        add("Standard", None, viridis_rgb(t) if dark else light_rgb(t), lambda: self.set_gene_color(None))
+        menu.add_separator()
+        for name, color in GENE_COLORS:
+            add(name, color, color_rgb(t, color, dark), lambda c=color: self.set_gene_color(c))
+        menu.add_separator()
+        if self.gene_color is not None and self.gene_color not in [c for _, c in GENE_COLORS]:
+            add("Other color…", self.gene_color, color_rgb(t, self.gene_color, dark), self.choose_gene_color)
+        else:
+            menu.add_command(label="Other color…", command=self.choose_gene_color)
+        return self.pop_up(menu, event)
+
+    def pop_up(self, menu, event):
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def choose_gene_color(self):
+        now = self.gene_color or tuple(int(v) for v in self.gene_rgb(np.array([1.0]))[0])
+        chosen = colorchooser.askcolor(color=hexcolor(now), parent=self.root, title="Color of the gene's highest expression")
+        if chosen and chosen[0]:
+            self.set_gene_color(tuple(int(round(v)) for v in chosen[0]))
+
+    def set_gene_color(self, color):
+        """The color of a single gene's highest expression (None: the theme's own scale), for every gene shown from now on; nothing is read again."""
+        if self.busy:
+            return
+        self.gene_color = color
+        if self.one_gene_shown():
+            key = self.gene_cache[0]
+            self.show_genes(list(key[0]), key[1], key[2], self.gene_cache[1])
+
+    # ---- the Mixed view's circles: their size and colors
+
+    def circle_ratio(self):
+        """The width of a circle's inside, in diameters of its dot (1 to 2)."""
+        return CIRCLE_SIZES[self.var_circle.get()] / 100.0
+
+    def apply_circle_size(self):
+        """The Circle size slider: the same cells drawn again with bigger or smaller circles. (New lists of layers: the pictures kept for zooming go by them.)"""
+        ratio = self.circle_ratio()
+        resized = lambda layers: [dict(lay, ring_ratio=ratio) if lay.get("ring") is not None else lay for lay in layers]
+        if any(lay.get("ring") is not None for lay in self.umap.layers):
+            self.umap.set_layers(resized(self.umap.layers))
+        for t in self.tiles:
+            pc = t["pc"]
+            if any(lay.get("ring") is not None for lay in pc.layers):
+                pc.layers = resized(pc.layers)
+                if self.frame_visible(t["frame"]):
+                    pc.request_draw()
+                else:
+                    pc.stale = True
+
+    def circle_color_menu(self, event):
+        """A right click on a group in Mixed's list: the color of its circles."""
+        rows = getattr(self, "group_rows", [])
+        i = int((self.group_canvas.canvasy(event.y) - 4) // 22)
+        if self.mode != "hybrid" or self.busy or not 0 <= i < len(rows):
+            return None
+        unit = rows[i]
+        menu = self.color_menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="Circle color…", command=lambda: self.choose_circle_color(unit))
+        menu.add_command(label="Standard circle color", command=lambda: self.set_unit_color(unit, None), state="normal" if unit in self.unit_override else "disabled")
+        return self.pop_up(menu, event)
+
+    def choose_circle_color(self, unit):
+        chosen = colorchooser.askcolor(color=hexcolor(self.unit_rgb(unit, self.rings["units"])), parent=self.root,
+                                       title=f"Circle color of {self.circle_text(unit)} {self.unit_name(unit) if self.level_has_ids.get(unit[0], True) else ''}".strip())
+        if chosen and chosen[0]:
+            self.set_unit_color(unit, tuple(int(round(v)) for v in chosen[0]))
 
     def on_theme(self):
         """Dark or Light: the gene shown is drawn again in the other theme (nothing is read again)."""
@@ -4051,7 +4195,7 @@ class UmapWindow(ExportsMixin):
             code = rings["run"][o]
             p, q = o[code == 0], o[code > 0]
             layers = [{"x": self.coords[p, 0], "y": self.coords[p, 1], "rgb": rgb_run[p], "size": size},
-                      {"x": self.coords[q, 0], "y": self.coords[q, 1], "rgb": rgb_run[q], "size": size, "ring": rings["lut"][code[code > 0]]}]
+                      {"x": self.coords[q, 0], "y": self.coords[q, 1], "rgb": rgb_run[q], "size": size, "ring": rings["lut"][code[code > 0]], "ring_ratio": self.circle_ratio()}]
         self.umap.set_layers(layers + list(extra_umap_layers))
         self.umap.clear_labels()
         self.label_info = list(labels or [])
@@ -4172,7 +4316,7 @@ class UmapWindow(ExportsMixin):
                 other = non_neuron if self.bg_under == "nonneuron" else ~non_neuron
                 if circled is not None:
                     pick = other & (circled > 0)
-                    ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "ring": rings["lut"][circled[pick]]})
+                    ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio()})
                     other_plain = other & (circled == 0)
                 else:
                     other_plain = other
@@ -4193,7 +4337,7 @@ class UmapWindow(ExportsMixin):
                 circled = circled[~other] if circled is not None else None
             if circled is not None:
                 pick = circled > 0
-                ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM, "ring": rings["lut"][circled[pick]]})
+                ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio()})
                 x, y, rgb = x[~pick], y[~pick], rgb[~pick]                 # (no shapes in this view: mk is None)
             sources.append((x, y, rgb, mk))
         # the run's own cells of this section, in drawing order (lowest first)
@@ -4201,7 +4345,7 @@ class UmapWindow(ExportsMixin):
         if rings is not None:
             code = rings["run"][sel]
             at = sel[code > 0]
-            ringed.append({"x": self.cx[at], "y": self.cy[at], "rgb": self.rgb_run[at], "size_mm": DOT_MM, "ring": rings["lut"][code[code > 0]]})
+            ringed.append({"x": self.cx[at], "y": self.cy[at], "rgb": self.rgb_run[at], "size_mm": DOT_MM, "ring": rings["lut"][code[code > 0]], "ring_ratio": self.circle_ratio()})
             sel = sel[code == 0]
         run_rank = getattr(self, "run_cell_rank", None)
         sources.append((self.cx[sel], self.cy[sel], self.rgb_run[sel],
@@ -4605,7 +4749,11 @@ class UmapWindow(ExportsMixin):
         return rank_color(units.index(unit) if unit in units else 0)
 
     def set_unit_color(self, unit, rgb):
-        self.unit_override[unit] = tuple(int(v) for v in rgb)
+        """The color chosen for a unit (None: back to the one it has by itself)."""
+        if rgb is None:
+            self.unit_override.pop(unit, None)
+        else:
+            self.unit_override[unit] = tuple(int(v) for v in rgb)
         if self.mode in ("single", "hybrid"):
             self.recolor(keep_off=True)
 
@@ -6394,7 +6542,8 @@ class UmapWindow(ExportsMixin):
             "mode": self.mode, "level": self.level, "group_numbers": ids,
             "group_units": self.var_ids.get() if ":" in self.var_ids.get() else "",
             "unit_colors": {f"{level}:{core.key_text(target)}": list(rgb) for (level, target), rgb in self.unit_override.items()},
-            "hybrid_imputed": bool(self.var_hybrid_imputed.get()),
+            "hybrid_imputed": bool(self.var_hybrid_imputed.get()), "circle_size": CIRCLE_SIZES[self.var_circle.get()],
+            "gene_color": list(self.gene_color) if self.gene_color is not None else None,
             "groups_off": [f"{k[0]}:{key_text(k[1])}" for k in sorted(self.off_groups, key=str)] if self.mode == "hybrid" else [key_text(k) if isinstance(k, tuple) else k for k in sorted(self.off_groups if not (self.last_ids or {}).get("mixed") else (), key=str)],
             "group_sort": list(self.group_sort),
             "genes": self.var_gene.get().strip(), "scale": self.var_scale.get(),
@@ -6465,7 +6614,7 @@ class UmapWindow(ExportsMixin):
         for text, rgb in (state.get("unit_colors") or {}).items():
             try:
                 lv, rest = text.split(":", 1)
-                parts = tuple(int(x) for x in rest.split("+"))
+                parts = tuple(int(x) if self.level_has_ids.get(lv, True) else x for x in rest.split("+"))          # (names, at a level without numbers)
                 if lv in self.levels and isinstance(rgb, (list, tuple)) and len(rgb) == 3:
                     self.unit_override[(lv, parts[0] if len(parts) == 1 else parts)] = tuple(int(v) for v in rgb)
             except ValueError:
@@ -6483,6 +6632,10 @@ class UmapWindow(ExportsMixin):
         self.pending_gene_state = {"levels": {g: tuple(v) for g, v in (state.get("gene_levels") or {}).items() if isinstance(v, (list, tuple)) and len(v) == 2},
                                    "off": set(state.get("genes_off") or [])}
         self.var_hybrid_imputed.set(bool(state.get("hybrid_imputed")) and self.own is None)
+        size = state.get("circle_size")
+        self.circle_slider.set(CIRCLE_SIZES.index(size) if size in CIRCLE_SIZES else 0)
+        color = state.get("gene_color")
+        self.gene_color = tuple(min(max(int(v), 0), 255) for v in color) if isinstance(color, (list, tuple)) and len(color) == 3 and all(isinstance(v, (int, float)) for v in color) else None
         off = set()
         for g in (state.get("groups_off") or []):
             if mode == "single" and self.level_has_ids.get(level, True) and re.fullmatch(r"\d+(\+\d+)*", str(g)):          # (a number, or several together: 888+890)

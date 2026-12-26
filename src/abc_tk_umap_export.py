@@ -57,6 +57,20 @@ def ring_width(d):
     return max(0.15 * d, 0.25)
 
 
+def draw_rings(ax, x, y, rgb, ring, d, ratio):
+    """The Mixed view's circled cells: dots `d` points across, each with its circle, whose inside is `ratio` times as wide (1: it touches the dot)."""
+    lw = ring_width(d)
+    if ratio <= 1.0:                                      # (one marker: the line is centered on its edge, one line wider than the dot)
+        ax.scatter(x, y, c=rgb / 255.0, edgecolors=ring / 255.0, s=(d + lw) ** 2, linewidths=lw)
+        return
+    # with a gap: two markers a cell, the empty circle and the dot, one cell after the other as on the screen
+    n = len(x)
+    fill, edge = np.zeros((2 * n, 4)), np.zeros((2 * n, 4))
+    edge[0::2, :3], edge[0::2, 3] = ring / 255.0, 1.0
+    fill[1::2, :3], fill[1::2, 3] = rgb / 255.0, 1.0
+    ax.scatter(np.repeat(x, 2), np.repeat(y, 2), c=fill, edgecolors=edge, s=np.tile([(d * ratio + lw) ** 2, d ** 2], n), linewidths=np.tile([lw, 0.0], n))
+
+
 def parse_resolution(text):
     """The choice picked or typed in the "Resolution" box: ('scale', n) for a multiple of the standard pixels (the "2x" in 'High (2x)'; 1 for Standard or
     anything not understood), or ('px', n) for a number typed, the pixels across each panel."""
@@ -482,11 +496,9 @@ class ExportsMixin:
         """The Mixed view's circled cells in a saved UMAP: each dot in its color with its circle round it. `size`: the dots' area, matplotlib's s."""
         if getattr(self, "shown_rings", None) is None:
             return
-        d = math.sqrt(size)
-        lw = ring_width(d)
         for lay in self.umap.layers:
-            if lay.get("ring") is not None and len(lay["x"]):                       # (the line is centered on the marker's edge: one line wider than the dot)
-                ax.scatter(lay["x"], lay["y"], c=lay["rgb"] / 255.0, edgecolors=lay["ring"] / 255.0, s=(d + lw) ** 2, linewidths=lw)
+            if lay.get("ring") is not None and len(lay["x"]):
+                draw_rings(ax, lay["x"], lay["y"], lay["rgb"], lay["ring"], math.sqrt(size), lay.get("ring_ratio", 1.0))
 
     def ring_handles(self):
         """The legend entries of the circled groups (those switched on), or []."""
@@ -566,7 +578,9 @@ class ExportsMixin:
         """The colormap of a single gene in the theme on the screen."""
         from matplotlib import colormaps
         from matplotlib.colors import LinearSegmentedColormap
-        from abc_tk_umap import LIGHT_STOPS
+        from abc_tk_umap import LIGHT_STOPS, color_stops
+        if self.gene_color is not None:
+            return LinearSegmentedColormap.from_list("gene_color", [tuple(v / 255 for v in c) for _, c in color_stops(self.gene_color, self.var_theme.get() == "dark")])
         if self.var_theme.get() == "light":
             return LinearSegmentedColormap.from_list("light_gene", [(s[0], tuple(v / 255 for v in s[1])) for s in LIGHT_STOPS])
         return colormaps["viridis"]
@@ -868,9 +882,7 @@ class ExportsMixin:
                     ring = lay["ring"][m]
                     if pc.cell_alpha < 0.999:
                         ring = np.rint(ring * pc.cell_alpha + np.asarray(pc.bgcolor) * (1.0 - pc.cell_alpha))
-                    d = dot_mm * pts_per_mm
-                    lw = ring_width(d)
-                    ax.scatter(x, y, c=shown / 255.0, edgecolors=ring / 255.0, s=(d + lw) ** 2, linewidths=lw)
+                    draw_rings(ax, x, y, shown, ring, dot_mm * pts_per_mm, lay.get("ring_ratio", 1.0))
                 continue
             marks = lay["marks"][m] if lay.get("marks") is not None else None         # (a marker code for each cell: the shape of its group)
             # (in an SVG the gray cells, many thousands of them, are pictures: a vector dot apiece would make the file huge. They are told by

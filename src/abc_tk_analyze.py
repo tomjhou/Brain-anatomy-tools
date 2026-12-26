@@ -24,7 +24,8 @@ from abc_tk_umap import rank_color, plural_name
 from abc_tk_umap_export import hexcolor
 
 MAX_LABELED_GROUPS = 2000        # a per-group plot names its points up to this many groups (a supertype plot has about 1,200; the 5,000+ clusters are left unnamed)
-LARGEST_GROUP_AREA = 1400.0      # a per-group plot: the marker area (points squared) of the group with the most cells; the others by their cell count
+LARGEST_GROUP_AREA = 700.0       # a per-group plot: the marker area (points squared) of the group with the most cells; the others by the square root of
+                                 # their cell count (by the count itself, one group of 100,000 cells left most of the others at the smallest size)
 SMALLEST_AREA = 3.0              # (so that a tiny group is still a dot)
 LABEL_DARKEN = 0.6               # the group numbers beside the dots: the circle's color times this
 LABEL_FONT_SIZE = 8              # the group numbers beside the dots: the same for every group
@@ -1081,7 +1082,7 @@ class AnalyzeWindow:
                                        f"{what} {gx}": lin(xs), f"{what} {gy}": lin(ys),
                                        f"{what} {gx}, log2(1 + x)": core.log2p1(np.asarray(lin(xs))),
                                        f"{what} {gy}, log2(1 + x)": core.log2p1(np.asarray(lin(ys)))})
-            areas = np.maximum(np.array(counts, dtype=float) / max(counts) * LARGEST_GROUP_AREA, SMALLEST_AREA) if counts else []
+            areas = np.maximum(np.sqrt(np.array(counts, dtype=float) / max(counts)) * LARGEST_GROUP_AREA, SMALLEST_AREA) if counts else []
             ax.scatter(xs, ys, c=cols, s=areas, alpha=0.85, linewidths=0.4, edgecolors="black")
             self.hover = {"kind": "groups", "x": np.array(xs), "y": np.array(ys), "areas": np.asarray(areas, dtype=float),
                           "full": [full_of[g] for g in shown_groups], "counts": counts, "genes": (gx, gy), "scale": scale}
@@ -1096,8 +1097,8 @@ class AnalyzeWindow:
             what = "mean" if average == "mean" else "mean of log"
             ax.set_xlabel(f"{what} {gx} ({unit})")
             ax.set_ylabel(f"{what} {gy} ({unit})")
-            ax.set_title(f"{len(xs)} {plural(self.v.level_names[level])}")
-            self.var_status.set(f"{len(xs)} groups plotted (the {what} of each, over {sum(counts):,} cells; the circle's area follows the cell count).")
+            ax.set_title(f"{len(xs)} {plural(self.v.level_names[level])}\n(circle area: square root of the number of cells)")
+            self.var_status.set(f"{len(xs)} groups plotted (the {what} of each, over {sum(counts):,} cells; the circle's area follows the square root of the cell count).")
         ax.grid(True, alpha=0.25)
         ax.margins(0.08)                                      # (room for the big dots and their numbers at the edges)
         self.legend_room = per == "cell" and len(chosen) <= MAX_LEGEND_GROUPS and not self.var_density.get()      # (a legend, not the colour bar: its room is measured)

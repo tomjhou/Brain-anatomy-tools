@@ -415,8 +415,9 @@ def project_folder(out_folder, ds):
 
 
 def write_project(folder, own):
-    """The project folder: the file that says what it shows, the cells (a run is a folder with umap_coords.csv: so it is in Load saved), and statistics.
-    Made once: neither changes."""
+    """The project folder: the file that says what it shows, statistics, and an umap_coords.csv that only says where the cells are: a folder with
+    that file is a saved project (the launch screen's list), and a copy of the cells (111 MB) took ten minutes to write to a network drive, for nothing:
+    they are read from beside the raw counts. Made once: neither changes."""
     import time
     from abc_tk_own import PROJECT_FILE, STATISTICS_FILE
     folder = Path(folder)
@@ -424,10 +425,7 @@ def write_project(folder, own):
         return
     folder.mkdir(parents=True, exist_ok=True)
     when = time.strftime("%Y-%m-%d %H:%M")
-    table = own.obs[own.groups + own.numbers].copy()
-    table.insert(0, "UMAP2", own.umap[:, 1])
-    table.insert(0, "UMAP1", own.umap[:, 0])
-    table.to_csv(folder / "umap_coords.csv", index_label="cell_label")
+    (folder / "umap_coords.csv").write_text(f"# The cells of this project are not copied here. They are in {cells_path(own.path)}\n", encoding="utf-8")
     lines = ["Statistics of this project", "==========================", f"Written:         {when}", f"Dataset:         {own.ds.short} (Allen Brain Cell atlas, {own.ds.directory})",
              f"File:            {own.path}", f"Cells:           {len(own.obs):,} (those with a cell type)", f"Genes:           {len(own.gene_names):,}",
              "Expression:      raw counts, each cell scaled to 10,000", "UMAP:            the atlas's (of the whole brain)", "", "Groups", "------"]

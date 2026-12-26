@@ -18,6 +18,7 @@ import queue
 import sys
 import subprocess
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -269,64 +270,75 @@ def choose_run_options(current="Neurons", counts=None, folder_for=None, whole_br
 
 
 SUBSET_PREFIX = "subset_"          # the subfolders Analyze subset makes in a run (abc_tk_subset.py), each a run of its own
+SCAN_THREADS = 8                   # how many folders are looked into at once
 MAX_SUBSET_DEPTH = 8               # how many levels of subsets inside subsets the list follows
 ROI_FILE = "roi_coords.csv"          # the ROIs a run was made from: a folder with this but no RUN_FILE is a run that stopped before its UMAP was made
 RUN_FILE = "umap_coords.csv"        # the one file a run needs (see required_cached_run_files in ABC_atlas_browser.py): a folder with it is a run
 
 
-def scan_runs(folder):
-    """The saved runs in `folder`: [(name, path, opened: when it was last opened, or else saved)], the most recent first. A run counts as opened
-    when it was made (the time umap_coords.csv was written) and each time it is opened after that (see abc_core.record_run_opened). A subfolder
-    without umap_coords.csv is not a run (the folder of old outputs, say) and is left out. Slow on a network drive: call it from a thread."""
+def scan_runs(folder, found=None, stopped=lambda: False):
+    """The saved runs in `folder`: [(name, path, opened: when it was last opened, or else saved, depth, parent, complete)], the most recent first. A
+    run counts as opened when it was made (the time umap_coords.csv was written) and each time it is opened after that (see abc_core.record_run_opened).
+    A subfolder without umap_coords.csv is not a run (the folder of old outputs, say) and is left out. Slow on a network drive: call it from a thread.
+    `found(runs, done, total)`, if given, is called (on this thread) with each folder's runs as they are known, in the order of the folders' names, the
+    first time with none, once `folder` itself has been read. `stopped()`: whether to give up. Raises OSError if `folder` can't be read."""
     import abc_core
+    from concurrent.futures import ThreadPoolExecutor
     opened = abc_core.run_opened_times()
+    with os.scandir(folder) as entries:
+        folders = sorted((e for e in entries if e.is_dir()), key=lambda e: e.name.casefold())
+    if found is not None:
+        found([], 0, len(folders))
     runs = []
-    try:
-        entries = [e for e in os.scandir(folder) if e.is_dir()]
-    except OSError:
-        return runs
-    import abc_project
-    for e in entries:
-        try:
-            saved = os.stat(os.path.join(e.path, RUN_FILE)).st_mtime
-        except OSError:
-            # A project made without a UMAP: its project file says so, and it is a finished project.
-            if not abc_project.has_umap(e.path):
-                try:
-                    saved = os.stat(os.path.join(e.path, abc_project.PROJECT_FILE)).st_mtime
-                    runs.append((e.name, Path(e.path), max(saved, opened.get(abc_core._run_key(e.path), 0.0)), 0, None, True))
-                except OSError:
-                    pass
-                continue
-            # No UMAP: a run that stopped before it was made. If it saved its ROIs it is listed, as unfinished, to be finished from them.
-            try:
-                if e.name.startswith("umap_"):
-                    runs.append((e.name, Path(e.path), os.stat(os.path.join(e.path, ROI_FILE)).st_mtime, 0, None, False))
-            except OSError:
-                pass
-            continue
-        runs.append((e.name, Path(e.path), max(saved, opened.get(abc_core._run_key(e.path), 0.0)), 0, None, True))
-        _add_subsets(e.path, 1, runs, opened, abc_core)
+
+    def look(e):
+        return [] if stopped() else _runs_of(e.name, e.path, opened, abc_core)
+    with ThreadPoolExecutor(SCAN_THREADS) as pool:              # (nearly all of the time is waiting for the drive)
+        for done, some in enumerate(pool.map(look, folders), 1):
+            if stopped():
+                break
+            runs.extend(some)
+            if found is not None:
+                found(some, done, len(folders))
     runs.sort(key=lambda r: r[2], reverse=True)
     return runs
 
 
-def _add_subsets(path, depth, runs, opened, abc_core):
-    """The subsets (Analyze subset in the viewer) kept in subfolders of the run at `path`, and theirs in turn: [(name, folder, opened, depth, the folder
-    of the project it was made from)] added to `runs`."""
-    if depth > MAX_SUBSET_DEPTH:
-        return
+def _runs_of(name, path, opened, abc_core, depth=0, parent=None):
+    """The run in the folder `path`, followed by its subsets (Analyze subset in the viewer), kept in subfolders of it, and theirs in turn, as scan_runs
+    lists them; [] if it is not a run. The folder is listed once and everything read from that: each further question is a round trip to a network drive."""
+    import abc_project
     try:
-        entries = [e for e in os.scandir(path) if e.is_dir() and e.name.startswith(SUBSET_PREFIX)]
+        with os.scandir(path) as entries:
+            inside = {os.path.normcase(e.name): e for e in entries}
     except OSError:
-        return
-    for e in entries:
+        return []
+
+    def saved(file):
+        """When the file of that name was written, or None if there is none."""
+        e = inside.get(os.path.normcase(file))
         try:
-            saved = os.stat(os.path.join(e.path, RUN_FILE)).st_mtime
+            return e.stat().st_mtime if e is not None else None
         except OSError:
-            continue
-        runs.append((e.name, Path(e.path), max(saved, opened.get(abc_core._run_key(e.path), 0.0)), depth, Path(path), True))
-        _add_subsets(e.path, depth + 1, runs, opened, abc_core)
+            return None
+    when = lambda t: max(t, opened.get(abc_core._run_key(path), 0.0))
+    made = saved(RUN_FILE)
+    if made is not None:
+        runs = [(name, Path(path), when(made), depth, parent, True)]
+        if depth < MAX_SUBSET_DEPTH:
+            for e in inside.values():
+                if e.name.startswith(SUBSET_PREFIX) and e.is_dir():
+                    runs += _runs_of(e.name, e.path, opened, abc_core, depth + 1, Path(path))
+        return runs
+    if depth:
+        return []
+    # A project made without a UMAP: its project file says so, and it is a finished project.
+    project = saved(abc_project.PROJECT_FILE)
+    if project is not None and not abc_project.has_umap(path):
+        return [(name, Path(path), when(project), 0, None, True)]
+    # No UMAP: a run that stopped before it was made. If it saved its ROIs it is listed, as unfinished, to be finished from them.
+    rois = saved(ROI_FILE) if name.startswith("umap_") else None
+    return [(name, Path(path), rois, 0, None, False)] if rois is not None else []
 
 
 def recent_folders(helpers, current):
@@ -396,6 +408,9 @@ class RunPicker:
         self.notice = tk.Label(frame, font=("Segoe UI", 15), background="white", foreground="#1f3f66", justify=tk.CENTER)
         self.tree.bind("<Configure>", lambda e: self.notice.config(wraplength=max(e.width - 80, 200)), add="+")
         self.tree.tag_configure("incomplete", foreground="#a05000")
+        self.progress = tk.Label(frame, font=("Segoe UI", 12), background="#dce9f7", foreground="#1f3f66", pady=6)       # (over the foot of the list, while more are looked for)
+        self.clicked = 0.0                    # (when the list was last clicked: see poll)
+        self.tree.bind("<Button-1>", lambda e: setattr(self, "clicked", time.monotonic()), add="+")
         self.tree.bind("<Double-Button-1>", self.double_clicked)
         self.menu = tk.Menu(top, tearoff=False)
         self.menu.add_command(label="Delete project folder and files…", command=self.delete_project)
@@ -419,12 +434,14 @@ class RunPicker:
         self.scan()
 
     def scan(self):
-        """Look for the runs in `folder`, on a thread (a network drive can take a while); the list is filled when that is done. Each scan has a
-        queue of its own, so one still running for a folder that was switched away from can't fill the list."""
+        """Look for the runs in `folder`, on a thread (a network drive can take a while); the list grows as they are found. Each scan has a
+        queue of its own, so one still running for a folder that was switched away from can't fill the list (and it stops)."""
         self.stop_polling()
+        self.counted = None                   # (how many of the folders have been looked into, and how many there are)
         self.scanned = False
         self.problem = None                   # (why the folder could not be read, if it couldn't)
         self.runs, self.shown = [], []
+        self.progress.place_forget()
         self.tree.delete(*self.tree.get_children())
         self.btn_ok.config(state="disabled")
         self.var_status.set("")
@@ -433,14 +450,18 @@ class RunPicker:
         self.found = found
 
         def look():
+            problem = None
             try:
-                os.scandir(folder).close()
+                scan_runs(folder, lambda *some: found.put(some), lambda: self.found is not found)
             except OSError as e:
-                found.put(([], e.strerror or str(e)))
-                return
-            found.put((scan_runs(folder), None))
+                problem = e.strerror or str(e)
+            found.put(problem)                # (not a tuple: the end)
         threading.Thread(target=look, daemon=True).start()
         self.poll()
+
+    def looked(self):
+        done, total = self.counted
+        return f"{done} of {total} folder{'s' if total != 1 else ''}"
 
     def say(self, text):
         """Show `text` in the middle of the (empty) list; "" takes it away."""
@@ -471,20 +492,31 @@ class RunPicker:
         self.folder_picked()
 
     def poll(self):
+        """Take what the scan has found since the last look and show it."""
         self.poll_id = None
-        try:
-            self.runs, self.problem = self.found.get_nowait()
-        except Exception:
+        news = False
+        if time.monotonic() - self.clicked > 0.7:           # (not between the two clicks of a double-click: the rows could move under it)
+            while not self.scanned:
+                try:
+                    item = self.found.get_nowait()
+                except queue.Empty:
+                    break
+                news = True
+                if isinstance(item, tuple):
+                    some, *self.counted = item
+                    self.runs.extend(some)
+                    if self.folder != self.opened_folder:           # (it can be read: remembered, see the class)
+                        self.opened_folder = self.folder
+                        self.helpers.get("remember_recent_output_folder", lambda f: None)(self.folder)
+                else:
+                    self.scanned, self.problem = True, item
+        if news:
+            self.fill()
+        if not self.scanned:
             try:
                 self.poll_id = self.top.after(100, self.poll)
             except tk.TclError:
                 pass
-            return
-        self.scanned = True
-        if self.problem is None and self.folder != self.opened_folder:
-            self.opened_folder = self.folder
-            self.helpers.get("remember_recent_output_folder", lambda f: None)(self.folder)
-        self.fill()
 
     def mark_sort(self):
         """The headings: an arrow on the one the list is sorted by."""
@@ -499,9 +531,11 @@ class RunPicker:
         self.fill()
 
     def fill(self):
-        """The runs that match the filter, in the sorted order; the run highlighted before stays so, else the most recent one is."""
-        if not self.scanned:
+        """The runs that match the filter, in the sorted order; the run highlighted before stays so, else the most recent one is (once all are found:
+        until then none is, unless it was clicked)."""
+        if self.counted is None and not self.scanned:
             return
+        top_row = self.tree.yview()[0] * len(self.shown)     # (while the list grows it stays where it was scrolled to)
         keep = None
         if self.tree.selection() and self.shown:
             keep = self.shown[int(self.tree.selection()[0])][1]
@@ -535,29 +569,39 @@ class RunPicker:
                     emit(r[1])
         emit(None)
         self.tree.delete(*self.tree.get_children())
-        import time
         for i, (name, _path, saved, depth, _parent, complete) in enumerate(self.shown):
             shown_name = "      " * depth + "\u21b3 " + name if depth else name           # (a subset: under its project, indented)
             if not complete:
                 shown_name += "     (incomplete: no UMAP yet; OK finishes it from its saved ROIs)"
             self.tree.insert("", tk.END, iid=str(i), values=(shown_name, time.strftime("%Y-%m-%d %H:%M", time.localtime(saved))),
                              tags=() if complete else ("incomplete",))
-        if self.shown:
-            paths = [r[1] for r in self.shown]
-            at = paths.index(keep) if keep in paths else max(range(len(self.shown)), key=lambda i: self.shown[i][2])
+        paths = [r[1] for r in self.shown]
+        at = paths.index(keep) if keep in paths else max(range(len(paths)), key=lambda i: self.shown[i][2]) if paths and self.scanned else None
+        if paths and (not self.scanned or keep in paths):
+            self.tree.yview_moveto(top_row / len(paths))
+        if at is not None:
             self.tree.selection_set(str(at))
             self.tree.focus(str(at))
-            self.tree.see(str(at))
-        self.btn_ok.config(state="normal" if self.shown else "disabled")
+            if self.scanned and keep not in paths:
+                self.tree.see(str(at))
+        self.btn_ok.config(state="normal" if at is not None else "disabled")
         if self.problem:
             self.say(f"Can't open this folder\n{self.folder}\n\n{self.problem}\nIf it is on a network drive, check that the drive is connected.")
+        elif not self.scanned and not self.shown:
+            self.say(f"Looking for projects in\n{self.folder}\n{self.looked()}")
         elif not self.runs:
             self.say("No saved projects in this folder.\n\nChoose another folder above, or use Browse… to pick a project folder from somewhere else.")
         elif not self.shown:
             self.say("No project's name matches the filter.")
         else:
             self.say("")
-        if not self.runs:
+        if not self.scanned and self.shown:
+            self.progress.config(text=f"Looking for more projects: {self.looked()}")
+            self.progress.place(in_=self.tree, relx=0, rely=1.0, relwidth=1.0, anchor="sw")
+            self.progress.lift()
+        else:
+            self.progress.place_forget()
+        if not self.runs or not self.scanned:
             self.var_status.set("")
         else:
             self.var_status.set(f"{len(self.shown)} of {len(self.runs)} projects" if text else f"{len(self.runs)} projects, subsets under the project they were made from.")
@@ -653,6 +697,7 @@ class RunPicker:
         """Close the window, and the look at the folder scan's queue that is due (closed before the scan is done, its timer would still
         go off, for a command Tk already deleted with the window: "invalid command name ...poll")."""
         self.stop_polling()
+        self.found = None                     # (a scan still running stops)
         self.top.destroy()
 
     def stop_polling(self):

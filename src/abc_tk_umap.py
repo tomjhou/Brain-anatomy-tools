@@ -59,7 +59,6 @@ LINEAGE_HUE_STEP = 0.04
 LEVEL_NAMES = {"class": "Class", "subclass": "Subclass", "supertype": "Supertype", "cluster": "Cluster", "leiden": "Leiden", "neurotransmitter": "Neurotransmitter"}
 NOT_IN_TAXONOMY = ("leiden", "neurotransmitter")        # the levels that are not a step down from the one above (so a group's table is just its own row)
 TILE_PX = 230
-CAPTION_AP_MIN_PX = 110      # a section map this wide (pixels) has its AP from bregma after its number; narrower, only the number (a longer caption would widen the panel)
 CAPTION_Z_MIN_PX = 200       # ...and this wide, the section's MERFISH z as well
 BLINK_PAUSE_MS = 1000              # a highlighted cell (its ring or white dot) starts to blink when it has stood this long...
 BLINK_ON_MS, BLINK_OFF_MS = 450, 250       # ...shown this long, hidden this long, over and over (until another cell is highlighted or it is cleared)
@@ -1966,6 +1965,9 @@ class PointCanvas:
         self.canvas.coords(self.scalebar[0], x0, y, x1, y)
         self.canvas.coords(self.scalebar[1], (x0 + x1) / 2, y - 4)
         self.canvas.itemconfig(self.scalebar[1], text=f"{um:g} µm" if um < 1000 else f"{um / 1000:g} mm")
+        box = self.canvas.bbox(self.scalebar[1])
+        if box and box[0] < 2:                                        # (a small map: its label is wider than the bar, and would be cut off at the edge)
+            self.canvas.move(self.scalebar[1], 2 - box[0], 0)
         self.canvas.tag_raise(self.scalebar[0])
         self.canvas.tag_raise(self.scalebar[1])
 
@@ -2878,20 +2880,25 @@ class UmapWindow(ExportsMixin):
         self.watch_section_coordinates()
 
     def update_tile_captions(self):
-        """The captions over the section maps: the section's number, then (once the table of the sections' places is read, and the panel is wide enough: see
-        CAPTION_AP_MIN_PX) its approximate AP from bregma, and when wider still its MERFISH z."""
-        ready = core.section_coordinates_ready()
-        for t in self.tiles:
-            text = t["token"]
-            if ready and self.tile_px >= CAPTION_AP_MIN_PX:
-                z, ccf_ap = core.section_coords(t["label"])
-                parts = []
-                if z is not None and self.tile_px >= CAPTION_Z_MIN_PX:
-                    parts.append(f"z {z:.2f}")
-                if ccf_ap is not None:
-                    parts.append(f"AP {core.paxinos_coords(ccf_ap)[0]:+.2f}")
-                if parts:
-                    text += "   " + "  ".join(parts)
+        """The captions over the section maps: the section's number, then (once the table of the sections' places is read) its approximate AP from bregma,
+        and when the panels are wide its MERFISH z. The same for every panel: the most that is no wider than the panels in this screen's font (a
+        longer caption would widen its panel, and push the last ones out of the pane)."""
+        if not self.tiles:
+            return
+        texts = [t["token"] for t in self.tiles]
+        if core.section_coordinates_ready():
+            places = [core.section_coords(t["label"]) for t in self.tiles]
+            zs = ["" if z is None else f"z {z:.2f}" for z, _ap in places]
+            aps = ["" if ap is None else f"AP {core.paxinos_coords(ap)[0]:+.2f}" for _z, ap in places]
+            label = self.tiles[0]["caption"]
+            font = tkfont.Font(root=label, font=label.cget("font"))
+            room = self.tile_px + 2 - 2 * sum(int(str(label.cget(o))) for o in ("bd", "padx", "highlightthickness"))        # (2: the map's border)
+            choices = [[s + "   " + a if a else s for s, a in zip(texts, aps)], [s + " " + a if a else s for s, a in zip(texts, aps)]]
+            if self.tile_px >= CAPTION_Z_MIN_PX:
+                both = ["  ".join(p for p in (z, a) if p) for z, a in zip(zs, aps)]
+                choices.insert(0, [s + "   " + b if b else s for s, b in zip(texts, both)])
+            texts = next((c for c in choices if max(font.measure(x) for x in c) <= room), texts)
+        for t, text in zip(self.tiles, texts):
             if t["title"].get() != text:
                 t["title"].set(text)
 

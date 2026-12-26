@@ -290,8 +290,10 @@ class AtlasDataset:
 DATASETS = {d.directory: d for d in (
     AtlasDataset('MERFISH-C57BL6J-638850', 'C57BL6J-638850/raw', 'MERFISH-C57BL6J-638850-CCF', 'merfish_c57bl6j_638850', '',
                  'Allen 638850 (male, 59 sections, 500 genes + imputed)', has_reconstructed=True, has_imputed=True),
+    AtlasDataset('Zhuang-ABCA-1', 'Zhuang-ABCA-1/raw', 'Zhuang-ABCA-1-CCF', 'zhuang_abca_1', 'ABCA1',
+                 'Zhuang ABCA-1 (female, mostly the left half, 147 sections, 1,122 genes)', first_section_in_front=True),
     AtlasDataset('Zhuang-ABCA-2', 'Zhuang-ABCA-2/raw', 'Zhuang-ABCA-2-CCF', 'zhuang_abca_2', 'ABCA2',
-                 'Zhuang ABCA-2 (male, left half of the brain, 66 sections, 1,122 genes)', first_section_in_front=True),
+                 'Zhuang ABCA-2 (male, mostly the left half, 66 sections, 1,122 genes)', first_section_in_front=True),
 )}
 DEFAULT_DATASET = DEFAULT_DATASET_SETTING
 _dataset_in_use = [DATASETS[DEFAULT_DATASET]]

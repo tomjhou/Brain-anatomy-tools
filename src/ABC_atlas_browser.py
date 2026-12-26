@@ -3221,7 +3221,7 @@ def ensure_ccf_downloaded(abc_cache, parent=None, files=None, what="CCF atlas fi
     # serialize_downloads makes the download below wait for that one, and then find the files there).
     queued = atlas_download_running() is not None and all((d, f) in atlas_prefetch['keys'] for d, f, _s, _p in missing)
     if not queued:
-        print(f"Some of the {what} are missing from the atlas cache: downloading them again ({size_text}).")
+        print(f"Some of the {what} are not in the atlas cache: downloading them ({size_text}).")
 
     outcome = {'error': None, 'done': False}
 

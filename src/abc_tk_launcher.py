@@ -972,7 +972,10 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         """The "All neurons" project in `folder`, made on an earlier day, or None. (A UMAP of 500,000 of the neurons, which this button used to make, is
         a project like another: it is opened with Load Existing, and this button now makes the project of all of them.)"""
         import abc_project
-        return folder / ALL_NEURONS_FOLDER if abc_project.read_project(folder / ALL_NEURONS_FOLDER) is not None else None
+        import abc_core
+        tag = abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].tag              # (each atlas brain has its own)
+        path = folder / (ALL_NEURONS_FOLDER.replace("_allsections_", f"_{tag}_allsections_") if tag else ALL_NEURONS_FOLDER)
+        return path if abc_project.read_project(path) is not None else None
 
     def make_all_neurons(folder):
         helpers["remember_recent_output_folder"](folder)
@@ -1007,6 +1010,22 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     aqua = root.tk.call("tk", "windowingsystem") == "aqua"
     big = "Big.Toolbutton" if aqua else "Big.TButton"
     style.configure(big, font=("Segoe UI", 12), padding=(10, 9), anchor="center")
+    # which atlas brain the two buttons under it open (a saved project opens the one it was made from)
+    import abc_core
+    brains = {d.title: key for key, d in abc_core.DATASETS.items()}
+    brain_row = ttk.Frame(outer)
+    brain_row.pack(fill=tk.X, pady=(0, 6))
+    ttk.Label(brain_row, text="Brain:", font=("Segoe UI", 11)).pack(side=tk.LEFT, padx=(0, 8))
+    brain_var = tk.StringVar(root, abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title)
+    brain_box = ttk.Combobox(brain_row, textvariable=brain_var, values=list(brains), state="readonly", font=("Segoe UI", 11))
+    brain_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+    def brain_chosen(event=None):
+        abc_core.COORD_SETTINGS["dataset"] = brains[brain_var.get()]
+        abc_core.save_coordinate_settings()                         # (remembered for the next start)
+        brain_box.selection_clear()
+
+    brain_box.bind("<<ComboboxSelected>>", brain_chosen)
     ttk.Button(outer, text="Browse All Neurons", style=big, command=all_neurons).pack(fill=tk.X, pady=4)
     # choosing ROIs and loading a saved ROI project go together: set apart by space above and below the two
     ttk.Frame(outer, height=22).pack(fill=tk.X)

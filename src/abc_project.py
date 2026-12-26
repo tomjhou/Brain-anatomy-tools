@@ -20,7 +20,6 @@ import abc_core as core
 PROJECT_FILE = "project.json"
 KIND = "abc_atlas"                 # (a dataset of the user's own has own_dataset.json: see abc_tk_own)
 SCHEMA = 1
-DATASET = "MERFISH-C57BL6J-638850"
 
 
 # ---------------------------------------------------------------------------------------------------------------------- the file
@@ -49,6 +48,23 @@ def atlas_release(abc_cache):
         return None
 
 
+def dataset_of(folder):
+    """The atlas brain (a key of core.DATASETS) the project in `folder` was made from: as its project file says, or else (a subset, a project that was
+    never finished) as the labels of its sections do."""
+    folder = Path(folder)
+    named = ((read_project(folder) or {}).get("atlas") or {}).get("dataset")
+    if named in core.DATASETS:
+        return named
+    for name, column in (("roi_coords.csv", "section"), ("umap_coords.csv", core.SECTION_COL)):
+        try:
+            labels = pd.read_csv(folder / name, usecols=[column], nrows=50)[column].dropna()
+        except (OSError, ValueError):
+            continue
+        if len(labels):
+            return core.dataset_of_section(labels.iloc[0])
+    return core.DEFAULT_DATASET
+
+
 def _clean_rois(rois):
     out = []
     for r in rois or []:
@@ -69,7 +85,7 @@ def write_project(folder, cell_type, sections, rois, label="", has_umap=True, ca
         "created": previous.get("created") or time.strftime("%Y-%m-%d %H:%M:%S"),
         "has_umap": bool(has_umap),
         "label": label or "",
-        "atlas": {"dataset": DATASET, "release": atlas_release(abc_cache) if abc_cache is not None else previous.get("atlas", {}).get("release")},
+        "atlas": {"dataset": core.dataset().directory, "release": atlas_release(abc_cache) if abc_cache is not None else previous.get("atlas", {}).get("release")},
         "selection": {
             "cell_type": cell_type,
             "sections": None if sections is None else [str(s) for s in sections],
@@ -116,6 +132,8 @@ def select_cells(backed, abc_cache, cell_type, sections, rois, section_series=No
         keep = pd.Series(section).isin(sections).to_numpy()
     else:
         keep = np.ones(len(section), dtype=bool)
+    if core.dataset().directory != core.DEFAULT_DATASET:
+        keep = keep & pd.notna(section)                             # (a cell without a section failed the brain's quality checks: core.drop_unplaced_cells)
     if cell_type == "All":
         return keep
     # (the class number is read from each distinct class name once, about 34 of them: matching all 4 million cells took seconds)
@@ -171,6 +189,10 @@ class AtlasCounts:
         rows = np.asarray(rows)
         pos = self.positions[rows]
         order = np.argsort(pos, kind="stable")
+        if core.dense_counts(self.backed):
+            inverse = np.empty(len(order), dtype=np.int64)
+            inverse[order] = np.arange(len(order))
+            return core.read_dense_rows(self.backed, pos[order])[inverse].tocsr()
         sub = self.backed[pos[order]].to_memory()
         x = sub.X if sp.issparse(sub.X) else sp.csr_matrix(sub.X)
         inverse = np.empty(len(order), dtype=np.int64)
@@ -190,6 +212,8 @@ class AtlasCounts:
         sums = np.zeros((n_groups, n_genes), dtype=np.float64)
         counts = np.bincount(grp[grp >= 0], minlength=n_groups).astype(np.float64)
         total = self.backed.n_obs
+        if core.dense_counts(self.backed):
+            chunk_rows = min(chunk_rows, 50_000)                    # (a plain table: every value takes room, zeros too)
         start = 0
         while start < total:
             stop = min(start + chunk_rows, total)

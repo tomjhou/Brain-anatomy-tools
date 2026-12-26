@@ -380,6 +380,7 @@ import_mark('abc_atlas_access')
 # The data and rendering layer lives in abc_core.py (importable without starting this app); everything moved there is imported back
 # under its own name, so the rest of this file is unchanged. Must come after the library check and the matplotlib setup above.
 import abc_project
+import abc_core
 import_mark('abc_project')
 from abc_core import (
     BREGMA_CCF_ML_MM, LAMBDA_BEHIND_BREGMA_MM,
@@ -1080,7 +1081,6 @@ def offer_atlas_release_update(cache):
     if not current or current == latest:
         return
     import centered_dialog
-    import abc_core
     inner = cache.cache
     changes = None
     try:
@@ -1496,7 +1496,6 @@ def start_by_gene_build(cache):
     once the raw file has downloaded (waited for here, if the start-up download is fetching it), on an existing one the first time it starts with
     this, and again if it is deleted or was cut short. It runs at background priority (the disk is left to the browser first), takes a few
     minutes, and only one copy of the apps builds it at a time. Genes are read from the raw file, as before, until it is done."""
-    import abc_core
     directory, file_name = ATLAS_CORE_FILES[1][1], ATLAS_CORE_FILES[1][2]
 
     def work():
@@ -1982,6 +1981,11 @@ def materialize_subset(adata, mask):
     asking for a filename); .to_memory() on the subset view instead reads
     only the kept rows from disk, which is what keeps memory use down when
     filtering runs right after a backed load."""
+    if abc_core.dense_counts(adata):
+        rows = np.asarray(mask)
+        rows = np.flatnonzero(rows) if rows.dtype == bool else rows
+        if len(rows) < 2 or np.all(np.diff(rows) > 0):
+            return anndata.AnnData(X=abc_core.read_dense_rows(adata, rows), obs=adata.obs.iloc[rows].copy(), var=adata.var.copy())
     subset = adata[mask]
     return subset.to_memory() if adata.isbacked else subset.copy()
 
@@ -1990,6 +1994,8 @@ def filter_by_cell_type(adata, selection, class_col='class'):
     """Subset adata to the selected cell type, based on the leading numeric
     ID in the 'class' column (non-neuron classes are 30-34)."""
     if selection == 'All':
+        if abc_core.dataset().directory != abc_core.DEFAULT_DATASET and SECTION_COL in adata.obs.columns and adata.obs[SECTION_COL].isna().any():
+            return materialize_subset(adata, adata.obs[SECTION_COL].notna().to_numpy())      # (without the cells that failed the brain's quality checks)
         return adata
     if class_col not in adata.obs.columns:
         print(f"Warning: '{class_col}' column not found; cannot filter by cell type. "
@@ -3147,7 +3153,7 @@ def prepare_coordinate_frame(abc_cache, parent=None):
     raw ones otherwise, including when the download is declined."""
     want = (FRAME_STATE['override'] == 'reconstructed') if FRAME_STATE['override'] is not None else bool(COORD_SETTINGS['reconstructed_coords'])
     FRAME_STATE['ready'] = False
-    if not want:
+    if not want or not abc_core.dataset().has_reconstructed:
         return
     if ensure_ccf_downloaded(abc_cache, parent=parent, files=RECON_FILES, what="reconstructed coordinates and the matching atlas"):
         FRAME_STATE['ready'] = True
@@ -3172,11 +3178,39 @@ def read_run_frame(run_folder):
         return 'raw'
 
 
-def ensure_ccf_downloaded(abc_cache, parent=None, files=CCF_ALL_FILES, what="CCF atlas files"):
+def ccf_all_files():
+    """CCF_ALL_FILES of the atlas brain in use."""
+    return tuple((d, f, 'metadata') for d, f in abc_core.ccf_files()) + ((CCF_VOLUME_DIRECTORY, CCF_VOLUME_FILE_NAME, 'data'),)
+
+
+def ensure_dataset_downloaded(abc_cache):
+    """True once the files of the atlas brain in use are on this computer. Those of the first brain come with the first download (start_atlas_prefetch),
+    another's are asked about here, when it is first opened, and downloaded behind a progress window. False if declined, cancelled or failed."""
+    ds = abc_core.dataset()
+    if ds.directory == abc_core.DEFAULT_DATASET:
+        return True
+    files = ((ds.directory, 'cell_metadata_with_cluster_annotation', 'metadata'), (ds.directory, ds.raw_file, 'data')) + ccf_all_files()
+    missing = ccf_files_missing(abc_cache, files)
+    if not missing:
+        return True
+    size = sum(m[2] or 0 for m in missing) / 1e9
+    import centered_dialog
+    if not centered_dialog.ask_yes_no(f"Download {ds.directory}?", f"The data of this brain is not on this computer yet:\n\n    {ds.title}\n\n"
+                                      f"Download it from the Allen atlas now? It is {size:.1f} GB (roughly {download_time_text(size)}), one time only."):
+        return False
+    if ensure_ccf_downloaded(abc_cache, files=files, what=f"data of {ds.directory}"):
+        return True
+    show_error_dialog("Not downloaded", f"The data of {ds.directory} is not all here yet, so it can't be opened. What has arrived is kept: choose it again to "
+                                        "carry on (the console window says what went wrong, if anything did).")
+    return False
+
+
+def ensure_ccf_downloaded(abc_cache, parent=None, files=None, what="CCF atlas files"):
     """True once every CCF file (or each of `files`, as in RECON_FILES) is in the local cache. They come with the first download
     (start_atlas_prefetch), so this is a repair, for a file deleted or damaged since: it is downloaded again, without asking, behind a
     progress window fed by the bytes landing on disk. False if the download failed or was cancelled. (`parent` is not used: kept for the
     callers.)"""
+    files = ccf_all_files() if files is None else files
     missing = ccf_files_missing(abc_cache, files)
     if not missing:
         return True
@@ -3239,7 +3273,7 @@ def load_ccf_for_cells(abc_cache, cell_labels, shell_points=0):
     of x/y/z for a random sample of cells across the whole brain (empty when shell_points is 0). Reads
     the big CSV once, then a pickle cache next to the spatial cache. Blocking and slow the first time:
     call it from a worker thread."""
-    csv_path = abc_cache.get_metadata_path(directory=CCF_DIRECTORY, file_name=CCF_COORDS_FILE_NAME)
+    csv_path = abc_cache.get_metadata_path(directory=abc_core.dataset().ccf_directory, file_name=CCF_COORDS_FILE_NAME)
     status = os.stat(csv_path)
     key = f"{csv_path}|{status.st_mtime_ns}|{status.st_size}"
     cache_path = CACHE_DIR / f"ccf_coords_v{CCF_CACHE_VERSION}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:16]}.pkl"
@@ -6549,18 +6583,21 @@ def get_cached_raw_backed_adata(raw_backed_cache, abc_cache):
     redundant work: backed mode only reads the header, not X, but it's
     still a real file-system round trip and h5py setup cost each time.
     `raw_backed_cache` is a plain {} the caller keeps alive across
-    sessions; this populates 'adata_backed' in it on first use."""
-    if 'adata_backed' not in raw_backed_cache:
+    sessions; this adds it on first use, under the name of its brain."""
+    ds = abc_core.dataset()
+    if ds.directory not in raw_backed_cache:               # (one for each atlas brain opened)
         print("Step 0: Locating raw MERFISH h5ad file...")
         h5ad_path = abc_cache.get_data_path(
-            directory='MERFISH-C57BL6J-638850',
-            file_name='C57BL6J-638850/raw'
+            directory=ds.directory,
+            file_name=ds.raw_file
         )
         print(f"Step 0: Opening {h5ad_path} in backed mode...")
-        raw_backed_cache['adata_backed'] = anndata.read_h5ad(h5ad_path, backed='r')
+        opened = abc_core.open_raw_counts(h5ad_path)
+        abc_core.drop_unplaced_cells(opened, abc_cache)
+        raw_backed_cache[ds.directory] = opened
     else:
         print("Step 0: Reusing already-opened raw MERFISH h5ad from an earlier session this run.")
-    return raw_backed_cache['adata_backed']
+    return raw_backed_cache[ds.directory]
 
 
 def build_3d_edges(abc_cache, structures, parent=None):
@@ -7086,8 +7123,9 @@ def region_naming(sections_suffix, rois):
     """The sections and ROIs parts of a run folder's name: (sections_suffix, region_suffix, roi_sections). With ROIs they name the sections
     the ROIs are on and carry a short hash of the exact ROI bounds, which keeps the name unique per distinct ROI configuration without making
     it unreasonably long; without, the sections_suffix is the picker's (e.g. 'allsections') and the region_suffix is empty."""
+    tag = f'{abc_core.dataset().tag}_' if abc_core.dataset().tag else ''            # (which atlas brain: nothing for the first one)
     if not rois:
-        return sections_suffix, '', None
+        return tag + sections_suffix, '', None
     roi_sections = sorted_sections_descending(list({roi['section'] for roi in rois}))
     roi_key = json.dumps(
         sorted(
@@ -7098,7 +7136,7 @@ def region_naming(sections_suffix, rois):
     if reconstructed_in_use():
         roi_key = 'reconstructed|' + roi_key                    # (the same bounds, drawn on Allen's reconstructed coordinates, select other cells)
     roi_hash = hashlib.md5(roi_key.encode()).hexdigest()[:8]
-    return 'sections-' + '-'.join(sanitize_section_token(s) for s in roi_sections), f'_rois{len(rois)}-{roi_hash}', roi_sections
+    return tag + 'sections-' + '-'.join(sanitize_section_token(s) for s in roi_sections), f'_rois{len(rois)}-{roi_hash}', roi_sections
 
 
 def count_selected_cells(adata, abc_cache, section_series, selected_sections, rois):
@@ -7118,6 +7156,8 @@ def count_selected_cells(adata, abc_cache, section_series, selected_sections, ro
         keep = pd.Series(sections).isin(selected_sections).to_numpy()
     else:
         keep = np.ones(len(sections), dtype=bool)
+    if abc_core.dataset().directory != abc_core.DEFAULT_DATASET:
+        keep = keep & pd.notna(sections)                            # (a cell without a section failed the brain's quality checks)
     # The class number is read from each distinct class name once (about 34 of them), and only for the cells in the selection: matching the
     # pattern against every one of the 4 million cells took three seconds.
     codes, names = pd.factorize(annotations['class'].to_numpy()[keep])
@@ -7593,7 +7633,7 @@ def parse_unfinished_run(folder):
         cap = int(capped.group(1))
         rest = rest[:capped.start()]
     # (the part after the sections, and after the ROIs' count and hash if there are ROIs: the project name)
-    label = re.match(r'^(?:allsections|sections-[0-9-]+)(?:_rois\d+-[0-9a-f]{8})?(?:_(.+))?$', rest)
+    label = re.match(r'^(?:ABCA\d+_)?(?:allsections|sections-[0-9-]+)(?:_rois\d+-[0-9a-f]{8})?(?:_(.+))?$', rest)
     if label is None:
         return None
     return {'cell_type': cell_type, 'label': label.group(1) or '', 'cap': cap}
@@ -8256,6 +8296,11 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
             resume_selection = (resume_whole, 'sections-' + '-'.join(sanitize_section_token(s) for s in resume_whole), resume_rois, None)
         else:
             resume_selection = (None, 'allsections', resume_rois, None)
+    # The atlas brain: a saved project's own, else the one chosen on the launch screen.
+    abc_core.use_dataset(abc_project.dataset_of(load_existing_folder) if startup_action in ('load_existing', 'resume') else COORD_SETTINGS['dataset'])
+    print(f"Atlas brain: {abc_core.dataset().title}")
+    if not ensure_dataset_downloaded(abc_cache):
+        return
     FRAME_STATE['override'] = None
     prepare_coordinate_frame(abc_cache)
     if startup_action == 'resume' and resume_selection[2] and read_run_frame(load_existing_folder) != coordinate_frame_name():
@@ -8276,7 +8321,7 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
         if not abc_project.has_umap(load_existing_folder):
             # A project made without a UMAP: nothing to load but the atlas's own tables (see open_no_umap_project).
             backed, section_series = run_with_loading_window(
-                f"Loading the MERFISH brain atlas (4+ million cells).\nOpening {Path(load_existing_folder).name}.",
+                f"Loading the MERFISH brain atlas ({abc_core.dataset().directory}).\nOpening {Path(load_existing_folder).name}.",
                 lambda: (lambda b: (b, get_section_labels(b, abc_cache)))(get_cached_raw_backed_adata(raw_backed_cache, abc_cache)))
             open_no_umap_project(abc_cache, load_existing_folder, backed, imputed_state, section_series=section_series, panel_zoom=browse_all_neurons)
             return
@@ -8369,13 +8414,13 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
 
     # The first time on a computer the atlas is still downloading (gigabytes, started at program start): far longer than reading it.
     core_gb = atlas_prefetch.get('core_gb', atlas_prefetch['total_gb'])
-    downloading = (atlas_prefetch['thread'] is not None and atlas_prefetch['thread'].is_alive() and core_gb >= 1
+    downloading = (abc_core.dataset().directory == abc_core.DEFAULT_DATASET and atlas_prefetch['thread'] is not None and atlas_prefetch['thread'].is_alive() and core_gb >= 1
                    and any(not Path(p).exists() for p in atlas_prefetch.get('core_paths', [])))      # (the imputed file, after these, is not waited for here)
     if downloading:
         loading_message = (f"Waiting for the MERFISH brain atlas to finish downloading ({core_gb:.0f} GB, one time only).\n"
                            f"This can take roughly {download_time_text(core_gb)}; see the console window for progress.")
     else:
-        loading_message = "Loading the MERFISH brain atlas (4+ million cells).\nThe first load after startup can take a minute."
+        loading_message = f"Loading the MERFISH brain atlas ({abc_core.dataset().directory}).\nThe first load after startup can take a minute."
     adata, section_series = run_with_loading_window(loading_message, load_raw_and_section_labels)
     print(f"Step 0: Loaded backed AnnData with {adata.n_obs} cells x {adata.n_vars} genes.")
 

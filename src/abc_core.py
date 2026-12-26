@@ -76,10 +76,12 @@ DEFAULT_BREGMA_CCF_DV_MM = 0.332
 LAMBDA_BEHIND_BREGMA_MM = 4.2
 
 
+DEFAULT_DATASET_SETTING = 'MERFISH-C57BL6J-638850'
 # (these settings are always kept in viewer_settings.json, whether or not the viewer's own settings persist)
 COORD_SETTINGS = {'bregma_ap_mm': DEFAULT_BREGMA_CCF_AP_MM, 'bregma_dv_mm': DEFAULT_BREGMA_CCF_DV_MM,
                   'reconstructed_coords': True,
                   'diagnostics_3d': False,   # (Settings > Troubleshooting: diagnostics in the 3D pages; add_injections_3d.py reads it from the file)
+                  'dataset': DEFAULT_DATASET_SETTING,   # (the atlas brain chosen on the launch screen: a key of DATASETS)
                   'use_imputed': None}       # (None: not asked yet; True: the imputed gene dataset, about 50 GB, is downloaded at start-up; False: only when Imputed Gene is chosen)
 
 
@@ -92,6 +94,8 @@ def load_coordinate_settings():
             return
         COORD_SETTINGS['reconstructed_coords'] = bool(on_disk.get('reconstructed_coords', True))
         COORD_SETTINGS['diagnostics_3d'] = on_disk.get('diagnostics_3d') is True
+        if on_disk.get('dataset') in DATASETS:
+            COORD_SETTINGS['dataset'] = on_disk['dataset']
         if isinstance(on_disk.get('use_imputed'), bool):
             COORD_SETTINGS['use_imputed'] = on_disk['use_imputed']
         bregma = float(on_disk.get('bregma_ap_mm'))
@@ -122,6 +126,7 @@ def save_coordinate_settings():
     on_disk['bregma_dv_mm'] = COORD_SETTINGS['bregma_dv_mm']
     on_disk['reconstructed_coords'] = bool(COORD_SETTINGS['reconstructed_coords'])
     on_disk['diagnostics_3d'] = bool(COORD_SETTINGS.get('diagnostics_3d', False))
+    on_disk['dataset'] = COORD_SETTINGS['dataset']
     if COORD_SETTINGS['use_imputed'] is not None:
         on_disk['use_imputed'] = bool(COORD_SETTINGS['use_imputed'])
     try:
@@ -145,8 +150,8 @@ section_coords_lock = threading.Lock()
 
 
 def _read_section_coordinates(abc_cache, with_ccf):
-    meta_path = abc_cache.get_metadata_path(directory='MERFISH-C57BL6J-638850', file_name='cell_metadata_with_cluster_annotation')
-    ccf_path = abc_cache.get_metadata_path(directory=CCF_DIRECTORY, file_name=CCF_COORDS_FILE_NAME) if with_ccf else None
+    meta_path = abc_cache.get_metadata_path(directory=dataset().directory, file_name='cell_metadata_with_cluster_annotation')
+    ccf_path = abc_cache.get_metadata_path(directory=dataset().ccf_directory, file_name=CCF_COORDS_FILE_NAME) if with_ccf else None
     key = '|'.join(f"{p}|{os.stat(p).st_mtime_ns}|{os.stat(p).st_size}" for p in (meta_path, ccf_path) if p is not None)
     cache_path = CACHE_DIR / f"section_coords_v{SECTION_COORDS_CACHE_VERSION}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:16]}.json"
     try:
@@ -193,10 +198,9 @@ def start_section_coordinate_load(abc_cache):
 
         def work():
             try:
-                table = _read_section_coordinates(abc_cache, with_ccf)
-                section_coords_state['table'] = table
+                state['table'] = _read_section_coordinates(abc_cache, with_ccf)
             except Exception as e:
-                section_coords_state['error'] = e
+                state['error'] = e
                 print(f"Could not read the section coordinates ({e}).")
 
         state['thread'] = threading.Thread(target=work, daemon=True)
@@ -267,9 +271,56 @@ SECTION_COL = 'brain_section_label'
 ZOOM_DEBUG_DIAGNOSTICS = True  # TODO: set back to False once the section-cache speed/orientation issue is confirmed fixed
 
 
-# Prefixed onto per-section/per-gene cache filenames so they don't collide if
-# another Allen ABC dataset is added alongside this one later.
-DATASET_NAME = 'merfish_c57bl6j_638850'
+# ---- The MERFISH brains of the ABC atlas that the browser can show. One of them is in use at a time (dataset(), changed by use_dataset): the one
+# chosen on the launch screen, or, for a saved project, the one it was made from.
+
+class AtlasDataset:
+    """One MERFISH brain of the atlas. `directory`: its folder in the atlas (its metadata table and raw counts), which is also what project.json
+    records; `raw_file`: the name of its raw counts there; `ccf_directory`: the folder of its cells' CCF coordinates; `cache_name`: prefixed onto
+    the names of cached pictures, so that two brains' never collide; `tag`: put into the names of its projects' folders ('' for the first brain,
+    whose projects were there before there was a choice)."""
+
+    def __init__(self, directory, raw_file, ccf_directory, cache_name, tag, title, has_reconstructed=False, has_imputed=False, first_section_in_front=False):
+        self.directory, self.raw_file, self.ccf_directory, self.cache_name, self.tag, self.title = directory, raw_file, ccf_directory, cache_name, tag, title
+        self.has_reconstructed = has_reconstructed              # Allen's reconstructed coordinates, and the CCF regions resampled to them
+        self.has_imputed = has_imputed                          # the imputed gene dataset
+        self.first_section_in_front = first_section_in_front    # the sections are numbered from the front of the brain (else from the back)
+
+
+DATASETS = {d.directory: d for d in (
+    AtlasDataset('MERFISH-C57BL6J-638850', 'C57BL6J-638850/raw', 'MERFISH-C57BL6J-638850-CCF', 'merfish_c57bl6j_638850', '',
+                 'Allen 638850 (male, 59 sections, 500 genes + imputed)', has_reconstructed=True, has_imputed=True),
+    AtlasDataset('Zhuang-ABCA-2', 'Zhuang-ABCA-2/raw', 'Zhuang-ABCA-2-CCF', 'zhuang_abca_2', 'ABCA2',
+                 'Zhuang ABCA-2 (male, left half of the brain, 66 sections, 1,122 genes)', first_section_in_front=True),
+)}
+DEFAULT_DATASET = DEFAULT_DATASET_SETTING
+_dataset_in_use = [DATASETS[DEFAULT_DATASET]]
+on_dataset_change = []          # functions called (without arguments) when another brain is put in use: they drop what they keep of the last one
+
+
+def dataset():
+    """The atlas brain in use."""
+    return _dataset_in_use[0]
+
+
+def use_dataset(directory):
+    """Put the brain `directory` (a key of DATASETS) in use, dropping what is kept in memory of the one before."""
+    global section_coords_state
+    new = DATASETS[directory]
+    if new is _dataset_in_use[0]:
+        return
+    _dataset_in_use[0] = new
+    FRAME_STATE['ready'], FRAME_STATE['override'] = False, None
+    with section_coords_lock:                    # (a new dict: a read of the last brain's table that is still going fills in the old one)
+        section_coords_state = {'table': None, 'thread': None, 'error': None, 'with_ccf': False}
+    for forget in on_dataset_change:
+        forget()
+
+
+def dataset_of_section(label):
+    """The brain (a key of DATASETS) a section label belongs to: its label begins with the brain's name ('Zhuang-ABCA-2.035'), else the first one's."""
+    name = str(label).rsplit('.', 1)[0]
+    return name if name in DATASETS else DEFAULT_DATASET
 
 
 # Which coordinates the cells are placed by. 'raw': the x, y of the cell metadata table. 'reconstructed': Allen's reconstructed x, y, in which the
@@ -282,11 +333,17 @@ FRAME_STATE = {'ready': False, 'override': None}
 
 def reconstructed_in_use():
     want = (FRAME_STATE['override'] == 'reconstructed') if FRAME_STATE['override'] is not None else bool(COORD_SETTINGS['reconstructed_coords'])
-    return bool(want and FRAME_STATE['ready'])
+    return bool(want and FRAME_STATE['ready'] and dataset().has_reconstructed)
+
+
+def section_midline():
+    """The x of the middle of the brain in the sections' own coordinates (mm), or None where that is not known (Allen's raw coordinates) or there is only
+    one half (a Zhuang brain: its few cells across the midline are not another side)."""
+    return BREGMA_CCF_ML_MM if reconstructed_in_use() else None
 
 
 def dataset_prefix():
-    return DATASET_NAME + ('_rc' if reconstructed_in_use() else '')
+    return dataset().cache_name + ('_rc' if reconstructed_in_use() else '')
 
 
 def coordinate_frame_name():
@@ -325,7 +382,7 @@ def load_annotations_aligned(index, abc_cache):
     the table. Reading that table (a gigabyte of CSV) takes the better part of a minute, so the result, already in the order of `index`, is kept
     in CACHE_DIR, as a table of codes: later calls with the same cells in the same order take about a second. The cache is keyed on the CSV's
     size and modification time (an updated atlas file is read afresh) and on the index."""
-    meta_path = abc_cache.get_metadata_path(directory='MERFISH-C57BL6J-638850', file_name='cell_metadata_with_cluster_annotation')
+    meta_path = abc_cache.get_metadata_path(directory=dataset().directory, file_name='cell_metadata_with_cluster_annotation')
     st = os.stat(meta_path)
     key = f"{meta_path}|{st.st_mtime_ns}|{st.st_size}|{_index_fingerprint(index)}"
     cache_path = CACHE_DIR / f"annotations_v{ANNOTATION_CACHE_VERSION}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:16]}.pkl"
@@ -400,7 +457,8 @@ def section_sort_key(label):
 
 
 def sorted_sections_descending(unique_sections):
-    return sorted(unique_sections, key=section_sort_key, reverse=True)
+    """The sections from the front of the brain to the back: by descending number, except in a brain numbered from the front."""
+    return sorted(unique_sections, key=section_sort_key, reverse=not dataset().first_section_in_front)
 
 
 SPATIAL_CSV_CHUNK_SIZE = 200_000  # see the chunked read in load_section_spatial_coords()
@@ -521,7 +579,7 @@ def region_indices(adata, abc_cache):
     coordinates table if that is the one in the cache): a float array, NaN for a cell without one; None if neither table has been downloaded.
     Kept per set of cells, so the next time is one small file."""
     for file_name in (RECON_COORDS_FILE_NAME, CCF_COORDS_FILE_NAME):
-        local_path, _size, present = metadata_file_status(abc_cache, CCF_DIRECTORY, file_name)
+        local_path, _size, present = metadata_file_status(abc_cache, dataset().ccf_directory, file_name)
         if present is True:
             break
     else:
@@ -643,8 +701,8 @@ def _fill_unregistered(x, y, z, rx, ry):
 
 def _full_reconstructed(abc_cache):
     """(labels, x, y, src) for every cell of the atlas's metadata table, in its order. Made once from the two tables (a minute) and kept."""
-    meta_path = abc_cache.get_metadata_path(directory='MERFISH-C57BL6J-638850', file_name='cell_metadata_with_cluster_annotation')
-    recon_path = abc_cache.get_metadata_path(directory=CCF_DIRECTORY, file_name=RECON_COORDS_FILE_NAME)
+    meta_path = abc_cache.get_metadata_path(directory=dataset().directory, file_name='cell_metadata_with_cluster_annotation')
+    recon_path = abc_cache.get_metadata_path(directory=dataset().ccf_directory, file_name=RECON_COORDS_FILE_NAME)
     key = f"{_file_stamp(meta_path)}|{_file_stamp(recon_path)}|v{RECON_CACHE_VERSION}"
     full_path = CACHE_DIR / f"recon_full_v{RECON_CACHE_VERSION}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:16]}.npz"
     pickle_path = _spatial_csv_cache_path(meta_path)
@@ -677,8 +735,8 @@ def _full_reconstructed(abc_cache):
 def reconstructed_positions(adata, abc_cache, raw_table):
     """(x, y, src) arrays lined up with adata's cells (see load_section_spatial_coords). The same cell has the same position whatever the
     AnnData: they come from one table of the whole atlas. Kept per set of cells, so the next time is one small file."""
-    meta_path = abc_cache.get_metadata_path(directory='MERFISH-C57BL6J-638850', file_name='cell_metadata_with_cluster_annotation')
-    recon_path = abc_cache.get_metadata_path(directory=CCF_DIRECTORY, file_name=RECON_COORDS_FILE_NAME)
+    meta_path = abc_cache.get_metadata_path(directory=dataset().directory, file_name='cell_metadata_with_cluster_annotation')
+    recon_path = abc_cache.get_metadata_path(directory=dataset().ccf_directory, file_name=RECON_COORDS_FILE_NAME)
     key = f"{_file_stamp(meta_path)}|{_file_stamp(recon_path)}|v{RECON_CACHE_VERSION}|{_index_fingerprint(adata.obs.index)}"
     path = CACHE_DIR / f"recon_aligned_v{RECON_CACHE_VERSION}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:16]}.npz"
     if path.exists():
@@ -715,7 +773,7 @@ def _load_raw_section_spatial_coords(adata, abc_cache, progress_callback=None):
     `total_rows` is None if it couldn't be determined up front."""
     try:
         cell_metadata_path = abc_cache.get_metadata_path(
-            directory='MERFISH-C57BL6J-638850',
+            directory=dataset().directory,
             file_name='cell_metadata_with_cluster_annotation'
         )
         header_cols = pd.read_csv(cell_metadata_path, nrows=0).columns.tolist()
@@ -946,8 +1004,14 @@ def file_complete(abc_cache, attributes):
     return bool(check(attributes))
 
 
-def ccf_files_missing(abc_cache, files=CCF_FILES):
+def ccf_files():
+    """CCF_FILES of the brain in use."""
+    return ((dataset().ccf_directory, CCF_COORDS_FILE_NAME), (CCF_PARCELLATION_DIRECTORY, CCF_PARCELLATION_FILE_NAME))
+
+
+def ccf_files_missing(abc_cache, files=None):
     """[(directory, file_name, expected_bytes, local_path)] of the CCF files (or of `files`) not yet in the local cache."""
+    files = ccf_files() if files is None else files
     missing = []
     for directory, file_name, *_kind in files:
         local_path, size, present = metadata_file_status(abc_cache, directory, file_name)
@@ -1844,6 +1908,46 @@ def build_by_gene_copy(path, group="X", progress=None, chunk=16_000_000):
     return final
 
 
+def open_raw_counts(path):
+    """The raw counts of the brain in use, opened in backed mode. In a file that also holds cells that are not in the brain's metadata table (they failed
+    its quality checks: a third of a Zhuang brain) those have no cell type and no position, and get no section here, so that nothing picks them."""
+    adata = anndata.read_h5ad(path, backed='r')
+    adata.uns['atlas_dataset'] = dataset().directory
+    return adata
+
+
+def drop_unplaced_cells(adata, abc_cache):
+    """The second half of open_raw_counts (it reads the metadata table): takes the section off the cells that are not in that table."""
+    if dataset().directory == DEFAULT_DATASET or SECTION_COL not in adata.obs.columns:
+        return
+    known = load_annotations_aligned(adata.obs.index, abc_cache)[SECTION_COL].notna().to_numpy()
+    obs = adata.obs.copy()
+    obs[SECTION_COL] = obs[SECTION_COL].where(known)
+    adata.obs = obs
+
+
+def dense_counts(adata):
+    """Whether `adata` is a brain's raw counts file (open_raw_counts) that stores them as a plain table, not as a sparse matrix."""
+    return bool(getattr(adata, 'isbacked', False) and not adata.is_view and 'atlas_dataset' in adata.uns
+                and not hasattr(adata.X, 'format') and hasattr(adata.X, 'chunks'))
+
+
+def read_dense_rows(adata, rows, block=32_768):
+    """Rows `rows` (indices, ascending) of a dense_counts file, as a scipy CSR matrix. Read in whole blocks of rows: the table is compressed in tiles of
+    thousands of cells, so picking scattered rows out of it one by one would unpack each tile over and over."""
+    import scipy.sparse as sp
+    rows = np.asarray(rows, dtype=np.int64)
+    x, n = adata.X, adata.n_obs
+    step = max(x.chunks[0] * max(block // x.chunks[0], 1), 1) if x.chunks else block
+    parts = []
+    for b in np.unique(rows // step):
+        lo, hi = np.searchsorted(rows, [b * step, (b + 1) * step])
+        mine = rows[lo:hi] - b * step
+        first, last = int(mine[0]), int(mine[-1]) + 1
+        parts.append(sp.csr_matrix(x[b * step + first:min(b * step + last, n)][mine - first]))
+    return sp.vstack(parts, format='csr') if parts else sp.csr_matrix((0, adata.n_vars), dtype=np.float32)
+
+
 def _get_full_gene_column(expr_adata, gene_col, layer=None):
     """The full expression column for var-index `gene_col`, across every
     cell in `expr_adata`, read once and cached in memory (keyed by the
@@ -2505,7 +2609,7 @@ def run_statistics_text(run_folder, adata, abc_cache, rois=None, whole_sections=
 
     out = ["Statistics of this run", "=" * 22, f"Run folder:    {name}",
            f"Written:       {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}" + (f"  ({note})" if note else ""),
-           f"Atlas dataset: {DATASET_NAME}", ""]
+           f"Atlas dataset: {dataset().cache_name}", ""]
     out += ["Selection", "---------", f"Cell types:       {subset}",
             f"Brain sections:   {len(sections)}" + (f"   ({', '.join(str(s) for s in sections)})" if 0 < len(sections) <= 40 else ""),
             f"ROIs drawn:       {len(rois)}", f"Whole sections:   {len(whole_sections) if rois else len(sections)}"

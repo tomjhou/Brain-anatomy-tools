@@ -959,6 +959,8 @@ class ExportsMixin:
 
     def imputed_for_export(self):
         """The imputed dataset (loaded now, with the browser's own prompt, if it is not), or None."""
+        if not self.has_imputed:
+            return None
         if self.imputed_state["adata"] is None and self.ensure_imputed:
             self.ensure_imputed(self.imputed_state, self.abc_cache)
         return self.imputed_state["adata"]
@@ -1071,7 +1073,7 @@ class ExportsMixin:
                         skipped.append("imputed (no specified ID had both its own cells and a group to compare with)")
                 else:
                     skipped.append("imputed (none of this run's cells found in the imputed dataset)")
-            else:
+            elif self.has_imputed:
                 skipped.append("imputed (dataset not loaded)")
             return written, skipped
 
@@ -1159,7 +1161,7 @@ class ExportsMixin:
                         skipped.append("imputed (no specified ID had any matching cells)")
                 else:
                     skipped.append("imputed (none of this run's cells found in the imputed dataset)")
-            else:
+            elif self.has_imputed:
                 skipped.append("imputed (dataset not loaded)")
             return written, skipped
 

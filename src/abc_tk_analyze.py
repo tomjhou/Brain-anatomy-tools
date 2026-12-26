@@ -450,7 +450,7 @@ class AnalyzeWindow:
 
         # where each tab's genes come from: Expression starts as the viewer's colouring is, Selectivity on the imputed genes (a dataset of the user's own
         # has none)
-        can_impute = viewer.own is None
+        can_impute = viewer.has_imputed
         self.var_source = {"expression": tk.StringVar(top, "imputed" if can_impute and viewer.imputed_now() else "panel"),
                            "selectivity": tk.StringVar(top, "imputed" if can_impute else "panel")}
         self.source_shown = {tab: var.get() for tab, var in self.var_source.items()}
@@ -695,7 +695,7 @@ class AnalyzeWindow:
 
     def source_radios(self, page, tab):
         """Panel gene / Imputed gene, at the top of a tab's page (not for a dataset of the user's own: it has no imputed genes)."""
-        if self.v.own is not None:
+        if not self.v.has_imputed:
             return
         ttk.Label(page, text="Genes from:", foreground="gray30").pack(anchor="w")          # (above the two, which would not fit beside it)
         row = ttk.Frame(page)
@@ -768,8 +768,7 @@ class AnalyzeWindow:
         if self.scope_kept is not None and self.scope_kept[0] == key:
             return self.scope_kept[1]
         in_target = np.isin(codes, target)
-        # (the middle of the brain is known in Allen's reconstructed coordinates, which is what the positions are unless the Settings say otherwise)
-        midline = core.BREGMA_CCF_ML_MM if core.reconstructed_in_use() else None
+        midline = core.section_midline()
         mask, centroids = radius_scope(xyz, in_target, radius, midline)
         scope = None if mask is None else {"mask": mask, "radius": radius, "sides": len(centroids), "near": int((mask & ~in_target).sum())}
         self.scope_kept = (key, scope)

@@ -2082,7 +2082,8 @@ class UmapWindow(ExportsMixin):
         self.params = dict(params) if params else None
         self.viewer_settings = self.host["load_viewer_settings"]() if "load_viewer_settings" in self.host else {"hover_enabled": True, "gene456_shape": "small circle", "umap_circle_size": "Default", "persist_settings": False}
         self.base_title = title
-        self.imputed_state = imputed_state if imputed_state is not None else {"adata": None, "load_thread": None, "load_error": None}
+        self.has_imputed = own is None and core.dataset().has_imputed          # (only the first atlas brain has an imputed gene dataset)
+        self.imputed_state = imputed_state if imputed_state is not None and self.has_imputed else {"adata": None, "load_thread": None, "load_error": None}
         self.ensure_imputed = ensure_imputed
         self.own_root = parent is None
         self.root = tk.Tk() if parent is None else tk.Toplevel(parent)
@@ -2156,7 +2157,7 @@ class UmapWindow(ExportsMixin):
     def preload_imputed(self):
         """Start loading the imputed gene dataset in the background, if it is already on this computer: the choice "Imputed Gene" is common."""
         start = self.host.get("preload_imputed")
-        if start is not None and self.own is None:
+        if start is not None and self.has_imputed:
             try:
                 start(self.imputed_state, self.abc_cache)
             except Exception as e:
@@ -2505,7 +2506,7 @@ class UmapWindow(ExportsMixin):
         modes = ttk.Frame(color_col)
         modes.pack(fill=tk.X)
         shown = [(value, text) for value, text in (("all", "All groups"), ("single", "Specific group(s)"), ("gene", "Gene"), ("imputed", "Imputed Gene"), ("hybrid", "Mixed"))
-                 if not (value == "imputed" and self.own is not None)]     # (there is no imputed dataset behind a dataset of the user's own)
+                 if not (value == "imputed" and not self.has_imputed)]     # (there is no imputed dataset behind a dataset of the user's own, or another atlas brain)
         for k, (value, text) in enumerate(shown):
             depends = value in ("all", "single", "hybrid")   # (these work on the groups of the level chosen in Group by, to the right: an arrow points to it)
             rb = ttk.Radiobutton(modes, text=text + ("  →" if depends else ""), value=value, variable=self.var_mode, command=self.on_mode)
@@ -2812,7 +2813,7 @@ class UmapWindow(ExportsMixin):
             self.gene_frame.config(text="Gene" if hybrid else "Gene(s)")
             self.gene_hint.config(text="One gene, for the color of the cells (Enter):" if hybrid else self.GENE_HINT)
             self.imputed_box.pack_forget()
-            if hybrid and self.own is None:
+            if hybrid and self.has_imputed:
                 self.imputed_box.pack(anchor="w", pady=(4, 0), before=self.scale_row)
             self.gene_frame.pack(fill=tk.X)
             (self.id_entry if hybrid and not self.var_ids.get().strip() else self.gene_entry).focus_set()
@@ -5131,7 +5132,7 @@ class UmapWindow(ExportsMixin):
         if elsewhere:
             lines.append(f"{', '.join(elsewhere)}: not in the {here} dataset, but it is in the {there} dataset: {there_choice}.")
         if nowhere:
-            hint = " Check the spelling." if other is not None or self.own is not None else \
+            hint = " Check the spelling." if other is not None or not self.has_imputed else \
                 f" Check the spelling (the imputed genes can be checked once that dataset is loaded: {load})."
             lines.append(f"{', '.join(nowhere)}: not found in the {here} dataset.{hint}")
         return "\n".join(lines)
@@ -6597,7 +6598,7 @@ class UmapWindow(ExportsMixin):
         it does not have) are left as they are, or reported by the usual messages."""
         notes = []
         mode = state.get("mode")
-        if mode not in ("all", "single", "gene", "imputed", "hybrid") or (mode == "imputed" and self.own is not None):
+        if mode not in ("all", "single", "gene", "imputed", "hybrid") or (mode == "imputed" and not self.has_imputed):
             notes.append("the Color by was not available here")
             mode = self.mode
         level = state.get("level")
@@ -6631,7 +6632,7 @@ class UmapWindow(ExportsMixin):
         self.var_gene.set(str(state.get("genes") or ""))
         self.pending_gene_state = {"levels": {g: tuple(v) for g, v in (state.get("gene_levels") or {}).items() if isinstance(v, (list, tuple)) and len(v) == 2},
                                    "off": set(state.get("genes_off") or [])}
-        self.var_hybrid_imputed.set(bool(state.get("hybrid_imputed")) and self.own is None)
+        self.var_hybrid_imputed.set(bool(state.get("hybrid_imputed")) and self.has_imputed)
         size = state.get("circle_size")
         self.circle_slider.set(CIRCLE_SIZES.index(size) if size in CIRCLE_SIZES else 0)
         color = state.get("gene_color")

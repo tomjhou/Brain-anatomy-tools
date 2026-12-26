@@ -283,6 +283,7 @@ class CcfCells:
 
 
 CCF = CcfCells()
+core.on_dataset_change.append(lambda: CCF.__init__())           # (another atlas brain: its cells' coordinates are read when asked for)
 
 
 class RoiLayer:
@@ -662,7 +663,10 @@ class SectionWindow:
         show = ttk.LabelFrame(f, text="Show", padding=6)
         show.pack(fill=tk.X)
         self.var_mode = tk.StringVar(f, "groups")
-        for k, (value, text) in enumerate((("groups", "Groups"), ("gene", "Gene"), ("imputed", "Imputed Gene"), ("find", "Find group"))):
+        modes = [("groups", "Groups"), ("gene", "Gene"), ("imputed", "Imputed Gene"), ("find", "Find group")]
+        if not core.dataset().has_imputed:
+            modes.pop(2)
+        for k, (value, text) in enumerate(modes):
             ttk.Radiobutton(show, text=text, value=value, variable=self.var_mode, command=self.on_mode).grid(row=k // 2, column=k % 2, sticky="w", padx=(0, 14))
 
         lv = ttk.LabelFrame(f, text="Group level", padding=6)

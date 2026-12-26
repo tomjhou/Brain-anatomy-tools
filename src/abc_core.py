@@ -291,10 +291,58 @@ DATASETS = {d.directory: d for d in (
     AtlasDataset('MERFISH-C57BL6J-638850', 'C57BL6J-638850/raw', 'MERFISH-C57BL6J-638850-CCF', 'merfish_c57bl6j_638850', '',
                  'Allen 638850 (male, 59 sections, 500 genes + imputed)', has_reconstructed=True, has_imputed=True),
     AtlasDataset('Zhuang-ABCA-1', 'Zhuang-ABCA-1/raw', 'Zhuang-ABCA-1-CCF', 'zhuang_abca_1', 'ABCA1',
-                 'Zhuang ABCA-1 (female, mostly the left half, 147 sections, 1,122 genes)', first_section_in_front=True),
+                 'Zhuang ABCA-1 (female, half brain, 147 sections, 1,122 genes)', first_section_in_front=True),
     AtlasDataset('Zhuang-ABCA-2', 'Zhuang-ABCA-2/raw', 'Zhuang-ABCA-2-CCF', 'zhuang_abca_2', 'ABCA2',
-                 'Zhuang ABCA-2 (male, mostly the left half, 66 sections, 1,122 genes)', first_section_in_front=True),
+                 'Zhuang ABCA-2 (male, half brain, 66 sections, 1,122 genes)', first_section_in_front=True),
 )}
+# The table of the launch screen's Dataset info: (what, the value for each brain, in the order of DATASETS). Counted from the atlas's own files (release
+# 20261201); the transcripts and genes per cell are medians of a sample of 33,000 to 81,000 of the cells with a type.
+DATASET_FACTS = (
+    ("Made by", ("Allen Institute (Yao et al., 2023)", "Zhuang lab, Harvard (Zhang et al., 2023)", "Zhuang lab, Harvard (Zhang et al., 2023)")),
+    ("Sex", ("Male", "Female", "Male")),
+    ("Part of the brain", ("Both halves", "Mostly the left half", "Mostly the left half")),
+    ("Coronal sections", ("59", "147", "66")),
+    ("Typical section spacing", ("0.2 mm", "0.1 mm", "0.2 mm")),
+    ("Section 1 is at the", ("Back", "Front", "Front")),
+    ("Cells measured", ("4,334,174", "4,167,870", "1,915,594")),
+    ("Cells with a cell type", ("3,938,808 (91%)", "2,846,908 (68%)", "1,227,408 (64%)")),
+    ("Neurons", ("2,247,585", "1,212,741", "526,834")),
+    ("Cells with a CCF position", ("3,739,961", "2,616,328", "1,056,520")),
+    ("Subclasses / clusters found", ("338 / 5,320", "338 / 5,168", "338 / 4,947")),
+    ("Genes measured", ("500", "1,122", "1,122 (same as ABCA-1)")),
+    ("Shared with the other panel", ("477", "477", "477")),
+    ("Imputed genes", ("8,460", "None", "None")),
+    ("Transcripts per cell (median)", ("about 550", "about 230", "about 180")),
+    ("Genes detected per cell (median)", ("about 130", "about 100", "about 85")),
+)
+# The atlas's other datasets, which the browser cannot open yet: the launch screen's list of them (More datasets). In groups: (group, what that means, ((name, species, what
+# part of the brain, cells, genes, "donors / sections", GB of raw counts, the page about it on the Allen's site), ...)). Counted from the files of release
+# 20261201 (the Allen's pages give other numbers for some, which are of a part of the cells or of an earlier release).
+ATLAS_PAGES = "https://alleninstitute.github.io/abc_atlas_access/descriptions/"
+OTHER_DATASETS = (
+    ("Spatial", "has section maps, like the brains you can open", (
+        ("Zhuang ABCA-3", "Mouse", "Whole brain, sagittal", 2_081_549, 1_122, "1 / 23", 0.7, "Zhuang-ABCA-3"),
+        ("Zhuang ABCA-4", "Mouse", "Whole brain, sagittal (few sections)", 215_278, 1_122, "1 / 3", 0.1, "Zhuang-ABCA-4"),
+        ("HMBA basal ganglia, MERSCOPE", "Human", "Basal ganglia", 6_992_128, 314, "1 / 95", 0.9, "HMBA-Spatial-BG"),
+        ("SEA-AD caudate, Xenium", "Human", "Caudate; Alzheimer's disease", 1_541_475, 464, "10 / 35", 0.3, "SEA-AD-CaH-spatial"),
+        ("HMBA basal ganglia, MERSCOPE", "Macaque", "Basal ganglia", 7_901_286, 315, "1 / 86", 1.8, "HMBA-Spatial-BG"),
+        ("HMBA basal ganglia, Xenium", "Marmoset", "Basal ganglia", 1_355_089, 541, "1 / 46", 0.3, "HMBA-Spatial-BG"),
+        ("HMBA subcortex, Xenium", "Marmoset", "Subcortex", 5_580_065, 300, "1 / 47", 1.1, "HMBA-Subcortex-Spatial-Marmoset"))),
+    ("Single-cell sequencing", "nearly every gene, but no section maps", (
+        ("Allen whole mouse brain, 10x", "Mouse", "Whole brain", 4_059_388, 32_285, "", 150.8, "WMB_dataset"),
+        ("Macosko whole mouse brain, 10x", "Mouse", "Whole brain", 3_736_281, 21_205, "55", 22.7, "Consensus-WMB-dataset"),
+        ("Aging mouse brain, 10x", "Mouse", "Selected regions; adult and aged", 1_162_565, 32_285, "108", 13.9, "Zeng_Aging_Mouse_dataset"),
+        ("Developing visual cortex, 10x", "Mouse", "Visual cortex; embryo to adult", 568_654, 32_285, "53", 7.3, "Dev-Mouse-Vis-Cortex-dataset"),
+        ("Siletti whole human brain, 10x", "Human", "Whole brain", 3_369_219, 59_357, "4", 37.6, "WHB_dataset"),
+        ("SEA-AD multiregion, 10x", "Human", "Cortex and hippocampus; Alzheimer's disease", 6_013_346, 36_601, "84", 76.5, "SEA-AD-Multiregion-10X"),
+        ("SEA-AD caudate, 10x", "Human", "Caudate; Alzheimer's disease", 886_037, 36_601, "41", 11.5, "SEA-AD-CaH-10X"),
+        ("ASAP Parkinson's collection, 10x", "Human", "Several regions; Parkinson's disease", 2_796_736, 36_601, "211", 15.8, "ASAP-PMDBS_dataset"),
+        ("HMBA basal ganglia, 10x", "Human", "Basal ganglia", 1_683_105, 36_601, "10", 16.0, "HMBA-10XMultiome-BG"),
+        ("HMBA basal ganglia, 10x", "Macaque", "Basal ganglia", 839_102, 35_219, "8", 7.5, "HMBA-10XMultiome-BG"),
+        ("HMBA basal ganglia, 10x", "Marmoset", "Basal ganglia", 414_575, 35_787, "4", 3.9, "HMBA-10XMultiome-BG"),
+        ("HMBA subcortex, 10x", "Marmoset", "Subcortex", 678_917, 35_787, "4", 6.7, "HMBA-Subcortex-10XMultiome-Marmoset"),
+        ("HMBA Patch-seq", "Macaque", "Basal ganglia; with cell recordings", 717, 39_670, "70", 0.1, "HMBA-Macaque-PatchSeq-BG"))),
+)
 DEFAULT_DATASET = DEFAULT_DATASET_SETTING
 _dataset_in_use = [DATASETS[DEFAULT_DATASET]]
 on_dataset_change = []          # functions called (without arguments) when another brain is put in use: they drop what they keep of the last one

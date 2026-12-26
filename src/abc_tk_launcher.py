@@ -350,6 +350,131 @@ def recent_folders(helpers, current):
     return items
 
 
+MORE_DATASETS = "More datasets (not usable yet)…"          # the last line of the launch screen's Brain dropdown
+
+
+def show_more_datasets(root):
+    """The Brain dropdown's last line: the atlas's datasets that the browser cannot open yet, so that it is known what else there is. A double-click (or the
+    button) opens the Allen's page about the chosen one in the web browser."""
+    import tkinter.font as tkfont
+    import webbrowser
+    import abc_core
+    old = getattr(root, "more_datasets", None)
+    if old is not None and old.winfo_exists():
+        old.destroy()
+    top = root.more_datasets = tk.Toplevel(root)
+    top.withdraw()                                                  # (until it is in its place)
+    top.title("More datasets in the ABC atlas")
+    top.transient(root)
+    body = ttk.Frame(top, padding=14)
+    body.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(body, text="These are also in the Allen Brain Cell atlas, but this browser can't open them yet.", font=("Segoe UI", 11)).pack(anchor="w", pady=(0, 8))
+    foot = ttk.Frame(body)                                          # (packed before the list, so that a small screen shortens the list and not these)
+    foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+    frame = ttk.Frame(body)
+    frame.pack(fill=tk.BOTH, expand=True)
+    font, bold = tkfont.nametofont("TkDefaultFont", root=root), tkfont.Font(root=root, font=("Segoe UI", 9, "bold"))
+    line = font.metrics("linespace") + 8
+    ttk.Style(top).configure("More.Treeview", rowheight=line)
+    heads = ("Dataset", "Species", "What it covers", "Cells", "Genes", "Donors", "Sections", "Download")
+    rows, pages = [], {}
+    for group, meaning, items in abc_core.OTHER_DATASETS:
+        rows.append((group, ("", meaning, "", "", "", "", ""), None))
+        for name, species, part, cells, genes, donors, gb, page in items:
+            donors, _slash, sections = (p.strip() for p in donors.partition("/"))
+            rows.append((name, (species, part, f"{cells:,}" if cells else "", f"{genes:,}" if genes else "", donors, sections, f"{gb:.1f} GB"), page))
+    tree = top.tree = ttk.Treeview(frame, columns=heads[1:], show="tree headings", selectmode="browse", style="More.Treeview", height=len(rows))
+    room = font.measure("0") * 3
+    for i, head in enumerate(heads):
+        texts = [(r[0] if i == 0 else r[1][i - 1], font if r[2] else bold) for r in rows]
+        width = max([f.measure(t) for t, f in texts] + [bold.measure(head)]) + room + (2 * line if i == 0 else 0)          # (the first: indented under its group)
+        right = i >= 3
+        tree.heading(f"#{i}", text=head, anchor="e" if right else "w")
+        tree.column(f"#{i}", width=width, minwidth=40, stretch=i == 2, anchor="e" if right else "w")
+    tree.tag_configure("group", font=bold, background="#ececec")
+    parent = ""
+    for name, values, page in rows:
+        if page is None:
+            parent = tree.insert("", "end", text=name, values=values, open=True, tags=("group",))
+        else:
+            pages[tree.insert(parent, "end", text=name, values=values)] = page
+    scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+    def open_page(event=None):
+        chosen = tree.selection()
+        if chosen and chosen[0] in pages:
+            webbrowser.open(abc_core.ATLAS_PAGES + pages[chosen[0]] + ".html")
+
+    about = top.about = ttk.Button(foot, text="About this dataset (web page)", command=open_page, state="disabled")
+    about.pack(side=tk.LEFT)
+    ttk.Button(foot, text="Close", command=top.destroy).pack(side=tk.RIGHT)
+    tree.bind("<<TreeviewSelect>>", lambda e: about.configure(state="normal" if tree.selection() and tree.selection()[0] in pages else "disabled"))
+    tree.bind("<Double-Button-1>", lambda e: open_page() if tree.identify_row(e.y) in pages else None)
+    top.bind("<Escape>", lambda e: top.destroy())
+    top.update_idletasks()
+    left, up, right, down = screen_area.work_area_at(root, root.winfo_rootx() + root.winfo_width() // 2, root.winfo_rooty() + root.winfo_height() // 2)
+    w, h = min(top.winfo_reqwidth(), right - left - 40), min(top.winfo_reqheight(), down - up - 80)
+    x = max(left, min(root.winfo_rootx() + (root.winfo_width() - w) // 2, right - w - 16))
+    y = max(up, min(root.winfo_rooty() + (root.winfo_height() - h) // 2, down - h - 50))          # (50: the title bar)
+    top.geometry(f"{w}x{h}+{x}+{y}")
+    top.minsize(min(w, 600), min(h, 300))
+    top.deiconify()
+    tree.focus_set()
+
+
+def dataset_on_disk(abc_cache, ds):
+    """Whether the brain's cell table and raw counts are on this computer: "Yes", "No", or None if that can't be told (no atlas cache yet)."""
+    import abc_core
+    if abc_cache is None:
+        return None
+    try:
+        files = ((ds.directory, "cell_metadata_with_cluster_annotation", "metadata"), (ds.directory, ds.raw_file, "data"))
+        return "No" if abc_core.ccf_files_missing(abc_cache, files) else "Yes"
+    except Exception:
+        return None
+
+
+def show_dataset_info(root, chosen, abc_cache):
+    """The launch screen's Dataset info: a table that compares the atlas brains side by side, the `chosen` one's column shaded. One window at a time (a
+    second click makes it again, for the brain chosen by then)."""
+    import abc_core
+    old = getattr(root, "dataset_info", None)
+    if old is not None and old.winfo_exists():
+        old.destroy()
+    top = root.dataset_info = tk.Toplevel(root)
+    top.withdraw()                                                  # (until it is in its place)
+    top.title("Dataset info")
+    top.transient(root)
+    top.resizable(False, False)
+    body = ttk.Frame(top, padding=14)
+    body.pack(fill=tk.BOTH, expand=True)
+    table = tk.Frame(body, bg="#c8c8c8")                            # (what shows between the cells: the table's lines)
+    table.pack()
+    brains = list(abc_core.DATASETS.values())
+    rows = [("", tuple(d.title.split(" (")[0] for d in brains))] + list(abc_core.DATASET_FACTS)
+    here = tuple(dataset_on_disk(abc_cache, d) for d in brains)
+    if all(here):
+        rows.append(("On this computer", here))
+    for r, (what, values) in enumerate(rows):
+        for c, text in enumerate((what,) + tuple(values)):
+            bold = r == 0 or c == 0
+            bg = "#dce9f7" if c and brains[c - 1].directory == chosen else "#ececec" if bold else "white"
+            tk.Label(table, text=text, bg=bg, fg="black", anchor="w", justify=tk.LEFT, padx=10, pady=4, wraplength=0 if c == 0 else 260,
+                     font=("Segoe UI", 10, "bold" if bold else "normal")).grid(row=r, column=c, sticky="nsew", padx=(0 if c == 0 else 1, 0), pady=(0 if r == 0 else 1, 0))
+    ttk.Label(body, text="In the Zhuang brains, cells without a cell type have no position either, so they are not shown.\nThe per-cell medians are of a sample of the cells with a type.",
+              foreground="gray30").pack(anchor="w", pady=(10, 0))
+    close = ttk.Button(body, text="Close", command=top.destroy)
+    close.pack(anchor="e", pady=(10, 0))
+    top.bind("<Escape>", lambda e: top.destroy())
+    top.bind("<Return>", lambda e: top.destroy())
+    screen_area.center_over(top, root)
+    top.deiconify()
+    close.focus_set()
+
+
 class RunPicker:
     """A list of the saved runs in a folder, by name to start with (a click on the Run or the Saved heading sorts by that, and again the other way
     round): click one to highlight it (the one opened most recently starts highlighted), then OK (or Enter, or a double-click) to take it; Cancel (or Escape)
@@ -1017,10 +1142,16 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     brain_row.pack(fill=tk.X, pady=(0, 6))
     ttk.Label(brain_row, text="Brain:", font=("Segoe UI", 11)).pack(side=tk.LEFT, padx=(0, 8))
     brain_var = tk.StringVar(root, abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title)
-    brain_box = ttk.Combobox(brain_row, textvariable=brain_var, values=list(brains), state="readonly", font=("Segoe UI", 11))
+    brain_box = ttk.Combobox(brain_row, textvariable=brain_var, values=list(brains) + [MORE_DATASETS], state="readonly", font=("Segoe UI", 11))
+    ttk.Button(brain_row, text="Dataset info", command=lambda: show_dataset_info(root, brains[brain_var.get()], abc_cache)).pack(side=tk.RIGHT, padx=(8, 0))
     brain_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def brain_chosen(event=None):
+        if brain_var.get() == MORE_DATASETS:                        # (not a brain: the list of what else there is, and the brain stays as it was)
+            brain_var.set(abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title)
+            brain_box.selection_clear()
+            show_more_datasets(root)
+            return
         abc_core.COORD_SETTINGS["dataset"] = brains[brain_var.get()]
         abc_core.save_coordinate_settings()                         # (remembered for the next start)
         brain_box.selection_clear()

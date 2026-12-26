@@ -303,6 +303,42 @@ def shape_mask(code, d):
     return mask
 
 
+def ring_line(d):
+    """The width in pixels of the circle round a dot `d` pixels across (the Mixed view's groups)."""
+    return max(1, int(round(0.15 * d)))
+
+
+def draw_ringed(img, px, py, rgb, ring, d):
+    """Dots of diameter `d` each with a circle round it (`ring`: the circle's color, for each point), outside the dot so that it covers nothing of
+    it. A later point is on top of an earlier one, dot and circle together: where cells are crowded, a circle does not hide the dot of a cell over it.
+    (Solid also when the others are translucent: see-through, the circles of crowded cells pile up into one dark patch.)"""
+    h, w = img.shape[:2]
+    t = ring_line(d)
+    D = d + 2 * t
+    keep = (px >= -D) & (px < w + D) & (py >= -D) & (py < h + D)
+    if not keep.all():
+        px, py, rgb, ring = px[keep], py[keep], rgb[keep], ring[keep]
+    if not len(px):
+        return
+    if D > BIG_DOT_PX:                                    # (very big dots, so few on screen: one by one)
+        for X, Y, c, e in zip(px.tolist(), py.tolist(), rgb.tolist(), ring.tolist()):
+            cv2.circle(img, (X, Y), d // 2 + t, e, -1)
+            cv2.circle(img, (X, Y), d // 2, c, -1)
+        return
+    outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (D, D))
+    inner = np.zeros((D, D), np.uint8)
+    inner[t:t + d, t:t + d] = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (d, d))
+    px, py = px + D, py + D
+    # each point writes its number at its pixel (even: its circle; odd, one more: its dot), each grown by its own shape; the biggest wins
+    lab = np.zeros((h + 2 * D, w + 2 * D), np.float32)
+    lab[py, px] = 2 * np.arange(1, len(px) + 1, dtype=np.float32)
+    best = np.maximum(cv2.dilate(lab, outer), cv2.dilate(np.where(lab > 0, lab + 1, 0).astype(np.float32), inner))
+    best = best[D:D + h, D:D + w]
+    hit = best > 0
+    n = best[hit].astype(np.int64)
+    img[hit] = np.where((n % 2 == 1)[:, None], rgb[n // 2 - 1], ring[n // 2 - 1])
+
+
 def draw_big_marker(img, X, Y, c, d, code):
     """One marker of diameter d at (X, Y) drawn straight into the image (for dots so big that few are on screen)."""
     marker, is_open = SHAPE_MARKERS[code % 10], code >= 10
@@ -1529,7 +1565,7 @@ class PointCanvas:
             img[:] = bgcolor
             for lay, d in zip(layers, diameters):
                 x, y = lay["x"], lay["y"]
-                pm = d / scale
+                pm = (d + 2 * ring_line(d) if lay.get("ring") is not None else d) / scale
                 m = (x >= x_lo - pm) & (x <= x_hi + pm) & (y >= y_lo - pm) & (y <= y_hi + pm)
                 idx = np.flatnonzero(m)
                 if not len(idx):
@@ -1540,6 +1576,9 @@ class PointCanvas:
                 rgb = lay["rgb"][idx]
                 if lay.get("shape") == "plus":
                     stamp_plus(img, px, py, rgb, d)
+                    continue
+                if lay.get("ring") is not None:                              # (the Mixed view: a circle round each cell of the groups chosen)
+                    draw_ringed(img, px, py, rgb, lay["ring"][idx], d)
                     continue
                 if lay.get("marks") is not None and not self.moving:         # (a marker code for each cell: the group's shape; plain discs while the view moves)
                     self.draw_marked(img, px, py, rgb, lay["marks"][idx], d)
@@ -2025,7 +2064,10 @@ class UmapWindow(ExportsMixin):
         self.busy = False
         self.gc_was_enabled = gc.isenabled()
         gc.disable()
-        self.mode = "all"                  # "all" | "single" | "gene" | "imputed"
+        self.mode = "all"                  # "all" | "single" | "gene" | "imputed" | "hybrid" (shown as "Mixed": circles round groups, over a gene's colors)
+        self.rings = None                  # the groups circled in the Mixed view (see make_rings), and those of the cells as drawn now (see apply)
+        self.shown_rings = None
+        self.ring_cache = None
         if own is not None:
             names = list(own.level_names)
             self.level = next((k for k in names if k.lower().endswith("subclass")), next((k for k in names if k.lower().endswith("class")), names[0]))
@@ -2406,6 +2448,14 @@ class UmapWindow(ExportsMixin):
         if again:                                                       # (once more after the window has settled)
             self.root.after(600, lambda: self.fit_left_pane(False))
 
+    GENE_HINT = "Up to six, separated by commas: the first three red / green / blue circles, the next three the same as small dots:"
+    GENE_MODES = ("gene", "imputed", "hybrid")              # the modes whose cells are colored by genes
+    LIST_MODES = ("all", "single", "hybrid")                # the modes that have the list of groups, whose entries a click switches
+
+    def imputed_now(self):
+        """Whether the genes are those of the imputed dataset: Imputed Gene, or Mixed with its Imputed box ticked."""
+        return self.mode == "imputed" or (self.mode == "hybrid" and bool(self.var_hybrid_imputed.get()))
+
     def build_side(self, f):
         self.top_row = ttk.Frame(f)                                       # Color by (left) and Level (right), each a column of radio buttons
         self.top_row.pack(fill=tk.X)
@@ -2417,14 +2467,16 @@ class UmapWindow(ExportsMixin):
         self.var_mode = tk.StringVar(f, "all")
         modes = ttk.Frame(color_col)
         modes.pack(fill=tk.X)
-        shown = [(value, text) for value, text in (("all", "All groups"), ("single", "Specific group(s)"), ("gene", "Gene"), ("imputed", "Imputed Gene"))
+        shown = [(value, text) for value, text in (("all", "All groups"), ("single", "Specific group(s)"), ("gene", "Gene"), ("imputed", "Imputed Gene"), ("hybrid", "Mixed"))
                  if not (value == "imputed" and self.own is not None)]     # (there is no imputed dataset behind a dataset of the user's own)
         for k, (value, text) in enumerate(shown):
-            depends = value in ("all", "single")             # (these two work on the groups of the level chosen in Group by, to the right: an arrow points to it)
+            depends = value in ("all", "single", "hybrid")   # (these work on the groups of the level chosen in Group by, to the right: an arrow points to it)
             rb = ttk.Radiobutton(modes, text=text + ("  →" if depends else ""), value=value, variable=self.var_mode, command=self.on_mode)
             rb.grid(row=k, column=0, sticky="w")
             if depends:
-                HoverTip(rb, lambda: "What this shows depends on the level chosen in Group by, to the right.")
+                HoverTip(rb, (lambda: "One gene's expression in every cell, and a circle round each cell of the groups you enter.\n"
+                                      "The groups' numbers are of the level chosen in Group by, to the right.") if value == "hybrid" else
+                         (lambda: "What this shows depends on the level chosen in Group by, to the right."))
         self.var_translucent = tk.BooleanVar(f, False)
         translucent_box = ttk.Checkbutton(color_col, text="Translucent", variable=self.var_translucent, command=self.apply_opacity)
         translucent_box.pack(anchor="w", pady=(4, 0))                      # (under the Color by buttons, in the room beside the Level list)
@@ -2459,7 +2511,8 @@ class UmapWindow(ExportsMixin):
             self.groups_button.state(["disabled"])
         # the gene box
         self.gene_frame = ttk.LabelFrame(self.box, text="Gene(s)", padding=6)
-        ttk.Label(self.gene_frame, text="Up to six, separated by commas: the first three red / green / blue circles, the next three the same as small dots:", foreground="gray30", wraplength=300).pack(anchor="w")
+        self.gene_hint = ttk.Label(self.gene_frame, text=self.GENE_HINT, foreground="gray30", wraplength=300)
+        self.gene_hint.pack(anchor="w")
         self.gene_entry = GeneBox(self.gene_frame)
         self.var_gene = GeneVar(self.gene_entry)
         self.gene_entry.pack(fill=tk.X)
@@ -2470,8 +2523,11 @@ class UmapWindow(ExportsMixin):
         self.sugg = tk.Listbox(self.gene_frame, height=6, exportselection=False, activestyle="none")
         self.sugg.bind("<ButtonRelease-1>", lambda ev: self.pick_suggestion())
         self.sugg.bind("<Return>", lambda ev: self.pick_suggestion())
-        sc = ttk.Frame(self.gene_frame)
+        sc = self.scale_row = ttk.Frame(self.gene_frame)
         sc.pack(fill=tk.X, pady=(6, 0))
+        self.var_hybrid_imputed = tk.BooleanVar(f, False)               # (Mixed only: which dataset the gene is read from; see update_frames)
+        self.imputed_box = ttk.Checkbutton(self.gene_frame, text="Imputed", variable=self.var_hybrid_imputed, command=self.on_hybrid_imputed)
+        HoverTip(self.imputed_box, lambda: "Read the gene from the imputed dataset (thousands of genes) instead of the measured genes.")
         ttk.Label(sc, text="Scale:").pack(side=tk.LEFT)
         self.var_scale = tk.StringVar(f, "log")
         for value, text in (("linear", "Linear"), ("log", "Log")):
@@ -2561,6 +2617,9 @@ class UmapWindow(ExportsMixin):
                 HoverTip(rb, self.level_tip)
 
     def level_tip(self):
+        if self.mode == "hybrid":
+            return ("The level the group numbers typed below belong to (those cells are circled), and the group that is marked with red + signs\n"
+                    "when the pointer rests on a cell.")
         if self.mode in ("gene", "imputed"):
             return ("The group that is marked with red + signs when the pointer rests on a cell: every cell of that cell's group at this level.\n"
                     "It does not change how the cells are colored in this mode.")
@@ -2681,21 +2740,29 @@ class UmapWindow(ExportsMixin):
             b.state(["!disabled"] if usable and self.own is None else ["disabled"])
 
     def update_frames(self):
-        self.level_frame.config(text="Group by" if self.mode in ("all", "single") else "Group by (hover)")
+        self.level_frame.config(text="Group by" if self.mode in self.LIST_MODES else "Group by (hover)")
         if self.level_has_ids.get(self.level, True):                 # (what the box takes: the groups' numbers, or their names where they have no numbers)
             self.id_frame.config(text="Group number(s)")
-            self.id_hint.config(text="One or more, separated by commas; numbers in parentheses, (888, 890), are one group, in one color. Another level: subclass:12 (Enter):")
+            self.id_hint.config(text=("Cells to circle: one or more" if self.mode == "hybrid" else "One or more") + ", separated by commas; numbers in parentheses, (888, 890), are one group, in one color. Another level: subclass:12 (Enter):")
         else:
             self.id_frame.config(text="Group name(s)")
-            self.id_hint.config(text="One or more names (a start will do: GABA, Glut), separated by commas; names in parentheses, (GABA, Glut), are one group (Enter):")
+            self.id_hint.config(text=("Cells to circle: one or more names" if self.mode == "hybrid" else "One or more names") + " (a start will do: GABA, Glut), separated by commas; names in parentheses, (GABA, Glut), are one group (Enter):")
         for w in (self.id_frame, self.gene_frame, self.select_bar, self.legend, self.group_list):
             w.pack_forget()
         if self.mode == "single":
             self.id_frame.pack(fill=tk.X)
             self.id_entry.focus_set()
-        elif self.mode in ("gene", "imputed"):
+        elif self.mode in self.GENE_MODES:
+            hybrid = self.mode == "hybrid"                          # (Mixed: both boxes, the groups to circle and one gene)
+            if hybrid:
+                self.id_frame.pack(fill=tk.X, pady=(0, 8))
+            self.gene_frame.config(text="Gene" if hybrid else "Gene(s)")
+            self.gene_hint.config(text="One gene, for the color of the cells (Enter):" if hybrid else self.GENE_HINT)
+            self.imputed_box.pack_forget()
+            if hybrid and self.own is None:
+                self.imputed_box.pack(anchor="w", pady=(4, 0), before=self.scale_row)
             self.gene_frame.pack(fill=tk.X)
-            self.gene_entry.focus_set()
+            (self.id_entry if hybrid and not self.var_ids.get().strip() else self.gene_entry).focus_set()
 
     # ---- the section panels
 
@@ -3869,11 +3936,29 @@ class UmapWindow(ExportsMixin):
 
     # ---- colouring
 
-    def on_mode(self):
+    def on_hybrid_imputed(self):
+        """The Imputed box of the Mixed view: the gene is read from the other dataset (the imputed one is loaded first, if it is not)."""
+        if self.busy:
+            self.var_hybrid_imputed.set(not self.var_hybrid_imputed.get())
+            return
+        if self.var_hybrid_imputed.get() and self.imputed_state["adata"] is None:
+            if not (self.ensure_imputed and self.ensure_imputed(self.imputed_state, self.abc_cache)):
+                self.var_hybrid_imputed.set(False)
+                return
+        self.recolor(keep_off=True)
+
+    def on_mode(self, carry=True):
+        """Another Color by. `carry`: Mixed takes the dataset (its Imputed box) of the gene view it is chosen from; not when a saved state says which."""
         if self.busy:
             self.var_mode.set(self.mode)
             return
         mode = self.var_mode.get()
+        if mode == "hybrid":
+            if carry and self.mode in ("gene", "imputed"):
+                self.var_hybrid_imputed.set(self.mode == "imputed")
+            if self.var_hybrid_imputed.get() and self.imputed_state["adata"] is None:
+                if not (self.ensure_imputed and self.ensure_imputed(self.imputed_state, self.abc_cache)):
+                    self.var_hybrid_imputed.set(False)
         if mode == "imputed" and self.imputed_state["adata"] is None:
             ok = bool(self.ensure_imputed(self.imputed_state, self.abc_cache)) if self.ensure_imputed else False
             if not ok:
@@ -3896,7 +3981,7 @@ class UmapWindow(ExportsMixin):
             self.ids_by_level[old] = self.var_ids.get()
             self.var_ids.set(self.ids_by_level.get(self.level, ""))
             self.update_frames()
-        if self.mode in ("all", "single"):
+        if self.mode in self.LIST_MODES:
             self.recolor()
 
     def gene_rgb(self, t):
@@ -3909,13 +3994,16 @@ class UmapWindow(ExportsMixin):
             self.var_theme.set("light" if self.var_theme.get() == "dark" else "dark")
             return
         self.theme_choice = self.var_theme.get()          # (chosen: from now on it is kept, for one gene and for several)
+        if self.mode == "hybrid":                         # (the circles' colors follow the theme too, also while there is no gene)
+            self.recolor(keep_off=True)
+            return
         if self.mode in ("gene", "imputed") and self.gene_cache is not None:
             key = self.gene_cache[0]
             self.show_genes(list(key[0]), key[1], key[2], self.gene_cache[1])
 
     def on_scale(self):
-        if self.mode in ("gene", "imputed") and self.var_gene.get().strip():
-            self.recolor()
+        if self.mode in self.GENE_MODES and self.var_gene.get().strip():
+            self.recolor(keep_off=self.mode == "hybrid")
 
     def recolor(self, keep_off=False):
         if not keep_off:
@@ -3931,6 +4019,8 @@ class UmapWindow(ExportsMixin):
             self.color_all()
         elif self.mode == "single":
             self.color_single()
+        elif self.mode == "hybrid":
+            self.color_hybrid()
         else:
             self.color_gene()
             self.group_list.pack_forget()                # (a gene's colors say nothing of the groups: no list, even before a gene is entered and the cells keep their group colors)
@@ -3953,7 +4043,16 @@ class UmapWindow(ExportsMixin):
         self.umap_order = o                           # (the order of the UMAP's cells in its first layer: see set_umap_marks)
         self.umap.set_background(self.view_background())
         self.set_tile_background()
-        self.umap.set_layers([{"x": self.coords[o, 0], "y": self.coords[o, 1], "rgb": rgb_run[o], "size": 4 * self.dot_scale()}] + list(extra_umap_layers))
+        rings = self.shown_rings = self.rings if self.mode == "hybrid" else None          # (the circled groups of the Mixed view)
+        size = 4 * self.dot_scale()
+        if rings is None:
+            layers = [{"x": self.coords[o, 0], "y": self.coords[o, 1], "rgb": rgb_run[o], "size": size}]
+        else:                                         # (the circled cells over the others, each kind in the same order)
+            code = rings["run"][o]
+            p, q = o[code == 0], o[code > 0]
+            layers = [{"x": self.coords[p, 0], "y": self.coords[p, 1], "rgb": rgb_run[p], "size": size},
+                      {"x": self.coords[q, 0], "y": self.coords[q, 1], "rgb": rgb_run[q], "size": size, "ring": rings["lut"][code[code > 0]]}]
+        self.umap.set_layers(layers + list(extra_umap_layers))
         self.umap.clear_labels()
         self.label_info = list(labels or [])
         for text, x, y, color, weight in labels or []:
@@ -4058,19 +4157,27 @@ class UmapWindow(ExportsMixin):
         roi_only = self.var_roi_only.get()
         shapes = True                    # (the cells of a section map have the shape of their group, as in the UMAP; plain discs while the view moves)
         sources = []                     # (x, y, rgb, marks) of the run's kind, the section's cells first (marks: a marker code for each cell, or None)
+        rings, ringed = getattr(self, "shown_rings", None), []             # (the Mixed view: the cells of the groups chosen have a circle, and are drawn last)
         if bgl is not None:
             x, y, rgb, w = bgl
             bg_rank = getattr(self, "bg_cell_rank", None)
             mk = self.shape_codes(bg_rank[w]).astype(np.int64) if shapes and bg_rank is not None and not roi_only else None
             if roi_only:                 # (the cells of the whole section go gray: the run's own cells, drawn after them, are the ROIs)
                 rgb = np.tile(LIGHT_GREY, (len(x), 1))
+            circled = rings["bg"][w] if rings is not None and rings["bg"] is not None and not roi_only else None
             if self.bg_under is not None and self.bg["levels"].get("class") is not None:
                 # the cells of the other kind (non-neurons in a neuron run) go underneath, so they never cover the ones being looked at
                 ids = core.extract_leading_numeric_id(pd.Series(self.bg["levels"]["class"][w])).to_numpy()
                 non_neuron = np.isin(ids, list(core.NON_NEURON_CLASS_IDS))
                 other = non_neuron if self.bg_under == "nonneuron" else ~non_neuron
-                ox, oy, orgb = x[other], y[other], rgb[other]
-                omk = mk[other] if mk is not None else None
+                if circled is not None:
+                    pick = other & (circled > 0)
+                    ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "ring": rings["lut"][circled[pick]]})
+                    other_plain = other & (circled == 0)
+                else:
+                    other_plain = other
+                ox, oy, orgb = x[other_plain], y[other_plain], rgb[other_plain]
+                omk = mk[other_plain] if mk is not None else None
                 if not self.viewer_settings.get("colorize_other_cells", True):          # (the Settings choice: the other kind is colored as a cell with no expression is
                     zero = self.zero_color()                                            # in the gene view on the screen, so that it is as quiet as those; gray in the other views)
                     orgb = np.tile(np.asarray(zero if zero is not None else GREY, np.uint8), (len(ox), 1))
@@ -4083,9 +4190,19 @@ class UmapWindow(ExportsMixin):
                     layers.append(layer)
                 x, y, rgb = x[~other], y[~other], rgb[~other]
                 mk = mk[~other] if mk is not None else None
+                circled = circled[~other] if circled is not None else None
+            if circled is not None:
+                pick = circled > 0
+                ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM, "ring": rings["lut"][circled[pick]]})
+                x, y, rgb = x[~pick], y[~pick], rgb[~pick]                 # (no shapes in this view: mk is None)
             sources.append((x, y, rgb, mk))
         # the run's own cells of this section, in drawing order (lowest first)
         sel = idx[np.argsort(self.rank_run[idx], kind="stable")]
+        if rings is not None:
+            code = rings["run"][sel]
+            at = sel[code > 0]
+            ringed.append({"x": self.cx[at], "y": self.cy[at], "rgb": self.rgb_run[at], "size_mm": DOT_MM, "ring": rings["lut"][code[code > 0]]})
+            sel = sel[code == 0]
         run_rank = getattr(self, "run_cell_rank", None)
         sources.append((self.cx[sel], self.cy[sel], self.rgb_run[sel],
                         self.shape_codes(run_rank[sel]).astype(np.int64) if shapes and run_rank is not None else None))
@@ -4103,7 +4220,7 @@ class UmapWindow(ExportsMixin):
             if mk is not None:
                 layer["marks"] = mk[~gray]
             layers.append(layer)
-        t["pc"].set_layers(layers)
+        t["pc"].set_layers(layers + ringed)
 
     def color_all(self):
         level = self.level
@@ -4285,6 +4402,8 @@ class UmapWindow(ExportsMixin):
         for k, (col, num, cnt, name, off, *more) in enumerate(rows):
             cy = 4 + 22 * k + 11
             fill = "gray55" if off else "black"
+            if len(more) > 1 and more[1]:                 # (a circle of the dark theme, on that theme's background: a white one would not be seen on the list's white)
+                canvas.create_rectangle(x0 - 4, cy - 9, x0 + 16, cy + 9, fill=more[1], outline="")
             draw_marker(canvas, x0 + 6, cy, more[0] if more else 0, col)                               # (the shape the group's cells have in the UMAP)
             canvas.create_text(x_num, cy, anchor="w", text=num, font=font, fill=fill, tags=f"row{k}")
             canvas.create_text(x_cnt, cy, anchor="e", text=cnt, font=font, fill=fill, tags=f"row{k}")
@@ -4321,7 +4440,7 @@ class UmapWindow(ExportsMixin):
         elif descending:
             ordered.reverse()
         self.group_rows = [r["key"] for r in ordered]
-        width = self.draw_legend_rows(c, [(r["color"], r["num"], f"({r['count']})", r["name"], r["off"], r["code"]) for r in ordered], 6)
+        width = self.draw_legend_rows(c, [(r["color"], r["num"], f"({r['count']})", r["name"], r["off"], r["code"], r.get("back")) for r in ordered], 6)
         c.configure(scrollregion=(0, 0, max(300, width), 8 + 22 * len(ordered)))
         self.draw_group_header()
         self.group_list.pack(fill=tk.BOTH, expand=True, pady=(6, 0), after=self.box)
@@ -4352,7 +4471,7 @@ class UmapWindow(ExportsMixin):
 
     def on_group_header_click(self, e):
         """Click a heading to sort by that column; click it again to reverse the order."""
-        if self.mode not in ("all", "single") or getattr(self, "group_redraw", None) is None or not self.group_list.winfo_manager():
+        if self.mode not in self.LIST_MODES or getattr(self, "group_redraw", None) is None or not self.group_list.winfo_manager():
             return
         x_num, x_cnt_left, x_cnt, x_name = self.legend_cols
         key = "id" if e.x < getattr(self, "count_head_left", x_cnt_left) else "count" if e.x < x_name else "name"
@@ -4472,17 +4591,22 @@ class UmapWindow(ExportsMixin):
         return ", ".join(parts)
 
     def unit_rgb(self, unit, units):
-        """The color of a unit: the one chosen for it, else red for a single group, else the browser's colors in the order the units were listed."""
+        """The color of a unit: the one chosen for it, else red for a single group, else the browser's colors in the order the units were listed. (In the
+        Mixed view, of its circle: black for a single group, white in the dark theme; for several the same colors but the first, red, which is the genes'.)"""
         chosen = self.unit_override.get(unit)
         if chosen is not None:
             return np.array(chosen, np.uint8)
+        if self.mode == "hybrid":
+            if len(units) == 1:
+                return np.array([255, 255, 255] if self.var_theme.get() == "dark" else [0, 0, 0], np.uint8)
+            return rank_color(1 + (units.index(unit) if unit in units else 0))
         if len(units) == 1:
             return np.array([255, 0, 0], np.uint8)
         return rank_color(units.index(unit) if unit in units else 0)
 
     def set_unit_color(self, unit, rgb):
         self.unit_override[unit] = tuple(int(v) for v in rgb)
-        if self.mode == "single":
+        if self.mode in ("single", "hybrid"):
             self.recolor(keep_off=True)
 
     def set_units(self, units):
@@ -4496,7 +4620,7 @@ class UmapWindow(ExportsMixin):
         self.var_ids.set(self.unit_list_text(units))
         if len(levels) == 1:
             self.ids_by_level[self.level] = self.var_ids.get()
-        if self.mode != "single":
+        if self.mode not in ("single", "hybrid"):                  # (Mixed has the same box: its circles follow)
             self.var_mode.set("single")
             self.on_mode()
         else:
@@ -4514,9 +4638,8 @@ class UmapWindow(ExportsMixin):
     UNIT_ABBREVIATIONS = {"class": "Cl", "subclass": "Sub", "supertype": "Sup", "cluster": "Clu"}
     MAX_UNIT_LEGEND_ROWS = 12
 
-    def color_mixed(self, units, bad):
-        """Specific group(s) with groups of several levels: each unit (a group of some level) in its own color; a cell in several takes the finest. (units: see
-        parse_units.)"""
+    def unit_hits(self, units):
+        """(for each run cell, 1 + the position in `units` of the finest unit it is in, else 0; the same for each cell of the sections, or None)."""
         depth = {level: i for i, level in enumerate(self.levels)}
         n_run = len(self.category_codes(units[0][0])[0])
         hit = np.zeros(n_run, np.int32)                          # 1 + the position in `units` of the finest unit each cell is in, else 0
@@ -4533,6 +4656,153 @@ class UmapWindow(ExportsMixin):
             bgc = self.bg_codes(level) if bg_hit is not None else None
             if bgc is not None:
                 bg_hit[(bgc >= 0) & inside[np.maximum(bgc, 0)]] = i + 1
+        return hit, bg_hit
+
+    def settle_units(self):
+        """The groups typed in the box as units (see parse_units), and the pieces that are none. If they are all of one level, that is the level chosen
+        from now on, and the box has plain numbers. (At a level whose groups have names, the units have the names.)"""
+        if self.own is None and self.level_has_ids.get(self.level, True):
+            units, bad = self.parse_units()
+            used = {level for level, _ in units}
+            if len(used) == 1:
+                (only,) = used
+                if only != self.level:
+                    self.level = only
+                    self.var_level.set(only)
+                text = self.unit_list_text(units)
+                if text != self.var_ids.get():
+                    self.var_ids.set(text)
+            return units, bad
+        if self.info.get(self.level) is None:
+            return [], []
+        ids, bad = self.typed_groups(self.level, self.category_codes(self.level)[1])
+        return [(self.level, t) for t in ids], bad
+
+    # ---- Mixed: circles round the cells of some groups, over the colors of one gene
+
+    def color_hybrid(self):
+        """Mixed: every cell in the color of one gene's expression, and a circle round each cell of the groups typed. Either box may be empty: the cells
+        are gray without a gene, and there are no circles without a group."""
+        if self.theme_choice is None:
+            self.var_theme.set("light")                              # (as one gene in the Gene view)
+        units, bad = self.settle_units()
+        self.hybrid_groups = (units, bad)
+        self.make_rings()
+        names = core.parse_gene_names(self.var_gene.get().strip())
+        if len(names) > 1:
+            self.sugg.pack_forget()
+            self.rejected_text = self.var_gene.get()                 # (the warning stays until the text is changed)
+            self.show_gene_warning(f"Mixed shows one gene: keep one of {', '.join(names)}.")
+            self.color_rings_only("Mixed shows one gene at a time")
+            return
+        self.color_gene()
+
+    def make_rings(self):
+        """The circles of the groups typed, for apply and build_tile: self.rings = {"units", "run", "bg": for each cell 1 + the number of its group, or 0
+        (no circle: also a group switched off in the list), "lut": the colors of those numbers, "counts", "hit", "bg_hit": the same before any is switched off}."""
+        units, _bad = self.hybrid_groups
+        if not units:
+            self.rings = None
+            return
+        made_from = [self.category_codes(level)[0] for level, _ in units]
+        kept = self.ring_cache
+        if kept is None or kept[0] != units or any(a is not b for a, b in zip(kept[1], made_from)):          # (kept while a slider moves)
+            hit, bg_hit = self.unit_hits(units)
+            kept = self.ring_cache = (list(units), made_from, hit, bg_hit, np.bincount(hit, minlength=len(units) + 1)[1:])
+        _units, _codes, hit, bg_hit, counts = kept
+        on = np.array([0] + [0 if u in self.off_groups else i + 1 for i, u in enumerate(units)], np.int32)
+        self.rings = {"units": list(units), "hit": hit, "bg_hit": bg_hit, "run": on[hit], "bg": on[bg_hit] if bg_hit is not None else None,
+                      "lut": np.vstack([GREY] + [self.unit_rgb(u, units) for u in units]).astype(np.uint8),
+                      "counts": {u: int(counts[i]) for i, u in enumerate(units)}}
+
+    def unit_label(self, unit):
+        """The full label of a unit of one group, as the taxonomy has it ('12 L2/3 IT ...'); None for several together, or for one this run does not have."""
+        level, target = unit
+        if isinstance(target, tuple):
+            return None
+        uniques = self.category_codes(level)[1]
+        found = np.flatnonzero(self.group_keys(level, uniques) == target)
+        return str(uniques[found[0]]) if len(found) else None
+
+    def circle_text(self, unit):
+        """A circled group in a few words: 'Sub 12', or its name at a level whose groups have no numbers."""
+        return self.unit_short(unit) if self.level_has_ids.get(unit[0], True) else key_text(unit[1])
+
+    def unit_name(self, unit):
+        """The name of a unit without its number (the names of several together, joined)."""
+        level, target = unit
+        labels = [self.unit_label((level, m)) or "" for m in core.target_members(target)]
+        return " + ".join(re.sub(r"^\s*\d+\s*", "", s) for s in labels if s)
+
+    def draw_ring_list(self):
+        """The circled groups in the group list (also when there is only one: it says which group the circles are). A click switches a group's circles."""
+        rings = self.rings
+        if rings is None:
+            self.group_list.pack_forget()
+            return
+        depth = {level: i for i, level in enumerate(self.levels)}
+        several = len({level for level, _ in rings["units"]}) > 1
+        back = hexcolor(MULTI_BG) if self.var_theme.get() == "dark" else None
+        rows = []
+        for u in sorted(rings["units"], key=lambda u: (depth.get(u[0], 99), str(core.target_members(u[1])[0]).zfill(9))):
+            off, numbered = u in self.off_groups, self.level_has_ids.get(u[0], True)
+            color = rings["lut"][rings["units"].index(u) + 1]
+            rows.append({"id": len(rows), "key": u, "color": hexcolor(GREY if off else color), "num": (self.unit_short(u) if several else key_text(u[1])) if numbered else "",
+                         "count": rings["counts"][u], "name": self.unit_name(u) if numbered else key_text(u[1]), "off": off, "code": 10, "back": back})
+        self.fill_group_list(rows)
+
+    def ring_status(self):
+        """What the status line says of the circles."""
+        units, bad = self.hybrid_groups
+        parts = []
+        if units:
+            counts = self.rings["counts"]
+            some = [u for u in units if counts[u]]
+            if some:
+                parts.append("Circled: " + ", ".join(f"{self.circle_text(u)} ({counts[u]} cells{', off' if u in self.off_groups else ''})" for u in some))
+            none = [self.circle_text(u) for u in units if not counts[u]]
+            if none:
+                parts.append("no cells of its own (not in this run, or covered by a finer group): " + ", ".join(none))
+        else:
+            parts.append(f"Enter one or more {self.level_names[self.level].lower()} {'numbers' if self.level_has_ids.get(self.level, True) else 'names'} to circle their cells")
+        if bad:
+            parts.append("ignored: " + ", ".join(bad))
+        return "; ".join(parts) + "."
+
+    def color_rings_only(self, why):
+        """Mixed without a gene to show (`why`: what the status line says of that): the circles round gray cells."""
+        self.cbar.delete("all")
+        self.clear_multi_sliders()
+        self.multi_rows = None
+        self.show_levels_slider(False)
+        self.values = self.shown_values = self.export_cat = None
+        self.view_kind = "rings"
+        self.view_token, self.view_title = self.hybrid_token(""), self.hybrid_title("")
+        self.rank_run = np.zeros(self.n, np.int64)
+
+        def bg_fn(label):
+            w = self.bg["where"].get(label) if self.bg else None
+            return None if w is None else (self.bg["x"][w], self.bg["y"][w], np.tile(LIGHT_GREY, (len(w), 1)).astype(np.uint8), w)
+
+        self.apply(np.tile(LIGHT_GREY, (self.n, 1)).astype(np.uint8), np.arange(self.n), bg_fn, dark=self.var_theme.get() == "dark")
+        self.draw_ring_list()
+        self.var_status.set(f"{why.rstrip('.')}. {self.ring_status()}")
+
+    def hybrid_token(self, gene):
+        """The part of a saved file's name that says what the Mixed view shows."""
+        units = self.hybrid_groups[0]
+        groups = "-".join(f"{self.UNIT_ABBREVIATIONS.get(level, level)}{key_text(target)}" for level, target in units)
+        return "_circles_".join(t for t in (gene, groups[:80]) if t) or "mixed"
+
+    def hybrid_title(self, gene):
+        circles = ", ".join(self.circle_text(u) for u in self.hybrid_groups[0])
+        return "; ".join(t for t in (gene, f"circles: {circles}" if circles else "") if t)
+
+    def color_mixed(self, units, bad):
+        """Specific group(s) with groups of several levels: each unit (a group of some level) in its own color; a cell in several takes the finest. (units: see
+        parse_units.)"""
+        depth = {level: i for i, level in enumerate(self.levels)}
+        hit, bg_hit = self.unit_hits(units)
         colors = {u: (GREY if u in self.off_groups else self.unit_rgb(u, units)) for u in units}
         lut = np.vstack([GREY] + [colors[u] for u in units]).astype(np.uint8)
         rgb = lut[hit]
@@ -4602,19 +4872,11 @@ class UmapWindow(ExportsMixin):
             self.var_status.set(f"No '{level}' column on this dataset.")
             return
         if self.own is None and self.level_has_ids.get(level, True):
-            units, bad_units = self.parse_units()
-            used = {lv for lv, _ in units}
-            if len(used) > 1:
+            units, bad_units = self.settle_units()
+            if len({lv for lv, _ in units}) > 1:
                 self.color_mixed(units, bad_units)
                 return
-            if used:                                                    # (all of one level: the ordinary view, at that level, with plain numbers)
-                (only,) = used
-                if only != level:
-                    self.level = level = only
-                    self.var_level.set(level)
-                text = self.unit_list_text(units)
-                if text != self.var_ids.get():
-                    self.var_ids.set(text)
+            level = self.level                                          # (all of one level: the ordinary view, at that level, with plain numbers)
         codes, uniques = self.category_codes(level)
         ids, bad = self.typed_groups(level, uniques)
         uid = self.group_keys(level, uniques)
@@ -4694,7 +4956,7 @@ class UmapWindow(ExportsMixin):
     def symbols(self):
         if self.own is not None:                                       # (its genes, and its numeric columns: either can color the cells)
             return list(self.own.gene_names) + list(self.own.numbers)
-        return core.gene_symbol_list(self.adata, self.imputed_state, self.mode == "imputed")
+        return core.gene_symbol_list(self.adata, self.imputed_state, self.imputed_now())
 
     def show_gene_warning(self, text):
         """The explanation under the gene box of what was wrong with the genes typed (nothing: the line is hidden)."""
@@ -4707,7 +4969,10 @@ class UmapWindow(ExportsMixin):
     def explain_missing_genes(self, missing, imputed):
         """Why each of the genes `missing` from the shown dataset could not be shown: it may be in the other dataset (switch to it), or in neither."""
         here, there = ("imputed", "standard") if imputed else ("standard", "imputed")
-        there_choice = "Gene" if imputed else "Imputed Gene"          # (the choice above that shows the other dataset)
+        there_choice = "choose \u201cGene\u201d above" if imputed else "choose \u201cImputed Gene\u201d above"          # (what shows the other dataset)
+        load = "choose \u201cImputed Gene\u201d"
+        if self.mode == "hybrid":
+            there_choice, load = ("untick \u201cImputed\u201d" if imputed else "tick \u201cImputed\u201d"), "tick \u201cImputed\u201d"
         other_adata = self.adata if imputed else self.imputed_state["adata"]
         other = None
         if other_adata is not None:
@@ -4716,10 +4981,10 @@ class UmapWindow(ExportsMixin):
         nowhere = [g for g in missing if g not in elsewhere]
         lines = []
         if elsewhere:
-            lines.append(f"{', '.join(elsewhere)}: not in the {here} dataset, but it is in the {there} dataset: choose \u201c{there_choice}\u201d above.")
+            lines.append(f"{', '.join(elsewhere)}: not in the {here} dataset, but it is in the {there} dataset: {there_choice}.")
         if nowhere:
             hint = " Check the spelling." if other is not None or self.own is not None else \
-                " Check the spelling (the imputed genes can be checked once that dataset is loaded: choose \u201cImputed Gene\u201d)."
+                f" Check the spelling (the imputed genes can be checked once that dataset is loaded: {load})."
             lines.append(f"{', '.join(nowhere)}: not found in the {here} dataset.{hint}")
         return "\n".join(lines)
 
@@ -4767,6 +5032,11 @@ class UmapWindow(ExportsMixin):
         self.sugg.pack_forget()
         text = self.var_gene.get().strip()
         names = core.parse_gene_names(text)
+        hybrid = self.mode == "hybrid"                               # (Mixed: without a gene to show, the circles alone)
+        if not names and hybrid:
+            self.show_gene_warning("")
+            self.color_rings_only("Enter a gene name")
+            return
         if not names:
             self.cbar.delete("all")
             self.show_levels_slider(False)
@@ -4776,9 +5046,12 @@ class UmapWindow(ExportsMixin):
         if len(names) > MAX_GENES:
             self.var_status.set(f"Enter at most {MAX_GENES} gene names, separated by commas.")
             return
-        imputed = self.mode == "imputed"
+        imputed = self.imputed_now()
         if not imputed and not self.has_counts:
-            self.var_status.set("No raw counts on this dataset (layers['counts'] missing).")
+            why = "No raw counts on this dataset (layers['counts'] missing)."
+            self.var_status.set(why)
+            if hybrid:
+                self.color_rings_only(why)
             return
         source = self.imputed_state["adata"] if imputed else self.adata
         _cols, resolved, missing = self.own.resolve(names) if self.own is not None else core.resolve_gene_names(source, names)
@@ -4786,7 +5059,10 @@ class UmapWindow(ExportsMixin):
             self.gene_entry.mark_bad(missing)
             self.rejected_text = self.var_gene.get()
             self.show_gene_warning(self.explain_missing_genes(missing, imputed))
-            self.var_status.set(f"Not found in the {'imputed' if imputed else 'standard'} dataset: {', '.join(missing)}.")
+            why = f"Not found in the {'imputed' if imputed else 'standard'} dataset: {', '.join(missing)}."
+            self.var_status.set(why)
+            if hybrid:
+                self.color_rings_only(why)
             return
         self.rejected_text = None
         self.gene_entry.clear_bad()
@@ -4829,7 +5105,10 @@ class UmapWindow(ExportsMixin):
 
         def done(res):
             if isinstance(res, BaseException):
-                self.var_status.set(f"Could not read {', '.join(resolved)}: {res}")
+                why = f"Could not read {', '.join(resolved)}: {res}"
+                self.var_status.set(why)
+                if hybrid:
+                    self.color_rings_only(why)
                 return
             self.keep_gene_settings(self.gene_cache[0] if self.gene_cache is not None else None, key, res)
             self.apply_pending_gene_state(resolved)
@@ -4841,7 +5120,7 @@ class UmapWindow(ExportsMixin):
     def zero_color(self):
         """The colour of a cell with no expression (the lowest value) in the gene view on the screen, or None in the other views. Those cells are
         most of a run and all look alike, so a saved SVG holds them as a picture, not as a dot apiece."""
-        if self.mode not in ("gene", "imputed"):
+        if self.mode not in self.GENE_MODES:
             return None
         if self.view_kind == "multi":
             return (230, 230, 230) if self.var_theme.get() == "light" else (0, 0, 0)
@@ -4958,8 +5237,9 @@ class UmapWindow(ExportsMixin):
 
     def show_genes(self, genes, imputed, scale, per_gene):
         dataset = "imputed" if imputed else "standard"
-        if self.mode not in ("gene", "imputed") or (self.mode == "imputed") != imputed:
+        if self.mode not in self.GENE_MODES or self.imputed_now() != imputed:
             return
+        hybrid = self.mode == "hybrid"
         if self.theme_choice is None:                         # (not chosen yet: several genes are mixed on a dark background, one gene is on a light one)
             self.var_theme.set("dark" if len(genes) > 1 else "light")
         self.values = [(g, pv[0]) for g, pv in zip(genes, per_gene)]
@@ -4969,7 +5249,13 @@ class UmapWindow(ExportsMixin):
             self.view_kind = "gene"
             self.view_title = f"{genes[0]}{' [imputed]' if imputed else ''}"
             self.shown_values = (genes[0], dataset, scale, per_gene[0][0])
+            if hybrid:
+                self.view_token, self.view_title = self.hybrid_token(self.view_token), self.hybrid_title(self.view_title)
+                self.make_rings()
             self.show_single(genes[0], dataset, scale, per_gene[0][0], per_gene[0][1])
+            if hybrid:
+                self.draw_ring_list()
+                self.var_status.set(f"Showing {genes[0]}{' [imputed]' if imputed else ''}. {self.ring_status()}")
         else:
             self.view_kind, self.multi_genes = "multi", list(genes)
             self.view_title = " / ".join(f"{g} ({self.channel_names()[i]})" for i, g in enumerate(genes)) + (" [imputed]" if imputed else "")
@@ -5187,14 +5473,14 @@ class UmapWindow(ExportsMixin):
         """All / None, right under the box, so above the group list or the legend. Only where a click on the entries switches them (All groups and
         Single group(s); with a gene the list is only what the cells were colored by before)."""
         self.select_bar.pack_forget()
-        if self.mode in ("all", "single") and (self.group_list.winfo_manager() or self.legend.winfo_manager()):
+        if self.mode in self.LIST_MODES and (self.group_list.winfo_manager() or self.legend.winfo_manager()):
             self.select_bar.pack(fill=tk.X, pady=(6, 0), after=self.box)
 
     def legend_keys(self):
         """The entries of the legend on the screen, as toggle_group knows them: the group list's (All), or the numbers of Single group(s)."""
         if self.mode == "all":
             return list(getattr(self, "group_rows", []))
-        if self.mode == "single":
+        if self.mode in ("single", "hybrid"):
             return list(getattr(self, "group_rows", [])) if self.group_list.winfo_manager() else []
         return []
 
@@ -5218,7 +5504,7 @@ class UmapWindow(ExportsMixin):
     def on_group_list_click(self, e):
         rows = getattr(self, "group_rows", [])
         i = int((self.group_canvas.canvasy(e.y) - 4) // 22)
-        if self.mode in ("all", "single") and 0 <= i < len(rows):
+        if self.mode in self.LIST_MODES and 0 <= i < len(rows):
             self.toggle_group(rows[i], bool(e.state & 0x1), rows)
 
     # ---- the legend rows under the pointer
@@ -5260,21 +5546,24 @@ class UmapWindow(ExportsMixin):
             self.group_tip.pointer_off()
             return
         label = key if self.mode == "all" else (None if isinstance(key, tuple) else self.single_names.get(key))        # (a group made of several has no one row to describe)
-        rows = self.group_info_rows(self.level, label) if label is not None else None
+        level = self.level
+        if self.mode == "hybrid":                    # (the rows are units: a level and a group of it)
+            level, label = key[0], self.unit_label(key)
+        rows = self.group_info_rows(level, label) if label is not None else None
         if rows is not None:
             names = getattr(self, "group_rows", [])
             self.bold_legend_row(self.group_canvas, names.index(key) if key in names else None)
-            self.group_tip.pointer_on(("group", self.mode, self.level, key), lambda: rows)
+            self.group_tip.pointer_on(("group", self.mode, level, key), lambda: rows)
         else:
             self.group_tip.pointer_off()
         if rows is not None:
             self.set_dim(True)                       # (as when the pointer rests on one of the group's cells)
-            self.mark_group(label)
+            self.mark_group(label, level=level)
 
     def on_group_list_motion(self, e):
         rows = getattr(self, "group_rows", [])
         i = int((self.group_canvas.canvasy(e.y) - 4) // 22)
-        self.show_legend_group(rows[i] if self.mode in ("all", "single") and 0 <= i < len(rows) else None)
+        self.show_legend_group(rows[i] if self.mode in self.LIST_MODES and 0 <= i < len(rows) else None)
 
     def on_legend_click(self, e):
         if self.mode not in ("gene", "imputed") or self.multi_rows is None or self.gene_cache is None:
@@ -5295,7 +5584,7 @@ class UmapWindow(ExportsMixin):
 
     def apply_gene_levels(self):
         self.levels_job = None
-        if self.gene_cache is None or self.mode not in ("gene", "imputed"):
+        if self.gene_cache is None or self.mode not in self.GENE_MODES or self.view_kind == "rings":
             return
         if self.busy:                                           # (something else is being read: try again shortly)
             self.levels_job = self.root.after(200, self.apply_gene_levels)
@@ -5383,7 +5672,7 @@ class UmapWindow(ExportsMixin):
 
     def run_legend_redraw(self):
         self.cbar_job = None
-        if self.legend_redraw is not None and self.mode in ("gene", "imputed"):
+        if self.legend_redraw is not None and self.mode in self.GENE_MODES:
             self.legend_redraw()
 
     def redraw_hist(self):
@@ -5418,7 +5707,7 @@ class UmapWindow(ExportsMixin):
         """The cell `info` is under the pointer (None: it is not on one): while genes are shown, a dot on each gene's histogram where that cell's value
         is. A cell of the run has its value in the genes read for the run; any other cell of the sections in those read for the whole atlas."""
         marks = None
-        if info is not None and self.mode in ("gene", "imputed") and self.gene_cache is not None and self.view_kind in ("gene", "multi"):
+        if info is not None and self.mode in self.GENE_MODES and self.gene_cache is not None and self.view_kind in ("gene", "multi"):
             marks = {}
             i, g = info["umap_idx"], info["bg_idx"]
             for k, (vals, bg) in enumerate(self.gene_cache[1]):
@@ -5734,6 +6023,12 @@ class UmapWindow(ExportsMixin):
         """The group list's row (or Single group(s) legend's) of the group the cell `info` belongs to, in bold; none if there isn't one."""
         canvas = k = None
         level = self.level
+        if self.mode == "hybrid" and info is not None and self.rings is not None:
+            i = info["umap_idx"]
+            n = self.rings["hit"][i] if i is not None else self.rings["bg_hit"][info["bg_idx"]] if self.rings["bg_hit"] is not None else 0
+            rows = getattr(self, "group_rows", [])
+            if n and self.rings["units"][n - 1] in rows:
+                canvas, k = self.group_canvas, rows.index(self.rings["units"][n - 1])
         if info is not None and self.mode in ("all", "single") and self.info.get(level) is not None:
             i = info["umap_idx"]
             if i is not None:
@@ -6099,7 +6394,8 @@ class UmapWindow(ExportsMixin):
             "mode": self.mode, "level": self.level, "group_numbers": ids,
             "group_units": self.var_ids.get() if ":" in self.var_ids.get() else "",
             "unit_colors": {f"{level}:{core.key_text(target)}": list(rgb) for (level, target), rgb in self.unit_override.items()},
-            "groups_off": [key_text(k) if isinstance(k, tuple) else k for k in sorted(self.off_groups if not (self.last_ids or {}).get("mixed") else (), key=str)],
+            "hybrid_imputed": bool(self.var_hybrid_imputed.get()),
+            "groups_off": [f"{k[0]}:{key_text(k[1])}" for k in sorted(self.off_groups, key=str)] if self.mode == "hybrid" else [key_text(k) if isinstance(k, tuple) else k for k in sorted(self.off_groups if not (self.last_ids or {}).get("mixed") else (), key=str)],
             "group_sort": list(self.group_sort),
             "genes": self.var_gene.get().strip(), "scale": self.var_scale.get(),
             "theme": self.var_theme.get(), "theme_choice": self.theme_choice,
@@ -6152,7 +6448,7 @@ class UmapWindow(ExportsMixin):
         it does not have) are left as they are, or reported by the usual messages."""
         notes = []
         mode = state.get("mode")
-        if mode not in ("all", "single", "gene", "imputed") or (mode == "imputed" and self.own is not None):
+        if mode not in ("all", "single", "gene", "imputed", "hybrid") or (mode == "imputed" and self.own is not None):
             notes.append("the Color by was not available here")
             mode = self.mode
         level = state.get("level")
@@ -6186,6 +6482,7 @@ class UmapWindow(ExportsMixin):
         self.var_gene.set(str(state.get("genes") or ""))
         self.pending_gene_state = {"levels": {g: tuple(v) for g, v in (state.get("gene_levels") or {}).items() if isinstance(v, (list, tuple)) and len(v) == 2},
                                    "off": set(state.get("genes_off") or [])}
+        self.var_hybrid_imputed.set(bool(state.get("hybrid_imputed")) and self.own is None)
         off = set()
         for g in (state.get("groups_off") or []):
             if mode == "single" and self.level_has_ids.get(level, True) and re.fullmatch(r"\d+(\+\d+)*", str(g)):          # (a number, or several together: 888+890)
@@ -6194,8 +6491,10 @@ class UmapWindow(ExportsMixin):
             else:
                 off.add(str(g))
         self.var_mode.set(mode)
-        self.on_mode()                                    # (colors once; asks to load the imputed genes if they are needed and not loaded)
-        if self.mode in ("all", "single") and off:
+        self.on_mode(carry=False)                                    # (colors once; asks to load the imputed genes if they are needed and not loaded)
+        if self.mode == "hybrid":                         # (its groups are units; the gene may still be being read: its circles are made after that)
+            off = {(lv, t) for lv, t in self.hybrid_groups[0] if f"{lv}:{key_text(t)}" in off}
+        if self.mode in self.LIST_MODES and off:
             self.off_groups = off
             self.recolor(keep_off=True)
         shown = f"Loaded {name}" if name else "Loaded the state"

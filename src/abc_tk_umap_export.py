@@ -52,6 +52,11 @@ def thinner(handles, k):
     return out
 
 
+def ring_width(d):
+    """The width in points of the circle round a dot `d` points across (the Mixed view), as on the screen: outside the dot."""
+    return max(0.15 * d, 0.25)
+
+
 def parse_resolution(text):
     """The choice picked or typed in the "Resolution" box: ('scale', n) for a multiple of the standard pixels (the "2x" in 'High (2x)'; 1 for Standard or
     anything not understood), or ('px', n) for a number typed, the pixels across each panel."""
@@ -409,14 +414,22 @@ class ExportsMixin:
             order = np.argsort(np.where(fin, vals, -np.inf), kind="stable")
             cmap = self.gene_cmap()
             lowest = (fin & (vals <= vmin))[order]                              # (the cells with no expression: most of them, all alike)
+            rings = getattr(self, "shown_rings", None)
+            plain = rings["run"][order] == 0 if rings is not None else np.ones(len(order), bool)          # (the circled cells of the Mixed view are drawn after)
             sc = None
-            for part, raster in ((lowest, True), (~lowest, False)):
+            for part, raster in ((lowest & plain, True), (~lowest & plain, False)):
                 if part.any():
                     sc = ax.scatter(coords[order[part], 0], coords[order[part], 1], c=vals[order[part]], cmap=cmap, vmin=vmin, vmax=vmax, s=size,
                                     alpha=POINT_ALPHA, linewidths=0, rasterized=raster)
+            if sc is None:                                                      # (every cell circled)
+                from matplotlib.cm import ScalarMappable
+                from matplotlib.colors import Normalize
+                sc = ScalarMappable(norm=Normalize(vmin, vmax), cmap=cmap)
+            self.draw_umap_rings(ax, size)
             cb = fig.colorbar(sc, ax=ax)
             cb.set_label(gene, fontsize=EXPORT_FONTSIZE)
             cb.ax.tick_params(labelsize=EXPORT_FONTSIZE)
+            self.umap_ring_legend(fig, ax)
         elif kind == "multi":
             zero = np.array(self.zero_color() or (-1, -1, -1))
             for lay in self.umap.layers:
@@ -433,6 +446,8 @@ class ExportsMixin:
             cat = getattr(self, "export_cat", None)
             if cat is None:
                 ax.scatter(coords[:, 0], coords[:, 1], c="lightgray", s=size, alpha=POINT_ALPHA, linewidths=0, rasterized=True)
+                self.draw_umap_rings(ax, size)                                    # (Mixed without a gene)
+                self.umap_ring_legend(fig, ax)
             else:
                 from abc_tk_umap import SHAPE_SCALE, SHAPE_DRAW_RANK, mpl_marker, open_marker_size
                 rest = cat["rank"] < 0
@@ -462,6 +477,46 @@ class ExportsMixin:
                            fontsize=EXPORT_FONTSIZE * 0.85, title_fontsize=EXPORT_FONTSIZE, ncol=ncol, frameon=True, handlelength=1.0,
                            handleheight=1.0, labelspacing=0.4, columnspacing=1.5)
         return fig
+
+    def draw_umap_rings(self, ax, size):
+        """The Mixed view's circled cells in a saved UMAP: each dot in its color with its circle round it. `size`: the dots' area, matplotlib's s."""
+        if getattr(self, "shown_rings", None) is None:
+            return
+        d = math.sqrt(size)
+        lw = ring_width(d)
+        for lay in self.umap.layers:
+            if lay.get("ring") is not None and len(lay["x"]):                       # (the line is centered on the marker's edge: one line wider than the dot)
+                ax.scatter(lay["x"], lay["y"], c=lay["rgb"] / 255.0, edgecolors=lay["ring"] / 255.0, s=(d + lw) ** 2, linewidths=lw)
+
+    def ring_handles(self):
+        """The legend entries of the circled groups (those switched on), or []."""
+        from matplotlib.lines import Line2D
+        rings = getattr(self, "shown_rings", None)
+        if rings is None:
+            return []
+        dark = sum(self.umap.bgcolor) < 300                                          # (on the page's white, a circle of the dark theme needs its background)
+        several = len({level for level, _ in rings["units"]}) > 1
+        out = []
+        for i, u in enumerate(rings["units"]):
+            if u in self.off_groups:
+                continue
+            numbered = self.level_has_ids.get(u[0], True)
+            name = f"{self.unit_short(u) if several else core.key_text(u[1])} {self.unit_name(u)}".strip() if numbered else core.key_text(u[1])
+            color = tuple(rings["lut"][i + 1] / 255.0)
+            out.append(Line2D([], [], marker="o", linestyle="none", markersize=9, markerfacecolor=tuple(v / 255 for v in self.umap.bgcolor) if dark else "none",
+                              markeredgecolor=color, markeredgewidth=1.8, label=f"{name}  ({rings['counts'][u]} cells)"))
+        return out
+
+    def ring_legend_title(self):
+        levels = {level for level, _ in self.shown_rings["units"]}
+        return f"Circles: {self.level_names[next(iter(levels))]}" if len(levels) == 1 else "Circles"
+
+    def umap_ring_legend(self, fig, ax):
+        """The circled groups under a saved UMAP (the gene's color bar is beside it)."""
+        handles = self.ring_handles()
+        if handles:
+            fig.legend(handles=handles, title=self.ring_legend_title(), loc="upper left", bbox_to_anchor=(0.0, -0.06), bbox_transform=ax.transAxes,
+                       fontsize=EXPORT_FONTSIZE * 0.85, title_fontsize=EXPORT_FONTSIZE, frameon=False, alignment="left")
 
     def section_map_plan(self, choice, resolution="", legend_scales=False):
         """What a saved section map will be for this choice of panels across ('auto', 'screen' or a number): the layout, and the size of the picture.
@@ -527,7 +582,10 @@ class ExportsMixin:
         if kind == "gene" and getattr(self, "shown_values", None) is not None:
             gene, dataset, scale, vals = self.shown_values
             vmin, vmax = getattr(self, "shown_range", None) or ((float(np.nanmin(vals)), float(np.nanmax(vals))) if np.isfinite(vals).any() else (0.0, 1.0))
-            return {"kind": "colorbar", "gene": gene, "units": self.units_text(dataset, scale), "vmin": vmin, "vmax": vmax, "cmap": self.gene_cmap()}
+            return {"kind": "colorbar", "gene": gene, "units": self.units_text(dataset, scale), "vmin": vmin, "vmax": vmax, "cmap": self.gene_cmap(),
+                    "circles": self.ring_spec()}
+        if kind == "rings":
+            return self.ring_spec()
         if kind == "multi" and getattr(self, "multi_ranges", None):
             colors, names = self.export_channels()
             linear = getattr(self, "multi_scale", "log") == "linear"
@@ -535,6 +593,11 @@ class ExportsMixin:
                     if i not in self.hidden]
             return {"kind": "genes", "rows": rows}
         return None
+
+    def ring_spec(self):
+        """The circled groups of the Mixed view as a "groups" legend (see section_legend), or None if there are none."""
+        handles = self.ring_handles()
+        return {"kind": "groups", "title": self.ring_legend_title(), "handles": handles, "labels": [h.get_label() for h in handles]} if handles else None
 
     def legend_grid(self, spec, width):
         """(columns, rows) of the entries of a group legend in a band `width` inches wide."""
@@ -549,7 +612,7 @@ class ExportsMixin:
         if spec["kind"] == "groups":
             return 0.55 + 0.2 * self.legend_grid(spec, width)[1]
         if spec["kind"] == "colorbar":
-            return 1.3
+            return 1.3 + self.legend_band_height(spec.get("circles"), width)          # (Mixed: the circled groups over the color bar)
         return 0.5 + 0.26 * len(spec["rows"])
 
     def draw_legend_band(self, fig, spec, fw, fh, band_h, k=1.0):
@@ -558,18 +621,19 @@ class ExportsMixin:
         from matplotlib.lines import Line2D
         ax = fig.add_axes([0, 0, 1, band_h / fh])
         ax.axis("off")
-        if spec["kind"] == "groups":
-            ncol = self.legend_grid(spec, fw)[0]
-            ax.legend(handles=thinner(spec["handles"], k), loc="upper left", bbox_to_anchor=(0.01 * k, 0.98), ncol=ncol, frameon=False, fontsize=10 * k, markerscale=k, title=spec["title"],
+        groups = spec if spec["kind"] == "groups" else spec.get("circles")
+        if groups is not None:
+            ncol = self.legend_grid(groups, fw)[0]
+            ax.legend(handles=thinner(groups["handles"], k), loc="upper left", bbox_to_anchor=(0.01 * k, 0.98), ncol=ncol, frameon=False, fontsize=10 * k, markerscale=k, title=groups["title"],
                       title_fontsize=11 * k, handlelength=1.0, handleheight=1.0, labelspacing=0.4, columnspacing=1.5, alignment="left")
-        elif spec["kind"] == "colorbar":
+        if spec["kind"] == "colorbar":
             from matplotlib.cm import ScalarMappable
             from matplotlib.colors import Normalize
             cax = fig.add_axes([0.5 * k / fw, 0.45 * k / fh, min(0.4 * fw, 8.0) * k / fw, 0.2 * k / fh])
             cb = fig.colorbar(ScalarMappable(norm=Normalize(spec["vmin"], spec["vmax"]), cmap=spec["cmap"]), cax=cax, orientation="horizontal")
             cb.set_label(f"{spec['gene']}   ({spec['units']})", fontsize=11 * k)
             cb.ax.tick_params(labelsize=10 * k)
-        else:
+        elif spec["kind"] == "genes":
             ax.legend(handles=thinner([Line2D([0], [0], marker="o", linestyle="", color=color, label=f"{g} ({name})   {rng}") for g, color, name, rng in spec["rows"]], k),
                       loc="upper left", bbox_to_anchor=(0.01 * k, 0.98), frameon=False, fontsize=10 * k, markerscale=k, alignment="left")
 
@@ -799,6 +863,15 @@ class ExportsMixin:
             m = (lay["x"] >= xl[0]) & (lay["x"] <= xl[1]) & (lay["y"] >= yl[0]) & (lay["y"] <= yl[1])
             x, y, rgb = lay["x"][m], lay["y"][m], lay["rgb"][m]
             shown = rgb if pc.cell_alpha >= 0.999 else np.rint(rgb * pc.cell_alpha + np.asarray(pc.bgcolor) * (1.0 - pc.cell_alpha))      # (dimmed, as on the screen)
+            if lay.get("ring") is not None:            # (the Mixed view's circled cells: the dot, and its circle outside it, as on the screen)
+                if len(x):
+                    ring = lay["ring"][m]
+                    if pc.cell_alpha < 0.999:
+                        ring = np.rint(ring * pc.cell_alpha + np.asarray(pc.bgcolor) * (1.0 - pc.cell_alpha))
+                    d = dot_mm * pts_per_mm
+                    lw = ring_width(d)
+                    ax.scatter(x, y, c=shown / 255.0, edgecolors=ring / 255.0, s=(d + lw) ** 2, linewidths=lw)
+                continue
             marks = lay["marks"][m] if lay.get("marks") is not None else None         # (a marker code for each cell: the shape of its group)
             # (in an SVG the gray cells, many thousands of them, are pictures: a vector dot apiece would make the file huge. They are told by
             # their color, so that the gray ones of a layer that is mostly colored, or the other way round, are found too.)

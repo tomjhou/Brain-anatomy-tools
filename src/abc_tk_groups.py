@@ -124,7 +124,7 @@ class GroupTree:
     # ---- what is painted
 
     def units(self):
-        return self.owner.parse_units()[0] if self.owner.mode == "single" else []
+        return self.owner.parse_units()[0] if self.owner.mode in ("single", "hybrid") else []
 
     def states(self):
         """(painted: {node: rgb}, covered: {node: rgb of the painted group above}, partial: set of nodes with something painted below)"""

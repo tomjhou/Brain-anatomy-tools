@@ -432,7 +432,7 @@ class AnalyzeWindow:
         # where each tab's genes come from: Expression starts as the viewer's colouring is, Selectivity on the imputed genes (a dataset of the user's own
         # has none)
         can_impute = viewer.own is None
-        self.var_source = {"expression": tk.StringVar(top, "imputed" if can_impute and viewer.mode == "imputed" else "panel"),
+        self.var_source = {"expression": tk.StringVar(top, "imputed" if can_impute and viewer.imputed_now() else "panel"),
                            "selectivity": tk.StringVar(top, "imputed" if can_impute else "panel")}
         self.source_shown = {tab: var.get() for tab, var in self.var_source.items()}
 

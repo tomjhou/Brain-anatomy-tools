@@ -6,7 +6,8 @@ viewer launcher, the settings window), so this file has no start-up side effects
 
     outcome = prompt_startup_panel_tk(out_folder, abc_cache, helpers)
 
-`outcome` is (action, cell_type_selection, load_folder, out_folder) with action 'new_run', 'load_existing', 'own_dataset' or 'all_neurons' (make
+`outcome` is (action, cell_type_selection, load_folder, out_folder) with action 'new_run', 'load_existing', 'own_dataset', 'sequencing' (load_folder is then its key in
+abc_tk_sequencing.DATASETS) or 'all_neurons' (make
 the "All neurons" project: every neuron, every section, with no UMAP; an existing one comes back with its folder as load_folder), or None if
 the window was closed or Exit was clicked. The cell type is None for a new run (not chosen yet) and unused for an existing one (the run says which it is).
 """
@@ -454,17 +455,22 @@ def show_dataset_info(root, chosen, abc_cache):
     table = tk.Frame(body, bg="#c8c8c8")                            # (what shows between the cells: the table's lines)
     table.pack()
     brains = list(abc_core.DATASETS.values())
-    rows = [("", tuple(d.title.split(" (")[0] for d in brains))] + list(abc_core.DATASET_FACTS)
-    here = tuple(dataset_on_disk(abc_cache, d) for d in brains)
+    import abc_tk_sequencing
+    extra = list(abc_tk_sequencing.DATASETS.values())               # (after the brains, a column each: they are not brains with sections, but in the dropdown too)
+    rows = [("", tuple(d.title.split(" (")[0] for d in brains) + tuple(d.short for d in extra))]
+    rows += [(what, tuple(values) + tuple(d.facts.get(what, "—") for d in extra)) for what, values in abc_core.DATASET_FACTS]
+    here = tuple(dataset_on_disk(abc_cache, d) for d in brains) + tuple("Yes" if abc_tk_sequencing.prepared_raw(d) else "No" for d in extra)
+    keys = [d.directory for d in brains] + [d.key for d in extra]
     if all(here):
         rows.append(("On this computer", here))
     for r, (what, values) in enumerate(rows):
         for c, text in enumerate((what,) + tuple(values)):
             bold = r == 0 or c == 0
-            bg = "#dce9f7" if c and brains[c - 1].directory == chosen else "#ececec" if bold else "white"
+            bg = "#dce9f7" if c and keys[c - 1] == chosen else "#ececec" if bold else "white"
             tk.Label(table, text=text, bg=bg, fg="black", anchor="w", justify=tk.LEFT, padx=10, pady=4, wraplength=0 if c == 0 else 260,
                      font=("Segoe UI", 10, "bold" if bold else "normal")).grid(row=r, column=c, sticky="nsew", padx=(0 if c == 0 else 1, 0), pady=(0 if r == 0 else 1, 0))
-    ttk.Label(body, text="In the Zhuang brains, cells without a cell type have no position either, so they are not shown.\nThe per-cell medians are of a sample of the cells with a type.",
+    ttk.Label(body, text="In the Zhuang brains, cells without a cell type have no position either, so they are not shown.\nThe per-cell medians are of a sample of the cells with a type.\n"
+                         "The Macosko midbrain has the atlas's newer cell types, with other numbers: the midbrain dopamine subclass is 247 there, not 215.",
               foreground="gray30").pack(anchor="w", pady=(10, 0))
     close = ttk.Button(body, text="Close", command=top.destroy)
     close.pack(anchor="e", pady=(10, 0))
@@ -1102,6 +1108,14 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         path = folder / (ALL_NEURONS_FOLDER.replace("_allsections_", f"_{tag}_allsections_") if tag else ALL_NEURONS_FOLDER)
         return path if abc_project.read_project(path) is not None else None
 
+    def open_sequencing():
+        folder = committed_folder()
+        if folder is None:
+            return
+        helpers["remember_recent_output_folder"](folder)
+        result["outcome"] = ("sequencing", None, sequencing[brain_var.get()], folder)
+        root.destroy()
+
     def make_all_neurons(folder):
         helpers["remember_recent_output_folder"](folder)
         result["outcome"] = ("all_neurons", None, None, folder)
@@ -1137,30 +1151,50 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     style.configure(big, font=("Segoe UI", 12), padding=(10, 9), anchor="center")
     # which atlas brain the two buttons under it open (a saved project opens the one it was made from)
     import abc_core
+    import abc_tk_sequencing
     brains = {d.title: key for key, d in abc_core.DATASETS.items()}
+    sequencing = {d.title: key for key, d in abc_tk_sequencing.DATASETS.items()}          # (these have no sections: only the UMAP viewer)
     brain_row = ttk.Frame(outer)
     brain_row.pack(fill=tk.X, pady=(0, 6))
     ttk.Label(brain_row, text="Brain:", font=("Segoe UI", 11)).pack(side=tk.LEFT, padx=(0, 8))
-    brain_var = tk.StringVar(root, abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title)
-    brain_box = ttk.Combobox(brain_row, textvariable=brain_var, values=list(brains) + [MORE_DATASETS], state="readonly", font=("Segoe UI", 11))
-    ttk.Button(brain_row, text="Dataset info", command=lambda: show_dataset_info(root, brains[brain_var.get()], abc_cache)).pack(side=tk.RIGHT, padx=(8, 0))
+
+    def current_title():
+        """The dropdown's choice as it is kept: a sequencing dataset, else the atlas brain of the settings."""
+        ds = abc_tk_sequencing.DATASETS.get(abc_tk_sequencing.chosen[0])
+        return ds.title if ds is not None else abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title
+
+    brain_var = tk.StringVar(root, current_title())
+    brain_box = ttk.Combobox(brain_row, textvariable=brain_var, values=list(brains) + list(sequencing) + [MORE_DATASETS], state="readonly", font=("Segoe UI", 11))
+    ttk.Button(brain_row, text="Dataset info", command=lambda: show_dataset_info(root, brains.get(brain_var.get()) or sequencing[brain_var.get()], abc_cache)).pack(side=tk.RIGHT, padx=(8, 0))
     brain_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
     def brain_chosen(event=None):
         if brain_var.get() == MORE_DATASETS:                        # (not a brain: the list of what else there is, and the brain stays as it was)
-            brain_var.set(abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].title)
+            brain_var.set(current_title())
             brain_box.selection_clear()
             show_more_datasets(root)
             return
-        abc_core.COORD_SETTINGS["dataset"] = brains[brain_var.get()]
-        abc_core.save_coordinate_settings()                         # (remembered for the next start)
+        abc_tk_sequencing.chosen[0] = sequencing.get(brain_var.get())
+        if brain_var.get() in brains:
+            abc_core.COORD_SETTINGS["dataset"] = brains[brain_var.get()]
+            abc_core.save_coordinate_settings()                     # (remembered for the next start)
         brain_box.selection_clear()
+        fit_buttons()
+
+    def fit_buttons():
+        """The two buttons under the dropdown, for what is chosen in it."""
+        umap_only = brain_var.get() in sequencing
+        browse_button.config(text="Open in the UMAP viewer" if umap_only else "Browse All Neurons", command=open_sequencing if umap_only else all_neurons)
+        roi_button.state(["disabled"] if umap_only else ["!disabled"])           # (no sections to choose from)
 
     brain_box.bind("<<ComboboxSelected>>", brain_chosen)
-    ttk.Button(outer, text="Browse All Neurons", style=big, command=all_neurons).pack(fill=tk.X, pady=4)
+    browse_button = ttk.Button(outer, text="Browse All Neurons", style=big, command=all_neurons)
+    browse_button.pack(fill=tk.X, pady=4)
     # choosing ROIs and loading a saved ROI project go together: set apart by space above and below the two
     ttk.Frame(outer, height=22).pack(fill=tk.X)
-    ttk.Button(outer, text="Choose ROI(s) for project", style=big, command=new_run).pack(fill=tk.X, pady=4)
+    roi_button = ttk.Button(outer, text="Choose ROI(s) for project", style=big, command=new_run)
+    roi_button.pack(fill=tk.X, pady=4)
+    fit_buttons()
     ttk.Button(outer, text="Load saved ROI project…", style=big, command=load_existing).pack(fill=tk.X, pady=4)
     ttk.Frame(outer, height=22).pack(fill=tk.X)
     pair = ttk.Frame(outer)                                         # (the two less used ones share a row)

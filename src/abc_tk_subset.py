@@ -206,6 +206,11 @@ def analyze_subset(v):
     if v.run_folder is None:
         messagebox.showwarning("Create subproject", "This viewer has no project folder to keep the subset in.", parent=v.root)
         return
+    most = getattr(v.own, "max_subset_cells", None)
+    if most is not None and int(mask.sum()) > most:
+        messagebox.showwarning("Create subproject", f"The selected groups have {int(mask.sum()):,} cells. A subproject of this dataset can have at most {most:,}: "
+                               "its genes are held in memory. Switch off some groups and try again.", parent=v.root)
+        return
     n_components = ask_pca_components(v.root, int(mask.sum()), len(names))
     if n_components is None:
         return

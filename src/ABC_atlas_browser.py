@@ -3205,6 +3205,93 @@ def ensure_dataset_downloaded(abc_cache):
     return False
 
 
+def open_sequencing_dataset(ds):
+    """The sequencing dataset `ds` (abc_tk_sequencing.SequencingSet), ready for the viewer. The first time it asks where to keep it, downloads it and makes
+    the files that are read (a few minutes, behind a progress window). None if that was declined, cancelled or failed (which was said)."""
+    import abc_tk_sequencing as sequencing
+    raw = sequencing.prepared_raw(ds)
+    if raw is None:
+        folder, asked = sequencing.location(), False
+        if folder is None:
+            folder, asked = sequencing.ask_location(ds, sequencing.suggest_location(local_drives())), True
+            if folder is None:
+                return None
+            sequencing.set_location(folder)
+
+        def open_cache():
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore', OutdatedManifestWarning)
+                try:
+                    cache = AbcProjectCache.from_cache_dir(folder)
+                except (OSError, botocore.exceptions.BotoCoreError):          # (no connection: what is there may be enough)
+                    cache = AbcProjectCache.from_local_cache(folder)
+            serialize_downloads(cache)
+            return cache
+        cache = run_with_loading_window("Reading the list of the atlas's files...", open_cache)
+        files = ds.files()
+        missing = ccf_files_missing(cache, files)
+        if missing:
+            size = sum(m[2] or 0 for m in missing) / 1e9
+            import centered_dialog
+            if not asked and not centered_dialog.ask_yes_no(f"Download {ds.short}?", f"{size:.1f} GB of the data of {ds.short} is not on this computer yet (roughly "
+                                                            f"{download_time_text(size)}, one time only). Download it now to this folder?\n\n    {folder}"):
+                return None
+            if not ensure_ccf_downloaded(cache, files=files, what=f"data of {ds.short}"):
+                show_error_dialog("Not downloaded", f"The data of {ds.short} is not all here yet, so it can't be opened. What has arrived is kept: choose it again to "
+                                                    "carry on (the console window says what went wrong, if anything did).")
+                return None
+        paths = {name: metadata_file_status(cache, directory, name)[0] for directory, name, _kind in files}
+        if not prepare_sequencing_files(ds, paths):
+            return None
+        raw = paths[ds.raw_file]
+    return run_with_loading_window(f"Opening {ds.short}...", lambda: sequencing.SequencingDataset(ds, raw))
+
+
+def prepare_sequencing_files(ds, paths):
+    """Makes the files that a sequencing dataset is read from, in a thread, behind a progress window. False if cancelled; an error is raised."""
+    import abc_tk_sequencing as sequencing
+    import instance_lock
+    import keep_awake
+    lock = instance_lock.Lock("sequencing")
+    if not lock.acquire(f"preparing {ds.short}"):
+        show_error_dialog("Being prepared", f"Another copy of the browser is preparing {ds.short} now. Try again in a few minutes.")
+        return False
+    state = {'fraction': 0.0, 'error': None, 'done': False}
+    restore_cursors = set_wait_cursor_on_open_figures()
+    window, cancel_flag, set_progress = show_processing_dialog(f"Preparing {ds.short}, so that its genes show quickly (a few minutes, one time only).")
+
+    def progress(fraction):
+        state['fraction'] = fraction
+        if cancel_flag['cancelled']:
+            raise InterruptedError
+
+    def worker():
+        try:
+            with keep_awake.keep_awake(f"preparing {ds.short}"):
+                sequencing.prepare(ds, paths, progress)
+        except BaseException as e:
+            state['error'] = e.with_traceback(None)
+        state['done'] = True
+
+    started = time.perf_counter()
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+        while not state['done']:
+            set_progress(state['fraction'])
+            window._set_status("Stopping..." if cancel_flag['cancelled'] else f"{state['fraction'] * 100:.0f}%  ({time.perf_counter() - started:.0f} s)")
+            window.canvas.flush_events()
+            time.sleep(0.05)
+    finally:
+        close_processing_dialog(window)
+        restore_cursors()
+        lock.release()
+    if isinstance(state['error'], InterruptedError):
+        return False
+    if state['error'] is not None:
+        raise state['error']
+    return True
+
+
 def ensure_ccf_downloaded(abc_cache, parent=None, files=None, what="CCF atlas files"):
     """True once every CCF file (or each of `files`, as in RECON_FILES) is in the local cache. They come with the first download
     (start_atlas_prefetch), so this is a repair, for a file deleted or damaged since: it is downloaded again, without asking, behind a
@@ -8260,6 +8347,29 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
         return
 
     from abc_tk_own import read_project, reopen_own_project
+    import abc_tk_sequencing
+    sequencing_key = load_existing_folder if startup_action == 'sequencing' else (
+        abc_tk_sequencing.project_key(load_existing_folder) if startup_action == 'load_existing' else None)
+    if sequencing_key is not None:
+        # A sequencing dataset of the atlas, from the launch screen or its saved project: the UMAP viewer without sections, its genes read from the disk.
+        try:
+            own = open_sequencing_dataset(abc_tk_sequencing.DATASETS[sequencing_key])
+            if own is None:
+                return
+            project_folder = Path(load_existing_folder) if startup_action == 'load_existing' else abc_tk_sequencing.project_folder(out_folder, own.ds)
+            run_with_loading_window("Opening the project folder...", lambda: abc_tk_sequencing.write_project(project_folder, own))
+        except Exception as e:
+            show_error_dialog("Could not open the dataset", f"{type(e).__name__}: {e}")
+            return
+        core_record_run_opened(project_folder)
+        selection_confirmed_at = time.perf_counter()                 # (log_status counts the time from here)
+        log_status(f"Opening {own.ds.short} in the UMAP viewer (project folder {project_folder})...")
+        try:
+            show_own_dataset_window(own, abc_cache, project_folder)
+        except Exception as e:
+            log_status(f"Could not open the UMAP viewer: {e}")
+        log_status("UMAP viewer closed.")
+        return
     if startup_action == 'load_existing':
         core_record_run_opened(load_existing_folder)                 # (the Load Existing list starts on the run opened last)
     if startup_action == 'load_existing' and read_project(load_existing_folder) is not None:

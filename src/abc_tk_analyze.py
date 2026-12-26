@@ -1215,7 +1215,22 @@ class AnalyzeWindow:
                 matrix = v.adata.layers["counts"] if v.own is None else None
                 means_of = (lambda c, n: group_means_panel(matrix, c, n)) if v.own is None else v.own.group_means      # (a dataset of the user's own: its normalized values)
 
+            every_level = getattr(v.own, "group_means_levels", None)          # (a sequencing dataset: read from the disk once for all the levels, and kept)
+            disk = v.own.means_file(fingerprint) if every_level is not None else None
+            loaded = load_saved_means(disk, uniques_of) if disk is not None and scope is None else None
+            if loaded is not None:
+                self.means_cache[key] = loaded
+                return loaded
+
             def work(progress, cancelled):
+                if every_level is not None:
+                    means = every_level({k: (c, len(u_)) for k, (c, u_) in by_level.items()}, progress, cancelled)
+                    if means is None:
+                        return None
+                    data = {"names": names, "levels": {k: {"means": means[k], "uniques": uniques_of[k], "counts": counts_of[k]} for k in means}}
+                    if scope is None:
+                        save_means(disk, data)
+                    return data
                 return {"names": names, "levels": {k: {"means": means_of(c, len(u_)), "uniques": uniques_of[k], "counts": counts_of[k]}
                                                    for k, (c, u_) in by_level.items()}}
         self.start_means(work, key, meta)

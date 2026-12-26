@@ -330,7 +330,7 @@ OTHER_DATASETS = (
         ("HMBA subcortex, Xenium", "Marmoset", "Subcortex", 5_580_065, 300, "1 / 47", 1.1, "HMBA-Subcortex-Spatial-Marmoset"))),
     ("Single-cell sequencing", "nearly every gene, but no section maps", (
         ("Allen whole mouse brain, 10x", "Mouse", "Whole brain", 4_059_388, 32_285, "", 150.8, "WMB_dataset"),
-        ("Macosko whole mouse brain, 10x", "Mouse", "Whole brain", 3_736_281, 21_205, "55", 22.7, "Consensus-WMB-dataset"),
+        ("Macosko whole mouse brain, 10x", "Mouse", "Whole brain (its midbrain can be opened: see the Brain list)", 3_736_281, 21_205, "55", 22.7, "Consensus-WMB-dataset"),
         ("Aging mouse brain, 10x", "Mouse", "Selected regions; adult and aged", 1_162_565, 32_285, "108", 13.9, "Zeng_Aging_Mouse_dataset"),
         ("Developing visual cortex, 10x", "Mouse", "Visual cortex; embryo to adult", 568_654, 32_285, "53", 7.3, "Dev-Mouse-Vis-Cortex-dataset"),
         ("Siletti whole human brain, 10x", "Human", "Whole brain", 3_369_219, 59_357, "4", 37.6, "WHB_dataset"),
@@ -1814,6 +1814,37 @@ class _CsrColumnReader:
         return out
 
 
+class _H5CsrReader:
+    """The same matrix as _CsrColumnReader reads, by blocks of cells through h5py: for a file that is stored compressed (the sequencing datasets). It has
+    no `column`: looking for one gene would mean unpacking all of the file."""
+
+    def __init__(self, path, group):
+        import h5py
+        self.file = h5py.File(path, "r")
+        g = self.file[group]
+        if not isinstance(g, h5py.Group) or g.attrs.get("encoding-type") != "csr_matrix":
+            raise ValueError("not a CSR matrix")
+        self.n_rows = int(g.attrs["shape"][0])
+        self.indptr = g["indptr"][:].astype(np.int64)
+        self.indices, self.data = g["indices"], g["data"]
+        self.nnz = int(self.indptr[-1])
+        if len(self.indptr) != self.n_rows + 1:
+            raise ValueError("indptr does not fit the shape")
+
+    def read(self, which, a, b):
+        return which[a:b]
+
+
+def csr_source(path, group="X"):
+    """A reader (n_rows, indptr, nnz, read(indices or data, a, b)) of the CSR matrix `group` of an .h5ad file, compressed or not."""
+    try:
+        return _CsrColumnReader(path, group)
+    except ValueError as e:
+        if str(e) == "not a CSR matrix":
+            raise
+        return _H5CsrReader(path, group)
+
+
 # ---- The by-gene copy of the raw counts. The raw counts file keeps each cell's values together, so one gene's values for all the cells means
 # looking through every gene number in the file (2.5 GB: _CsrColumnReader), which is slow when the file is not in the computer's file cache (the
 # first gene shown in a while, on a hard drive tens of seconds). The copy keeps each gene's values together instead (a column-ordered matrix,
@@ -1883,7 +1914,7 @@ class _ByGeneReader:
 def by_gene_size_needed(path, group="X"):
     """Bytes the by-gene copy takes (8 per stored value), from the file's own description; None if it is not a CSR matrix that can be read."""
     try:
-        r = _CsrColumnReader(path, group)
+        r = csr_source(path, group)
     except Exception:
         return None
     return r.nnz * 8 + 1_000_000
@@ -1893,10 +1924,10 @@ def build_by_gene_copy(path, group="X", progress=None, chunk=16_000_000):
     """Builds the by-gene copy of `group` of the .h5ad file `path` (see BY_GENE_VERSION). `progress(fraction)` is called as it goes.
     Two passes through the file: how many values each gene has (so where each gene's stretch starts), then the values, a block of cells at
     a time, each block's values sorted by gene (stably: the cells stay in order) and written to their genes' stretches. Returns the folder.
-    Raises if the file can't be read this way (_CsrColumnReader). The caller makes sure only one copy of the app builds it at a time."""
+    Raises if the file can't be read this way (csr_source). The caller makes sure only one copy of the app builds it at a time."""
     import shutil
     path = Path(path)
-    src = _CsrColumnReader(path, group)
+    src = csr_source(path, group)
     n_rows, nnz = src.n_rows, src.nnz
     with __import__("h5py").File(path, "r") as f:
         n_cols = int(f[group].attrs["shape"][1])
@@ -1933,7 +1964,7 @@ def build_by_gene_copy(path, group="X", progress=None, chunk=16_000_000):
         cols = src.read(src.indices, a, b)
         vals = src.read(src.data, a, b)
         rows = np.repeat(np.arange(r0, r1, dtype=np.int32), np.diff(indptr[r0:r1 + 1]))
-        order = np.argsort(cols, kind="stable")
+        order = np.argsort(cols.astype(np.int16) if n_cols < 32_768 else cols, kind="stable")          # (16-bit numbers sort several times faster)
         cols, rows, vals = cols[order], rows[order], vals[order]
         per = np.bincount(cols, minlength=n_cols)[:n_cols]
         at = 0

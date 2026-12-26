@@ -41,6 +41,7 @@ EXPRESSION_DOT_AREA = {False: 4.0, True: 1.5}      # the dots of a per-cell plot
 SELECTIVITY_DOT_AREA = {False: 16.0, True: 5.0}    # ... and of a Selectivity plot (500 panel genes, but 8,000 imputed ones)
 DEFAULT_RADIUS_MM = 1.0          # Selectivity, "Radius from centroid": the radius the box starts with
 MIN_SIDE_FRACTION = 0.1          # ... a group has a centroid on each side of the brain that holds at least this share of its cells
+LISTED_GROUPS_LINES = 4          # Selectivity: the height of the box that lists the groups within the radius (it scrolls)
 MAX_LEGEND_GROUPS = 15           # a per-cell plot has a legend up to this many groups
 POINT_ALPHA = 0.5
 
@@ -196,10 +197,28 @@ def target_list(target):
     return [int(t) for t in np.atleast_1d(target)]
 
 
-def other_group_sizes(counts, target, min_cells=MIN_GROUP_CELLS):
-    """The cell counts of the groups other than `target` (one group or several) that have at least `min_cells` cells, largest first (the order Selectivity takes them in)."""
+def other_groups(counts, target, min_cells=MIN_GROUP_CELLS):
+    """The groups (indexes) other than `target` (one group or several) that have at least `min_cells` cells, largest first (the order Selectivity takes them in)."""
     own = set(target_list(target))
-    return [int(counts[g]) for g in np.argsort(-counts, kind="stable") if int(g) not in own and counts[g] >= min_cells]
+    return [int(g) for g in np.argsort(-counts, kind="stable") if int(g) not in own and counts[g] >= min_cells]
+
+
+def other_group_sizes(counts, target, min_cells=MIN_GROUP_CELLS):
+    """The cell counts of other_groups, in the same order."""
+    return [int(counts[g]) for g in other_groups(counts, target, min_cells)]
+
+
+def group_number(name):
+    """The number a group's name begins with ('123 Name' -> '123'), or the whole name where it has none."""
+    name = str(name).strip()
+    m = re.match(r"\d+", name)
+    return m[0] if m else name
+
+
+def groups_note(numbers, k):
+    """The list of the groups within the radius, largest first: the `k` compared with, then the rest."""
+    parts = (("Used", numbers[:k]), ("Not used", numbers[k:]))
+    return "\n".join(f"{title}: {', '.join(part)}" for title, part in parts if part)
 
 
 def selectivity_values(means, counts, target, k, floor=SELECTIVITY_FLOOR, min_cells=MIN_GROUP_CELLS):
@@ -207,7 +226,7 @@ def selectivity_values(means, counts, target, k, floor=SELECTIVITY_FLOOR, min_ce
     mean among the `k` largest other groups with at least `min_cells` cells (`floor` is added to both, so that a gene the others do not express at
     all has a large ratio, not an infinite one). `means`: genes x groups; `counts`: the cells of each group."""
     own = target_list(target)
-    others = [int(g) for g in np.argsort(-counts, kind="stable") if int(g) not in own and counts[g] >= min_cells][:k]
+    others = other_groups(counts, own, min_cells)[:k]
     if len(own) == 1:
         x = means[:, own[0]].astype(float)
     else:                                                     # several groups, combined: the mean of all their cells (each group's mean weighted by its cells)
@@ -410,7 +429,7 @@ class AnalyzeWindow:
         top.minsize(900, 600)
         body = ttk.Frame(top, padding=8)
         body.pack(fill=tk.BOTH, expand=True)
-        side = ttk.Frame(body, width=290)
+        side = ttk.Frame(body, width=325)
         side.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
         side.pack_propagate(False)
 
@@ -446,17 +465,17 @@ class AnalyzeWindow:
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Expression")
         self.source_radios(page, "expression")
-        ttk.Label(page, text="Genes, separated by commas: the first is plotted along x, the second up y.", foreground="gray30", wraplength=250).pack(anchor="w")
+        ttk.Label(page, text="Genes, separated by commas: the first is plotted along x, the second up y.", foreground="gray30", wraplength=285).pack(anchor="w")
         self.var_genes = tk.StringVar(top, viewer.var_gene.get())
         self.genes_entry = ttk.Entry(page, textvariable=self.var_genes)
         self.genes_entry.pack(fill=tk.X, pady=(2, 0))
         self.var_genes_hint = tk.StringVar(top, "")
-        self.genes_hint = ttk.Label(page, textvariable=self.var_genes_hint, foreground="#b3261e", wraplength=250, justify=tk.LEFT)     # (under the box, where it is seen; the status is at the foot of the window)
+        self.genes_hint = ttk.Label(page, textvariable=self.var_genes_hint, foreground="#b3261e", wraplength=285, justify=tk.LEFT)     # (under the box, where it is seen; the status is at the foot of the window)
         self.var_main_only = tk.BooleanVar(top, False)
         self.chk_main_only = ttk.Checkbutton(page, text="Only the groups in the"+chr(10)+"main window", variable=self.var_main_only, command=self.update_labels)
         self.chk_main_only.pack(anchor="w", pady=(8, 0))
         self.var_cells_of = tk.StringVar(top, "")
-        self.cells_of_label = ttk.Label(page, textvariable=self.var_cells_of, foreground="gray30", wraplength=250, justify=tk.LEFT)
+        self.cells_of_label = ttk.Label(page, textvariable=self.var_cells_of, foreground="gray30", wraplength=285, justify=tk.LEFT)
         self.cells_of_label.pack(anchor="w")
         # (the scale, and the two boxes about the dots of the Expression plot: Selectivity has no use for them)
         scale_row = ttk.Frame(page)
@@ -501,13 +520,13 @@ class AnalyzeWindow:
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Selectivity")
         self.source_radios(page, "selectivity")
-        ttk.Label(page, text="Group number or name (several are combined):", foreground="gray30", wraplength=250).pack(anchor="w")
+        ttk.Label(page, text="Group number or name (several are combined):", foreground="gray30", wraplength=285).pack(anchor="w")
         self.var_groups = tk.StringVar(top, viewer.var_ids.get())
         self.groups_entry = ttk.Entry(page, textvariable=self.var_groups)
         self.groups_entry.pack(fill=tk.X, pady=(2, 0))
         self.var_groups_hint = tk.StringVar(top, "")
-        self.groups_hint = ttk.Label(page, textvariable=self.var_groups_hint, foreground="#b3261e", wraplength=250, justify=tk.LEFT)     # (under the box: why it is red)
-        self.mark_label = ttk.Label(page, text="Genes to mark in red, separated by commas:", foreground="gray30", wraplength=250, justify=tk.LEFT)
+        self.groups_hint = ttk.Label(page, textvariable=self.var_groups_hint, foreground="#b3261e", wraplength=285, justify=tk.LEFT)     # (under the box: why it is red)
+        self.mark_label = ttk.Label(page, text="Genes to mark in red, separated by commas:", foreground="gray30", wraplength=285, justify=tk.LEFT)
         self.mark_label.pack(anchor="w", pady=(8, 0))
         self.var_sel_genes = tk.StringVar(top, viewer.var_gene.get())
         self.sel_genes_entry = ttk.Entry(page, textvariable=self.var_sel_genes)
@@ -525,26 +544,34 @@ class AnalyzeWindow:
         self.radio_radius = ttk.Radiobutton(radius_row, text="Radius from centroid:", value="radius", variable=self.var_scope, command=self.scope_changed)
         self.radio_radius.pack(side=tk.LEFT)
         self.var_radius = tk.StringVar(top, f"{DEFAULT_RADIUS_MM:g}")
-        self.radius_entry = ttk.Entry(radius_row, textvariable=self.var_radius, width=5)
-        self.radius_entry.pack(side=tk.LEFT, padx=(4, 4))
+        self.radius_entry = ttk.Entry(radius_row, textvariable=self.var_radius, width=4)
+        self.radius_entry.pack(side=tk.LEFT, padx=(2, 1))
         ttk.Label(radius_row, text="mm").pack(side=tk.LEFT)
         if not has_positions:
             self.radio_radius.state(["disabled"])
             self.radius_entry.state(["disabled"])
         from abc_tk_umap import HoverTip
         for w in (self.radio_radius, self.radius_entry):
-            HoverTip(w, lambda: "The group against the other cells of the project within this distance of the group's centroid "
+            HoverTip(w, lambda: "The group against the other cells of the project within this distance, in millimeters (1 mm = 1000 microns), of the group's centroid "
                                 "(in three dimensions; a group on both sides of the brain has a centroid on each side)."
                                 if has_positions else "The positions of the cells are not known for this dataset.")
         self.var_radius.trace_add("write", lambda *a: (self.radius_entry.configure(foreground=""), self.scope_changed()))
         self.radius_entry.bind("<Return>", lambda ev: self.analyze())
-        ttk.Label(page, text="Compared with the largest other groups:", foreground="gray30", wraplength=250, justify=tk.LEFT).pack(anchor="w", pady=(8, 0))
+        ttk.Label(page, text="Largest other groups to use:", foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w", pady=(8, 0))
         self.var_slider = tk.DoubleVar(top, 50.0)
         self.slider_touched = False             # (until it is moved, the slider keeps to DEFAULT_OTHER_GROUPS whatever the group type and group)
         slider = ttk.Scale(page, from_=0, to=100, variable=self.var_slider, orient=tk.HORIZONTAL, command=lambda v: self.slider_moved())
         slider.pack(fill=tk.X)
         self.var_others = tk.StringVar(top, "")
-        ttk.Label(page, textvariable=self.var_others, foreground="gray30", wraplength=250, justify=tk.LEFT).pack(anchor="w")
+        ttk.Label(page, textvariable=self.var_others, foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w")
+        # the groups within the radius, by number (a box that scrolls: there can be a hundred, and the buttons below must stay in the window)
+        self.others_box = ttk.Frame(page)
+        self.others_list = tk.Text(self.others_box, height=LISTED_GROUPS_LINES, width=1, wrap="word", font="TkDefaultFont", foreground="gray30",
+                                   relief="flat", borderwidth=0, highlightthickness=0, padx=3, pady=1, state="disabled")
+        others_scroll = ttk.Scrollbar(self.others_box, orient=tk.VERTICAL, command=self.others_list.yview)
+        self.others_list.configure(yscrollcommand=others_scroll.set)
+        others_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.others_list.pack(side=tk.LEFT, fill=tk.X, expand=True)
         for var, entry in ((self.var_groups, self.groups_entry), (self.var_genes, self.genes_entry), (self.var_sel_genes, self.sel_genes_entry)):
             var.trace_add("write", lambda *a, e=entry: (e.configure(foreground=""), self.update_labels()))
             entry.bind("<Return>", lambda ev: self.analyze())
@@ -555,10 +582,12 @@ class AnalyzeWindow:
 
         self.btn_analyze = ttk.Button(side, text="Analyze", command=self.analyze)
         self.btn_analyze.pack(fill=tk.X, pady=(10, 0))
-        ttk.Button(side, text="Save graph", command=self.save_graph).pack(fill=tk.X, pady=(6, 0))
-        ttk.Button(side, text="Export CSV", command=self.export_csv).pack(fill=tk.X, pady=(6, 0))
+        row = ttk.Frame(side)                   # (side by side: the room is needed for the text below them)
+        row.pack(fill=tk.X, pady=(6, 0))
+        ttk.Button(row, text="Save graph", command=self.save_graph).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+        ttk.Button(row, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
         self.var_status = tk.StringVar(top, "")
-        ttk.Label(side, textvariable=self.var_status, foreground="gray30", wraplength=270, justify=tk.LEFT).pack(anchor="w", pady=(10, 0))
+        ttk.Label(side, textvariable=self.var_status, foreground="gray30", wraplength=305, justify=tk.LEFT).pack(anchor="w", pady=(10, 0))
 
         right = ttk.Frame(body)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -763,6 +792,18 @@ class AnalyzeWindow:
         else:
             self.genes_hint.pack_forget()
 
+    def show_others_list(self, text):
+        """The box listing the groups within the radius (nothing hides it)."""
+        if text != self.others_list.get("1.0", "end-1c"):
+            self.others_list.configure(state="normal")
+            self.others_list.delete("1.0", tk.END)
+            self.others_list.insert("1.0", text)
+            self.others_list.configure(state="disabled")
+        if text:
+            self.others_box.pack(fill=tk.X, pady=(4, 0))
+        else:
+            self.others_box.pack_forget()
+
     def show_groups_hint(self, text):
         """The note under the Selectivity group box, saying why it is red (cleared when the box is edited)."""
         self.var_groups_hint.set(text)
@@ -806,6 +847,8 @@ class AnalyzeWindow:
             self.var_slider.set(slider_for_groups(DEFAULT_OTHER_GROUPS, n_others))
         k = other_groups_used(self.var_slider.get(), n_others)
         smallest = sizes[k - 1] if sizes else 0
+        # (the groups near this one are listed; the whole project's would be too many)
+        self.show_others_list(groups_note([group_number(uniques[g]) for g in other_groups(counts, chosen)], k) if scope is not None else "")
         if scope is not None and not sizes:
             self.var_others.set(f"No other group has {MIN_GROUP_CELLS} cells within {scope['radius']:g} mm ({scope['near']:,} other cells there): use a larger radius.")
             return
@@ -1242,7 +1285,7 @@ class AnalyzeWindow:
         self.plot_level = self.v.level_names[level]
         self.plot_scale = None
         self.plot_genes = None                              # (a selectivity plot is of every gene: the names have its groups instead)
-        self.plot_groups = [(re.match(r"^\s*(\d+)", str(uniques[t])) or [None, str(uniques[t]).strip()])[1] for t in target_list(target)]
+        self.plot_groups = [group_number(uniques[t]) for t in target_list(target)]
         self.home_view = None
         self.hover = None
         self.hover_group = None
@@ -1278,7 +1321,7 @@ class AnalyzeWindow:
         ax.set_xlabel(f"{unit} in {label}")
         ax.set_ylabel(textwrap.fill(f"ratio to the highest of the {used} largest other {plural(self.v.level_names[level])}", 42))
         scope_text = s.get("scope_text", "")
-        ax.set_title(textwrap.fill(f"{len(x):,} genes: {label}" + (f", against the cells {scope_text}" if scope_text else ""), 70))
+        ax.set_title(textwrap.fill(f"{len(x):,} genes: {label}" + (f", against the cells {scope_text}" if scope_text else ""), 60))
         ax.grid(True, alpha=0.25, which="both")
         self.hover = {"kind": "genes", "x": x, "y": y, "names": names}
         self.table = pd.DataFrame({"gene": names, ax.get_xlabel().replace("\n", " "): x, ax.get_ylabel().replace("\n", " "): y})

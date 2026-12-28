@@ -1021,16 +1021,18 @@ class ExportsMixin:
         level, targets = chosen
         h = self.host
         mixed = level is None
-        if mixed:        # (groups of several levels: each against all the other cells; a reference group is named at one level, so it is not offered)
+        if mixed:        # (groups of several levels: a reference group is named at one level, so it is not offered)
             ids_arr, targets, gids = self.mixed_membership(targets)
             level, level_name = "mixed", "Group"
             tag = lambda t: gids[t].replace(":", "")
-            choice = {"mode": "others", "reference": None}
+            choice = h["prompt_deg_comparison_mode"](self.root, f"DEGs for {', '.join(gids[t] for t in targets)}", level_name,
+                                                     n_selected=len(targets), allow_reference=False)
         else:
             level_name = LEVEL_LONG[level]
             ids_arr = self.level_ids(level)
             tag = core.key_text
-            choice = h["prompt_deg_comparison_mode"](self.root, f"DEGs for {level_name} {', '.join(core.typed_text(t) for t in targets)}", level_name)
+            choice = h["prompt_deg_comparison_mode"](self.root, f"DEGs for {level_name} {', '.join(core.typed_text(t) for t in targets)}", level_name,
+                                                     n_selected=len(targets))
         if choice is None:
             self.var_status.set("DEG export cancelled.")
             return
@@ -1039,13 +1041,40 @@ class ExportsMixin:
         if not eff:
             self.var_status.set(f"Every entered {level_name.lower()} ID equals the reference ({reference}); nothing to compare.")
             return
+        if mode == "each_other" and len(eff) < 2:
+            self.var_status.set("Comparing the groups with each other needs at least 2 groups.")
+            return
         adata, sc, has_counts = self.adata, h["sc"], self.has_counts
         imputed_full = self.imputed_for_export()
-        token = safe_token(f"{level}_{'-'.join(tag(t) for t in eff)}" + (f"_vsRef{reference}" if mode == "reference" else ""), level)
+        token = safe_token(f"{level}_{'-'.join(tag(t) for t in eff)}"
+                           + {"reference": f"_vsRef{reference}", "each_other": "_vsEachOther"}.get(mode, ""), level)
         paths = self.ask_csv_paths("DE genes", "DEG", token, has_counts, imputed_full is not None)
         if paths is None:
             self.var_status.set("DEG export cancelled.")
             return
+
+        label = (lambda t: gids[t]) if mixed else core.group_id_value
+
+        def compared(data, ids, t, base):
+            """The DE table of group `t` against the cells the chosen mode compares it with, or None if either side has no cells."""
+            if mode == "reference":
+                keep = core.in_group(ids, t) | (ids == reference)
+            elif mode == "each_other":
+                keep = np.zeros(len(ids), dtype=bool)
+                for u in eff:
+                    keep |= core.in_group(ids, u)
+            else:
+                keep = None
+            comp, gm = (data, core.in_group(ids, t)) if keep is None else (data[keep], core.in_group(ids[keep], t))
+            if not gm.any() or gm.all():
+                return None
+            df = h["compute_de_genes"](comp, gm, log1p_base=base)
+            df.insert(0, "group_id", label(t))
+            if mode == "reference":
+                df.insert(1, "reference_id", reference)
+            elif mode == "each_other":
+                df.insert(1, "compared_with", " + ".join(str(label(u)) for u in eff if u != t))
+            return df
 
         def work():
             written, skipped = [], []
@@ -1053,20 +1082,7 @@ class ExportsMixin:
                 m = self.counts_adata()
                 sc.pp.normalize_total(m)
                 sc.pp.log1p(m)
-                frames = []
-                for t in eff:
-                    if mode == "reference":
-                        pair = core.in_group(ids_arr, t) | (ids_arr == reference)
-                        comp, gm = m[pair], core.in_group(ids_arr[pair], t)
-                    else:
-                        comp, gm = m, core.in_group(ids_arr, t)
-                    if not gm.any() or gm.all():
-                        continue
-                    df = h["compute_de_genes"](comp, gm, log1p_base=None)
-                    df.insert(0, "group_id", gids[t] if mixed else core.group_id_value(t))
-                    if mode == "reference":
-                        df.insert(1, "reference_id", reference)
-                    frames.append(df)
+                frames = [df for df in (compared(m, ids_arr, t, None) for t in eff) if df is not None]
                 if frames:
                     out = pd.concat(frames, ignore_index=True)
                     path = paths["merfish"]
@@ -1082,20 +1098,7 @@ class ExportsMixin:
                 if found.any():
                     sub = h["materialize_subset"](imputed_full, pos[found])
                     iid = ids_arr[found]
-                    frames = []
-                    for t in eff:
-                        if mode == "reference":
-                            pair = core.in_group(iid, t) | (iid == reference)
-                            comp, gm = sub[pair], core.in_group(iid[pair], t)
-                        else:
-                            comp, gm = sub, core.in_group(iid, t)
-                        if not gm.any() or gm.all():
-                            continue
-                        df = h["compute_de_genes"](comp, gm, log1p_base=2)
-                        df.insert(0, "group_id", gids[t] if mixed else core.group_id_value(t))
-                        if mode == "reference":
-                            df.insert(1, "reference_id", reference)
-                        frames.append(df)
+                    frames = [df for df in (compared(sub, iid, t, 2) for t in eff) if df is not None]
                     if frames:
                         out = pd.concat(frames, ignore_index=True)
                         path = paths["imputed"]
@@ -1116,8 +1119,10 @@ class ExportsMixin:
             written, skipped = res
             if written:
                 summary = "; ".join(f"{p.name} ({n} rows, {k} of {len(eff)} IDs)" for p, n, k in written)
-                msg = (f"Exported {summary}" + (f" vs. reference {level_name.lower()} {reference}" if mode == "reference" else "")
-                       + f" to {', '.join(sorted({str(p.parent) for p, _n, _k in written}))}." + (" Each group against all the other cells." if mixed else ""))
+                versus = f" vs. reference {level_name.lower()} {reference}" if mode == "reference" else ""
+                after = {"each_other": " Each group against the other chosen groups together.",
+                         "others": " Each group against all the other cells." if mixed else ""}.get(mode, "")
+                msg = f"Exported {summary}{versus} to {', '.join(sorted({str(p.parent) for p, _n, _k in written}))}.{after}"
                 if skipped:
                     msg += f" Skipped: {'; '.join(skipped)}."
                 self.var_status.set(msg)

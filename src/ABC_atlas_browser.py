@@ -5914,14 +5914,18 @@ def leiden_failure_message(exc):
     return "\n".join(lines)
 
 
-def prompt_deg_comparison_mode(parent_window, title, level_name):
+def prompt_deg_comparison_mode(parent_window, title, level_name, n_selected=None, allow_reference=True):
     """Modal dialog for the interactive UMAP viewer's 'Export DEGs' button,
-    offering two comparison modes: each specified ID versus every other
+    offering three comparison modes: each specified ID versus every other
     cell (export_de_genes' original, still-default behavior — 'others'),
-    or each specified ID versus one particular reference ID's own cells
-    only ('reference').
+    each specified ID versus one particular reference ID's own cells
+    only ('reference'), or each specified ID versus the cells of the other
+    specified IDs together ('each_other'; offered only when `n_selected`,
+    if given, is at least 2). `allow_reference` False leaves out the
+    reference choice (groups of several levels have no one level to name
+    a reference at).
 
-    Returns {'mode': 'others' or 'reference', 'reference': int or None}
+    Returns {'mode': 'others', 'reference' or 'each_other', 'reference': int or None}
     once OK is clicked with valid input, or None if cancelled (Cancel, the
     window's own close button, or Escape).
 
@@ -5953,16 +5957,24 @@ def prompt_deg_comparison_mode(parent_window, title, level_name):
     level_word_plural = level_word + ('es' if level_word.endswith('s') else 's')
     tk.Radiobutton(dialog, text=f"...selected {level_word_plural} vs others", variable=mode_var,
                    value='others', anchor='w').pack(fill='x', padx=12, pady=(12, 2))
-    tk.Radiobutton(dialog, text=f"...selected {level_word_plural} versus reference", variable=mode_var,
-                   value='reference', anchor='w').pack(fill='x', padx=12, pady=(2, 2))
-
-    ref_frame = tk.Frame(dialog)
-    tk.Label(ref_frame, text=f"Reference {level_word} ID:").pack(side='left')
-    ref_entry = tk.Entry(ref_frame, width=10)
-    ref_entry.pack(side='left', padx=(6, 0))
-    ref_frame.pack(fill='x', padx=32, pady=(0, 12))
+    each_ok = n_selected is None or n_selected >= 2
+    tk.Radiobutton(dialog, text=f"...selected {level_word_plural} vs each other" + ("" if each_ok else " (needs 2 or more)"),
+                   variable=mode_var, value='each_other', anchor='w',
+                   state='normal' if each_ok else 'disabled').pack(fill='x', padx=12, pady=(2, 2))
+    ref_entry = None
+    if allow_reference:
+        tk.Radiobutton(dialog, text=f"...selected {level_word_plural} versus reference", variable=mode_var,
+                       value='reference', anchor='w').pack(fill='x', padx=12, pady=(2, 2))
+        ref_frame = tk.Frame(dialog)
+        tk.Label(ref_frame, text=f"Reference {level_word} ID:").pack(side='left')
+        ref_entry = tk.Entry(ref_frame, width=10)
+        ref_entry.pack(side='left', padx=(6, 0))
+        ref_frame.pack(fill='x', padx=32, pady=(0, 2))
+    tk.Frame(dialog, height=10).pack()
 
     def update_ref_entry_state(*_args):
+        if ref_entry is None:
+            return
         ref_entry.configure(state='normal' if mode_var.get() == 'reference' else 'disabled')
 
     mode_var.trace_add('write', update_ref_entry_state)
@@ -5985,6 +5997,8 @@ def prompt_deg_comparison_mode(parent_window, title, level_name):
                 messagebox.showerror("Invalid reference ID", f"'{raw}' is not a valid integer ID.", parent=dialog)
                 return
             result['value'] = {'mode': 'reference', 'reference': reference}
+        elif mode == 'each_other':
+            result['value'] = {'mode': 'each_other', 'reference': None}
         else:
             result['value'] = {'mode': 'others', 'reference': None}
         dialog.destroy()

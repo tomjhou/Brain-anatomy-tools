@@ -11,7 +11,8 @@ methods below that it needs; the panel passes each on to the tab on show (or to 
   jobs()                              what it is doing in the background: [(what, how to stop it, whether it reads image files)] (all tabs)
   colors()                            the color theme changed (all tabs)
   close()                             the viewer is closing (all tabs)
-A change that Undo can take back goes into viewer.history as ("analysis", (image, what it was, undo())); undo() returns False if it can't."""
+A change that Undo can take back is given to viewer._did("analysis", (image, what it was, undo, redo)): two functions, which return
+False if they can't."""
 import tkinter as tk
 from tkinter import ttk
 

@@ -40,6 +40,11 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
 - **View channels and Z-stacks** Unlike LASX, each channel's brightness and contrast controls are simultaneously visible and usable. 
 - **Z-stacks**: step through the planes, or see them merged: their max projection, or their extended focus (EFI: each pixel from
   the plane where it is sharpest). For an Olympus `.vsi` scanned with EFI, the extended-focus image cellSens saved can be shown too.
+- **Take out bleed-through**: right-click a section > Subtract channels (also in the File menu) adds a channel made of one channel less a part
+  of another, e.g. Cy5 minus 12% of AF555. A slider sets how much, with a preview that follows it and can be zoomed. Only what is above the other channel's background is taken
+  away (estimated from the section, or picked by clicking on unlabelled tissue), so that the result isn't darkened. The arrow keys shift the other channel by a pixel
+  (with Ctrl, or Option on a Mac: half a pixel), where the two don't quite line up. It can be added to one
+  section, or with the same settings to all of a project's (those that have a channel of that name are skipped), with pyramids where they have them. Right-click the section again to readjust or remove the added channel. The original channels are not changed; LAS X doesn't show the new one.
 - **Export a picture** (the Export button) of the channels visible, as PNG, JPEG, TIFF, or SVG with a vector scale bar: the
   whole image or the view on screen, at the resolution you choose, with or without a scale bar.
 - **Annotate**: see the measuring lines, arrows, shapes and text added in LAS X, and add or edit your own.

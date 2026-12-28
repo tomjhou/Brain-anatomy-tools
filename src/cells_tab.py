@@ -386,13 +386,15 @@ class CellsTab(ttk.Frame):
             self.tool_buttons[tool] = b
         row = ttk.Frame(box)
         row.pack(fill=tk.X, pady=(4, 0))
-        self.merge_button = ttk.Button(row, text="Merge", width=7, command=self.merge)
-        self.keep_button = ttk.Button(row, text="Keep", width=7, command=self.keep)
-        self.delete_button = ttk.Button(row, text="Delete", width=7, command=self.delete)
-        undo = ttk.Button(row, text="Undo", width=7, command=self.v.undo_annotation)
+        self.merge_button = ttk.Button(row, text="Merge", width=6, command=self.merge)
+        self.keep_button = ttk.Button(row, text="Keep", width=6, command=self.keep)
+        self.delete_button = ttk.Button(row, text="Delete", width=6, command=self.delete)
+        undo = ttk.Button(row, text="Undo", width=6, command=self.v.undo_annotation)
+        redo = ttk.Button(row, text="Redo", width=6, command=self.v.redo_annotation)
         for b, tip in ((self.merge_button, "Make the selected cells one"),
                        (self.keep_button, "The selected cells are right: no longer marked to check, and left alone by a new search"),
-                       (self.delete_button, "Delete the selected cells (or press Delete)"), (undo, "Undo the last change (Ctrl+Z), and go back to the cell it was to")):
+                       (self.delete_button, "Delete the selected cells (or press Delete)"), (undo, "Undo the last change (Ctrl+Z), and go back to the cell it was to"),
+                       (redo, "Do again what was last undone (Ctrl+Y)")):
             b.pack(side=tk.LEFT, padx=(0, 2), fill=tk.X, expand=True)
             Tooltip(b, tip)
 
@@ -923,7 +925,7 @@ class CellsTab(ttk.Frame):
     def change(self, e, cells):
         """Image e's cells are now `cells`: undoable, and written by the viewer's Save."""
         e.cells_undo = getattr(e, "cells_undo", [])[-49:] + [e.cells]
-        self.v.history = self.v.history[-199:] + [("analysis", (e, "a change to the cells", lambda: self.undo(e)))]
+        self.v._did("analysis", (e, "a change to the cells", lambda: self.undo(e), lambda: self.redo(e, cells)))
         self._changed(e, cells)
 
     def _changed(self, e, cells):
@@ -949,6 +951,14 @@ class CellsTab(ttk.Frame):
                 self._go_to(groups[0], "" if self._unsure(groups[0]) else "Undone.")
             else:
                 self.say("Undone.")
+        return True
+
+    def redo(self, e, cells):
+        """Image e's cells are `cells` again, as they were before Undo (the viewer's Redo came to it)."""
+        e.cells_undo = getattr(e, "cells_undo", [])[-49:] + [e.cells]
+        self._changed(e, cells)
+        if e is self.entry and self.v.analysis.shown:
+            self.say("Redone.")
         return True
 
     def _editable(self):

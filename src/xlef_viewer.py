@@ -89,6 +89,7 @@ import xlef_pyramids        # (pyramids for an experiment that has none: see Xle
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
+import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
 import cells                # (cells marked in the Analysis panel, and their file beside the image)
 import image_export         # (Export: PNG, JPEG, TIFF or SVG of the picture, see XlefViewer.export_image)
@@ -414,7 +415,7 @@ def pyramid_levels(entry):
         for _ in range(16):
             if not path:
                 break
-            level = _pyramid_entry(path)
+            level = _level_of(entry, path, len(out))
             if not isinstance(level, ImageEntry) or level.problem or not level.width:
                 break
             out.append((max(1, round(entry.width / level.width)), level))
@@ -611,6 +612,8 @@ class Channel:
         self.saved_black, self.saved_white = black, white    # (as in the file)
         self.dye = None          # its fluorochrome, from LAS X's dye list, when that differs from its name (e.g. "Cy5" for "Foxp1")
         self.setting = None      # which of LAS X's settings it was taken with (0: the first), when the file says (see channel_settings)
+        self.derived = None      # for a channel made in this viewer (see derived_channels), after LAS X's own: {"base", "adjust" (channel
+                                 # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}
 
     @property
     def color(self):
@@ -667,6 +670,11 @@ class ImageEntry:
         """The pixel size annotations are placed with (they are kept in metres): the image's own; for a TIFF that has none, 1 um stands
         for a pixel (so nothing may be measured on it); None: no annotations."""
         return self.pixel_um or (1.0 if self.tiff else None)
+
+    @property
+    def own_channels(self):
+        """Its channels less those made in this viewer: the ones LAS X's metadata lists (those made here come after them)."""
+        return [c for c in self.channels if c.derived is None]
 
     @property
     def luts_changed(self):
@@ -1054,6 +1062,8 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
             if nm:
                 ch.name = ch.saved_name = nm
                 ch.named = True
+    for ch in derived_channels(mine, base_dir):
+        attach_channel(entry, ch)
     tile = next(element.iter("Tile"), None)
     try:
         if tile is not None:
@@ -1653,6 +1663,98 @@ def write_channel_names(path, names):
     return _write_viewer_attachment(path, {"ChannelNames": json.dumps(list(names))}, text, bom)
 
 
+DERIVED = re.compile(r"[ \t]*<DerivedChannel\b.*?</DerivedChannel>[ \t]*\r?\n?", re.S)
+
+
+def derived_channels(attachment, base_dir):
+    """The channels made in this viewer (see channel_subtract), as Channel objects, from its own attachment in an image's .xlif:
+      <DerivedChannel Name="Cy5 minus AF555" LUTName="Red" Max="65535" Black="0" White="3000" Base="Cy5" Adjust="AF555" Amount="0.12"
+                      Background="310" ByHand="0" ShiftX="0" ShiftY="0" Date="2026-12-27 14:05">
+        <DerivedFrame Z="0" File="..%5CSection1--sub01--z00.tif" />                             (full resolution, one per plane)
+        <DerivedLevel Level="0" Z="0" File="..." />                                             (per pyramid level and plane)
+    LAS X ignores it. (File="..." as in LAS X's own references, so that moving, renaming, copying or deleting the section takes
+    these files along: see owned_files, _moved_text, xlef_pyramids.Job.)"""
+    out = []
+    for d in (attachment.findall("DerivedChannel") if attachment is not None else []):
+        try:
+            ch = Channel(d.get("Name"), d.get("LUTName") or "Gray", int(d.get("Max")), int(d.get("Black")), int(d.get("White")))
+            ch.derived = {"base": d.get("Base"), "adjust": d.get("Adjust"), "amount": float(d.get("Amount")),
+                          "background": float(d.get("Background") or 0), "by_hand": d.get("ByHand") == "1",
+                          "shift": (float(d.get("ShiftX") or 0), float(d.get("ShiftY") or 0)), "date": d.get("Date"),
+                          "frames": {int(f.get("Z")): _resolve(f.get("File"), base_dir) for f in d.iter("DerivedFrame")}, "levels": {}}
+            for f in d.iter("DerivedLevel"):
+                ch.derived["levels"].setdefault(int(f.get("Level")), {})[int(f.get("Z"))] = _resolve(f.get("File"), base_dir)
+        except (TypeError, ValueError):
+            continue
+        out.append(ch)
+    return out
+
+
+def attach_channel(entry, ch):
+    """`ch`, a channel made in this viewer, as the last of the image's channels."""
+    entry.files.update({(z, len(entry.channels)): f for z, f in ch.derived["frames"].items()})
+    entry.channels.append(ch)
+
+
+def _derived_xml(ch, base_dir, nl):
+    d, a = ch.derived, _xml_attr
+    ref = lambda f: xlef_pyramids._ref(f, base_dir)         # noqa: E731
+    lines = [f'          <DerivedChannel Name="{a(ch.name)}" LUTName="{a(ch.lut)}" Max="{ch.max_value}" Black="{ch.black}" '
+             f'White="{ch.white}" Base="{a(d["base"])}" Adjust="{a(d["adjust"])}" Amount="{d["amount"]:g}" '
+             f'Background="{d["background"]:g}" ByHand="{int(d["by_hand"])}" ShiftX="{d["shift"][0]:g}" ShiftY="{d["shift"][1]:g}" Date="{a(d["date"])}">']
+    lines += [f'            <DerivedFrame Z="{z}" File="{ref(f)}" />' for z, f in sorted(d["frames"].items())]
+    lines += [f'            <DerivedLevel Level="{k}" Z="{z}" File="{ref(f)}" />' for k, fs in sorted(d["levels"].items())
+              for z, f in sorted(fs.items())]
+    return nl.join(lines + ["          </DerivedChannel>"]) + nl
+
+
+def _edit_derived(path, change):
+    """Change the list of <DerivedChannel> elements (their texts) in an image's .xlif: change(texts, newline) gives the new list. Nothing
+    else in the file changes. Checked to read back; backed up (see _write_text)."""
+    text, bom = _read_text(path)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    find = lambda t: re.search(rf'(<Attachment\b[^>]*?\bName="{VIEWER_ATTACHMENT}"[^>]*?)\s*(?:/>|>(.*?)[ \t]*</Attachment>)', t, re.S)  # noqa: E731
+    m = find(text)
+    if m is None:                       # (this viewer has written nothing in the file yet)
+        close = re.search(r"([ \t]*)</Image>", text)
+        if close is None:
+            raise ValueError("no <Image> element in the file")
+        text = (text[:close.start()] + f'{close.group(1)}  <Attachment Name="{VIEWER_ATTACHMENT}" Application="{VIEWER_ATTACHMENT}" '
+                f'Version="1.0" />{nl}' + text[close.start():])
+        m = find(text)
+    new = change(DERIVED.findall(m.group(2) or ""), nl)
+    body = f">{nl}{''.join(new)}        </Attachment>" if new else " />"
+    new_text = text[:m.start()] + m.group(1) + body + text[m.end():]
+    mine = [at for at in ET.fromstring(new_text.encode("utf-8")).iter("Attachment") if at.get("Name") == VIEWER_ATTACHMENT]
+    if len(mine) != 1 or len(derived_channels(mine[0], os.path.dirname(path))) != len(new):
+        raise ValueError("the channel did not read back as written")
+    return _write_text(path, new_text, bom)
+
+
+def add_derived_channel(path, ch):
+    """List `ch`, a channel made in this viewer, in the image's .xlif (its files are there already)."""
+    return _edit_derived(path, lambda old, nl: old + [_derived_xml(ch, os.path.dirname(path), nl)])
+
+
+def replace_derived_channel(path, k, ch):
+    """List `ch` in place of the k-th channel made in this viewer (from 0) in the image's .xlif."""
+    return _edit_derived(path, lambda old, nl: old[:k] + [_derived_xml(ch, os.path.dirname(path), nl)] + old[k + 1:])
+
+
+def remove_derived_channel(path, k):
+    """Take the k-th channel made in this viewer (from 0) off the image's .xlif."""
+    return _edit_derived(path, lambda old, nl: old[:k] + old[k + 1:])
+
+
+def write_derived_channels(path, channels):
+    """The names, colour maps and contrast of the image's channels made in this viewer, into its .xlif."""
+    def change(old, nl):
+        if len(old) != len(channels):
+            raise ValueError(f"the file has {len(old)} channels made in this viewer, not {len(channels)}")
+        return [_derived_xml(ch, os.path.dirname(path), nl) for ch in channels]
+    return _edit_derived(path, change)
+
+
 def write_flip(path, flipped, rotated=0):
     """Write "Flip this section" and its turn (Rotate +90°: `rotated` quarter turns clockwise) into an image's .xlif, in this viewer's
     own attachment (LAS X has no flip of its own; it keeps an attachment it doesn't know when it saves the file again):
@@ -2043,7 +2145,7 @@ def image_properties(entry, experiment_path):
         return {"header": header, "sections": sections, "stamps": []}
     root = ET.parse(entry.xlif_path).getroot()
     el = root.find("Element")
-    n = len(entry.channels)
+    n = len(entry.own_channels)
     header = [("Image", entry.name), ("File Location", experiment_path or entry.xlif_path)]
     mem = el.find("Memory")
     if mem is not None and mem.get("Size"):
@@ -2095,7 +2197,7 @@ def image_properties(entry, experiment_path):
     if entry.warning:
         header.append(("Warning", entry.warning))
     infos, _ = las_x_settings(el)
-    for i, ch in enumerate(entry.channels):
+    for i, ch in enumerate(entry.own_channels):
         k = ch.setting if ch.setting is not None else i
         if k >= len(infos) or infos[k] is None:
             continue
@@ -2114,6 +2216,13 @@ def image_properties(entry, experiment_path):
             gains = [_dec(c.get("Gain", 0)) for c in cams]
             lines.append("Gain " + (gains[0] if len(set(gains)) == 1 else " / ".join(gains)))
         sections.append((f"Fluorescence Setting {k + 1} (WF)", lines))
+    for ch in entry.channels:
+        if ch.derived is not None:
+            d = ch.derived
+            sections.append((f"Channel added in this viewer: {ch.name}", [f"{d['base']} minus {100 * d['amount']:g}% of {d['adjust']}"
+                                                                           + (f" above its background ({d['background']:g})" if d["background"] else "")
+                                                                           + (f", shifted by {d['shift'][0]:g}, {d['shift'][1]:g} px (x, y)" if any(d["shift"]) else ""),
+                                                                           f"Made {d['date']}"]))
     # Image detector
     if entry.width and entry.pixel_um:
         sections.append(("Image Detector", [f"Image: {entry.width}px x {entry.height}px",
@@ -3991,7 +4100,8 @@ class RangeSlider(tk.Canvas):
         box.bind("<KP_Enter>", lambda e: (commit(True), "break")[1])
         box.bind("<Tab>", lambda e: (commit(True), "break")[1])
         box.bind("<Escape>", lambda e: (commit(False), "break")[1])
-        box.bind(f"<{SHORTCUT}-z>", lambda e: "break")      # (not the viewer's Undo while typing)
+        for key in ("z", "y", "Shift-Z"):
+            box.bind(f"<{SHORTCUT}-{key}>", lambda e: "break")      # (not the viewer's Undo and Redo while typing)
         box.bind("<FocusOut>", lambda e: commit(True))
         box.focus_set()
 
@@ -4213,6 +4323,28 @@ def _pyramid_entry(path):
     return _PYRAMID_LEVELS[key]
 
 
+def _level_of(entry, path, k):
+    """Level k (from 0) of `entry`'s pyramid, `path` its .xlif: as LAS X made it (see _pyramid_entry), with the reduced copies of the
+    channels made in this viewer, which that .xlif doesn't list, as its last channels. (A pyramid made by Make pyramids after they
+    were has them already.)"""
+    level = _pyramid_entry(path)
+    if not isinstance(level, ImageEntry) or level.problem or len(level.channels) >= len(entry.channels):
+        return level
+    more = entry.channels[len(level.channels):]
+    if any(c.derived is None for c in more):
+        return level
+    files = [c.derived["levels"].get(k, {}) for c in more]
+    key = (os.path.normcase(path), tuple(tuple(sorted(f.items())) for f in files))
+    if key not in _PYRAMID_LEVELS:
+        full = copy.copy(level)
+        full.channels, full.files, full.pages = list(level.channels), dict(level.files), dict(level.pages)
+        for c, f in zip(more, files):
+            full.files.update({(z, len(full.channels)): p for z, p in f.items()})
+            full.channels.append(c)
+        _PYRAMID_LEVELS[key] = full
+    return _PYRAMID_LEVELS[key]
+
+
 def measure_pyramid_gamma(img, side=768):
     """LAS X's pyramid gamma for this image's bit depth, measured: a patch of its largest pyramid level that is on this computer
     against the full-resolution pixels under it (side x side of them, about 1 MB a channel; more for a smaller level, for enough of its
@@ -4224,10 +4356,10 @@ def measure_pyramid_gamma(img, side=768):
     if not e.pyramid or pyramid_made_here(e) or e.vsi or e.lif_block:
         return None
     here, path = [], e.pyramid          # (the levels whose files are all on this computer, largest first)
-    for _ in range(12):
+    for k in range(12):
         if not path or not os.path.isfile(path) or is_online_only(path):
             break
-        lv = _pyramid_entry(path)
+        lv = _level_of(e, path, k)
         if not isinstance(lv, ImageEntry) or lv.problem or len(lv.channels) != len(e.channels) or not lv.width:
             break
         if all(lv.files.get((0, c)) and os.path.isfile(lv.files[(0, c)]) and not is_online_only(lv.files[(0, c)])
@@ -4302,10 +4434,10 @@ def pyramid_level(entry, size):
     """The smallest level of LAS X's pyramid (reduced 8-bit copies, _pmd_0 = 1/2 size, _pmd_1 = 1/4, ...) that is still at least `size`
     on its longest side, as an ImageEntry, or None if there is no pyramid. Reads only the levels' small .xlif files."""
     best, path = None, entry.pyramid
-    for _ in range(16):
+    for k in range(16):
         if not path:
             break
-        level = _pyramid_entry(path)
+        level = _level_of(entry, path, k)
         if not isinstance(level, ImageEntry) or level.problem or len(level.channels) != len(entry.channels):
             break
         if best is not None and max(level.width, level.height) < size:
@@ -5058,6 +5190,9 @@ class XlefViewer:
         self.kept_bytes = 0          # (their size, kept up to date here, for the background loader's thread to read)
         self.full_res_ok = None      # (see show_entry)
         self.contrast_step, self.contrast_job = None, None     # (the slider drag being made: one Undo step; see _set_lo_hi)
+        self.redone = []             # changes undone, for Redo, the last one undone at the end: as in history, but ("ann", (entry, its
+                                     # annotations before Undo)). Any new change empties it (see _did)
+        self.redone_before = []
         self.history = []            # changes that Undo goes back through: ("ann", entry), ("lut", [(entry, channel, old map)]),
                                      # ("chname", [(entry, channel, old name)]),
                                      # ("range", [(entry, channel, old black, old white)]),
@@ -5111,6 +5246,9 @@ class XlefViewer:
         self.loading_rows = {}       # project -> its "Loading..." row in the list, while its experiment is read (see open_xlef)
         self.download_thread = self.download_stop = None
         self.pyramid_job = self.pyramid_thread = None       # the pyramids being made, if any (see make_pyramids)
+        self.subtract_pair = None    # the names of the (base, adjustment) channels last picked in Subtract channels, this session
+        self.subtract_amount = 0.0   # and the amount
+        self.subtract_job = self.subtract_thread = None     # a channel being made, if any (see subtract_channels)
         self.xlef_job = self.xlef_thread = None             # a .lif being saved as an .xlef, if any (see save_as_xlef)
         self.canvas_message = ""
         self.thumbs_go = threading.Event()      # cleared while a chosen image loads: the thumbnail thread waits, so the image comes first
@@ -5163,6 +5301,7 @@ class XlefViewer:
         fm.add_command(label="Save annotations as ImageJ ROIs (.zip)...", command=self.save_rois)
         fm.add_command(label="Export image (PNG, JPEG, TIFF, SVG)...", command=self.export_image)
         fm.add_command(label="Save view as PNG (as on screen)...", command=self.save_view)
+        fm.add_command(label="Subtract channels (new channel)...", command=self.subtract_channels)
         fm.add_command(label=PYRAMID_MENU, command=self.make_pyramids_command)
         self.pyramid_menu_index = fm.index("end")
         fm.add_command(label=SAVE_XLEF_MENU, command=self.save_as_xlef_command)
@@ -5303,7 +5442,10 @@ class XlefViewer:
                                    "selected: the color of new text (white at first), and of the selected text. With several "
                                    "selected: the color of them all.")
         for text, cmd, tip in (("Delete", self.delete_annotation, "Delete the selected annotation, or all of those selected (or press Delete)"),
-                               ("Undo", self.undo_annotation, "Undo the last change: annotations or color maps, on any image (Ctrl+Z)")):
+                               ("Undo", self.undo_annotation, "Undo the last change: annotations, cells, contrast, color maps, channel names, or sections moved or "
+                                                             "deleted, on any image (Ctrl+Z)"),
+                               ("Redo", self.redo_annotation, "Do again what was last undone (Ctrl+Y, or Ctrl+Shift+Z). Gone once something "
+                                                              "else is changed")):
             b = ttk.Button(bar, text=text, command=cmd)
             b.pack(side=tk.LEFT, padx=(4, 0))
             Tooltip(b, tip)
@@ -5449,6 +5591,8 @@ class XlefViewer:
         self.root.bind("<Delete>", lambda e: None if isinstance(e.widget, (tk.Entry, tk.Text)) or self.analysis.call("delete_key")
                        else self.delete_annotation())
         self.root.bind(f"<{SHORTCUT}-z>", lambda e: None if isinstance(e.widget, tk.Text) else self.undo_annotation())
+        for key in ("y", "Shift-Z"):
+            self.root.bind(f"<{SHORTCUT}-{key}>", lambda e: None if isinstance(e.widget, tk.Text) else self.redo_annotation())
         self.root.bind("<Escape>", lambda e: (setattr(self, "selected", None), self.analysis.call("escape"), self.set_tool(None),
                                               self._draw_annotations()))
         self.set_tool(None)
@@ -6055,7 +6199,7 @@ class XlefViewer:
         new = without_repeats(entry, roi_annotations(entry, shapes))
         if new:
             entry.undo = getattr(entry, "undo", [])[-49:] + [[Annotation(a.attrs, a.verts) for a in entry.annotations]]    # (see _remember)
-            self.history = self.history[-199:] + [("ann", entry)]
+            self._did("ann", entry)
             entry.annotations.extend(new)
             if not self.show_annotations.get():
                 self.show_annotations.set(True)
@@ -6283,6 +6427,13 @@ class XlefViewer:
         if self.pyramid_job is not None:               # (stopped, and what it had written taken back, before the window goes)
             self.pyramid_job.cancel.set()
             self.pyramid_thread.join(10)
+        if self.subtract_job is not None:              # (likewise, for the section being made; those finished are kept)
+            self.subtract_job.cancel.set()
+            self.subtract_thread.join(10)
+            self._subtract_finished()
+            for t in self.subtract_job.tasks:
+                if t not in self.subtract_job.kept:
+                    channel_subtract.take_back(t)
         if self.xlef_job is not None:                  # (likewise)
             self.xlef_job.cancel.set()
             self.xlef_thread.join(10)
@@ -6807,6 +6958,308 @@ class XlefViewer:
                               [("Close the original and open it" if old else "Open it", "open"), ("Not now", None)]) == "open":
                     self._open_pyramid_project(pid, state["result"])
         poll()
+
+    # --- a channel made by subtracting one from another (bleed-through taken out): see channel_subtract
+
+    @staticmethod
+    def _built_in(entry, ch):
+        """The section's pyramid was made after `ch`, a channel made in this viewer, and lists it: it can't be changed or removed."""
+        first = _pyramid_entry(entry.pyramid) if entry.pyramid else None
+        return isinstance(first, ImageEntry) and len(first.channels) > entry.channels.index(ch)
+
+    def _derived_files(self, entry, ch):
+        """The files of `ch`, a channel made in this viewer, that may be deleted: this project's own (a copy with pyramids refers to
+        files of the original experiment)."""
+        path = self.projects[self._project_of(self._item_of(entry))]["path"]
+        stem = os.path.splitext(path)[0]
+        home = os.path.normcase(os.path.join(stem if stem.lower().endswith(xlef_pyramids.SUFFIX.lower()) else os.path.dirname(path), ""))
+        return [f for f in [*ch.derived["frames"].values(), *(f for lv in ch.derived["levels"].values() for f in lv.values())]
+                if os.path.normcase(f).startswith(home) and os.path.exists(f)]
+
+    def _copy_beside(self, entry):
+        """The copy with pyramids beside the section's experiment, which may use the same files, or None."""
+        path = self.projects[self._project_of(self._item_of(entry))]["path"]
+        copied = xlef_pyramids.project_files(path)[0]
+        in_copy = os.path.splitext(path)[0].lower().endswith(xlef_pyramids.SUFFIX.lower())
+        return copied if not in_copy and os.path.isfile(copied) else None
+
+    @staticmethod
+    def _discard(files):
+        """Files to the Recycle Bin, or deleted on a drive that has none."""
+        if files and has_recycle_bin(files[0]):
+            send_to_recycle_bin(files)
+        else:
+            for f in files:
+                os.remove(f)
+
+    def subtract_channels(self, entry=None, edit=None):
+        """File > Subtract channels, or a section's right-click: pick two of its channels and how much of one to take from the other, with
+        a preview, then make the new channel (in this section, or in all of its project with these two channels). None: the section shown.
+        edit: a channel made so before, to be made anew in its place."""
+        title = "Subtract channels"
+        entry = entry or (self.img.entry if self.img is not None else None)
+        if entry is None:
+            messagebox.showinfo(title, "Open a section first.", parent=self.root)
+            return
+        for busy, what in ((self.subtract_job, "A channel is being added already."), (self.pyramid_job, "Pyramids are being made: wait until "
+                                                                                       "they are done.")):
+            if busy is not None:
+                messagebox.showinfo(title, what, parent=self.root)
+                return
+        reason = channel_subtract.why_not(entry)
+        if reason is not None:
+            messagebox.showinfo(title, f"This can't be done for {entry.name}: {reason}.", parent=self.root)
+            return
+        pid = self._project_of(self._item_of(entry))
+        others = [e for e in (self._entries_of(pid).values() if pid else [entry]) if e is entry or channel_subtract.why_not(e) is None]
+        i = None if edit is None else entry.channels.index(edit)
+        if i is not None:                   # (the sections with such a channel, which can be made anew)
+            at = [(e, channel_subtract.channel_at(entry, i, e)) for e in others]
+            others = [e for e, k in at if k is not None and e.channels[k].derived is not None and not self._built_in(e, e.channels[k])]
+        self.subtract_dialog = channel_subtract.SubtractDialog(self, entry, others, self._make_subtracted, i)
+        return self.subtract_dialog
+
+    def _make_subtracted(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None,
+                         had=0):
+        """Make the channel picked in the dialog, for each of `entries`, in the background, with a window showing how far it has got. black,
+        white: its contrast (None: each section's own for the base channel). backgrounds: the adjustment channel's in each of the
+        entries (None: estimated when its turn comes); by_hand: picked or typed. edit: the added channel it replaces.
+        base, adjust, edit: the channels' numbers in each of the entries. had: how many sections were left out, as they have such a channel.
+        shifts: the (x, y) pixels the adjustment channel is moved by in each of the entries (None: not moved)."""
+        shifts = {id(e): s for e, s in zip(entries, shifts or [])}
+        backgrounds = {id(e): b for e, b in zip(entries, backgrounds)}
+        title = "Subtract channels"
+        numbers = {id(e): (b, a, None if edit is None else edit[k]) for k, (e, b, a) in enumerate(zip(entries, base, adjust))}
+        skipped = [(e, channel_subtract.files_why_not(e, numbers[id(e)][:2], is_online_only)) for e in entries]
+        ready = [e for e, why in skipped if why is None]
+        skipped = [(e, why) for e, why in skipped if why is not None]
+        if not ready:
+            messagebox.showinfo(title, f"The channel can't be made: {skipped[0][1]}"
+                                + (" (the same goes for the other sections)." if len(skipped) > 1 else "."), parent=self.root)
+            return
+        if skipped:
+            lines = "\n".join(f"• {e.name}: {why}" for e, why in skipped[:10]) + ("\n..." if len(skipped) > 10 else "")
+            if ask_choice(self.root, title, f"The channel can't be made in {len(skipped)} of the {len(entries)} sections:\n\n{lines}\n\n"
+                          f"Add it to the other {len(ready)}?", [(f"Add it to {len(ready)}", "go"), ("Cancel", None)]) != "go":
+                return
+        copied = self._copy_beside(ready[0]) if edit is not None else None
+        if copied and ask_choice(self.root, title, f"If {os.path.basename(copied)}, the copy with pyramids beside this experiment, was made "
+                                 "after the channel, it uses the files that are about to be replaced, and can then no longer show the "
+                                 "sections in full.\n\nReplace the channel?", [("Replace it", "go"), ("Cancel", None)]) != "go":
+            return
+        need = sum(map(channel_subtract.extra_bytes, ready))
+        try:
+            free = shutil.disk_usage(os.path.dirname(ready[0].xlif_path)).free
+        except OSError:
+            free = None
+        if free is not None and need > free:
+            messagebox.showerror(title, f"There isn't room on the drive: the new channel needs about {size_text(need)}, and "
+                                        f"{size_text(free)} is free.", parent=self.root)
+            return
+        me = sys.modules[__name__]
+        try:
+            tasks = [channel_subtract.Task(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)))
+                     for e in ready]
+            old_files = {} if edit is None else {id(t): self._derived_files(t.entry, t.entry.channels[t.replace]) for t in tasks}
+        except OSError as err:
+            messagebox.showerror(title, f"The channel could not be made: {err}", parent=self.root)
+            return
+        job = self.subtract_job = channel_subtract.Job(tasks, read_plane_whole)
+        job.kept, job.look, job.old_files, job.left = [], (name, black, white), old_files, []
+        self.subtract_thread = threading.Thread(target=job.run, daemon=True)
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Adding a channel" if edit is None else "Replacing a channel")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        label = ttk.Label(body, text="Starting ...", width=62)
+        label.pack(anchor=tk.W)
+        bar = ttk.Progressbar(body, length=440, maximum=max(1, job.total))
+        bar.pack(fill=tk.X, pady=(8, 8))
+        ttk.Label(body, text="The original channels are not changed." + (" Stopping keeps the sections finished so far." if len(tasks) > 1
+                                                                          else ""), style="Muted.TLabel").pack(anchor=tk.W)
+        ttk.Button(body, text="Cancel", command=job.cancel.set).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
+        dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
+        started = time.monotonic()
+        self.subtract_thread.start()
+
+        def poll():
+            alive = self.subtract_thread.is_alive()         # (asked first: what it finished before that is then in the queue)
+            self._subtract_finished()
+            bar["value"] = job.done
+            seconds = int(time.monotonic() - started)
+            label.config(text=("Stopping ..." if job.cancel.is_set() else f"{job.name}: plane {min(job.done + 1, job.total)} of {job.total}")
+                         + f"   ({seconds // 60}:{seconds % 60:02d})")
+            if alive:
+                self.root.after(150, poll)
+                return
+            dlg.destroy()
+            self.subtract_job = self.subtract_thread = None
+            n = len(job.kept)
+            self.status.config(text=(f"{'Added' if edit is None else 'Replaced'} \"{name}\" {'to' if edit is None else 'in'} {n} section{'s' * (n != 1)} in {seconds // 60}:{seconds % 60:02d}" if n else
+                                     "No channel added" if edit is None else "The channel was not replaced") + (" (stopped)" if job.cancel.is_set() else "")
+                                    + (f"; {had} skipped (already had a channel with this name)" if had else ""))
+            if job.failed:
+                messagebox.showerror(title, "The channel could not be added to these (what was written for them is deleted):\n\n"
+                                     + "\n".join(f"• {t.entry.name}: {err}" for t, err in job.failed[:12]), parent=self.root)
+            if job.left:
+                messagebox.showwarning(title, "The channel is replaced, but these files of its old version could not be deleted:\n\n"
+                                       + "\n".join(job.left[:12]), parent=self.root)
+        poll()
+
+    def _subtract_finished(self):
+        """The sections whose new channel is made: listed in each one's .xlif, and shown. (Here, not in the job's thread: Save writes the same
+        files. Written at once, unlike edits: its files are there now.)"""
+        job = self.subtract_job
+        name, black, white = job.look
+        while True:
+            try:
+                t = job.finished.get_nowait()
+            except queue.Empty:
+                return
+            if t.replace is not None:
+                self._replace_finished(job, t)
+                continue
+            base = t.entry.channels[t.base]
+            ch = Channel(name, base.lut, t.max_value, base.black if black is None else black, base.white if white is None else white)
+            ch.derived = t.info()
+            try:
+                add_derived_channel(t.entry.xlif_path, ch)
+            except Exception as err:
+                channel_subtract.take_back(t)
+                job.failed.append((t, err))
+                continue
+            job.kept.append(t)
+            key = os.path.normcase(t.entry.xlif_path)
+            for e in {id(e): e for e in [*self.entries.values(), t.entry] if os.path.normcase(e.xlif_path or "") == key}.values():
+                # (more than one: the project was closed and opened again meanwhile)
+                if any(c.derived is not None and c.derived["frames"] == ch.derived["frames"] for c in e.channels):
+                    continue
+                old = tuple(c.name for c in e.channels)
+                on = list(self.channels_on.get(old, ())) or [True] * len(old)
+                on[t.base] = False              # (the new channel is shown in its place: both would add up)
+                self.channels_on.setdefault(old + (name,), tuple(on + [True]))
+                mine = copy.copy(ch)
+                self._channels_replaced(e, lambda: attach_channel(e, mine))
+
+    def _replace_finished(self, job, t):
+        """A section's added channel is made anew (see _subtract_finished): the new one takes its place, and the old one's files go."""
+        name, black, white = job.look
+        i, was = t.replace, t.entry.channels[t.replace]
+        ch = Channel(name, was.lut, t.max_value, was.black if black is None else black, was.white if white is None else white)
+        ch.derived = t.info()
+        try:
+            replace_derived_channel(t.entry.xlif_path, i - len(t.entry.own_channels), ch)
+        except Exception as err:
+            channel_subtract.take_back(t)
+            job.failed.append((t, err))
+            return
+        job.kept.append(t)
+        key = os.path.normcase(t.entry.xlif_path)
+        frames = was.derived["frames"]
+        for e in {id(e): e for e in [*self.entries.values(), t.entry] if os.path.normcase(e.xlif_path or "") == key}.values():
+            if i >= len(e.channels) or e.channels[i].derived is None or e.channels[i].derived["frames"] != frames:
+                continue
+            old = tuple(c.name for c in e.channels)
+            mine = copy.copy(ch)
+
+            def change():
+                e.channels[i] = mine
+                for z in range(e.nz):
+                    e.files.pop((z, i), None)
+                e.files.update({(z, i): f for z, f in mine.derived["frames"].items()})
+            if old in self.channels_on:
+                self.channels_on[old[:i] + (name,) + old[i + 1:]] = self.channels_on[old]
+            self._channels_replaced(e, change)
+        try:
+            self._discard(job.old_files[id(t)])
+        except OSError:
+            job.left += [f for f in job.old_files[id(t)] if os.path.exists(f)]
+
+    def _channels_replaced(self, e, change):
+        """change() adds a channel to section `e`, or takes one away: what was kept of its pixels is dropped, and it is shown anew."""
+        shown = self.img is not None and self.img.entry is e
+        if shown:
+            self._close_image()
+        kept = self.kept_images.pop(e, None)
+        if kept is not None:
+            kept.close()
+        self.regions = [r for r in self.regions if r["entry"] is not e]
+        self.unkept_previews.pop(e, None)
+        e.full_bytes = None
+        change()
+        self.thumb_mask = {k: v for k, v in self.channels_on.items() if not all(v)}
+        self._kept_changed()
+        if shown:
+            self.show_entry(e)
+        item = self._item_of(e)
+        if item is not None:
+            self._label_item(item)
+            self._refresh_thumbnails([item])
+
+    def remove_channel(self, entry, ch):
+        """Take a channel made in this viewer away again: off the section's .xlif, its files to the Recycle Bin."""
+        title = "Remove channel"
+        if ch not in entry.channels:
+            return
+        i = entry.channels.index(ch)
+        try:
+            marked = entry.cells if entry.cells is not None else cells.read(cells.cells_path(entry))
+        except ValueError as err:
+            messagebox.showerror(title, f"The cells marked on this section can't be read, so it can't be told whether they are in this "
+                                        f"channel:\n\n{err}", parent=self.root)
+            return
+        n = sum(c.ch >= i for c in marked)
+        if n:
+            messagebox.showinfo(title, f"{n} cell{'s' * (n != 1)} {'is' if n == 1 else 'are'} marked in this channel"
+                                       f"{' or one after it' if i + 1 < len(entry.channels) else ''}. Delete them in the Analysis panel first, "
+                                       "then Save.", parent=self.root)
+            return
+        if self._built_in(entry, ch):
+            messagebox.showinfo(title, f"\"{ch.name}\" can't be removed here: this section's pyramid was made after the channel, and has it "
+                                       "built in. Switch it off instead.", parent=self.root)
+            return
+        files, copied = self._derived_files(entry, ch), self._copy_beside(entry)
+        shared = (f"\n\nIf {os.path.basename(copied)}, the copy with pyramids beside this experiment, was made after the channel, it uses "
+                  "the same files, and this section can then no longer be shown in full there." if copied else "")
+        bin_there = has_recycle_bin(entry.xlif_path)
+        where = "go to the Recycle Bin" if bin_there else "are deleted for good (this drive has no Recycle Bin; the channel can be made again)"
+        if ask_choice(self.root, title, f"Remove \"{ch.name}\" ({ch.derived['base']} minus {100 * ch.derived['amount']:g}% of "
+                      f"{ch.derived['adjust']}) from {entry.name}?\n\n{f'Its files {where}. ' if files else ''}The original channels stay as they are.{shared}",
+                      [("Remove channel", "go"), ("Cancel", None)]) != "go":
+            return
+        try:
+            remove_derived_channel(entry.xlif_path, [c for c in entry.channels if c.derived is not None].index(ch))
+        except Exception as err:
+            messagebox.showerror(title, f"It could not be removed: {err}", parent=self.root)
+            return
+
+        def change():
+            left = entry.channels[i + 1:]
+            for z in range(entry.nz):
+                for c in range(i, len(entry.channels)):
+                    entry.files.pop((z, c), None)
+            del entry.channels[i:]
+            for c in left:
+                attach_channel(entry, c)
+        old = tuple(c.name for c in entry.channels)
+        on = list(self.channels_on.get(old, ())) or [True] * len(old)
+        now = old[:i] + old[i + 1:]
+        # (Undo's steps name channels by their number: this section's are dropped)
+        def kept(steps):
+            steps = [(kind, [d for d in data if d[0] is not entry] if kind in ("range", "lut", "chname") else data)
+                     for kind, data in steps if not (kind == "analysis" and data[0] is entry)]
+            return [s for s in steps if s[1]]
+        self.history, self.redone = kept(self.history), kept(self.redone)
+        self.channels_on[now] = tuple(on[:i] + on[i + 1:]) if any(on[:i] + on[i + 1:]) else (True,) * len(now)
+        self._channels_replaced(entry, change)
+        try:
+            self._discard(files)
+            self.status.config(text=f"Removed the channel \"{ch.name}\" from {entry.name}")
+        except OSError as err:
+            messagebox.showwarning(title, f"The channel is removed, but its files could not be deleted:\n\n{err}", parent=self.root)
 
     # --- a .lif saved as an .xlef (this viewer only reads a .lif: the copy can be edited)
 
@@ -8251,7 +8704,7 @@ class XlefViewer:
                     if c.name == old:
                         changes.append((e, k, old))
                         c.name, c.named = new, True
-            self.history = self.history[-199:] + [("chname", changes)]
+            self._did("chname", changes)
             self._channel_names_changed({e for e, _, _ in changes})
             m = len({e for e, _, _ in changes})
             self.status.config(text=f"Channel \"{old}\" renamed \"{new}\" in {m} section{'s' * (m != 1)}: not saved yet "
@@ -8347,7 +8800,7 @@ class XlefViewer:
         if not changes:
             return
         if new_step or not self.history or self.history[-1][0] != "range":
-            self.history = self.history[-199:] + [("range", [(e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes])]
+            self._did("range", [(e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes])
         else:                           # (the same drag: the step keeps the values from before it)
             have = {i for _, i, _, _ in self.history[-1][1]}
             self.history[-1][1].extend((e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes if i not in have)
@@ -8427,7 +8880,7 @@ class XlefViewer:
             self.status.config(text=f"The other sections already have these levels{note}" if alike else
                                     f"No other section of this project has the same channels{note}")
             return
-        self.history = self.history[-199:] + [("range", changes)]
+        self._did("range", changes)
         self.contrast_step = None
         changed = {e for e, _, _, _ in changes}
         self._contrast_settled(changed)
@@ -11373,18 +11826,24 @@ class XlefViewer:
             self.show_annotations.set(True)
             self.on_annotations_toggle()
 
+    def _did(self, kind, data):
+        """A change was made (or is about to be), which Undo can take back: see self.history. What was undone before can't be redone now."""
+        self.history = self.history[-199:] + [(kind, data)]
+        self.redone_before, self.redone = self.redone, []
+
     def _remember(self):
         """Keep the image's annotations as they are now, for Undo (which goes back through annotation and colour-map changes alike,
         the newest first: see undo_annotation)."""
         e = self.img.entry
         e.undo = getattr(e, "undo", [])[-49:] + [[Annotation(a.attrs, a.verts) for a in e.annotations]]
-        self.history = self.history[-199:] + [("ann", e)]
+        self._did("ann", e)
 
     def _forget_remember(self, e):
         """A change that _remember() prepared for didn't happen after all."""
         e.undo.pop()
         if self.history and self.history[-1] == ("ann", e):
             self.history.pop()
+            self.redone = self.redone_before
 
     def _changed(self):
         e = self.img.entry
@@ -11594,13 +12053,29 @@ class XlefViewer:
     def undo_annotation(self, event=None):
         """Undo (Ctrl+Z): the last change, whichever image it was on: annotations, contrast, or colour maps (one section's, or all
         sections' at once). What is undone is still unsaved (Save writes the result)."""
-        while self.history:
-            kind, data = self.history.pop()
+        self._go_back(self.history, self.redone, False)
+
+    def redo_annotation(self, event=None):
+        """Redo (Ctrl+Y): the change last undone, made again; Undo then takes it back once more."""
+        self._go_back(self.redone, self.history, True)
+
+    def _go_back(self, steps, others, redo):
+        """Undo (redo True: redo) the last of `steps` that still can be, and put what takes that back in turn on `others`."""
+        done = "Redone" if redo else "Undone"
+        while steps:
+            kind, data = steps.pop()
             if kind == "ann":
-                e = data
-                if not getattr(e, "undo", None):
-                    continue
-                e.annotations = e.undo.pop()
+                if redo:
+                    e, annotations = data
+                    e.undo = getattr(e, "undo", [])[-49:] + [e.annotations]
+                    e.annotations = annotations
+                    others.append(("ann", e))
+                else:
+                    e = data
+                    if not getattr(e, "undo", None):
+                        continue
+                    others.append(("ann", (e, e.annotations)))
+                    e.annotations = e.undo.pop()
                 e.annotations_changed = True
                 if self.img is not None and self.img.entry is e:
                     self.selected = None
@@ -11608,28 +12083,37 @@ class XlefViewer:
                 else:
                     self._label_item(self._item_of(e))
                     self._update_annotations_check()
-                self.status.config(text=f"Undone: an annotation change on {e.name}")
+                self.status.config(text=f"{done}: an annotation change on {e.name}")
                 return
-            if kind == "analysis":                               # (the Analysis panel's: what, and how to undo it)
-                e, what, undo = data
-                if not undo():
+            if kind == "analysis":                               # (the Analysis panel's: what, and how to undo and redo it)
+                e, what, back, again = data
+                if not (again if redo else back)():
                     continue
-                self.status.config(text=f"Undone: {what} on {e.name}")
+                others.append((kind, data))
+                self.status.config(text=f"{done}: {what} on {e.name}")
                 return
             if kind == "move":
                 item, parent, index = data
                 if not (self.tree.exists(item) and self.tree.exists(parent)) or item in self.deleted:
                     continue
                 crossed = self._project_of(item) != self._project_of(parent)
+                others.append((kind, (item, self.tree.parent(item), self.tree.index(item))))
                 self._place(item, parent, index)
                 self._structure_changed(members=crossed)
                 self.tree.see(item)
-                self.status.config(text=f"Undone: moving {(self.entries.get(item) or self.folders.get(item)).name}")
+                self.status.config(text=f"{done}: moving {(self.entries.get(item) or self.folders.get(item)).name}")
                 return
             if kind == "delete":
                 item, e, parent, index = data
+                if redo:
+                    if self.entries.get(item) is not e:
+                        continue
+                    others.append((kind, self._take_out(item)))
+                    self.status.config(text=f"Redone: deleting {e.name}: not saved yet (Save moves its files to the Recycle Bin)")
+                    return
                 if item not in self.deleted or not self.tree.exists(parent):
                     continue
+                others.append((kind, data))
                 del self.deleted[item]
                 self.entries[item] = e
                 self._place(item, parent, index)
@@ -11639,6 +12123,7 @@ class XlefViewer:
                 self.status.config(text=f"Undone: deleting {e.name}")
                 return
             if kind == "range":
+                others.append((kind, [(e, i, e.channels[i].black, e.channels[i].white) for e, i, _, _ in data]))
                 for e, i, lo, hi in reversed(data):
                     e.channels[i].black, e.channels[i].white = lo, hi
                     if self.img is not None and self.img.entry is e and i < len(self.ch_widgets):
@@ -11647,22 +12132,25 @@ class XlefViewer:
                 self.contrast_step = None
                 self.schedule_redraw()
                 self._contrast_settled({e for e, _, _, _ in data})
-                self.status.config(text=f"Undone: contrast change on {data[0][0].name}")
+                self.status.config(text=f"{done}: contrast change on {data[0][0].name}")
                 return
             if kind == "chname":
+                now = [(e, i, e.channels[i].name) for e, i, _ in data]
+                others.append((kind, now))
                 for e, i, old in data:
                     e.channels[i].name = old
                 self._channel_names_changed({e for e, _, _ in data})
-                self.status.config(text=f"Undone: renaming channel {data[0][2]!r} in {len({e for e, _, _ in data})} section(s)")
+                self.status.config(text=f"{done}: renaming channel {(now if redo else data)[0][2]!r} in {len({e for e, _, _ in data})} section(s)")
                 return
             if kind == "lut":
+                others.append((kind, [(e, i, e.channels[i].lut) for e, i, _ in data]))
                 for e, i, old in data:
                     e.channels[i].lut = old
                 self._luts_changed({e for e, _, _ in data})
                 names = sorted({e.name for e, _, _ in data})
-                self.status.config(text=f"Undone: color map change on {names[0]}" + (f" and {len(names) - 1} more" if len(names) > 1 else ""))
+                self.status.config(text=f"{done}: color map change on {names[0]}" + (f" and {len(names) - 1} more" if len(names) > 1 else ""))
                 return
-        self.status.config(text="Nothing to undo")
+        self.status.config(text=f"Nothing to {'redo' if redo else 'undo'}")
 
     def _item_of(self, entry):
         return next((i for i, x in self.entries.items() if x is entry), None)
@@ -11770,6 +12258,8 @@ class XlefViewer:
             jobs.append(("an export (what it has written is deleted)", self.export_job.set))
         if self.pyramid_job is not None:
             jobs.append(("making pyramids (what it has written is taken back)", self.pyramid_job.cancel.set))
+        if self.subtract_job is not None:
+            jobs.append(("adding a channel (the sections finished so far keep it)", self.subtract_job.cancel.set))
         return jobs + [(what, stop) for what, stop, reads in self.analysis.jobs() if reads]
 
     def _files_free_for_moving(self):
@@ -11915,10 +12405,22 @@ class XlefViewer:
                     self._mark_saved(e)
             except Exception as err:
                 failed.append(f"edits of {os.path.basename(vsi)} (into {os.path.basename(vsi_edits_path(vsi))}): {err}")
+        # (Channels made in this viewer aren't in LAS X's lists: they are written apart, and first, all that changed of them at once)
+        for e in {id(e): e for _, e in names + maps + ranges}.values():
+            made = [c for c in e.channels if c.derived is not None]
+            if all((c.name, c.lut, c.black, c.white) == (c.saved_name, c.saved_lut, c.saved_black, c.saved_white) for c in made):
+                continue
+            try:
+                write_derived_channels(e.xlif_path, made)
+                for c in made:
+                    c.saved_name, c.saved_lut, c.saved_black, c.saved_white = c.name, c.lut, c.black, c.white
+            except Exception as err:
+                failed.append(f"added channels of {e.name}: {err}")
         for item, e in names:
             try:
-                write_channel_names(e.xlif_path, [c.name for c in e.channels])
-                for c in e.channels:
+                if any(c.name != c.saved_name for c in e.own_channels):
+                    write_channel_names(e.xlif_path, [c.name for c in e.own_channels])
+                for c in e.own_channels:
                     c.saved_name = c.name
             except Exception as err:
                 failed.append(f"channel names of {e.name}: {err}")
@@ -11930,15 +12432,18 @@ class XlefViewer:
                 failed.append(f"annotations of {e.name}: {err}")
         for item, e in maps:
             try:
-                write_luts(e.xlif_path, [c.lut for c in e.channels])
-                for c in e.channels:
+                if any(c.lut != c.saved_lut for c in e.own_channels):
+                    write_luts(e.xlif_path, [c.lut for c in e.own_channels])
+                for c in e.own_channels:
                     c.saved_lut = c.lut
             except Exception as err:
                 failed.append(f"color maps of {e.name}: {err}")
         for item, e in ranges:
             try:
-                write_contrast(e.xlif_path, [(c.black, c.white) for c in e.channels], [c.max_value for c in e.channels])
-                for c in e.channels:
+                own = e.own_channels
+                if any((c.black, c.white) != (c.saved_black, c.saved_white) for c in own):
+                    write_contrast(e.xlif_path, [(c.black, c.white) for c in own], [c.max_value for c in own])
+                for c in own:
                     c.saved_black, c.saved_white = c.black, c.white
             except Exception as err:
                 failed.append(f"contrast of {e.name}: {err}")
@@ -12002,8 +12507,8 @@ class XlefViewer:
             reread |= {self._project_of(i) for i, _ in renames} - {None}
         if reread:
             gone = {id(e) for i, e in self.entries.items() if self._project_of(i) in reread}
-            self.history = [h for h in self.history if h[0] in ("ann", "lut", "range", "chname")
-                            or (h[0] == "analysis" and id(h[1][0]) not in gone)]
+            self.history, self.redone = ([h for h in steps if h[0] in ("ann", "lut", "range", "chname")
+                                          or (h[0] == "analysis" and id(h[1][0]) not in gone)] for steps in (self.history, self.redone))
         for pid in [p for p in self.projects if p in reread]:      # (paths or contents changed: read those experiments again)
             path = self.projects[pid]["path"]
             self.close_project(pid, ask=False)
@@ -12329,6 +12834,17 @@ class XlefViewer:
             pyramid = self._section_pyramid_label(self.entries[item])
             if pyramid is not None:
                 add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])
+            entry = self.entries[item]
+            reason = "a channel is being added" if self.subtract_job is not None else channel_subtract.why_not(entry)
+            add_menu_entry(menu, "Subtract channels (new channel)" + (f" ({reason})" if reason else "..."),
+                           lambda: self.subtract_channels(entry), reason is None)
+            for ch in entry.channels:
+                if ch.derived is not None:
+                    fixed = self._built_in(entry, ch)
+                    add_menu_entry(menu, f"Readjust the added channel \"{ch.name}\"" + (" (built into the pyramid)" if fixed else "..."),
+                                   lambda ch=ch: self.subtract_channels(entry, ch), reason is None and not fixed)
+                    add_menu_entry(menu, f"Remove the added channel \"{ch.name}\"...", lambda ch=ch: self.remove_channel(entry, ch),
+                                   self.subtract_job is None)
         pid = self._project_of(item)
         if item in self.projects:                   # (a project's name: closing it, ...)
             self._project_menu(menu, pid)
@@ -12598,7 +13114,12 @@ class XlefViewer:
             messagebox.showerror("Can't delete", "The file that lists this image is unreadable, so it can't be deleted here.",
                                  parent=self.root)
             return
-        index = self.tree.index(item)
+        self._did("delete", self._take_out(item))
+        self.status.config(text=f"Deleted {entry.name}: not saved yet (Save moves its files to the Recycle Bin; Ctrl+Z undoes it)")
+
+    def _take_out(self, item):
+        """A section out of the list, until Save deletes it or Undo brings it back. Returns what Undo needs: see _go_back."""
+        entry, parent, index = self.entries[item], self.tree.parent(item), self.tree.index(item)
         if self.img is not None and self.img.entry is entry:
             self._close_image()
             self.show_message("Select an image")
@@ -12611,9 +13132,8 @@ class XlefViewer:
         self.tree.detach(item)
         self.entries.pop(item)
         self.deleted[item] = entry
-        self.history = self.history[-199:] + [("delete", (item, entry, parent, index))]
         self._structure_changed(members=True)
-        self.status.config(text=f"Deleted {entry.name}: not saved yet (Save moves its files to the Recycle Bin; Ctrl+Z undoes it)")
+        return item, entry, parent, index
 
     def _drop_ok(self, item, parent):
         """Can `item` go under `parent`? Not a folder into itself (or into what it holds), nor into another project (only images move
@@ -12712,7 +13232,7 @@ class XlefViewer:
             return
         crossed = self._project_of(item) != self._project_of(parent)
         self._place(item, parent, index)
-        self.history = self.history[-199:] + [("move", (item,) + old)]
+        self._did("move", (item,) + old)
         self._structure_changed(members=crossed)
         self.tree.see(item)
         obj = self.entries.get(item) or self.folders.get(item)
@@ -13505,6 +14025,8 @@ class RoiManager:
         self.box.bind("<Return>", lambda e: self._first())
         self.box.bind("<Down>", lambda e: self._first())
         win.bind(f"<{SHORTCUT}-z>", lambda e: viewer.undo_annotation())
+        for key in ("y", "Shift-Z"):
+            win.bind(f"<{SHORTCUT}-{key}>", lambda e: viewer.redo_annotation())
         win.bind(f"<{SHORTCUT}-f>", lambda e: self.box.focus_set())
         win.bind("<Configure>", self._moved)
         win.protocol("WM_DELETE_WINDOW", self.close)
@@ -13872,7 +14394,7 @@ class LutChooser:
                     e.channels[self.i].lut = name
         self.win.destroy()
         if changes:
-            self.v.history = self.v.history[-199:] + [("lut", changes)]
+            self.v._did("lut", changes)
             self.v._luts_changed({e for e, _, _ in changes})
             n = len({e for e, _, _ in changes})
             self.v.status.config(text=f"Channel {self.i + 1} shown as {name} in {n} section{'s' * (n != 1)}: not saved yet "

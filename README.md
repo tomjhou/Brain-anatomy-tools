@@ -32,7 +32,7 @@ The first time each app starts, it will do a lot of setting up: it first install
 
 ## 1. XLEF viewer
 
-A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Olympus `.vsi` files and ImageJ TIFFs):
+A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Zeiss `.czi` files, Olympus `.vsi` files and ImageJ TIFFs):
 
 - **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only at the resolution needed for the current view.
   It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.

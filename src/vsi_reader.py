@@ -29,6 +29,8 @@ import threading
 
 import numpy as np
 
+import czi_reader               # (a Zeiss .czi is shown the same way: describe() and read() pass it on)
+
 try:
     import slideio
 except ImportError:              # (the viewer still runs: a .vsi then says what to install)
@@ -149,6 +151,8 @@ def _ets_file(path, volume_index, n_volumes, n_image_stacks):
 def describe(path):
     """Each scene (scanned region) of the .vsi: a dict of name, index, width, height, nz, pixel_um, z_um, dtype, channels [(name,
     max value, black, white)], ets (its .ets file, or None) and bytes (that file's size, or None). Reads only the metadata."""
+    if czi_reader.is_czi(path):
+        return czi_reader.describe(path)
     s = _slide(path)
     volumes = _volumes(s.raw_metadata)
     infos = [_volume_info(v) for v in volumes]
@@ -323,6 +327,8 @@ def read(path, index, c, z, rect, size=None):
     """Channel c of plane z of scene `index`, the part rect = (x, y, w, h) of it in full-resolution pixels, at `size` (w, h) (None:
     full resolution): slideio reads it from the pyramid level that has that much detail, scaled to `size`. z = EFI: the scene's EFI
     plane (see EtsFile)."""
+    if czi_reader.is_czi(path):
+        return czi_reader.read(path, index, c, z, rect, size)
     if z == EFI:
         ets = efi_file(path, index)
         if ets is None:

@@ -6,10 +6,10 @@ view of a 680 MB image reads a few tens of MB. OneDrive/SharePoint data: a file 
 of it is read, so the list marks such images and the viewer asks before opening one.
 
 Also opens, read only: a LAS X .lif (see load_lif), and an Olympus cellSens / VS200 .vsi, each scanned region of the slide an image (see
-load_vsi and vsi_reader; needs the slideio package); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
+load_vsi and vsi_reader; needs the slideio package), or a Zeiss .czi (the same way; see czi_reader, needs czifile); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
 laid over it (see XlefViewer.load_rois).
 
-Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.tif]
+Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.czi | file.tif]
 
 Metadata used: <Frame File=...> per channel (and z), ChannelScalingInfo (LAS X contrast), WideFieldChannelInfo UserDefName (channel
 names), DimensionDescription (size, pixel size). Test headless: build XlefViewer(), root.withdraw(), patch canvas.winfo_width/height,
@@ -87,6 +87,7 @@ import leica_luts           # (LAS X's colour maps, sampled: see lut_table)
 import app_update          # (the Update menu)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
+import czi_reader           # (Zeiss .czi files, read with czifile)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
@@ -652,7 +653,8 @@ class ImageEntry:
         self.rotated = self.saved_rotated = 0        # "Rotate +90°": quarter turns clockwise (0-3), the same way
         self.lif_block = None    # its data block, when it is an image in a .lif (or a pyramid level in a .lifext; see load_lif)
         self.read_only = False   # from a .lif: shown, never written (changes made in the viewer are only for viewing)
-        self.vsi = None          # (.vsi path, scene index) when it is a scanned region of an Olympus .vsi (read only; see load_vsi)
+        self.vsi = None          # (.vsi path, scene index) when it is a scanned region of an Olympus .vsi, or a scene of a Zeiss .czi (read only;
+                                 # see load_vsi). What is said of a .vsi below goes for a .czi too, unless `czi` is asked
         self.tiff = None         # (path, 0) when it is a TIFF opened by itself, as ImageJ saves one (read only; see load_tiff)
         self.sidecar = None      # a .vsi's or TIFF's: the file next to it that its edits are saved in, as they can't go into it (see write_vsi_edits)
 
@@ -664,6 +666,17 @@ class ImageEntry:
     def side_source(self):
         """(file, index of the image in it) for an image whose edits go into a sidecar (a .vsi's scene, a TIFF); else None."""
         return self.vsi or self.tiff
+
+    @property
+    def czi(self):
+        """In a Zeiss .czi."""
+        return self.vsi is not None and czi_reader.is_czi(self.vsi[0])
+
+    @property
+    def whole_blocks(self):
+        """A pixel read at a step stands for its whole block of step x step pixels (a .vsi); else for the one at the block's top-left
+        corner (every step-th pixel of a TIFF, and the levels of a .czi: see czi_reader)."""
+        return self.vsi is not None and not self.czi
 
     @property
     def ann_um(self):
@@ -1102,6 +1115,8 @@ def count_images(path, _seen=None):
         return sum(1 for el in _lif_header(path)[0].iter("Element") if el.find("Data/Image") is not None and el.find("Memory") is not None)
     if imagej_tiff.is_tiff(path):
         return 1
+    if czi_reader.is_czi(path):
+        return czi_reader.count(path)[0]
     seen = set() if _seen is None else _seen
     key = os.path.normcase(os.path.abspath(path))
     if key in seen:
@@ -1133,7 +1148,9 @@ def pyramid_note(path, n_images):
     only the Pyramid folder's metadata (one _pmd_0.xlif per image that has a pyramid), so it is quick on a network drive too. For a
     .lif: the XML of the .lifext next to it (one group of levels per image)."""
     try:
-        if path.lower().endswith(".lif"):
+        if czi_reader.is_czi(path):
+            k = czi_reader.count(path)[1]
+        elif path.lower().endswith(".lif"):
             groups = _lif_header(os.path.splitext(path)[0] + ".lifext")[0].findall("ChildrenOf")
             k = sum(1 for g in groups if any("_pmd_" in (e.get("Name") or "") for e in g.findall("Element")))
         else:
@@ -1177,12 +1194,13 @@ def storage_notes(entries, path):
     download it), and whether LAS X made pyramids (see pyramid_note). A list of lines."""
     shown = [e for e in entries if e.width and e.files]
     n = len(shown)
-    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "ij": []}
+    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "czi": [], "ij": []}
     for e in shown:
         raw = e.lif_block is not None or any(isinstance(p, RawPlane) for p in e.pages.values())
-        kinds["vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
+        kinds["czi" if e.czi else "vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
     names = {"raw": "raw data (.lof / .lif)", "ome": "OME-TIFF (all channels in one file)", "tiff": "separate TIFFs (one per channel and layer)",
-             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "ij": "one TIFF (all its channels and layers)"}
+             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "czi": "Zeiss .czi (one file)",
+             "ij": "one TIFF (all its channels and layers)"}
     present = [k for k in kinds if kinds[k]]
     lines = []
     if present:
@@ -1206,6 +1224,9 @@ def storage_notes(entries, path):
         lines.append("Compression: not checked (the files are online-only)")
     if n and len(kinds["vsi"]) == n:            # (a .vsi has its own pyramid, in its .ets files; LAS X's kind is not asked about)
         lines.append("Pyramids: yes (the .vsi's own)")
+    elif n and len(kinds["czi"]) == n:
+        k = sum(1 for e in shown if e.vsi_pyramid)
+        lines.append("Pyramids: " + ("yes (the .czi's own)" if k == n else f"{k} of {n} (the .czi's own)" if k else "none"))
     elif n:
         lines.append("Pyramids: " + pyramid_note(path, n).replace("Yes", "yes").replace("No", "none"))
     return lines
@@ -1457,7 +1478,7 @@ def _read_text(path):
 def _write_text(path, new_text, bom):
     """Write a LAS X file the careful way: a copy of it as it was before the viewer first changed it is kept next to it (BACKUP_SUFFIX),
     and the new text goes to a temporary file first, which then replaces the old one. Returns the backup's path."""
-    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".ets", ".tif", ".tiff")):
+    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".czi", ".ets", ".tif", ".tiff")):
         raise ValueError(f"{os.path.basename(path)} is read only here")       # (never written into: see ImageEntry.read_only)
     path = _real_case(path)          # (so that the file keeps its name exactly as it is: LAS X's references are lower case)
     backup =next((path + s for s in OLD_BACKUP_SUFFIXES if os.path.exists(path + s)), path + BACKUP_SUFFIX)
@@ -2138,7 +2159,7 @@ def image_properties(entry, experiment_path):
         if entry.full_bytes:
             header.append(("Size", f"{entry.full_bytes / 1e6:,.1f} MB"))
         lines = [f"{c.name}: shown {c.black} to {c.white} (of 0 to {c.max_value})" for c in entry.channels]
-        sections = [("Channels (display limits from cellSens)" if entry.vsi else "Channels", lines)]
+        sections = [("Channels (display limits from cellSens)" if entry.whole_blocks else "Channels", lines)]
         if entry.tiff and entry.annotations:
             named = [a.label for a in entry.annotations if a.label]
             sections.append(("Annotations", [f"{len(entry.annotations)} (ImageJ ROIs, or drawn here)"] + named[:40]))
@@ -2498,9 +2519,11 @@ def write_vsi_edits(vsi, entries):
 def load_vsi(path):
     """An Olympus cellSens / VS200 .vsi as a FolderEntry, as load_lif gives a .lif: an ImageEntry for each scanned region (scene) of
     the slide, its channels named as in cellSens and with the contrast (display limits) set there, colored by their names (see
-    vsi_reader.lut_for). Read only. Its pixels are read with slideio (see vsi_reader), from the .ets files next to it."""
-    if not vsi_reader.available():
-        raise RuntimeError(vsi_reader.MISSING)
+    vsi_reader.lut_for). Read only. Its pixels are read with slideio (see vsi_reader), from the .ets files next to it.
+    Or a Zeiss .czi, each scene an image, in ZEN's colors and contrast (see czi_reader)."""
+    reader = czi_reader if czi_reader.is_czi(path) else vsi_reader
+    if not reader.available():
+        raise RuntimeError(reader.MISSING)
     project = FolderEntry(os.path.splitext(os.path.basename(path))[0])
     project.read_only = project.vsi = True
     for sc in vsi_reader.describe(path):
@@ -2509,8 +2532,11 @@ def load_vsi(path):
         entry.width, entry.height, entry.nz, entry.pixel_um = sc["width"], sc["height"], sc["nz"], sc["pixel_um"]
         entry.vsi_dtype = sc["dtype"]
         entry.full_bytes = sc["bytes"]
-        for name, top, black, white in sc["channels"]:
-            ch = Channel(name, vsi_reader.lut_for(name), top, black, white)
+        entry.vsi_pyramid = sc.get("pyramid", True)
+        if entry.czi:
+            entry.z_um = sc["z_um"]
+        for k, (name, top, black, white) in enumerate(sc["channels"]):
+            ch = Channel(name, (sc["luts"][k] if "luts" in sc else None) or vsi_reader.lut_for(name), top, black, white)
             entry.channels.append(ch)
         entry.files = {(z, c): path for z in range(entry.nz) for c in range(len(entry.channels))}     # (for what is asked of the
         entry.sidecar = vsi_edits_path(path)                                                            # file: online-only, ...)
@@ -2672,13 +2698,13 @@ def without_repeats(entry, annotations):
 
 
 def load_experiment(path):
-    """The .xlef (or .lif, see load_lif; an Olympus .vsi, see load_vsi; or a TIFF, see load_tiff) as a FolderEntry (its images and
+    """The .xlef (or .lif, see load_lif; an Olympus .vsi or a Zeiss .czi, see load_vsi; or a TIFF, see load_tiff) as a FolderEntry (its images and
     sub-folders)."""
     if imagej_tiff.is_tiff(path):
         return load_tiff(path)
     if path.lower().endswith(".lif"):
         return load_lif(path)
-    if path.lower().endswith(".vsi"):
+    if path.lower().endswith((".vsi", ".czi")):
         return load_vsi(path)
     entry = load_entry(path)
     if isinstance(entry, FolderEntry):
@@ -6129,7 +6155,7 @@ class XlefViewer:
             messagebox.showinfo("ImageJ ROIs", "Open the image they belong to first, then drop the ROI files on it.", parent=self.root)
             return False
         if entry.side_source is None or not entry.ann_um or not entry.width:
-            messagebox.showinfo("ImageJ ROIs", f"ImageJ ROIs can be laid over a TIFF or an Olympus .vsi image, but {entry.name} is "
+            messagebox.showinfo("ImageJ ROIs", f"ImageJ ROIs can be laid over a TIFF, a Zeiss .czi or an Olympus .vsi image, but {entry.name} is "
                                 + ("in a LAS X experiment, whose files have no place for them." if entry.side_source is None
                                    else "an image without a size or pixel size."), parent=self.root)
             return False
@@ -6463,6 +6489,8 @@ class XlefViewer:
             if not os.path.exists(path) and drive_missing(path):
                 return {"images": "", "pyramid": "", "when": "(drive not found)"}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
+            if czi_reader.is_czi(path) and (is_online_only(path) or not czi_reader.available()):     # (looking into it would download it)
+                return {"images": "", "pyramid": "", "when": when}
             n = count_images(path)
             return {"images": str(n), "pyramid": pyramid_note(path, n), "when": when}
         self.open_dialog_up = True                  # (the automatic update may restart the viewer under this dialog: see _auto_blocked)
@@ -6488,8 +6516,8 @@ class XlefViewer:
     def _ask_open_file(self, details):
         return ask_open_file(
             self.root, self.settings["recent_files"], title="Open a Leica experiment", noun="experiment",
-            filetypes=[("Leica, Olympus or TIFF", "*.xlef *.xlif *.lif *.vsi *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
-                       ("Olympus cellSens", "*.vsi"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
+            filetypes=[("Leica, Zeiss, Olympus or TIFF", "*.xlef *.xlif *.lif *.czi *.vsi *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
+                       ("Zeiss ZEN", "*.czi"), ("Olympus cellSens", "*.vsi"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
             columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False),
                      ("folder", "Folder", 420, "w", True), ("when", "Modified", 130, "w", False)],
             details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None,
@@ -6509,7 +6537,7 @@ class XlefViewer:
                 if project.get("root") is not None:        # (else once it is read: see _experiment_read)
                     self._pending_rois(pid)
                 return
-        if imagej_tiff.is_tiff(path) and needs_asking_all([path]) and not messagebox.askokcancel(
+        if (imagej_tiff.is_tiff(path) or czi_reader.is_czi(path)) and needs_asking_all([path]) and not messagebox.askokcancel(
                 "Download from OneDrive?", f"{os.path.basename(path)} is online-only: opening it downloads all of it "
                 f"({size_text(os.path.getsize(path))}).", parent=self.root):
             self.pending_rois.pop(os.path.normcase(path), None)
@@ -7875,7 +7903,7 @@ class XlefViewer:
         root = self.projects[pid].get("root")
         if root is None or not root.read_only:
             return self.projects[pid]["name"]
-        return self.projects[pid]["name"] + ("   (.vsi)" if root.vsi else "   (TIFF)" if root.tiff else "   (.lif: read only)")   # (a .vsi's
+        return self.projects[pid]["name"] + (("   (.czi)" if czi_reader.is_czi(self.projects[pid]["path"]) else "   (.vsi)") if root.vsi else "   (TIFF)" if root.tiff else "   (.lif: read only)")   # (a .vsi's
         # or TIFF's edits: in its sidecar)
 
     def _grid_rows_all(self):
@@ -9993,7 +10021,7 @@ class XlefViewer:
         half a pixel in, not half a block, so the array lies (st - 1) / 2 image pixels up and left of the blocks. A pyramid level's
         pixel (read at the level's own step) is the whole block's (see _note_level)."""
         _, _, i0, j0, _, _, st, _ = key
-        whole = st if self.img is not None and key[0] == id(self.img) and self.img.entry.vsi else 1     # (a .vsi's pixels: the whole
+        whole = st if self.img is not None and key[0] == id(self.img) and self.img.entry.whole_blocks else 1     # (a .vsi's pixels: the whole
         off = (self.key_level.get((key[0],) + tuple(key[2:]), whole) - st) / 2                         # block's, see vsi_reader)
         return i0 * st + off, j0 * st + off
 
@@ -10015,7 +10043,7 @@ class XlefViewer:
     def _ov_offset(self):
         """(See _origin) for the previews: none if they come from the pyramid; else, read as every ov_step-th pixel, (1 - ov_step) / 2."""
         img = self.img
-        return 0.0 if img.pyramid is not None or img.entry.vsi else (1 - img.ov_step) / 2      # (a .vsi's: the whole block's too)
+        return 0.0 if img.pyramid is not None or img.entry.whole_blocks else (1 - img.ov_step) / 2      # (a .vsi's: the whole block's too)
 
     def _view_rect(self, step):
         """The visible part of the image, in units of `step` image pixels (i0, j0, i1, j1: columns/rows of a [::step, ::step] array),
@@ -10271,7 +10299,7 @@ class XlefViewer:
         key = (id(img), z, i0, j0, i1, j1, step, place)
         if level is not None:
             self._note_level(key, round(img.entry.width / level.width))
-        elif img.entry.vsi:                     # (each pixel the whole block's, as a pyramid level's: see vsi_reader)
+        elif img.entry.whole_blocks:            # (each pixel the whole block's, as a pyramid level's: see vsi_reader)
             self._note_level(key, step)
         smooth = self.scale * step < 1
 
@@ -12364,7 +12392,8 @@ class XlefViewer:
                      + (f"\n\nDeleted: {', '.join(e.name for e in list(deleted.values())[:5])}"
                         f"{' and more' if n_del > 5 else ''}. Their files go to the Recycle Bin (on a network drive, which has "
                         f"none: into a \"Deleted by XLEF viewer\" folder in the experiment's folder)." if n_del else ""))
-            kinds = " and ".join(k for k, there in (("TIFF", any(e.tiff for _, e in side)), ("Olympus .vsi", any(e.vsi for _, e in side)))
+            kinds = " and ".join(k for k, there in (("TIFF", any(e.tiff for _, e in side)), ("Olympus .vsi", any(e.whole_blocks for _, e in side)),
+                                                   ("Zeiss .czi", any(e.czi for _, e in side)))
                                  if there)
             vsi_note = (f"The edits of {len(side)} image{'s' * (len(side) != 1)} in {kinds} files go into a small file next to each "
                         f"(named like it, ending in {VSI_EDITS_SUFFIX}); the image file itself is never changed." if side else "")
@@ -12490,7 +12519,7 @@ class XlefViewer:
         if self.img is not None and self.img.entry in {o for _, o in side}:
             self._build_channel_controls()          # (its channels' names, as saved)
         done = max(len(items) + binned + aside - len(failed), 0)
-        where = "into LAS X's files" if not side else "into the .vsi edits file" if not items_lasx else "into LAS X's files and .vsi edits files"
+        where = "into LAS X's files" if not side else "into the image's edits file" if not items_lasx else "into LAS X's files and the images' edits files"
         self.status.config(text=f"Saved {done} change{'s' * (done != 1)} {where}" + (f"; {len(failed)} failed" if failed else "")
                                 + (f". {binned} deleted image{'s' * (binned != 1)} moved to the Recycle Bin" if binned else "")
                                 + (f". {aside} deleted image{'s' * (aside != 1)} moved to the \"Deleted by XLEF viewer\" folder "
@@ -13099,7 +13128,8 @@ class XlefViewer:
         parent = self.tree.parent(item)
         container = self._container(parent)
         if entry is not None and entry.vsi:
-            messagebox.showinfo("Can't delete", "This is a scanned region of an Olympus .vsi file, which this viewer never changes.",
+            messagebox.showinfo("Can't delete", f"This is a scanned region of {'a Zeiss .czi' if entry.czi else 'an Olympus .vsi'} file, which this "
+                                                "viewer never changes.",
                                 parent=self.root)
             return
         if entry is not None and entry.tiff:
@@ -14414,6 +14444,8 @@ PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offere
 
 def read_plane_whole(entry, z, c):
     """Plane (z, c) of an ImageEntry, whole (a memory map when the file allows it, else read in full)."""
+    if entry.vsi:
+        return vsi_reader.read(*entry.vsi, c, z, (0, 0, entry.width, entry.height))
     path, page = entry.files[(z, c)], entry.pages.get((z, c))
     try:
         a = memmap_plane(path, page)

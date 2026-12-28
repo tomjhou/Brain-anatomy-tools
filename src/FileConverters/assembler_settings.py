@@ -66,8 +66,8 @@ def open_log_folder():
 
 
 def atlas_settings(parent):
-    """The Settings' Atlas box: which annotation volume Step 6 draws (atlas_view3d.atlas_choice), saved at once. Standard: the ABC atlas
-    browser's download; NeuroInfo: one of the atlases installed into NeuroInfo; Custom: any 25 um annotation file."""
+    """The Settings' Atlas box: which annotation volume Step 6 draws (atlas_view3d.atlas_choice), saved at once. Standard: Allen's CCF 2020,
+    Step 6's own copy (ccf_download); NeuroInfo: one of the atlases installed into NeuroInfo; Custom: any 25 um annotation file."""
     import atlas_view3d as v3
     box = ttk.LabelFrame(parent, text="Atlas (Step 6)", padding=(10, 6))
     choice = v3.atlas_choice()
@@ -75,13 +75,16 @@ def atlas_settings(parent):
     listed = v3.neuroinfo_atlases()
     installed = [a for a in listed if a["voxel_um"] is None or abs(a["voxel_um"] - v3.CCF_VOXEL_UM) < 0.01]
     others = [a for a in listed if a not in installed]
-    standard = v3.standard_ccf_annotation()
+    import ccf_download
+    standard = v3.standard_ccf_annotation(download=False)
     custom = {"path": choice["path"] if choice["source"] == "custom" else None}
     note = dict(foreground="gray30", justify=tk.LEFT)
 
-    ttk.Radiobutton(box, text="Standard: the ABC atlas download", value="standard", variable=source,
+    ttk.Radiobutton(box, text="Standard: Allen CCF 2020", value="standard", variable=source,
                     command=lambda: changed()).grid(row=0, column=0, columnspan=3, sticky="w")
-    ttk.Label(box, text=str(standard) if standard else "Not found: download it with the ABC atlas browser.",
+    ttk.Label(box, text=str(standard) if standard else
+              f"Not downloaded yet: it is downloaded (about 3.7 MB) into {ccf_download.ROOT} when Step 6 first needs it." +
+              (f"\nThe last try failed: {ccf_download.last_error()}" if ccf_download.last_error() else ""),
               **note).grid(row=1, column=0, columnspan=3, sticky="w", padx=(22, 0))
 
     ttk.Radiobutton(box, text="Installed in NeuroInfo:", value="neuroinfo", variable=source,
@@ -153,7 +156,7 @@ def atlas_settings(parent):
             else:
                 v3.set_atlas_choice("standard")
                 if standard is None:
-                    status.config(text="The standard atlas isn't downloaded: Step 6 will show no atlas.")
+                    status.config(text="Not downloaded yet: Step 6 downloads it when it first needs it.")
             last["source"], last["saved"] = s, key
         except (OSError, StopIteration, ValueError) as e:
             status.config(text=f"Couldn't save the choice: {e}")

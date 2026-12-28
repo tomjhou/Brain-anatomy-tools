@@ -47,6 +47,18 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   files (`.roi`, or the ROI Manager's `.zip`) onto it to see the outlines with their names. File > Load ImageJ ROIs does the same.
   An ROI Manager window (also View > ROI Manager) lists them by name, to search, select, rename or delete them; click a column's heading to sort by it.
   File > Save annotations as ImageJ ROIs writes them, as edited here, to a `.zip` that ImageJ opens.
+- **Find and count cells** (the Analysis button): cells are outlined in the channel you choose, in what is on screen, inside a shape you
+  draw, or in the whole image, and the same cell in several planes of a z-stack is counted once. Those seen in only a plane or two are
+  marked for you to check. Correct them by hand: click on a missed cell to add it, draw, split, merge or delete. Export a table (each
+  cell's place, size and mean brightness in every channel) or ImageJ ROIs. Two methods: *Cellpose*, a neural network that also outlines
+  cells labelled only around the nucleus (an optional download of about 4 GB, offered when you first use it; quick only with an NVIDIA
+  graphics card; its model was made with images licensed for non-commercial use), and *Simple*, for bright, filled, well separated cells
+  on any computer. Save all keeps the cells in a file of their own beside the image (`.cells.json`); LAS X's files are not changed.
+  To count double-labelled cells, choose "Shown channels, matched" as the channel: Find cells then searches each channel switched on (less
+  a nuclear stain) and matches the outlines, giving the cells labelled in both, or in one only, each in its own color. A cell found in
+  one channel but bright in the other as well is marked for you to check. In a z-stack, the outlines of cells in other planes can be shown
+  too, fainter the more planes away they are. A histogram shows the cells' sizes, or how bright each channel is inside
+  them: drag its limits to fade those too small, too large or too dim, and delete them all at once.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
 - **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
 

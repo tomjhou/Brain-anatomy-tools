@@ -39,7 +39,7 @@ class Atlas:
             annotation_path, ontology_path = v3.atlas_files()
         path = Path(annotation_path or "")
         if not path.is_file():
-            raise FileNotFoundError(v3.NO_ATLAS)
+            raise FileNotFoundError(v3.no_atlas_text())
         labels = v3.read_ccf_labels(path)
         self.names = {}                      # index -> {level: (acronym, name)}
         if ontology_path:                    # (Allen structure ids: renumbered, and named from the ontology)

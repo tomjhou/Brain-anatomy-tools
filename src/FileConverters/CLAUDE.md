@@ -247,7 +247,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `_edited_transforms` marked), and asks even for a single one (so Start from scratch is always offered; 2026-12-04), and browses when there are none.
 - `atlas_slice.py`: the 2D view's atlas cut. Samples annotation_25 (labels = ABC parcellation indices, names at division /
   structure / substructure from the ABC's parcellation_to_parcellation_term_membership_*.csv) over a section's texture square
-  through its current matrix; /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
+  through its current matrix. The "standard" atlas is Step 6's OWN copy (`ccf_download.py`, 2026-12-14: annotation_25 + the two
+  name tables, ~3.7 MB, in %LOCALAPPDATA%\JhouLab\ccf_atlas, release layout kept; downloaded when first needed, checked against
+  Allen's latest release weekly in the background; stdlib only), deliberately NOT the ABC browser's cache. /cut/<id>.png draws borders (optionally filled), /region names the point under the pointer.
   The page refetches the cut at most every 60 ms while matrices arrive (a throttle: a debounce never fires during a drag).
   2D modes (checkbox "Aligned to the atlas", the default): each section seen straight on, in its OWN plane's frame
   (view2d.js sectionFrame = atlas_edit.view_frame = atlas_slice.plane_frame of its one normal, recomputed at every draw:

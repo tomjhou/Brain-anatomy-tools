@@ -91,7 +91,8 @@ def page_file(rel):
 
 # ---- which atlas ---------------------------------------------------------------------------------------------------
 # The start window's Settings chooses it (saved in the aligner's settings file, "atlas"):
-#   standard   the ABC atlas browser's download (annotation_25.nii.gz; names from its parcellation tables)
+#   standard   Allen's CCF 2020 (annotation_25.nii.gz; names from its parcellation tables): Step 6's own copy, downloaded and
+#              kept up to date by ccf_download (about 3.7 MB; separate from the ABC atlas browser's download)
 #   neuroinfo  one of the atlases installed into NeuroInfo (an .xml in NEUROINFO_ATLASES: its anatomy image, an .nrrd of
 #              Allen structure ids, and its ontology .csv). The same frame as the ABC's (checked on Allen2017: the brain
 #              agrees voxel for voxel), so NeuroInfo's registrations fit it as they are.
@@ -102,15 +103,19 @@ ATLAS_SOURCES = ("standard", "neuroinfo", "custom")
 NO_ATLAS = "no atlas annotation volume found (choose one in Settings)"
 
 
-def standard_ccf_annotation():
-    """annotation_25.nii.gz of the ABC atlas browser's download (in this repository's cache settings), or None."""
-    here = Path(__file__).resolve().parent.parent
-    try:
-        root = Path(json.loads((here / "cache_local" / "abc_atlas_cache_location.json").read_text())["path"])
-    except (OSError, ValueError, KeyError):
-        return None
-    found = sorted((root / "image_volumes" / "Allen-CCF-2020").glob("*/annotation_25.nii.gz"))
-    return found[-1] if found else None
+def no_atlas_text():
+    """Why there is no atlas: NO_ATLAS, or, for the standard one, why it couldn't be downloaded."""
+    import ccf_download
+    if atlas_choice()["source"] == "standard" and ccf_download.last_error():
+        return f"couldn't download the atlas ({ccf_download.last_error()}); it is tried again in a few minutes"
+    return NO_ATLAS
+
+
+def standard_ccf_annotation(download=True):
+    """annotation_25.nii.gz of Step 6's own copy of the standard atlas (ccf_download), downloaded now if it isn't here yet
+    (`download`); None if there is none."""
+    import ccf_download
+    return ccf_download.ensure() if download else ccf_download.annotation_path()
 
 
 def nrrd_voxel_um(path):
@@ -320,7 +325,7 @@ def brain_shell(annotation_path=None, step=SHELL_STEP, progress=None):
     """(vertices float32 (N, 3) atlas um, triangles uint32 (M, 3)) of the outside of the brain; cached."""
     annotation_path = Path(annotation_path or find_ccf_annotation() or "")
     if not annotation_path.is_file():
-        raise FileNotFoundError(NO_ATLAS)
+        raise FileNotFoundError(no_atlas_text())
     st = annotation_path.stat()
     key = f"shell|{str(annotation_path).lower()}|{st.st_size}|{st.st_mtime_ns}|{step}|{SHELL_SMOOTH_ITERATIONS}|v1"
     cache = CACHE_DIR / (hashlib.sha1(key.encode()).hexdigest() + "_shell.npz")

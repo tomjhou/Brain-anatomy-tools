@@ -65,7 +65,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   too, fainter the more planes away they are. A histogram shows the cells' sizes, or how bright each channel is inside
   them: drag its limits to fade those too small, too large or too dim, and delete them all at once.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
-- **Save back into LAS X's own files**, (`.lif` files are read only: File > Save as .xlef copies one into an `.xlef` experiment.)
+- **Save back into LAS X's own files**, (`.lif` and `.czi` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too.)
 
 To open an experiment, use File > Open, or drag its `.xlef` file onto the window.
 

@@ -65,8 +65,18 @@ def slide(path):
     with _FILES_LOCK:
         got = _FILES.get(key)
         if got is None or got[0] != stamp:
+            if got is not None:
+                got[1].let_go()
             got = _FILES[key] = (stamp, CziSlide(path))
         return got[1]
+
+
+def forget(path):
+    """Close the file, once what is being read from it is in (its project was closed: it can then be moved or deleted)."""
+    with _FILES_LOCK:
+        got = _FILES.pop(os.path.normcase(os.path.abspath(path)), None)
+    if got is not None:
+        got[1].let_go()
 
 
 def describe(path):
@@ -76,7 +86,13 @@ def describe(path):
 
 def read(path, index, c, z, rect, size=None):
     """As vsi_reader.read."""
-    return slide(path).read(index, c, z, rect, size)
+    s = slide(path)
+    try:
+        return s.read(index, c, z, rect, size)
+    except Exception:
+        if not s.unwanted:
+            raise
+        return slide(path).read(index, c, z, rect, size)        # (closed under this read: see forget)
 
 
 def count(path):
@@ -144,6 +160,7 @@ class CziSlide:
         self.file.set_lock(True)
         self.lock = threading.Lock()
         self.cache, self.cached = collections.OrderedDict(), 0          # a tile's entry's place in the file -> [its Future, bytes]
+        self.reading, self.unwanted = 0, False                          # (reads under way; closed after the last: see let_go)
         self.others = {}                                                # "T": how many there are, ... (see OTHERS)
         self.first = {}
         try:
@@ -269,6 +286,19 @@ class CziSlide:
         black, white = min(f[0] for f in found), max(f[1] for f in found)
         return int(min(black, top - 1)), int(min(max(white, black + 1), top))
 
+    def let_go(self):
+        with self.lock:
+            self.unwanted = True
+            idle = not self.reading
+        if idle:
+            self._close()
+
+    def _close(self):
+        self.file.close()
+        with self.lock:
+            self.cache.clear()
+            self.cached = 0
+
     # --- pixels
 
     def _decode(self, entry):
@@ -303,6 +333,18 @@ class CziSlide:
     def read(self, index, c, z, rect, size=None):
         """Channel c of plane z of scene `index`: the part rect = (x, y, w, h) of it, in full-resolution pixels, at `size` (w, h) (None:
         full resolution). 0 where no tile is."""
+        with self.lock:
+            self.reading += 1
+        try:
+            return self._read(index, c, z, rect, size)
+        finally:
+            with self.lock:
+                self.reading -= 1
+                last = self.unwanted and not self.reading
+            if last:
+                self._close()
+
+    def _read(self, index, c, z, rect, size):
         sc = self.scenes[index]
         x, y, w, h = (int(v) for v in rect)
         sw, sh = (w, h) if not size or not size[0] else (int(size[0]), int(size[1]))

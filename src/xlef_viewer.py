@@ -88,6 +88,7 @@ import app_update          # (the Update menu)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import czi_reader           # (Zeiss .czi files, read with czifile)
+import czi_to_xlef          # (a .czi saved as an .xlef: see XlefViewer.save_as_xlef)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
@@ -1160,6 +1161,8 @@ def pyramid_note(path, n_images):
             base = os.path.splitext(path)[0]
             if base.endswith(xlef_pyramids.SUFFIX):
                 folders.append(os.path.join(base, "Pyramid", "Metadata"))
+            elif not os.path.isfile(base + xlef_pyramids.SUFFIX + ".xlef"):         # (a .czi's copy has its own there: see czi_to_xlef)
+                folders.append(os.path.join(base + xlef_pyramids.SUFFIX, "Pyramid", "Metadata"))
             images = set()
             for folder in folders:          # (either may be missing: LAS X made none, or this isn't a copy)
                 try:
@@ -4265,7 +4268,7 @@ PYRAMID_GAMMA = xlef_pyramids.GAMMA     # LAS X's 8-bit pyramid levels of a 12-b
 
 
 def pyramid_made_here(entry):
-    """True if `entry`'s pyramid was made by Make pyramids (in <name>_pyramid/Pyramid/Metadata beside the experiment), not by LAS X: the
+    """True if `entry`'s pyramid was made by Make pyramids or Save as .xlef of a .czi (in <name>_pyramid/Pyramid/Metadata beside the experiment), not by LAS X: the
     two encode an 8-bit image's levels differently (see xlef_pyramids.gamma_for). From its path alone (nothing is read)."""
     path = getattr(entry, "pyramid", None) if entry is not None else None
     if not path:
@@ -6444,7 +6447,7 @@ class XlefViewer:
         self._save_settings()
         self.generation += 1
         if self.xlef_job is not None and not asked and not messagebox.askyesno(
-                "Quit", "A .lif is being saved as .xlef. Stop that and quit? (What has been written is taken back.)", parent=self.root):
+                "Quit", "A file is being saved as .xlef. Stop that and quit? (What has been written is taken back.)", parent=self.root):
             return
         jobs = [what for what, _, _ in self.analysis.jobs()]
         if jobs and not asked and not messagebox.askyesno("Quit", f"The viewer is busy {jobs[0]}. Stop that and quit?", parent=self.root):
@@ -6537,22 +6540,26 @@ class XlefViewer:
                 if project.get("root") is not None:        # (else once it is read: see _experiment_read)
                     self._pending_rois(pid)
                 return
+        kind = os.path.splitext(path)[1].lower()
+        if offer_copy and kind in (".lif", ".czi"):       # (saved as an .xlef before, see save_as_xlef: that copy can be edited)
+            copy_path = self._xlef_copy_of(path)
+            if copy_path:
+                pick = ask_choice(self.root, "Open the .xlef copy?",
+                                  (f"This {kind} was saved as an .xlef, which can be edited and opens more quickly:\n\n{copy_path}" if kind == ".lif"
+                                   else f"This .czi was saved as an .xlef, which can have new channels made:\n\n{copy_path}"),
+                                  [("Open the .xlef", "xlef"), (f"Open the {kind}" + (" (read only)" if kind == ".lif" else ""), "lif")])
+                if pick is None:
+                    self.pending_rois.pop(os.path.normcase(path), None)
+                    return
+                if pick == "xlef":
+                    self.pending_rois.pop(os.path.normcase(path), None)
+                    self.open_xlef(copy_path, offer_pyramids=offer_pyramids)
+                    return
         if (imagej_tiff.is_tiff(path) or czi_reader.is_czi(path)) and needs_asking_all([path]) and not messagebox.askokcancel(
                 "Download from OneDrive?", f"{os.path.basename(path)} is online-only: opening it downloads all of it "
                 f"({size_text(os.path.getsize(path))}).", parent=self.root):
             self.pending_rois.pop(os.path.normcase(path), None)
             return
-        if offer_copy and path.lower().endswith(".lif"):  # (saved as an .xlef before, see save_as_xlef: that copy can be edited)
-            copy_path = self._xlef_copy_of(path)
-            if copy_path:
-                pick = ask_choice(self.root, "Open the .xlef copy?",
-                                  f"This .lif was saved as an .xlef, which can be edited and opens more quickly:\n\n{copy_path}",
-                                  [("Open the .xlef", "xlef"), ("Open the .lif (read only)", "lif")])
-                if pick is None:
-                    return
-                if pick == "xlef":
-                    self.open_xlef(copy_path, offer_pyramids=offer_pyramids)
-                    return
         # Several projects can be open: each is a branch of the list (and a group of thumbnails). The new one's metadata (the .xlef and
         # .xlif files, a few hundred KB each) is read in the background, so that the window stays alive on a slow drive;
         # _experiment_read() takes it from there.
@@ -6670,12 +6677,12 @@ class XlefViewer:
         else:
             label, usable = f"Make pyramids for \"{name}\"...", True
         menu_entry(self.file_menu, self.pyramid_menu_index, usable, self.make_pyramids_command, label=label)
-        if pid is None or not self._is_lif_project(pid):
+        if pid is None or self._xlef_source(pid) is None:
             label, usable = SAVE_XLEF_MENU, False
         elif self.xlef_job is not None:
             label, usable = "Save as .xlef (being saved)...", False
         else:
-            label, usable = "Save as .xlef (for faster editing)...", True
+            label, usable = SAVE_XLEF_LABELS[self._xlef_source(pid)], True
         menu_entry(self.file_menu, self.xlef_menu_index, usable, self.save_as_xlef_command, label=label)
 
     def make_pyramids_command(self):
@@ -7295,11 +7302,18 @@ class XlefViewer:
         root = self.projects.get(pid, {}).get("root")
         return root is not None and root.read_only and not root.vsi and not root.tiff
 
+    def _xlef_source(self, pid):
+        """What project `pid` is, if it can be saved as an .xlef: ".lif" or ".czi"; else None."""
+        if self._is_lif_project(pid):
+            return ".lif"
+        project = self.projects.get(pid, {})
+        return ".czi" if project.get("root") is not None and czi_reader.is_czi(project["path"]) else None
+
     def save_as_xlef_command(self):
-        """File > Save as .xlef...: for the .lif of the selected row, or the only experiment open."""
+        """File > Save as .xlef...: for the .lif or .czi of the selected row, or the only experiment open."""
         pid = self._pyramid_project()
-        if pid is None or not self._is_lif_project(pid):
-            messagebox.showinfo("Save as .xlef", "Open a .lif file, and select it or one of its images, first.", parent=self.root)
+        if pid is None or self._xlef_source(pid) is None:
+            messagebox.showinfo("Save as .xlef", "Open a .lif or .czi file, and select it or one of its images, first.", parent=self.root)
             return
         self.save_as_xlef(pid)
 
@@ -7349,14 +7363,16 @@ class XlefViewer:
     def save_as_xlef(self, pid):
         """Ask where (the folder to put the copy's own new folder in, see _ask_xlef_target), then save .lif project `pid` as an .xlef
         there (see lif_to_xlef), in the background, with a window to show how far it has got; then write into the copy what was
-        changed while viewing the .lif, and offer to open it."""
+        changed while viewing the .lif, and offer to open it. A .czi likewise (see czi_to_xlef)."""
         if self.xlef_job is not None:
-            messagebox.showinfo("Save as .xlef", "A .lif is being saved as .xlef already.", parent=self.root)
+            messagebox.showinfo("Save as .xlef", "A file is being saved as .xlef already.", parent=self.root)
             return
         path, name = self.projects[pid]["path"], self.projects[pid]["name"]
+        kind = self._xlef_source(pid)
+        entries = list(self._entries_of(pid).values())
         copy_path = self._xlef_copy_of(path)
         if copy_path:
-            pick = ask_choice(self.root, "Saved as .xlef already", f"This .lif was saved as an .xlef before:\n\n{copy_path}",
+            pick = ask_choice(self.root, "Saved as .xlef already", f"This {kind} was saved as an .xlef before:\n\n{copy_path}",
                               [("Open it", "open"), ("Save another copy", "again"), ("Cancel", None)])
             if pick == "open":
                 self._open_copy_instead(pid, copy_path)
@@ -7367,7 +7383,7 @@ class XlefViewer:
             return
         xlef, folder = target
         try:
-            need = lif_to_xlef.needed_bytes(path)
+            need = lif_to_xlef.needed_bytes(path) if kind == ".lif" else czi_to_xlef.needed_bytes([czi_to_xlef.picture(e) for e in entries])
             where = folder
             while not os.path.isdir(where) and os.path.dirname(where) != where:     # (the nearest folder there is: the new one isn't yet)
                 where = os.path.dirname(where)
@@ -7382,23 +7398,41 @@ class XlefViewer:
         seconds = need / XLEF_COPY_RATE
         time_text = "a minute or two" if seconds < 90 else f"roughly {max(2, round(seconds / 60))} minutes"
         edits = self._viewing_edits(pid)
-        message = (f"This writes a copy of \"{name}\" as an .xlef experiment, in this folder:\n\n{folder}\n\n"
-                   f"Every image's pixels are copied into TIFF files, as LAS X saves an .xlef (LAS X's reduced copies too), so it takes "
-                   f"about {size_text(need)} of disk space and {time_text} on a hard disk.\n\n"
-                   f"The .lif itself is not changed. The copy can be edited and saved (annotations, color maps, contrast, flips, names, "
-                   f"the order of the list), opens more quickly, and opens in LAS X too."
-                   + (f"\n\nWhat was changed while viewing the .lif ({len(edits)} image{'s' * (len(edits) != 1)}) is written into the copy."
-                      if edits else ""))
+        if kind == ".czi":
+            outlines = sum(a.kind in ("polygon", "polyline") for e in entries for a in e.annotations)
+            message = (f"This writes a copy of \"{name}\" as an .xlef experiment, in this folder:\n\n{folder}\n\n"
+                       f"{'Each of its ' + str(len(entries)) + ' images' if len(entries) != 1 else 'Its image'} is written as uncompressed TIFF files, at full resolution, with a pyramid: about "
+                       f"{size_text(need)} of disk space (the .czi is {size_text(os.path.getsize(path))}) and {time_text}.\n\n"
+                       "The .czi itself is not changed. In the copy, new channels can be made (File > Subtract channels). Names, colors, "
+                       "contrast, flips, annotations and marked cells go along; the microscope's settings do not."
+                       + (f"\n\n{outlines} ImageJ outline{'s' * (outlines != 1)} can't go along: LAS X's files have no place for them."
+                          if outlines else "")
+                       + ("\n\nOnly what is shown is copied: the first of the time points (or angles, ...)."
+                          if czi_reader.slide(path).others else ""))
+        else:
+            message = (f"This writes a copy of \"{name}\" as an .xlef experiment, in this folder:\n\n{folder}\n\n"
+                       f"Every image's pixels are copied into TIFF files, as LAS X saves an .xlef (LAS X's reduced copies too), so it takes "
+                       f"about {size_text(need)} of disk space and {time_text} on a hard disk.\n\n"
+                       f"The .lif itself is not changed. The copy can be edited and saved (annotations, color maps, contrast, flips, names, "
+                       f"the order of the list), opens more quickly, and opens in LAS X too."
+                       + (f"\n\nWhat was changed while viewing the .lif ({len(edits)} image{'s' * (len(edits) != 1)}) is written into the copy."
+                          if edits else ""))
         if ask_choice(self.root, "Save as .xlef?", message, [("Save as .xlef", "save"), ("Cancel", None)]) != "save":
             return
         self._run_save_as_xlef(pid, xlef)
 
     def _run_save_as_xlef(self, pid, xlef_path):
-        """Save the .lif as an .xlef in a thread and show a window with the progress and a Cancel button; when done, write the viewing
+        """Save the .lif (or .czi) as an .xlef in a thread and show a window with the progress and a Cancel button; when done, write the viewing
         edits into the copy and offer to open it in place of the .lif."""
         state = {"done": 0, "total": 0, "name": "", "finished": False, "result": None, "error": None}
-        lif_path = self.projects[pid]["path"]
-        job = lif_to_xlef.Job(lif_path, progress=lambda d, t, n: state.update(done=d, total=t, name=n), xlef_path=xlef_path)
+        lif_path, kind = self.projects[pid]["path"], self._xlef_source(pid)
+        progress = lambda d, t, n: state.update(done=d, total=t, name=n)
+        if kind == ".czi":
+            entries = list(self._entries_of(pid).values())       # (as they are at the end, should the project be closed meanwhile)
+            job = czi_to_xlef.Job(lif_path, [czi_to_xlef.picture(e) for e in entries], progress=progress, xlef_path=xlef_path)
+        else:
+            entries = None
+            job = lif_to_xlef.Job(lif_path, progress=progress, xlef_path=xlef_path)
 
         def work():
             try:
@@ -7421,7 +7455,7 @@ class XlefViewer:
         label.pack(anchor=tk.W)
         bar = ttk.Progressbar(body, length=460, maximum=1000)
         bar.pack(fill=tk.X, pady=(8, 8))
-        ttk.Label(body, text="The .lif itself is not changed. Stopping takes back what has been written.",
+        ttk.Label(body, text=f"The {kind} itself is not changed. Stopping takes back what has been written.",
                   style="Muted.TLabel").pack(anchor=tk.W)
         button = ttk.Button(body, text="Cancel", command=job.cancel.set)
         button.pack(side=tk.RIGHT, pady=(10, 0))
@@ -7443,7 +7477,7 @@ class XlefViewer:
             elif total:
                 text = f"{state['name']}: {done / 1e9:.1f} of {total / 1e9:.1f} GB"
             else:
-                text = "Reading the .lif ..."
+                text = f"Reading the {kind} ..."
             label.config(text=f"{text}   ({clock(seconds)}{left})")
             self.status.config(text=f"Saving as .xlef: {done / 1e9:.1f} of {total / 1e9:.1f} GB ...")
             if not state["finished"]:
@@ -7453,46 +7487,51 @@ class XlefViewer:
             self.xlef_job = self.xlef_thread = None
             if state["error"] is not None:
                 self.status.config(text="Saving as .xlef failed")
-                messagebox.showerror("Save as .xlef", "The .lif could not be saved as .xlef (what was written is taken back):\n\n"
+                messagebox.showerror("Save as .xlef", f"The {kind} could not be saved as .xlef (what was written is taken back):\n\n"
                                                       f"{state['error']}", parent=self.root)
                 return
             if state["result"] is None:
                 self.status.config(text="Saving as .xlef stopped; nothing was kept")
                 return
             self._remember_xlef_copy(lif_path, state["result"])
-            failed = self._copy_viewing_edits(pid, job.written) if pid in self.projects else []
+            failed = self._copy_viewing_edits(pid, job.written, entries) if entries or pid in self.projects else []
             self.status.config(text=f"Saved as .xlef in {clock(seconds)}")
             if failed:
-                messagebox.showerror("Save as .xlef", "The copy was made, but these changes made while viewing the .lif could not be "
+                messagebox.showerror("Save as .xlef", f"The copy was made, but these changes made while viewing the {kind} could not be "
                                                       "written into it:\n\n" + "\n".join(failed[:12]), parent=self.root)
             n_lof = len(job.lof_images)
             raw = (f"\n\n{n_lof} image{'s' * (n_lof != 1)} that can't be split into one TIFF per channel (colour, tiles or time series) "
                    f"{'were' if n_lof != 1 else 'was'} saved as LAS X's .lof files instead." if n_lof else "")
             if ask_choice(self.root, "Saved as .xlef", f"Saved in {clock(seconds)}:\n\n{state['result']}{raw}\n\n"
-                          "Open it now in place of the .lif?", [("Open it", "open"), ("Not now", None)]) == "open":
+                          f"Open it now in place of the {kind}?", [("Open it", "open"), ("Not now", None)]) == "open":
                 self._open_copy_instead(pid, state["result"])
         poll()
 
-    def _copy_viewing_edits(self, pid, written):
+    def _copy_viewing_edits(self, pid, written, scenes=None):
         """Write what was changed while viewing .lif project `pid` into the images' new .xlif files (written: the .lif's UniqueIDs ->
-        those files, see lif_to_xlef.Job). The list of what failed."""
+        those files, see lif_to_xlef.Job). The list of what failed. scenes: a .czi's images, instead: all of what they show now is written,
+        changed or not (their edits may have been saved, beside the .czi), into the files of their scenes' numbers."""
         failed = []
-        for e in self._viewing_edits(pid).values():
-            target = written.get(getattr(e, "ref_uuid", "") or "")
+        for e in self._viewing_edits(pid).values() if scenes is None else scenes:
+            target = written.get(e.vsi[1] if scenes is not None else getattr(e, "ref_uuid", "") or "")
             if target is None:
                 failed.append(f"{e.name}: not found in the copy")
                 continue
             steps = []
-            if e.annotations_changed:
-                steps.append(("annotations", lambda: write_annotations(target, e.annotations)))
-            if e.luts_changed:
+            everything = scenes is not None
+            notes = [a for a in e.annotations if a.kind not in ("polygon", "polyline")] if everything else e.annotations   # (see write_annotations)
+            if everything:
+                steps.append(("the name", lambda: write_element_name(target, e.name)))
+            if notes if everything else e.annotations_changed:
+                steps.append(("annotations", lambda: write_annotations(target, notes)))
+            if e.luts_changed or everything:
                 steps.append(("color maps", lambda: write_luts(target, [c.lut for c in e.channels])))
-            if e.contrast_changed:
+            if e.contrast_changed or everything:
                 steps.append(("contrast", lambda: write_contrast(target, [(c.black, c.white) for c in e.channels],
                                                                  [c.max_value for c in e.channels])))
-            if e.flip_changed:
+            if (e.flipped or e.rotated) if everything else e.flip_changed:
                 steps.append(("flip", lambda: write_flip(target, e.flipped, e.rotated)))
-            if e.channel_names_changed:
+            if e.channel_names_changed or everything:
                 steps.append(("channel names", lambda: write_channel_names(target, [c.name for c in e.channels])))
             if e.cells or e.cells is None:          # (those saved beside the .lif, too: a file of their own beside the copy)
                 def copy_cells():
@@ -7514,9 +7553,11 @@ class XlefViewer:
 
     def _open_copy_instead(self, pid, xlef_path):
         """Close .lif project `pid` (nothing in it is saved: it is only read) and open its .xlef copy, offered pyramids as any .xlef
-        opened is (a .lif can't have them made: it never was)."""
+        opened is (a .lif can't have them made: it never was). A .czi's unsaved edits (which go beside it) are asked about first."""
         if pid in self.projects:
-            self.close_project(pid, ask=False)
+            self.close_project(pid, ask=self._xlef_source(pid) == ".czi")
+            if pid in self.projects:            # (cancelled)
+                return
         self.open_xlef(xlef_path)
 
     def _measure_sizes(self, pid):
@@ -7661,12 +7702,14 @@ class XlefViewer:
             if i in self.download_queue:
                 self.download_queue.remove(i)
         self.tree.delete(pid)
-        self.projects.pop(pid)
+        path = self.projects.pop(pid)["path"]
         if self.slide_project == pid:
             self.slide_project = None
             self.slide_gen += 1
             self.slide.pack_forget()
         self._projects_changed()
+        if czi_reader.is_czi(path):
+            czi_reader.forget(path)             # (else it could not be moved or deleted while the viewer runs)
 
     def _label_item(self, item):
         """An image's or folder's name in the list: its name (a cloud after an image with online-only files), a red * after it (see _place_unsaved_mark) while it has
@@ -12835,8 +12878,8 @@ class XlefViewer:
             if "root" in self.projects[pid] and self.pyramid_job is None and self._pyramid_candidates(pid)[0]:
                 menu.add_command(label=f"Make pyramids for {self.projects[pid]['name']}...",
                                  command=lambda: self.make_pyramids(pid))
-            if self._is_lif_project(pid) and self.xlef_job is None:
-                menu.add_command(label="Save as .xlef (for faster editing)...", command=lambda: self.save_as_xlef(pid))
+            if self._xlef_source(pid) and self.xlef_job is None:
+                menu.add_command(label=SAVE_XLEF_LABELS[self._xlef_source(pid)], command=lambda: self.save_as_xlef(pid))
             add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid]),
                            bool(self._unsaved_names(pid)))
             menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
@@ -13129,7 +13172,8 @@ class XlefViewer:
         container = self._container(parent)
         if entry is not None and entry.vsi:
             messagebox.showinfo("Can't delete", f"This is a scanned region of {'a Zeiss .czi' if entry.czi else 'an Olympus .vsi'} file, which this "
-                                                "viewer never changes.",
+                                                "viewer never changes."
+                                                + ("\n\nFile > Save as .xlef makes a copy that can be edited." if entry.czi else ""),
                                 parent=self.root)
             return
         if entry is not None and entry.tiff:
@@ -14436,7 +14480,8 @@ class LutChooser:
 
 
 PYRAMID_MENU = "Make pyramids for the selected experiment..."
-SAVE_XLEF_MENU = "Save as .xlef (for faster editing)..."
+SAVE_XLEF_MENU = "Save as .xlef..."
+SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef (to add channels)..."}
 XLEF_COPY_RATE = 100e6      # bytes/s copying a .lif to an .xlef beside it, for the estimate (measured 2026-11: ~110 MB/s on one hard disk)
 PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offered pyramids again when opened. You can still make them later by "
                      "right-clicking the experiment in the list, or from the File > Make pyramids menu.")

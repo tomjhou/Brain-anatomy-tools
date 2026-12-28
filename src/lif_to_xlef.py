@@ -343,6 +343,7 @@ class Job:
             self.folder = os.path.dirname(self.xlef)
         else:
             self.xlef, self.folder = target_paths(self.lif_path)
+        self.lif = self.ext = None
         self.made = []                  # files and folders written, for taking them back
         self.names = {}                 # normcase(folder) -> lower-case names used in it
         self.written = {}
@@ -530,29 +531,10 @@ class Job:
     def run(self):
         """Write everything; the new .xlef's path. Raises Cancelled (after taking back what was written) or the error that stopped it
         (likewise)."""
-        self.lif = self.ext = None
         try:
             if os.path.exists(self.xlef):
                 raise FileExistsError(f"{self.xlef} is there already")
-            self.lif = _Source(self.lif_path)
-            ext_path = os.path.splitext(self.lif_path)[0] + ".lifext"
-            pyramid_of = {}
-            if os.path.isfile(ext_path):
-                try:
-                    self.ext = _Source(ext_path)
-                except (OSError, ValueError):
-                    self.ext = None             # (an unreadable .lifext: no pyramid copied; the viewer or LAS X can make one again)
-            if self.ext is not None:
-                for g in self.ext.root.findall("ChildrenOf"):
-                    els = [e for e in g if e.tag == "Element"]
-                    if g.get("MemoryBlockID") and els:
-                        pyramid_of[g.get("MemoryBlockID")] = els
-            top = self._experiment()
-            self.total = sum(_memory(e)[1] for e in top.iter("Element"))
-            used = {_memory(e)[0] for e in top.iter("Element")}
-            self.total += sum(_memory(e)[1] for b, els in pyramid_of.items() if b in used for g in els for e in g.iter("Element"))
-            self._make_dir(self.folder)
-            self._write_folder(top, self.folder, self.xlef, "", pyramid_of)
+            self._write_all()
             return self.xlef
         except BaseException:
             self.cancel.set()
@@ -565,6 +547,27 @@ class Job:
             raise
         finally:
             self._close()
+
+    def _write_all(self):
+        self.lif = _Source(self.lif_path)
+        ext_path = os.path.splitext(self.lif_path)[0] + ".lifext"
+        pyramid_of = {}
+        if os.path.isfile(ext_path):
+            try:
+                self.ext = _Source(ext_path)
+            except (OSError, ValueError):
+                self.ext = None             # (an unreadable .lifext: no pyramid copied; the viewer or LAS X can make one again)
+        if self.ext is not None:
+            for g in self.ext.root.findall("ChildrenOf"):
+                els = [e for e in g if e.tag == "Element"]
+                if g.get("MemoryBlockID") and els:
+                    pyramid_of[g.get("MemoryBlockID")] = els
+        top = self._experiment()
+        self.total = sum(_memory(e)[1] for e in top.iter("Element"))
+        used = {_memory(e)[0] for e in top.iter("Element")}
+        self.total += sum(_memory(e)[1] for b, els in pyramid_of.items() if b in used for g in els for e in g.iter("Element"))
+        self._make_dir(self.folder)
+        self._write_folder(top, self.folder, self.xlef, "", pyramid_of)
 
     def _close(self):
         for src in (self.lif, self.ext):

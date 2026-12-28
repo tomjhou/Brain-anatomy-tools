@@ -190,6 +190,8 @@ def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0)
 
 def why_not(entry):
     """None if `entry` can get a channel made by subtraction, else why not (from what is known already: no file is looked at)."""
+    if entry.czi:
+        return "it is in a .czi: save that as an .xlef first (File > Save as .xlef)"
     if entry.vsi or entry.tiff:
         return "only for sections of a LAS X experiment (.xlef)"
     if entry.read_only or entry.lif_block is not None:

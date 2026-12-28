@@ -404,6 +404,29 @@ def draw_marker(canvas, cx, cy, code, color, size=12):
         canvas.create_polygon(*[c for x, y in SHAPE_POLYGONS[marker] for c in (cx + (x - 0.5) * size, cy + (y - 0.5) * size)], **style)
 
 
+VOLUME_STEP = 1.08            # Settings "size cells by their volume": the dots' diameters in steps of 8% (a layer of the section map each)
+
+
+def split_by_volume(layers):
+    """Section map layers whose cells carry their volumes ("vol", um3) split into layers of one dot size each: diameter x cube root of (volume / 1000),
+    in steps of VOLUME_STEP, the biggest drawn first so that small cells are not hidden under big ones. A cell with no volume keeps the usual size.
+    Layers without volumes are as they were."""
+    out = []
+    for lay in layers:
+        vol = lay.pop("vol", None)
+        if vol is None or not len(vol):
+            out.append(lay)
+            continue
+        f = np.cbrt(np.where(np.isfinite(vol) & (vol > 0), vol, 1000.0) / 1000.0)
+        step = np.round(np.log(f) / np.log(VOLUME_STEP)).astype(np.int64)
+        for s in np.unique(step)[::-1]:
+            m = step == s
+            sub = {k: (v[m] if isinstance(v, np.ndarray) and len(v) == len(m) else v) for k, v in lay.items()}
+            sub["size_mm"] = lay["size_mm"] * VOLUME_STEP ** int(s)
+            out.append(sub)
+    return out
+
+
 def stamp_plus(img, px, py, rgb, arm, thick=2):
     """A '+' (`thick` pixels thick, two by default, `arm` pixels each way) at each point, in place. `rgb`: one color (3,) or one per point (n, 3)."""
     h, w = img.shape[:2]
@@ -2135,6 +2158,7 @@ class UmapWindow(ExportsMixin):
         self.hover_key = None
         self.ccf_started = False           # start_ccf_lookup has been called (by the first cell tip)
         self.ccf_run = self.ccf_bg = None  # the cells' CCF coordinates (AP, DV, ML), for the ML and DV of the cell tip: see start_ccf_lookup
+        self.vol_run = self.vol_bg = None  # the cells' volumes (um3), for the cell tip (Allen 638850 only): see start_volume_lookup
         self.ccf_state = "none"
         self.variants = {}                 # UMAP parameter key -> (coordinates, Leiden labels), the ones already shown
         try:
@@ -4307,11 +4331,14 @@ class UmapWindow(ExportsMixin):
         layers = []
         bgl = self.tile_fn(t["label"])
         roi_only = self.var_roi_only.get()
+        by_volume = self.size_by_volume()            # (Settings: each cell's dot sized by its volume; its volume goes along with it: "vol")
+        cut = lambda a, m: None if a is None else a[m]          # noqa: E731
         shapes = True                    # (the cells of a section map have the shape of their group, as in the UMAP; plain discs while the view moves)
         sources = []                     # (x, y, rgb, marks) of the run's kind, the section's cells first (marks: a marker code for each cell, or None)
         rings, ringed = getattr(self, "shown_rings", None), []             # (the Mixed view: the cells of the groups chosen have a circle, and are drawn last)
         if bgl is not None:
             x, y, rgb, w = bgl
+            vb = self.vol_bg[w] if by_volume and self.vol_bg is not None else None
             bg_rank = getattr(self, "bg_cell_rank", None)
             mk = self.shape_codes(bg_rank[w]).astype(np.int64) if shapes and bg_rank is not None and not roi_only else None
             if roi_only:                 # (the cells of the whole section go gray: the run's own cells, drawn after them, are the ROIs)
@@ -4324,55 +4351,62 @@ class UmapWindow(ExportsMixin):
                 other = non_neuron if self.bg_under == "nonneuron" else ~non_neuron
                 if circled is not None:
                     pick = other & (circled > 0)
-                    ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio()})
+                    ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio(),
+                                   "vol": cut(vb, pick)})
                     other_plain = other & (circled == 0)
                 else:
                     other_plain = other
                 ox, oy, orgb = x[other_plain], y[other_plain], rgb[other_plain]
                 omk = mk[other_plain] if mk is not None else None
+                ovb = cut(vb, other_plain)
                 if not self.viewer_settings.get("colorize_other_cells", True):          # (the Settings choice: the other kind is colored as a cell with no expression is
                     zero = self.zero_color()                                            # in the gene view on the screen, so that it is as quiet as those; gray in the other views)
                     orgb = np.tile(np.asarray(zero if zero is not None else GREY, np.uint8), (len(ox), 1))
                     omk = None
                 ogray = (orgb == GREY).all(axis=1) | (orgb == LIGHT_GREY).all(axis=1)
                 for pick, is_gray in ((ogray, True), (~ogray, False)):
-                    layer = {"x": ox[pick], "y": oy[pick], "rgb": orgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "gray": is_gray}
+                    layer = {"x": ox[pick], "y": oy[pick], "rgb": orgb[pick], "size_mm": DOT_MM * OTHER_CELLS_DOT_RATIO, "gray": is_gray, "vol": cut(ovb, pick)}
                     if omk is not None:
                         layer["marks"] = omk[pick]
                     layers.append(layer)
                 x, y, rgb = x[~other], y[~other], rgb[~other]
                 mk = mk[~other] if mk is not None else None
+                vb = cut(vb, ~other)
                 circled = circled[~other] if circled is not None else None
             if circled is not None:
                 pick = circled > 0
-                ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio()})
+                ringed.append({"x": x[pick], "y": y[pick], "rgb": rgb[pick], "size_mm": DOT_MM, "ring": rings["lut"][circled[pick]], "ring_ratio": self.circle_ratio(),
+                               "vol": cut(vb, pick)})
                 x, y, rgb = x[~pick], y[~pick], rgb[~pick]                 # (no shapes in this view: mk is None)
-            sources.append((x, y, rgb, mk))
+                vb = cut(vb, ~pick)
+            sources.append((x, y, rgb, mk, vb))
         # the run's own cells of this section, in drawing order (lowest first)
         sel = idx[np.argsort(self.rank_run[idx], kind="stable")]
+        vr = self.vol_run if by_volume else None
         if rings is not None:
             code = rings["run"][sel]
             at = sel[code > 0]
-            ringed.append({"x": self.cx[at], "y": self.cy[at], "rgb": self.rgb_run[at], "size_mm": DOT_MM, "ring": rings["lut"][code[code > 0]], "ring_ratio": self.circle_ratio()})
+            ringed.append({"x": self.cx[at], "y": self.cy[at], "rgb": self.rgb_run[at], "size_mm": DOT_MM, "ring": rings["lut"][code[code > 0]], "ring_ratio": self.circle_ratio(),
+                           "vol": cut(vr, at)})
             sel = sel[code == 0]
         run_rank = getattr(self, "run_cell_rank", None)
         sources.append((self.cx[sel], self.cy[sel], self.rgb_run[sel],
-                        self.shape_codes(run_rank[sel]).astype(np.int64) if shapes and run_rank is not None else None))
+                        self.shape_codes(run_rank[sel]).astype(np.int64) if shapes and run_rank is not None else None, cut(vr, sel)))
         grays = []
-        for x, y, rgb, mk in sources:
+        for x, y, rgb, mk, v in sources:
             gray = (rgb == GREY).all(axis=1) | (rgb == LIGHT_GREY).all(axis=1)
-            grays.append((x, y, rgb, gray, mk))
-        for x, y, rgb, gray, mk in grays:
-            layer = {"x": x[gray], "y": y[gray], "rgb": rgb[gray], "size_mm": DOT_MM, "gray": True}      # ("gray": saved as pictures in an SVG)
+            grays.append((x, y, rgb, gray, mk, v))
+        for x, y, rgb, gray, mk, v in grays:
+            layer = {"x": x[gray], "y": y[gray], "rgb": rgb[gray], "size_mm": DOT_MM, "gray": True, "vol": cut(v, gray)}      # ("gray": saved as pictures in an SVG)
             if mk is not None:
                 layer["marks"] = mk[gray]
             layers.append(layer)
-        for x, y, rgb, gray, mk in grays:
-            layer = {"x": x[~gray], "y": y[~gray], "rgb": rgb[~gray], "size_mm": DOT_MM}
+        for x, y, rgb, gray, mk, v in grays:
+            layer = {"x": x[~gray], "y": y[~gray], "rgb": rgb[~gray], "size_mm": DOT_MM, "vol": cut(v, ~gray)}
             if mk is not None:
                 layer["marks"] = mk[~gray]
             layers.append(layer)
-        t["pc"].set_layers(layers + ringed)
+        t["pc"].set_layers(split_by_volume(layers + ringed))
 
     def color_all(self):
         level = self.level
@@ -5689,6 +5723,17 @@ class UmapWindow(ExportsMixin):
             rows.append(("Sections", f"{len(np.unique(self.section_of[mask]))}", ""))
         return rows
 
+    def group_stats_action(self, level, label, parent=None):
+        """The "Group statistics" button of a group's tip: (text, command), or None where there is nothing to read the genes from."""
+        if not self.has_counts and self.own is None:
+            return None
+
+        def run():
+            import abc_tk_group_stats
+            if not abc_tk_group_stats.show(self, level, label, parent=parent):
+                self.var_status.set("The viewer is busy reading something: try again in a moment.")
+        return ("Group statistics", run)
+
     def show_legend_group(self, key):
         """Describe the legend row's group in a tip (key None: the pointer left the rows)."""
         if key == self.hover_group:
@@ -5709,7 +5754,7 @@ class UmapWindow(ExportsMixin):
         if rows is not None:
             names = getattr(self, "group_rows", [])
             self.bold_legend_row(self.group_canvas, names.index(key) if key in names else None)
-            self.group_tip.pointer_on(("group", self.mode, level, key), lambda: rows)
+            self.group_tip.pointer_on(("group", self.mode, level, key), lambda: rows, action_fn=lambda: self.group_stats_action(level, label))
         else:
             self.group_tip.pointer_off()
         if rows is not None:
@@ -6028,6 +6073,7 @@ class UmapWindow(ExportsMixin):
             for name in self.own.numbers:
                 rows.append((name, self.number_text(name, i), ""))
         rows += self.coord_rows(info)
+        rows += self.volume_rows(info)
         if i is not None and self.values is not None:
             for gene, vals in self.values:
                 if self.own is not None and self.own.is_number(gene):          # (already listed with the numeric columns)
@@ -6106,6 +6152,7 @@ class UmapWindow(ExportsMixin):
         self.ccf_run = self.ccf_bg = None
         self.ccf_state = "none"
         self.ccf_started = True
+        self.start_volume_lookup()
         h = self.host
         if self.own is not None or self.abc_cache is None or "load_ccf_for_cells" not in h:
             return
@@ -6146,6 +6193,65 @@ class UmapWindow(ExportsMixin):
                 print(f"Could not read the cells' CCF coordinates (for their ML and DV): {e}", flush=True)
 
         threading.Thread(target=work, daemon=True).start()
+
+    def start_volume_lookup(self):
+        """The volumes of the run's cells and of the section maps' other cells (core.cell_volumes), in a thread, for the cell tip and the Settings choice
+        "size cells by their volume": only for Allen's 638850 brain, and only if its log2 file is on this computer (nothing is downloaded for it). Once."""
+        if getattr(self, "vol_state", None) is not None:
+            return
+        self.vol_state = "reading"
+        self.vol_run = self.vol_bg = None
+        if self.own is not None or self.abc_cache is None:
+            self.vol_state = "none"
+            return
+
+        def work():
+            try:
+                got = core.cell_volumes(self.abc_cache)
+                if got is None:
+                    self.vol_state = "none"
+                    return
+                labels, volume = got
+                run_ids = pd.Index(self.adata.obs_names)
+                pos = labels.get_indexer(run_ids)
+                self.vol_run = np.where(pos >= 0, volume[np.maximum(pos, 0)], np.nan).astype(np.float32)
+                if self.bg is not None and self.bg.get("ids") is not None:
+                    pos = labels.get_indexer(pd.Index(self.bg["ids"]))
+                    self.vol_bg = np.where(pos >= 0, volume[np.maximum(pos, 0)], np.nan).astype(np.float32)
+                self.vol_state = "ready"
+            except Exception as e:
+                self.vol_state = "none"
+                print(f"Could not work out the cells' volumes: {e}", flush=True)
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def done():                                  # (on the main thread: the maps drawn again with the cells' sizes, if they are asked for)
+            if self.vol_state == "reading":
+                self.root.after(300, done)
+            elif self.vol_state == "ready" and self.viewer_settings.get("size_by_volume", False):
+                self.redraw_tiles()
+        self.root.after(300, done)
+
+    def size_by_volume(self):
+        """The Settings choice "size cells by their volume", and the volumes known (started if not: the maps are drawn again when they are in)."""
+        if not self.viewer_settings.get("size_by_volume", False):
+            return False
+        self.start_volume_lookup()
+        return self.vol_state == "ready"
+
+    def redraw_tiles(self):
+        """The section panels made again (those in view now, the others as they come into view)."""
+        for t in getattr(self, "tiles", []):
+            t["dirty"] = True
+        self.refresh_visible()
+
+    def volume_rows(self, info):
+        """The cell's volume, for its tip, once known (see start_volume_lookup)."""
+        i, g = info["umap_idx"], info["bg_idx"]
+        v = self.vol_run[i] if i is not None and self.vol_run is not None else self.vol_bg[g] if g is not None and self.vol_bg is not None else None
+        if v is None or not np.isfinite(v):
+            return []
+        return [("Cell volume", f"{v:,.0f}", "µm³ (from Allen's volume-normalized values)")]
 
     def download_ccf_coords(self):
         if self.host["ensure_ccf_downloaded"](self.abc_cache, parent=self.root, what="CCF coordinates of every cell (for their ML and DV)"):
@@ -6689,6 +6795,7 @@ class UmapWindow(ExportsMixin):
         new_params = new.pop("umap_params", None)        # (belong to this run, not to the user's preferences)
         old_colors = self.viewer_settings.get("group_colors", "cycle")
         old_other = bool(self.viewer_settings.get("colorize_other_cells", True))
+        old_volume = bool(self.viewer_settings.get("size_by_volume", False))
         shape_changed = new.get("gene456_shape") != self.viewer_settings.get("gene456_shape")
         size_changed = new.get("umap_circle_size") != self.viewer_settings.get("umap_circle_size")
         hover_changed = bool(new.get("hover_enabled", True)) != bool(self.viewer_settings.get("hover_enabled", True))
@@ -6704,6 +6811,11 @@ class UmapWindow(ExportsMixin):
         colors_changed = new.get("group_colors", "cycle") != old_colors or bool(new.get("colorize_other_cells", True)) != old_other
         if (size_changed or colors_changed or (shape_changed and self.mode in ("gene", "imputed"))) and not self.busy:
             self.recolor(keep_off=True)                # (the groups clicked off stay off)
+        if bool(new.get("size_by_volume", False)) != old_volume and not self.busy:
+            self.redraw_tiles()                         # (the cells' sizes: by their volume, or all alike)
+            if new.get("size_by_volume") and core.cell_volume_files(self.abc_cache) is None and self.own is None:
+                self.var_status.set("Sizing cells by volume needs the Allen 638850 brain and its log2 expression file (C57BL6J-638850-log2.h5ad) on this computer: "
+                                    "the cells are drawn alike.")
         if new_params is not None and self.params is not None:
             self.switch_variant(new_params)
 

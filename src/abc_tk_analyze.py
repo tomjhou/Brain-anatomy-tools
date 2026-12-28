@@ -581,6 +581,8 @@ class AnalyzeWindow:
         self.job = None                         # a read of many genes in the background (see start_means)
         self.slider_job = None
 
+        self.build_properties_tab()
+
         self.btn_analyze = ttk.Button(side, text="Analyze", command=self.analyze)
         self.btn_analyze.pack(fill=tk.X, pady=(10, 0))
         row = ttk.Frame(side)                   # (side by side: the room is needed for the text below them)
@@ -611,6 +613,8 @@ class AnalyzeWindow:
         self.plot_level = None                  # the group type of the plot on the screen (its name, as the box says it), for the saved files' names
         self.plot_scale = None                  # "log" or "linear": the scale of the expression plot on the screen
         self.plot_source = None                 # "imputed_genes" or "panel_genes" for the expression plot on the screen
+        self.plot_property = None               # the property of the Group properties plot on the screen (its name), likewise
+        self.prop_values = {}                   # the properties read so far: {key: each run cell's value (NaN: not known)}
         self.plot_groups = None                 # the groups of the selectivity plot on the screen (their numbers, or names where there are none), likewise
         self.last_plot = None                   # the arguments of the plot on the screen (a checkbox draws it again)
         self.cax = None
@@ -622,8 +626,12 @@ class AnalyzeWindow:
         self.canvas.mpl_connect("scroll_event", self.on_scroll)
         self.canvas.mpl_connect("button_press_event", self.on_press)
         self.canvas.mpl_connect("button_release_event", self.on_release)
+        self.group_tip = None                   # the tip of a group's dot, with its Group statistics button (see group_tip_at)
         self.pan_start = None                   # while the plot is being dragged: the pointer and the limits where it began
         self.home_view = None                   # the limits of the plot as first drawn (a double-click goes back to them)
+        self.auto_view = None                   # the limits matplotlib chose for the plot, before any range set by hand
+        self.fixed_limits = {}                  # ranges set by hand (double-click an axis): {plot kind: {"x" or "y": (from, to)}}, kept for later plots
+        self.plot_key = None                    # the kind of plot on the screen (its axes' units): ("expression", scale) or ("selectivity",)
         self.clamping = False
         bar = ttk.Frame(right)
         bar.pack(side=tk.BOTTOM, fill=tk.X)
@@ -638,7 +646,7 @@ class AnalyzeWindow:
         """'analysis_graph', with the genes of an expression plot, or the groups of a selectivity plot, after it, joined with underscores
         (analysis_graph_subclass_Gad1_Slc17a7_panel_genes, analysis_graph_subclass_123_45): the group type comes first, and an expression plot's ends with
         imputed_genes or panel_genes and then log or linear (the scale of the axes)."""
-        names = [re.sub(r"[^\w.+-]+", "-", str(g)).strip("-") for g in (self.plot_genes or self.plot_groups or [])]
+        names = [re.sub(r"[^\w.+-]+", "-", str(g)).strip("-") for g in (self.plot_genes or self.plot_groups or ([self.plot_property] if self.plot_property else []))]
         tail = ([self.plot_source] if self.plot_source else []) + ([self.plot_scale] if self.plot_scale else []) if self.plot_genes else []
         level = re.sub(r"[^\w.+-]+", "-", str(self.plot_level or "")).strip("-").lower()
         return "_".join(["analysis_graph"] + ([level] if level else []) + [n for n in names if n] + tail)
@@ -663,20 +671,19 @@ class AnalyzeWindow:
             print(f"Could not export the data: {e}", flush=True)
 
     def save_graph(self):
-        """Save the graph on the screen as a PNG, JPG or SVG (asked as for the viewer's other saves)."""
+        """Save the graph on the screen as a PNG, JPG and/or SVG (asked as for the viewer's other saves: each format ticked is saved)."""
         v = self.v
         if self.table is None:
             self.var_status.set("Click Analyze first: there is no graph to save.")
             return
-        fmt = v.ask_image_format("Save the graph", "", parent=self.top)
-        if fmt is None:
+        fmts = v.ask_image_format("Save the graph", "", parent=self.top)
+        if not fmts:
             self.var_status.set("Save graph cancelled.")
             return
-        paths = v.ask_export_paths(fmt, self.file_stem(), "Save the graph", parent=self.top)
+        paths = v.ask_export_paths(fmts, self.file_stem(), "Save the graph", parent=self.top)
         if paths is None:
             self.var_status.set("Save graph cancelled.")
             return
-        path = paths[fmt]
         self.top.config(cursor="watch")
         self.var_status.set("Saving the graph...")
         self.top.update()
@@ -684,8 +691,10 @@ class AnalyzeWindow:
         try:
             from abc_tk_umap_export import JPG_ARGS
             self.hide_hover()
-            self.fig.savefig(path, bbox_inches="tight", dpi=300 if fmt != "svg" else None, **({"pil_kwargs": JPG_ARGS} if fmt == "jpg" else {}))
-            self.var_status.set(f"Saved {path.name} to {path.parent}.")
+            for fmt, path in paths.items():
+                self.fig.savefig(path, bbox_inches="tight", dpi=300 if fmt != "svg" else None, **({"pil_kwargs": JPG_ARGS} if fmt == "jpg" else {}))
+            folder = next(iter(paths.values())).parent
+            self.var_status.set(f"Saved {', '.join(p.name for p in paths.values())} to {folder}.")
         except Exception as e:
             self.var_status.set(f"Could not save the graph: {e}")
             print(f"Could not save the graph: {e}", flush=True)
@@ -872,10 +881,13 @@ class AnalyzeWindow:
             self.job["cancel"] = True
             self.var_status.set("Cancelling...")
             return
-        if self.tabs.index(self.tabs.select()) == 0:
+        tab = self.tabs.index(self.tabs.select())
+        if tab == 0:
             self.expression()
-        else:
+        elif tab == 1:
             self.selectivity()
+        else:
+            self.properties()
 
     def show_working(self):
         """Cover the graph with the Working... note (painted now: reading and drawing a big plot holds the window up)."""
@@ -895,13 +907,23 @@ class AnalyzeWindow:
         names = {self.v.level_names[k]: k for k in self.level_keys}
         return names[self.var_level.get()]
 
-    def groups(self, level):
+    def level_for(self, main_only):
+        """The group type to plot: the Group type box's, or with "Only the groups in the main window" ticked, the main window's own (whatever the box
+        says: those groups are of that type), which the box is then set to, so that it shows what is plotted."""
+        v = self.v
+        if main_only and v.mode in ("all", "single") and v.level in self.level_keys and v.level != self.level():
+            self.var_level.set(v.level_names[v.level])
+            self.update_labels()
+            return v.level
+        return self.level()
+
+    def groups(self, level, main_only=None):
         """(codes of each run cell at the level, the groups' indexes in `uniques`, uniques, whether they are only some of the groups) or None (the status
         says why). Every group with cells, or with the box ticked, those colored in the main window."""
         codes, uniques = self.v.category_codes(level)
         counts = np.bincount(codes[codes >= 0], minlength=len(uniques))
         everyone = [int(i) for i in np.argsort(-counts, kind="stable") if counts[i] > 0]
-        if not self.var_main_only.get():
+        if not (self.var_main_only.get() if main_only is None else main_only):
             return codes, everyone, uniques, False
         chosen = self.main_window_groups(level, uniques, counts, everyone)
         if chosen is None:
@@ -961,7 +983,7 @@ class AnalyzeWindow:
         if v.busy:
             self.var_status.set("The viewer is busy reading something: try again in a moment.")
             return
-        level = self.level()
+        level = self.level_for(self.var_main_only.get())
         picked = self.groups(level)
         if picked is None:
             return
@@ -996,6 +1018,7 @@ class AnalyzeWindow:
 
     def plot_expression(self, level, codes, chosen, uniques, typed, genes, values, imputed, scale, per):
         gx, gy = genes
+        self.plot_property = None
         self.plot_level = self.v.level_names[level]
         self.plot_scale = "log" if scale == "log" else "linear"
         self.plot_genes = [gx, gy]                          # (the saved graph's and CSV's names say which genes, and whether they are imputed ones)
@@ -1015,6 +1038,7 @@ class AnalyzeWindow:
         ax.clear()
         ax.set_axis_on()
         self.home_view = None                               # (the new plot's own limits are not held to the old plot's)
+        self.plot_key = ("expression", self.plot_scale)    # (ranges set by hand are kept for plots of the same units)
         self.hover = None
         self.hover_group = None
         label_of = {g: (re.match(r"^\s*(\d+)", str(uniques[g])).group(1) if re.match(r"^\s*(\d+)", str(uniques[g])) else str(uniques[g])) for g in chosen}
@@ -1085,7 +1109,8 @@ class AnalyzeWindow:
             areas = np.maximum(np.sqrt(np.array(counts, dtype=float) / max(counts)) * LARGEST_GROUP_AREA, SMALLEST_AREA) if counts else []
             ax.scatter(xs, ys, c=cols, s=areas, alpha=0.85, linewidths=0.4, edgecolors="black")
             self.hover = {"kind": "groups", "x": np.array(xs), "y": np.array(ys), "areas": np.asarray(areas, dtype=float),
-                          "full": [full_of[g] for g in shown_groups], "counts": counts, "genes": (gx, gy), "scale": scale}
+                          "full": [full_of[g] for g in shown_groups], "counts": counts, "genes": (gx, gy), "scale": scale,
+                          "level": level, "labels": [uniques[g] for g in shown_groups]}
             self.pluses = ax.scatter([], [], marker="+", c="black", s=40, linewidths=0.9, animated=True, zorder=5)
             self.tip = ax.annotate("", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9, animated=True, zorder=6,
                                    bbox={"boxstyle": "round,pad=0.3", "fc": "#ffffe0", "ec": "#888888"}, annotation_clip=False)
@@ -1300,8 +1325,10 @@ class AnalyzeWindow:
         self.plot_level = self.v.level_names[level]
         self.plot_scale = None
         self.plot_genes = None                              # (a selectivity plot is of every gene: the names have its groups instead)
+        self.plot_property = None
         self.plot_groups = [group_number(uniques[t]) for t in target_list(target)]
         self.home_view = None
+        self.plot_key = ("selectivity",)
         self.hover = None
         self.hover_group = None
         label = " + ".join(str(uniques[t]).strip() for t in target_list(target))
@@ -1359,15 +1386,455 @@ class AnalyzeWindow:
                             + f", each against the {used} largest other {plural(self.v.level_names[level])}" + (f" {scope_text}" if scope_text else "")
                             + f" (at least {smallest:,} cells each). "
                             f"{len(named):,} with a ratio above {LABEL_RATIO:g} are named." + s.get("note", "") + extra
-                            + " Scroll to zoom, double-click to reset.")
+                            + " Scroll to zoom, double-click to reset; double-click an axis to set its range.")
+
+    # ---- Group properties: a property of the cells (volume, transcripts...) for each group, its median and the middle half of its cells
+
+    GROUPS_AXIS = "Groups (taxonomic)"
+
+    def build_properties_tab(self):
+        top = self.top
+        page = ttk.Frame(self.tabs, padding=6)
+        self.tabs.add(page, text="Group properties")
+        self.prop_choices = self.property_choices()
+        names = [c[1] for c in self.prop_choices]
+        ttk.Label(page, text="X axis:", foreground="gray30").pack(anchor="w")
+        self.var_prop_x = tk.StringVar(top, self.GROUPS_AXIS)
+        self.prop_x_combo = ttk.Combobox(page, textvariable=self.var_prop_x, values=[self.GROUPS_AXIS] + names, state="readonly")
+        self.prop_x_combo.pack(fill=tk.X, pady=(2, 0))
+        self.prop_x_combo.bind("<<ComboboxSelected>>", lambda ev: self.prop_axes_changed())
+        ttk.Label(page, text="Y axis:", foreground="gray30").pack(anchor="w", pady=(6, 0))
+        self.var_prop = tk.StringVar(top, names[0] if names else "")
+        self.prop_combo = ttk.Combobox(page, textvariable=self.var_prop, values=names, state="readonly" if names else "disabled")
+        self.prop_combo.pack(fill=tk.X, pady=(2, 0))
+        self.prop_combo.bind("<<ComboboxSelected>>", lambda ev: self.prop_axes_changed())
+        self.var_prop_note = tk.StringVar(top, "")
+        ttk.Label(page, textvariable=self.var_prop_note, foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
+        self.var_prop_main = tk.BooleanVar(top, True)          # (the groups shown in the main window, to begin with: what this tab is mostly for)
+        ttk.Checkbutton(page, text="Only the groups in the"+chr(10)+"main window", variable=self.var_prop_main).pack(anchor="w", pady=(8, 0))
+        fewer = ttk.Frame(page)
+        fewer.pack(anchor="w", pady=(4, 0))
+        ttk.Label(fewer, text="Leave out groups with fewer than").pack(side=tk.LEFT)
+        self.var_prop_min = tk.StringVar(top, str(MIN_PLOTTED_GROUP_CELLS))
+        e = ttk.Entry(fewer, textvariable=self.var_prop_min, width=5)
+        e.pack(side=tk.LEFT, padx=(4, 4))
+        ttk.Label(fewer, text="cells").pack(side=tk.LEFT)
+        e.bind("<Return>", lambda ev: self.properties())
+        bar_box = ttk.LabelFrame(page, text="Dot and error bar", padding=(6, 2))
+        bar_box.pack(fill=tk.X, pady=(8, 0))
+        self.var_prop_bar = tk.StringVar(top, "iqr")
+        for value, text in (("iqr", "Median, middle half of the cells (25–75%)"), ("sd", "Mean ± SD"), ("sem", "Mean ± SEM")):
+            ttk.Radiobutton(bar_box, text=text, value=value, variable=self.var_prop_bar, command=self.prop_redraw).pack(anchor="w")
+        order_box = ttk.LabelFrame(page, text="Groups in order of", padding=(6, 2))
+        order_box.pack(fill=tk.X, pady=(8, 0))
+        self.var_prop_order = tk.StringVar(top, "number")
+        self.prop_order_radios = []
+        for value, text in (("number", "Group number (taxonomic order)"), ("value", "Value (the dot), lowest to highest"), ("size", "Number of cells, largest first")):
+            r = ttk.Radiobutton(order_box, text=text, value=value, variable=self.var_prop_order, command=self.prop_redraw)
+            r.pack(anchor="w")
+            self.prop_order_radios.append(r)
+        self.var_prop_scale = tk.StringVar(top, "linear")
+        self.var_prop_xscale = tk.StringVar(top, "linear")
+        self.prop_xscale_radios = []
+        for label, var, keep in (("Y scale:", self.var_prop_scale, None), ("X scale:", self.var_prop_xscale, self.prop_xscale_radios)):
+            row = ttk.Frame(page)
+            row.pack(anchor="w", pady=(8 if keep is None else 2, 0))
+            ttk.Label(row, text=label, foreground="gray30", width=8).pack(side=tk.LEFT)
+            for value, text in (("linear", "Linear"), ("log", "Log")):
+                r = ttk.Radiobutton(row, text=text, value=value, variable=var, command=self.prop_redraw)
+                r.pack(side=tk.LEFT, padx=(0, 12))
+                if keep is not None:
+                    keep.append(r)
+        self.prop_last = None
+        self.prop_axes_changed()
+
+    def prop_axes_changed(self):
+        """A property was chosen for an axis: the notes about them, and the boxes that are only for one kind of plot (the groups' order is for groups
+        along x; the X scale for a property along x)."""
+        self.prop_note()
+        scatter = self.chosen_property("x") is not None
+        for r in self.prop_order_radios:
+            r.configure(state="disabled" if scatter else "normal")
+        for r in self.prop_xscale_radios:
+            r.configure(state="normal" if scatter else "disabled")
+
+    def property_choices(self):
+        """[(key, name on the menu, axis label)]: what this dataset has. The Allen and Zhuang brains: transcripts and genes per cell from the raw
+        counts, and the cell's volume (Allen's 638850 brain, with its log2 file here); a dataset of the user's own: its numeric columns of the cells."""
+        v = self.v
+        if v.own is not None:
+            return [(("number", c), c[:1].upper() + c[1:], c) for c in getattr(v.own, "numbers", [])]
+        out = []
+        if core.cell_volume_files(v.abc_cache) is not None:
+            out.append((("volume",), "Cell volume (µm³)", "cell volume (µm³)"))
+        if core.raw_counts_file(v.abc_cache) is not None:
+            out.append((("transcripts",), "Transcripts per cell", "transcripts per cell (panel genes)"))
+            out.append((("genes",), "Genes detected per cell", "genes detected per cell (panel genes)"))
+        return out
+
+    PROPERTY_NOTES = {
+        "volume": "Cell volume: worked out from Allen's volume-normalized log2 file (1000 × count ÷ normalized value); 100 to 3,000 µm³ (Allen kept only those).",
+        "transcripts": "Transcripts: the sum of the cell's raw counts over the panel's genes (500 in the Allen brain, 1,122 in the Zhuang brains).",
+        "genes": "Genes detected: how many of the panel's genes have at least one count in the cell.",
+    }
+
+    def prop_note(self):
+        if not self.prop_choices:
+            self.var_prop_note.set("This dataset has no property of its cells to plot.")
+            return
+        notes = []
+        for axis in ("y", "x"):
+            c = self.chosen_property(axis)
+            if c is not None:
+                note = self.PROPERTY_NOTES.get(c[0][0], f"{c[1]}: a number for each cell, from the dataset's table of cells.")
+                if note not in notes:
+                    notes.append(note)
+        self.var_prop_note.set("\n".join(notes))
+
+    def chosen_property(self, axis="y"):
+        """The property chosen for the axis (key, name, axis label), or None (for x: the groups)."""
+        wanted = (self.var_prop if axis == "y" else self.var_prop_x).get()
+        for c in self.prop_choices:
+            if c[1] == wanted:
+                return c
+        return None
+
+    def property_values(self, key):
+        """Each run cell's value of a property (NaN where it is not known). Called in a thread."""
+        v = self.v
+        if key[0] == "number":
+            return np.asarray(v.own.number_values(key[1]), dtype=float)
+        if key[0] == "volume":
+            got = core.cell_volumes(v.abc_cache)
+            if got is None:
+                raise ValueError("the cells' volumes are not available")
+            labels, vals = got
+        else:
+            got = core.cell_totals(v.abc_cache)
+            if got is None:
+                raise ValueError("the raw counts file was not found")
+            labels, vals = got[0], (got[1] if key[0] == "transcripts" else got[2])
+        pos = labels.get_indexer(pd.Index(v.adata.obs_names))
+        return np.where(pos >= 0, np.asarray(vals, dtype=float)[np.maximum(pos, 0)], np.nan)
+
+    @shows_working
+    def properties(self):
+        v = self.v
+        ychoice, xchoice = self.chosen_property("y"), self.chosen_property("x")
+        if ychoice is None:
+            self.var_status.set("This dataset has no property of its cells to plot.")
+            return
+        level = self.level_for(self.var_prop_main.get())
+        picked = self.groups(level, self.var_prop_main.get())
+        if picked is None:
+            return
+        wanted = [c for c in (ychoice, xchoice) if c is not None]
+        missing = [c for c in wanted if c[0] not in self.prop_values]
+
+        def plot():
+            self.prop_last = (level, picked, ychoice, self.prop_values[ychoice[0]], xchoice, self.prop_values[xchoice[0]] if xchoice else None)
+            self.prop_redraw()
+
+        if not missing:
+            plot()
+            return
+        if v.busy:
+            self.var_status.set("The viewer is busy reading something: try again in a moment.")
+            return
+        what = " and ".join(c[1].lower() for c in missing)
+        first = (" (the first time for this brain: a pass over the whole file, up to a minute or so; kept after that)"
+                 if any(c[0][0] != "number" for c in missing) else "")
+
+        def done(res):
+            if isinstance(res, BaseException):
+                self.var_status.set(f"Could not read {what}: {res}")
+                return
+            self.prop_values.update(res)
+            plot()
+
+        self.var_status.set(f"Reading {what}...{first}")
+        if not v.job(f"Reading {what}...", lambda: {c[0]: self.property_values(c[0]) for c in missing}, done):
+            self.var_status.set("The viewer is busy reading something: try again in a moment.")
+
+    def prop_min_cells(self):
+        try:
+            return max(1, int(self.var_prop_min.get().strip()))
+        except ValueError:
+            return MIN_PLOTTED_GROUP_CELLS
+
+    @shows_working
+    def prop_redraw(self):
+        """The same properties drawn again (another error bar, order or scale: nothing is read again)."""
+        if self.prop_last is not None and self.tabs.index(self.tabs.select()) == 2:
+            self.plot_properties(*self.prop_last)
+
+    @staticmethod
+    def prop_stats(vals):
+        """A group's values: {n, median, q1, q3, mean, sd, sem}."""
+        q1, med, q3 = np.percentile(vals, [25, 50, 75])
+        sd = float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
+        return {"n": len(vals), "median": float(med), "q1": float(q1), "q3": float(q3), "mean": float(vals.mean()), "sd": sd, "sem": sd / np.sqrt(len(vals))}
+
+    @staticmethod
+    def prop_bar(stats, bar):
+        """(dot, bar's low end, bar's high end) of each group, for the Dot and error bar choice."""
+        if bar == "iqr":
+            dot = np.array([s["median"] for s in stats])
+            return dot, np.array([s["q1"] for s in stats]), np.array([s["q3"] for s in stats])
+        dot = np.array([s["mean"] for s in stats])
+        spread = np.array([s[bar] for s in stats])
+        return dot, dot - spread, dot + spread
+
+    @staticmethod
+    def log_axis(axis):
+        from matplotlib.ticker import LogFormatter
+        axis.set_major_formatter(LogFormatter(labelOnlyBase=False))           # (plain numbers, not powers of ten)
+        axis.set_minor_formatter(LogFormatter(labelOnlyBase=False, minor_thresholds=(2, 0.5)))
+
+    def plot_properties(self, level, picked, ychoice, yvalues, xchoice=None, xvalues=None):
+        codes, chosen, uniques, _typed = picked
+        scatter = xchoice is not None
+        yscale = self.var_prop_scale.get()
+        xscale = self.var_prop_xscale.get() if scatter else "linear"
+        known = np.isfinite(yvalues) & ((yvalues > 0) if yscale == "log" else True)
+        if scatter:                                # (the cells with both values: each group's two numbers are of the same cells)
+            known &= np.isfinite(xvalues) & ((xvalues > 0) if xscale == "log" else True)
+        rows = []                                  # (group, y stats, x stats or None, cells with no value)
+        least = self.prop_min_cells()
+        for g in chosen:
+            m = codes == g
+            use = m & known
+            n = int(use.sum())
+            if n < least:
+                continue
+            rows.append((g, self.prop_stats(yvalues[use]), self.prop_stats(xvalues[use]) if scatter else None, int(m.sum()) - n))
+        bar = self.var_prop_bar.get()
+        dot_word = "median" if bar == "iqr" else "mean"
+        order = self.var_prop_order.get()
+        if scatter or order == "number":
+            def num(r):
+                n = group_number(uniques[r[0]])
+                return (0, int(n), "") if str(n).isdigit() else (1, 0, str(uniques[r[0]]))
+            rows.sort(key=num)
+        elif order == "value":
+            rows.sort(key=lambda r: r[1][dot_word])
+        else:
+            rows.sort(key=lambda r: -r[1]["n"])
+        fig, ax = self.fig, self.ax
+        if self.cax is not None:
+            self.cax.remove()
+            self.cax = None
+        self.clear_placeholder()
+        ax.clear()
+        ax.set_axis_on()
+        ykey, yname, ylabel = ychoice
+        short = lambda name: name.split(" (")[0]          # noqa: E731
+        self.plot_level = self.v.level_names[level]
+        self.plot_genes = self.plot_groups = None
+        self.plot_scale = None
+        self.plot_property = short(yname).replace(" ", "_").lower() + (f"_vs_{short(xchoice[1]).replace(' ', '_').lower()}" if scatter else "")
+        self.home_view = None
+        self.plot_key = ("properties", ykey, yscale) + ((xchoice[0], xscale) if scatter else ())
+        self.hover = None
+        self.hover_group = None
+        level_name = self.v.level_names[level]
+        if not rows:
+            self.table = None
+            ax.set_axis_off()
+            self.canvas.draw()
+            self.var_status.set(f"No {level_name.lower()} has {least} cells with a value" + (" of both properties." if scatter else f" of {yname.lower()}."))
+            return
+        palette = getattr(self.v, "group_rgb", None) if self.v.mode == "all" and level == self.v.level else None
+        rank = {g: i for i, g in enumerate(chosen)}
+        colors = [hexcolor(palette[r[0]] if palette is not None and r[0] < len(palette) else rank_color(rank[r[0]])) for r in rows]
+        ydot, ylo, yhi = self.prop_bar([r[1] for r in rows], bar)
+        if yscale == "log":                        # (a bar reaching 0 or below: cut at the lowest value a log axis can show here)
+            ylo = np.maximum(ylo, np.nanmin(yvalues[known]) * 0.5)
+        many = len(rows) > 150
+        line = 1.0 if many else (1.4 if scatter else 2.2)
+        cells = sum(r[1]["n"] for r in rows)
+        bar_note = {"iqr": "middle half of the cells", "sd": "± SD", "sem": "± SEM"}[bar]
+        full = [str(uniques[r[0]]).strip() for r in rows]
+        numbers = [str(group_number(uniques[r[0]])) for r in rows]
+
+        def describe(s):
+            return (f"median {s['median']:,.4g}  (middle half {s['q1']:,.4g} to {s['q3']:,.4g})\n"
+                    f"mean {s['mean']:,.4g} ± {s['sd']:,.4g} SD (± {s['sem']:,.3g} SEM)")
+
+        def columns(stats, label):
+            return {f"median {label}": [s["median"] for s in stats], f"25th percentile {label}": [s["q1"] for s in stats],
+                    f"75th percentile {label}": [s["q3"] for s in stats], f"mean {label}": [s["mean"] for s in stats],
+                    f"SD {label}": [s["sd"] for s in stats], f"SEM {label}": [s["sem"] for s in stats]}
+
+        table = {level_name: full, "cells with a value": [r[1]["n"] for r in rows]}
+        table.update(columns([r[1] for r in rows], ylabel))
+        if scatter:
+            xkey, xname, xlabel = xchoice
+            xdot, xlo, xhi = self.prop_bar([r[2] for r in rows], bar)
+            if xscale == "log":
+                xlo = np.maximum(xlo, np.nanmin(xvalues[known]) * 0.5)
+            counts = np.array([r[1]["n"] for r in rows], dtype=float)
+            areas = np.maximum(np.sqrt(counts / counts.max()) * LARGEST_GROUP_AREA * 0.5, SMALLEST_AREA)
+            ax.vlines(xdot, ylo, yhi, colors=colors, linewidth=line, alpha=0.7)
+            ax.hlines(ydot, xlo, xhi, colors=colors, linewidth=line, alpha=0.7)
+            ax.scatter(xdot, ydot, c=colors, s=areas, alpha=0.85, edgecolors="black", linewidths=0.4, zorder=3)
+            if len(rows) <= MAX_LABELED_GROUPS:
+                for x, y, n, a, c in zip(xdot, ydot, numbers, areas, colors):
+                    ax.annotate(n, (x, y), xytext=(np.sqrt(a) / 2 + 2, 0), textcoords="offset points", fontsize=LABEL_FONT_SIZE,
+                                ha="left", va="center", color=darker(c), zorder=4)
+            if xscale == "log":
+                ax.set_xscale("log")
+                self.log_axis(ax.xaxis)
+            ax.set_xlabel(f"{dot_word} {xlabel}")
+            ax.set_ylabel(f"{dot_word} {ylabel}")
+            # how closely the two go together across the groups (on the axes' own scales: a log axis's logs)
+            px = np.log10(xdot) if xscale == "log" else xdot
+            py = np.log10(ydot) if yscale == "log" else ydot
+            r_text = ""
+            if len(rows) >= 3 and np.std(px) > 0 and np.std(py) > 0:
+                r_text = f", r = {np.corrcoef(px, py)[0, 1]:.2f}" + (" (of the logs)" if "log" in (xscale, yscale) else "")
+            ax.set_title(f"{short(yname)} vs {short(xname).lower()}\n{len(rows)} {plural(level_name)}, {cells:,} cells{r_text}"
+                         + f"\n(dot: {dot_word}, its area the square root of the cells; lines: {bar_note})", fontsize=10)
+            ax.grid(True, alpha=0.25, which="both")
+            indent = lambda t: "  " + t.replace("\n", "\n  ")          # noqa: E731
+            texts = [f"{f}\n{r[1]['n']:,} cells\n{short(yname)} (y):\n{indent(describe(r[1]))}\n{short(xname)} (x):\n{indent(describe(r[2]))}"
+                     for f, r in zip(full, rows)]
+            self.hover = {"kind": "genes", "x": xdot, "y": ydot, "names": full, "text": texts, "level": level, "labels": [uniques[r[0]] for r in rows]}
+            table.update(columns([r[2] for r in rows], xlabel))
+            ax.margins(0.06)
+        else:
+            x = np.arange(len(rows), dtype=float)
+            ax.vlines(x, ylo, yhi, colors=colors, linewidth=line, alpha=0.8)
+            ax.scatter(x, ydot, c=colors, s=12 if many else 36, edgecolors="black", linewidths=0.4, zorder=3)
+            if len(rows) <= 80:
+                ax.set_xticks(x)
+                ax.set_xticklabels(numbers, rotation=90, fontsize=LABEL_FONT_SIZE if len(rows) > 30 else LABEL_FONT_SIZE + 1)
+            else:
+                ax.set_xticks([])
+            ax.set_xlim(-0.8, len(rows) - 0.2)
+            ax.set_xlabel(f"{plural(level_name)}" + {"number": " (by number)", "value": f" (by {dot_word})", "size": " (largest first)"}[order])
+            ax.set_ylabel(ylabel)
+            ax.set_title(textwrap.fill(f"{short(yname)}: {len(rows)} {plural(level_name)}, {cells:,} cells", 60) + f"\n(dot: {dot_word}; line: {bar_note})")
+            ax.grid(True, axis="y", alpha=0.25, which="both")
+            texts = [f"{f}\n{r[1]['n']:,} cells\n{describe(r[1])}" for f, r in zip(full, rows)]
+            self.hover = {"kind": "genes", "x": x, "y": ydot, "names": full, "text": texts, "level": level, "labels": [uniques[r[0]] for r in rows]}
+            ax.margins(y=0.06)
+        if yscale == "log":
+            ax.set_yscale("log")
+            self.log_axis(ax.yaxis)
+        table["cells with no value"] = [r[3] for r in rows]
+        self.table = pd.DataFrame(table)
+        self.pluses = ax.scatter([], [], marker="+", c="black", s=40, linewidths=0.9, animated=True, zorder=5)
+        self.tip = ax.annotate("", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9, animated=True, zorder=6,
+                               bbox={"boxstyle": "round,pad=0.3", "fc": "#ffffe0", "ec": "#888888"}, annotation_clip=False)
+        self.tip.set_visible(False)
+        self.legend_room = False
+        self.place_axes()
+        self.canvas.draw()
+        self.remember_view()
+        missing = sum(r[3] for r in rows)
+        dropped = len(chosen) - len(rows)
+        logs = " above 0 (a log axis)" if "log" in (xscale, yscale) else ""
+        self.var_status.set(f"{len(rows)} {plural(level_name)} plotted ({cells:,} cells)."
+                            + (f" {dropped} with fewer than {least} cells with a value left out." if dropped else "")
+                            + (f" {missing:,} cells have no value{' of both' if scatter else ''}{logs}." if missing else "")
+                            + " Hover a dot for its group; double-click an axis to set its range.")
 
     # ---- zoom: the wheel, about the pointer; a double-click goes back (the toolbar's zoom and pan tools work as well)
 
     def remember_view(self):
-        self.home_view = (self.ax.get_xlim(), self.ax.get_ylim())
+        self.auto_view = (self.ax.get_xlim(), self.ax.get_ylim())
+        self.home_view = self.auto_view
         # (clearing the axes drops their callbacks, so this is done after each plot: zooming out stops at this view, and panning stays inside it)
         self.ax.callbacks.connect("xlim_changed", self.keep_in_view)
         self.ax.callbacks.connect("ylim_changed", self.keep_in_view)
+        if self.fixed_limits.get(self.plot_key):            # (ranges set by hand for plots of this kind: this one gets them too, to compare)
+            self.apply_ranges()
+
+    def apply_ranges(self):
+        """The plot's view: each axis's range set by hand for this kind of plot, else matplotlib's own. It is the view a double-click goes back to."""
+        fixed = self.fixed_limits.get(self.plot_key, {})
+        self.home_view = (fixed.get("x", self.auto_view[0]), fixed.get("y", self.auto_view[1]))
+        self.clamping = True
+        try:
+            self.ax.set_xlim(self.home_view[0])
+            self.ax.set_ylim(self.home_view[1])
+        finally:
+            self.clamping = False
+        self.place_axes()
+        self.canvas.draw_idle()
+
+    def axis_at(self, ev):
+        """"x" or "y" if the pointer is on that axis's numbers or name (outside the plot), else None."""
+        try:
+            renderer = self.canvas.get_renderer()
+            for name, axis in (("x", self.ax.xaxis), ("y", self.ax.yaxis)):
+                box = axis.get_tightbbox(renderer)
+                if box is not None and box.expanded(1.0, 1.0).padded(4).contains(ev.x, ev.y):
+                    return name
+        except Exception:
+            pass
+        return None
+
+    def ask_range(self, axis):
+        """Double-click on an axis: its range typed (From, To), so that plots can be drawn on the same scale as others. Kept for later plots of this kind
+        until Automatic is clicked."""
+        lim = self.ax.get_xlim() if axis == "x" else self.ax.get_ylim()
+        log = (self.ax.get_xscale() if axis == "x" else self.ax.get_yscale()) == "log"
+        label = (self.ax.get_xlabel() if axis == "x" else self.ax.get_ylabel()).replace("\n", " ")
+        dlg = tk.Toplevel(self.top)
+        dlg.title(f"{axis.upper()} axis range")
+        dlg.transient(self.top)
+        dlg.resizable(False, False)
+        box = ttk.Frame(dlg, padding=14)
+        box.pack()
+        ttk.Label(box, text=label or f"The {axis} axis", wraplength=360, justify=tk.LEFT).grid(row=0, column=0, columnspan=4, sticky="w")
+        lo, hi = tk.StringVar(dlg, f"{min(lim):.4g}"), tk.StringVar(dlg, f"{max(lim):.4g}")
+        ttk.Label(box, text="From").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        first = ttk.Entry(box, textvariable=lo, width=12)
+        first.grid(row=1, column=1, sticky="w", padx=(6, 14), pady=(10, 0))
+        ttk.Label(box, text="To").grid(row=1, column=2, sticky="w", pady=(10, 0))
+        ttk.Entry(box, textvariable=hi, width=12).grid(row=1, column=3, sticky="w", padx=(6, 0), pady=(10, 0))
+        note = ttk.Label(box, text=("A log axis: both above 0. " if log else "") + "Kept for the next plots of this kind (to compare them), until Automatic.",
+                         foreground="gray30", wraplength=360, justify=tk.LEFT)
+        note.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+
+        def done(value):
+            fixed = self.fixed_limits.setdefault(self.plot_key, {})
+            if value is None:
+                fixed.pop(axis, None)
+            else:
+                fixed[axis] = value
+            dlg.destroy()
+            self.apply_ranges()
+
+        def ok(_e=None):
+            try:
+                a, b = float(lo.get()), float(hi.get())
+            except ValueError:
+                note.configure(text="Type a number in each box.", foreground="red")
+                return
+            if not (np.isfinite(a) and np.isfinite(b)) or a == b or (log and min(a, b) <= 0):
+                note.configure(text="Two different numbers" + (", both above 0 (a log axis)." if log else "."), foreground="red")
+                return
+            done((min(a, b), max(a, b)))
+        row = ttk.Frame(box)
+        row.grid(row=3, column=0, columnspan=4, sticky="e", pady=(12, 0))
+        ttk.Button(row, text="OK", command=ok).pack(side=tk.LEFT)
+        ttk.Button(row, text="Automatic", command=lambda: done(None)).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side=tk.LEFT, padx=(6, 0))
+        dlg.bind("<Return>", ok)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.update_idletasks()
+        x = self.top.winfo_rootx() + (self.top.winfo_width() - dlg.winfo_reqwidth()) // 2
+        y = self.top.winfo_rooty() + (self.top.winfo_height() - dlg.winfo_reqheight()) // 3
+        dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
+        first.focus_set()
+        first.select_range(0, tk.END)
 
     def keep_in_view(self, _ax):
         """The limits changed (the wheel, the toolbar's zoom or pan): the view may not be bigger than the first one drawn, nor leave it."""
@@ -1391,7 +1858,13 @@ class AnalyzeWindow:
             self.canvas.draw_idle()
 
     def on_press(self, ev):
-        """A double-click goes back to the first view; a drag with the left button pans (unless one of the toolbar's own tools is on)."""
+        """A double-click goes back to the first view (on an axis, outside the plot: its range is asked); a drag with the left button pans (unless one
+        of the toolbar's own tools is on)."""
+        if ev.dblclick and ev.inaxes is None and self.home_view is not None:
+            axis = self.axis_at(ev)
+            if axis is not None:
+                self.ask_range(axis)
+            return
         if ev.inaxes is not self.ax or self.home_view is None:
             return
         if ev.dblclick:
@@ -1502,7 +1975,28 @@ class AnalyzeWindow:
         self.top.lift()
         self.top.focus_force()
 
+    def group_tip_at(self, h, i, text):
+        """The pointer is on a group's dot (a plot whose points are groups: h["labels"]): the group is described in a tip that the pointer can go
+        onto, with a Group statistics button (the plot's own tip, drawn in the figure, could not have one). False for other plots."""
+        if h.get("labels") is None:
+            return False
+        if self.group_tip is None:
+            from abc_tk_umap import CellTip, GROUP_TIP_MS
+            self.group_tip = CellTip(self.top, delay_ms=GROUP_TIP_MS)
+        if self.hover_group != i:
+            self.hover_group = i
+            self.canvas.restore_region(self.background)
+            self.canvas.blit(self.fig.bbox)
+        level, label = h["level"], h["labels"][i]
+        lines = text.split("\n")
+        rows = [("", "", ln) for ln in lines]
+        self.group_tip.pointer_on(("analyze", id(h), i), lambda: rows, action_fn=lambda: self.v.group_stats_action(level, label, parent=self.top),
+                                  copy_text_fn=lambda: text)
+        return True
+
     def hide_hover(self):
+        if self.group_tip is not None:
+            self.group_tip.pointer_off()
         if self.hover is None or self.hover_group is None or self.background is None:
             return
         self.hover_group = None
@@ -1547,9 +2041,12 @@ class AnalyzeWindow:
             if i < 0 or d2[i] > HOVER_PX ** 2:
                 self.hide_hover()
                 return
+            text = h["text"][i] if "text" in h else f"{h['names'][i]}\n{h['x'][i]:.3g}, {h['y'][i]:.3g}"
+            if self.group_tip_at(h, i, text):
+                return
             self.canvas.restore_region(self.background)
             self.hover_group = i
-            self.tip.set_text(f"{h['names'][i]}\n{h['x'][i]:.3g}, {h['y'][i]:.3g}")
+            self.tip.set_text(text)
             self.tip.xy = (h["x"][i], h["y"][i])
             self.place_tip()
             self.tip.set_visible(True)
@@ -1565,11 +2062,13 @@ class AnalyzeWindow:
                 self.hide_hover()
                 return
             i = int(inside[np.argmin(d2[inside] / reach[inside] ** 2)])           # (of overlapping circles, the one whose middle is nearest, for its size)
-            self.canvas.restore_region(self.background)
-            self.hover_group = i
             lines = [h["full"][i], f"{h['counts'][i]:,} cells"]
             for gene, value in zip(h["genes"], (h["x"][i], h["y"][i])):
                 lines.append(f"mean {gene}: {both_scales(value, h['scale'])}")
+            if self.group_tip_at(h, i, "\n".join(lines)):
+                return
+            self.canvas.restore_region(self.background)
+            self.hover_group = i
             self.tip.set_text("\n".join(lines))
             self.tip.xy = (h["x"][i], h["y"][i])
             self.place_tip()

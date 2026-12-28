@@ -57,7 +57,10 @@ DATASETS = {d.key: d for d in (
         "Coronal sections": "None (no positions)", "Cells measured": "613,087", "Cells with a cell type": "612,671 (99.9%)", "Neurons": "296,797",
         "Cells with a CCF position": "None", "Subclasses / clusters found": "289 / 3,365 (newer cell types)", "Genes measured": "21,205",
         "Shared with the other panel": "485 of the Allen 500", "Imputed genes": "None", "Transcripts per cell (median)": "about 5,400",
-        "Genes detected per cell (median)": "about 2,600"}),
+        "Genes detected per cell (median)": "about 2,600",
+        "Values the browser shows": "Linear: count scaled to 10,000 per cell\nLog: log2(1 + that), as Seurat's LogNormalize",
+        "Allen's log2 file (worked out from the data)": "Not used (raw counts only are downloaded)", "Imputed values": "None",
+        "Cell volume": "None (sequencing: dissociated cells)"}),
 )}
 
 

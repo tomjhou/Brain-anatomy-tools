@@ -148,10 +148,11 @@ class ExportsMixin:
         return path
 
     def ask_image_format(self, title, svg_note, panels_across=False, summary=None, parent=None):
-        """"png", "jpg" or "svg", chosen in a small dialog over `parent` (the window by default; None is returned if it was cancelled or closed). The last
-        choice made in this window is offered first. `svg_note` is added under the SVG choice. With `panels_across` (the section maps), the layout and the
-        resolution, which are the same whatever the format, are chosen first, and the format's own description (from `summary`, see section_map_summary)
-        is under each format."""
+        """The formats to save, a list of one or more of "png", "jpg" and "svg" (each ticked in a small dialog over `parent`, the window by default; each
+        is saved), or None if it was cancelled or closed. The last choice made in this window is offered first. `svg_note` is added under the SVG choice.
+        With `panels_across` (the section maps): first one large file or a folder of separate images, then the layout (greyed for a folder, where it does
+        not apply) and the resolution, which are the same whatever the format, and the format's own description (from `summary`, see
+        section_map_summary) under each format."""
         import tkinter as tk
         from tkinter import ttk
         owner = parent or self.root
@@ -159,7 +160,8 @@ class ExportsMixin:
         dlg.title(title)
         dlg.transient(owner)
         dlg.resizable(False, False)
-        var = tk.StringVar(dlg, getattr(self, "export_format", "png") if getattr(self, "export_format", "png") in ("png", "jpg", "svg") else "png")
+        last = [f for f in getattr(self, "export_formats", [getattr(self, "export_format", "png")]) if f in ("png", "jpg", "svg")] or ["png"]
+        fmt_vars = {f: tk.BooleanVar(dlg, f in last) for f in ("png", "jpg", "svg")}
         box = ttk.Frame(dlg, padding=16)
         box.pack()
         jpg_base = "Compressed: typically 2 to 4 times smaller than the PNG, with slight blurring and color fringes at the edges of dots and text."
@@ -172,13 +174,32 @@ class ExportsMixin:
         scalebar = tk.BooleanVar(dlg, bool(getattr(self, "export_scalebar", True)))      # (section maps: a scale bar or not; user, 2026-12-08)
         split = tk.StringVar(dlg, getattr(self, "export_split", "one") if getattr(self, "export_split", "one") in ("one", "folder") else "one")
         note = dict(foreground="gray30", wraplength=540 if panels_across else 380, justify=tk.LEFT)      # (section maps: wider, so the notes take fewer lines)
+        if panels_across:                          # (section maps: all in one figure, or one file per section in a folder; user, 2026-12-08; on top, 2026-12-26)
+            ttk.Label(box, text="Files:", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            ttk.Radiobutton(box, text="One large file with all sections", value="one", variable=split).pack(anchor="w", pady=(6, 0))
+            ttk.Radiobutton(box, text="Folder of separate images", value="folder", variable=split).pack(anchor="w", pady=(4, 0))
+            ttk.Label(box, text="One file per section (section01, section02, ...) in each format chosen below, in a new folder you name next; "
+                                f"the legend, if any, goes in its own file (legend). PNG and JPG are saved at {FOLDER_RESOLUTION_FACTOR}x the resolution "
+                                "chosen below; Panels across does not apply.", **note).pack(anchor="w", padx=(22, 0))
+            ttk.Separator(box).pack(fill=tk.X, pady=(12, 8))
         if panels_across:                          # (section maps: the arrangement and the detail, for every format)
             ttk.Label(box, text="Layout and resolution (for every format)", font=("Segoe UI", 9, "bold")).pack(anchor="w")
             line = ttk.Frame(box)
             line.pack(anchor="w", pady=(6, 0))
-            ttk.Label(line, text="Panels across:").pack(side=tk.LEFT)
-            ttk.Combobox(line, textvariable=across, values=PANELS_ACROSS_CHOICES, width=18).pack(side=tk.LEFT, padx=(8, 0))
-            ttk.Label(box, textvariable=layout_info, **note).pack(anchor="w")
+            across_label = ttk.Label(line, text="Panels across:")
+            across_label.pack(side=tk.LEFT)
+            across_box = ttk.Combobox(line, textvariable=across, values=PANELS_ACROSS_CHOICES, width=18)
+            across_box.pack(side=tk.LEFT, padx=(8, 0))
+            layout_label = ttk.Label(box, textvariable=layout_info, **note)
+            layout_label.pack(anchor="w")
+
+            def split_changed(*_a):                # (a folder of separate images: Panels across does not apply, so it is greyed)
+                folder = split.get() == "folder"
+                across_label.state(["disabled"] if folder else ["!disabled"])
+                across_box.state(["disabled"] if folder else ["!disabled"])
+                layout_label.configure(foreground="gray65" if folder else "gray30")
+            split.trace_add("write", split_changed)
+            split_changed()
             line2 = ttk.Frame(box)
             line2.pack(anchor="w", pady=(8, 0))
             ttk.Label(line2, text="Resolution:").pack(side=tk.LEFT)
@@ -191,23 +212,15 @@ class ExportsMixin:
             ttk.Checkbutton(box, text="Include a scale bar", variable=scalebar).pack(anchor="w", pady=(8, 0))
             ttk.Label(box, text="On the first section (in a folder of separate images, on every one).", **note).pack(anchor="w")
             ttk.Separator(box).pack(fill=tk.X, pady=(12, 8))
-        ttk.Label(box, text="Save as:", font=("Segoe UI", 9, "bold") if panels_across else None).pack(anchor="w")
-        ttk.Radiobutton(box, text="PNG: a picture", value="png", variable=var).pack(anchor="w", pady=(6, 0))
+        ttk.Label(box, text="Save as (tick one or more: each is saved):", font=("Segoe UI", 9, "bold") if panels_across else None).pack(anchor="w")
+        ttk.Checkbutton(box, text="PNG: a picture", variable=fmt_vars["png"]).pack(anchor="w", pady=(6, 0))
         if summary is not None:
             ttk.Label(box, textvariable=png_info, **note).pack(anchor="w", padx=(22, 0))
-        ttk.Radiobutton(box, text="JPG: a picture in a much smaller file", value="jpg", variable=var).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(box, text="JPG: a picture in a much smaller file", variable=fmt_vars["jpg"]).pack(anchor="w", pady=(4, 0))
         ttk.Label(box, textvariable=jpg_info, **note).pack(anchor="w", padx=(22, 0))
-        ttk.Radiobutton(box, text="SVG: vector graphics, for editing in a drawing program", value="svg", variable=var).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(box, text="SVG: vector graphics, for editing in a drawing program", variable=fmt_vars["svg"]).pack(anchor="w", pady=(4, 0))
         if svg_note or summary is not None:
             ttk.Label(box, textvariable=svg_info, **note).pack(anchor="w", padx=(22, 0))
-        if panels_across:                          # (section maps: all in one figure, or one file per section in a folder; user, 2026-12-08)
-            ttk.Separator(box).pack(fill=tk.X, pady=(12, 8))
-            ttk.Label(box, text="Files:", font=("Segoe UI", 9, "bold")).pack(anchor="w")
-            ttk.Radiobutton(box, text="One large file with all sections", value="one", variable=split).pack(anchor="w", pady=(6, 0))
-            ttk.Radiobutton(box, text="Folder of separate images", value="folder", variable=split).pack(anchor="w", pady=(4, 0))
-            ttk.Label(box, text="One file per section (section01, section02, ...) in the format above, in a new folder you name next; "
-                                f"the legend, if any, goes in its own file (legend). PNG and JPG are saved at {FOLDER_RESOLUTION_FACTOR}x the resolution "
-                                "chosen above; Panels across does not apply.", **note).pack(anchor="w", padx=(22, 0))
         if panels_across and summary is not None:                    # (what the choices make, updated as they are changed)
             def refresh(*args):
                 try:
@@ -225,14 +238,22 @@ class ExportsMixin:
             refresh()
         result = []
 
+        def chosen_formats():
+            return [f for f in ("png", "jpg", "svg") if fmt_vars[f].get()]
+
         def finish(value):
+            if value is not None and not value:      # (OK with nothing ticked: OK is greyed then, and Return does nothing)
+                return
             result.append(value)
             dlg.destroy()
         row = ttk.Frame(box)
         row.pack(anchor="e", pady=(14, 0))
-        ttk.Button(row, text="OK", command=lambda: finish(var.get())).pack(side=tk.LEFT)
+        ok = ttk.Button(row, text="OK", command=lambda: finish(chosen_formats()))
+        ok.pack(side=tk.LEFT)
         ttk.Button(row, text="Cancel", command=lambda: finish(None)).pack(side=tk.LEFT, padx=(6, 0))
-        dlg.bind("<Return>", lambda e: finish(var.get()))
+        for fv in fmt_vars.values():
+            fv.trace_add("write", lambda *_a: ok.state(["!disabled"] if chosen_formats() else ["disabled"]))
+        dlg.bind("<Return>", lambda e: finish(chosen_formats()))
         dlg.bind("<Escape>", lambda e: finish(None))
         dlg.protocol("WM_DELETE_WINDOW", lambda: finish(None))
         dlg.update_idletasks()
@@ -244,7 +265,8 @@ class ExportsMixin:
         owner.wait_window(dlg)
         choice = result[0] if result else None
         if choice:
-            self.export_format = choice
+            self.export_formats = list(choice)
+            self.export_format = choice[0]
             if panels_across:
                 self.export_panels_across = across.get()
                 self.export_resolution = resolution.get()
@@ -253,12 +275,21 @@ class ExportsMixin:
                 self.export_scalebar = bool(scalebar.get())
         return choice
 
-    def ask_export_paths(self, fmt, stem, title, parent=None):
-        """The file to save for the format `fmt` ("png", "jpg" or "svg"): {format: path}, or None if the Save dialog was cancelled."""
-        ext = "." + fmt
-        proposed = self.host["unique_export_paths"](self.target_dir(), stem, (ext,))[ext].name
-        chosen = self.ask_save_path(title, proposed, ext, fmt.upper() + " image", parent=parent)
-        return None if chosen is None else {fmt: chosen}
+    def ask_export_paths(self, fmts, stem, title, parent=None):
+        """The files to save for the formats `fmts` (a list of "png", "jpg" and "svg", or one of them): {format: path}, or None if the Save dialog was
+        cancelled. One Save dialog, for the first format; the others get the same name with their own ending (asked about if they exist)."""
+        fmts = [fmts] if isinstance(fmts, str) else list(fmts)
+        exts = tuple("." + f for f in fmts)
+        proposed = self.host["unique_export_paths"](self.target_dir(), stem, exts)[exts[0]].name
+        also = f" (also saved as {', '.join(e for e in exts[1:])})" if len(exts) > 1 else ""
+        chosen = self.ask_save_path(title + also, proposed, exts[0], fmts[0].upper() + " image", parent=parent)
+        if chosen is None:
+            return None
+        base = chosen.name[:-len(exts[0])]
+        paths = {f: chosen.with_name(base + e) for f, e in zip(fmts, exts)}
+        if not self.confirm_replacing([paths[f] for f in fmts[1:]]):
+            return None
+        return paths
 
     def confirm_replacing(self, paths):
         """True unless some of `paths` (files the Save dialog did not ask about, saved along with the one it did) exist and the user declines
@@ -680,7 +711,7 @@ class ExportsMixin:
         token, dpi = self.view_token_safe(), self.host["UMAP_SAVE_DPI"]
         fmt = self.ask_image_format("Save the UMAP", "The gray cells, and in a gene view the cells with no expression, are pictures inside it, to keep the file small; "
                                                      "the colored cells stay vector graphics.")
-        if fmt is None:
+        if not fmt:
             self.var_status.set("Save UMAP cancelled.")
             return
         cat = getattr(self, "export_cat", None)
@@ -732,23 +763,24 @@ class ExportsMixin:
         h = self.host
         fmt = self.ask_image_format("Save the section maps", "The gray cells, and in a gene view the cells with no expression, are pictures inside it, to keep the file small; the colored cells and the "
                                                               "outlines stay vector graphics.", panels_across=True, summary=self.section_map_summary)
-        if fmt is None:
+        if not fmt:
             self.var_status.set("Save section maps cancelled.")
             return
+        fmts = fmt                                                          # (the formats ticked: each is saved)
         folder_mode = getattr(self, "export_split", "one") == "folder"       # (a folder of separate images, one per section)
-        if fmt == "jpg":
+        if "jpg" in fmts:
             plan = self.section_map_plan(parse_panels_across(getattr(self, "export_panels_across", "")), getattr(self, "export_resolution", ""), getattr(self, "export_legend_scales", False))
             big = max(round(v * FOLDER_RESOLUTION_FACTOR) for v in plan["panel_px"]) if folder_mode else max(plan["px"])
             if big > JPG_MAX_SIDE_PX:
                 self.var_status.set(f"A JPG can be at most {JPG_MAX_SIDE_PX:,} pixels on a side and this picture would be {big:,}: use more panels across, "
-                                    "a smaller Section size, a lower resolution, or a PNG.")
+                                    "a smaller Section size, a lower resolution, or a PNG (nothing was saved).")
                 return
         roi_only = "_ROI_only" if self.var_roi_only.get() else ""        # (the ROI only box above the panels: the name says what the maps show)
         ccf = "_CCF-overlay" if any(t["pc"].outlines for t in self.tiles) else ""        # (and the CCF atlas box)
         if folder_mode:
-            self.save_section_folder(fmt)
+            self.save_section_folder(fmts)
             return
-        paths = self.ask_export_paths(fmt, f"{self.view_token_safe()}_section_maps{roi_only}{ccf}", "Save the section maps")
+        paths = self.ask_export_paths(fmts, f"{self.view_token_safe()}_section_maps{roi_only}{ccf}", "Save the section maps")
         if paths is None:
             self.var_status.set("Save section maps cancelled.")
             return
@@ -786,9 +818,11 @@ class ExportsMixin:
             print(f"Could not save section maps: {e}", flush=True)
         self.end_wait()
 
-    def save_section_folder(self, fmt):
+    def save_section_folder(self, fmts):
         """Save section maps as a folder of separate images: the folder is picked in a folder dialog, and gets section01.<fmt>, section02.<fmt>, ...
-        (one panel each, with its title, at the chosen resolution) and legend.<fmt> if the view has a legend (user, 2026-12-08)."""
+        (one panel each, with its title, at the chosen resolution) and legend.<fmt> if the view has a legend (user, 2026-12-08), for each format in
+        `fmts` (a list, or one format)."""
+        fmts = [fmts] if isinstance(fmts, str) else list(fmts)
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         n = len(self.tiles)
@@ -807,41 +841,39 @@ class ExportsMixin:
             return
         plan = self.section_map_plan(parse_panels_across(getattr(self, "export_panels_across", "")), getattr(self, "export_resolution", ""), getattr(self, "export_legend_scales", False))
         digits = max(2, len(str(n)))
-        ext = "." + fmt
-        names = [out / f"section{k + 1:0{digits}d}{ext}" for k in range(n)]
         legend = plan["legend"]
-        legend_path = out / f"legend{ext}"
-        if not self.confirm_replacing(names + ([legend_path] if legend is not None else [])):
+        names = {fmt: [out / f"section{k + 1:0{digits}d}.{fmt}" for k in range(n)] for fmt in fmts}
+        legend_paths = {fmt: out / f"legend.{fmt}" for fmt in fmts}
+        if not self.confirm_replacing([p for fmt in fmts for p in names[fmt] + ([legend_paths[fmt]] if legend is not None else [])]):
             self.var_status.set("Save section maps cancelled.")
             return
         self.begin_wait("Saving the section maps...")
         try:
             out.mkdir(parents=True, exist_ok=True)
             pw_in, ph_in, pad, row_extra = plan["pw_in"], plan["ph_in"], PANEL_PAD_IN, PANEL_TITLE_IN
-            dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" else plan["dpi"] * FOLDER_RESOLUTION_FACTOR       # (for an SVG the dpi is that of the pictures in it)
-            save_args = {"pil_kwargs": JPG_ARGS} if fmt == "jpg" else {}
-            for k, t in enumerate(self.tiles):
-                self.var_status.set(f"Saving section {k + 1} of {n}...")
-                self.root.update()
-                fw, fh = pw_in + pad, ph_in + pad + row_extra
-                fig = Figure(figsize=(fw, fh))
-                FigureCanvasAgg(fig)
-                ax, width_mm = self.draw_section_panel(fig, [pad / 2 / fw, pad / 2 / fh, pw_in / fw, ph_in / fh], t, fmt,
-                                                       scalebar=getattr(self, "export_scalebar", True), frame=False)       # (each image stands alone: a bar on every one; no box round it)
-                pixel_um = self.panel_pixel_um(fig, ax, width_mm, dpi)          # (recorded in the file, for the section assembler)
-                fig.savefig(names[k], dpi=dpi, **self.pixel_um_save_args(fmt, pixel_um, save_args))
-            written = len(names)
-            if legend is not None:                 # (its own file: as wide as a panel, or 8 inches if that is wider; Standard pixels unless the resolution applies to it)
-                lw = max(pw_in + pad, 8.0)
-                lh = self.legend_band_height(legend, lw)
-                fig = Figure(figsize=(lw, lh))
-                FigureCanvasAgg(fig)
-                self.draw_legend_band(fig, legend, lw, lh, lh, 1.0)
-                legend_dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" or not getattr(self, "export_legend_scales", False) else plan["dpi"] * FOLDER_RESOLUTION_FACTOR
-                fig.savefig(legend_path, dpi=legend_dpi, **save_args)
-                written += 1
+            for fmt in fmts:
+                dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" else plan["dpi"] * FOLDER_RESOLUTION_FACTOR       # (for an SVG the dpi is that of the pictures in it)
+                save_args = {"pil_kwargs": JPG_ARGS} if fmt == "jpg" else {}
+                for k, t in enumerate(self.tiles):
+                    self.var_status.set(f"Saving section {k + 1} of {n}" + (f" ({fmt.upper()})" if len(fmts) > 1 else "") + "...")
+                    self.root.update()
+                    fw, fh = pw_in + pad, ph_in + pad + row_extra
+                    fig = Figure(figsize=(fw, fh))
+                    FigureCanvasAgg(fig)
+                    ax, width_mm = self.draw_section_panel(fig, [pad / 2 / fw, pad / 2 / fh, pw_in / fw, ph_in / fh], t, fmt,
+                                                           scalebar=getattr(self, "export_scalebar", True), frame=False)       # (each image stands alone: a bar on every one; no box round it)
+                    pixel_um = self.panel_pixel_um(fig, ax, width_mm, dpi)          # (recorded in the file, for the section assembler)
+                    fig.savefig(names[fmt][k], dpi=dpi, **self.pixel_um_save_args(fmt, pixel_um, save_args))
+                if legend is not None:                 # (its own file: as wide as a panel, or 8 inches if that is wider; Standard pixels unless the resolution applies to it)
+                    lw = max(pw_in + pad, 8.0)
+                    lh = self.legend_band_height(legend, lw)
+                    fig = Figure(figsize=(lw, lh))
+                    FigureCanvasAgg(fig)
+                    self.draw_legend_band(fig, legend, lw, lh, lh, 1.0)
+                    legend_dpi = self.host["SECTION_MAPS_SAVE_DPI"] if fmt == "svg" or not getattr(self, "export_legend_scales", False) else plan["dpi"] * FOLDER_RESOLUTION_FACTOR
+                    fig.savefig(legend_paths[fmt], dpi=legend_dpi, **save_args)
             self.var_status.set(f"Saved {n} section image{'s' if n != 1 else ''}" + (" and the legend" if legend is not None else "")
-                                + f" ({fmt.upper()}) to {out}.")
+                                + f" ({', '.join(f.upper() for f in fmts)}) to {out}.")
         except Exception as e:
             self.var_status.set(f"Could not save section maps: {e}")
             print(f"Could not save section maps: {e}", flush=True)

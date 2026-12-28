@@ -497,6 +497,7 @@ DEFAULT_VIEWER_SETTINGS = {
     'gene456_shape': 'small circle',
     'umap_circle_size': 'Default',
     'colorize_other_cells': True,   # in a neuron project the non-neurons (and in a non-neuron project the neurons) of the section maps are colored too; off: always gray
+    'size_by_volume': False,        # section maps: each cell's dot sized by its volume (diameter x cube root of volume / 1000 um3), where it is known (Allen 638850)
     'group_colors': 'cycle',        # 'cycle': the colors and shapes in order of group size; 'numeric': in order of group number; 'lineage': a group's color comes from its parent's
     # Itself a setting, with a deliberately asymmetric persistence rule —
     # see load_viewer_settings/save_viewer_settings's own docstrings.
@@ -539,6 +540,8 @@ def load_viewer_settings():
             settings['umap_circle_size'] = on_disk['umap_circle_size']
         if 'colorize_other_cells' in on_disk:
             settings['colorize_other_cells'] = bool(on_disk['colorize_other_cells'])
+        if 'size_by_volume' in on_disk:
+            settings['size_by_volume'] = bool(on_disk['size_by_volume'])
         if on_disk.get('group_colors') in ('cycle', 'numeric', 'lineage'):
             settings['group_colors'] = on_disk['group_colors']
     return settings
@@ -570,6 +573,7 @@ def save_viewer_settings(settings):
         to_write['umap_circle_size'] = settings.get('umap_circle_size', UMAP_CIRCLE_SIZE_DEFAULT)
         to_write['group_colors'] = settings.get('group_colors', 'cycle')
         to_write['colorize_other_cells'] = bool(settings.get('colorize_other_cells', True))
+        to_write['size_by_volume'] = bool(settings.get('size_by_volume', False))
     try:
         SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
@@ -6320,6 +6324,11 @@ def build_viewer_settings_tab(tab, current_settings, umap_params=None, n_cells=N
     tk.Checkbutton(tab, text="Colorize non-neurons in neuron project and neurons in non-neuron project", variable=other_var, anchor='w', justify='left',
                    wraplength=420).pack(fill='x', padx=12, pady=(0, 6))
 
+    volume_var = tk.BooleanVar(tab, value=bool(current_settings.get('size_by_volume', False)))
+    tk.Checkbutton(tab, text="Size cells in section maps by their volume (diameter scales with the cube root of volume; 1,000 µm³ = the usual size). "
+                             "Allen 638850 only, with its log2 expression file on this computer.", variable=volume_var, anchor='w', justify='left',
+                   wraplength=420).pack(fill='x', padx=12, pady=(0, 6))
+
     persist_var = tk.BooleanVar(tab, value=current_settings['persist_settings'])
     tk.Checkbutton(
         tab, text="Remember these settings across sessions", variable=persist_var, anchor='w',
@@ -6365,6 +6374,7 @@ def build_viewer_settings_tab(tab, current_settings, umap_params=None, n_cells=N
             'umap_circle_size': size_var.get(),
             'group_colors': colors_var.get(),
             'colorize_other_cells': other_var.get(),
+            'size_by_volume': volume_var.get(),
             'persist_settings': persist_var.get(),
         }
         if chosen_umap_params is not None:
@@ -6993,8 +7003,8 @@ def prompt_startup_panel(out_folder):
     the 3D viewer. (The matplotlib version of this screen was removed: the cell type is no longer asked here at all.)
 
     Returns (action, cell_type_selection, load_folder, chosen_out_folder): action is 'new_run', 'load_existing', 'own_dataset' or
-    'all_neurons' (make the "All neurons" project: see abc_tk_launcher.ALL_NEURONS_FOLDER); cell_type_selection is
-    None for a new run (asked after the sections and ROIs are confirmed) and unused for 'load_existing'; load_folder is the chosen run
+    'all_neurons' (make the "All neurons" project, or with cell_type_selection 'All' the "All cells" project: see
+    abc_tk_launcher.BROWSE_ALL); cell_type_selection is None for a new run (asked after the sections and ROIs are confirmed) and unused for 'load_existing'; load_folder is the chosen run
     folder (a Path) when action is 'load_existing', else None; chosen_out_folder is the output folder the user settled on (a Path, already
     created) — the caller should adopt it as the working directory for this session.
 
@@ -8316,7 +8326,7 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
         cell_type_selection = prompt_cell_type_selection()
         startup_action, load_existing_folder = 'new_run', None
 
-    # "Browse All Neurons" opens the viewer with Zoom whole panel ticked; an All neurons dataset already made is opened like any saved run.
+    # "Browse All Neurons" / "Browse All Cells" open the viewer with Zoom whole panel ticked; one already made is opened like any saved run.
     browse_all_neurons = startup_action == 'all_neurons'
     if browse_all_neurons and load_existing_folder is not None:
         startup_action = 'load_existing'
@@ -8579,9 +8589,11 @@ def run_session(abc_cache, session_state, raw_backed_cache, imputed_state=None):
             count_state['done'] = True
 
     if all_neurons_run:
-        # Every neuron of every section, named "All neurons", with no UMAP (a project of seconds: create_no_umap_project): nothing to ask, nothing to count.
-        from abc_tk_launcher import ALL_NEURONS_LABEL
-        run_options = {'cell_type': 'Neurons', 'make_umap': False, 'cap': None, 'label': ALL_NEURONS_LABEL, 'optional_plots': False}
+        # Every neuron of every section, named "All neurons" (Browse All Cells: every cell, "All cells"), with no UMAP (a project of seconds:
+        # create_no_umap_project): nothing to ask, nothing to count.
+        from abc_tk_launcher import BROWSE_ALL
+        browse_type = cell_type_selection if cell_type_selection in BROWSE_ALL else 'Neurons'
+        run_options = {'cell_type': browse_type, 'make_umap': False, 'cap': None, 'label': BROWSE_ALL[browse_type][0], 'optional_plots': False}
         count_state['done'] = True
     elif resume_run:
         # The cells, the project name and the limit are in the folder's name: nothing to ask.

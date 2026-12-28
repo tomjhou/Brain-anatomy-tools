@@ -8,8 +8,9 @@ viewer launcher, the settings window), so this file has no start-up side effects
 
 `outcome` is (action, cell_type_selection, load_folder, out_folder) with action 'new_run', 'load_existing', 'own_dataset', 'sequencing' (load_folder is then its key in
 abc_tk_sequencing.DATASETS) or 'all_neurons' (make
-the "All neurons" project: every neuron, every section, with no UMAP; an existing one comes back with its folder as load_folder), or None if
-the window was closed or Exit was clicked. The cell type is None for a new run (not chosen yet) and unused for an existing one (the run says which it is).
+the "All neurons" project: every neuron, every section, with no UMAP, or with cell type 'All' the "All cells" project, every cell; an existing one
+comes back with its folder as load_folder), or None if the window was closed or Exit was clicked. The cell type is None for a new run (not chosen
+yet), 'Neurons' or 'All' for 'all_neurons', and unused for an existing one (the run says which it is).
 """
 import contextlib
 import gc
@@ -32,6 +33,9 @@ RECOVERABLE = {"ROI coordinates", "Processed AnnData"}      # (cached files of a
 SUBSAMPLE_CAPS = (("200,000 cells (recommended)", 200_000), ("No limit: every cell", None))
 ALL_NEURONS_LABEL = "All neurons"         # "Browse All Neurons": every neuron of every section, without a UMAP (a project of seconds), saved as ALL_NEURONS_FOLDER
 ALL_NEURONS_FOLDER = "browse_neurons_allsections_All-neurons"        # (the name a project of Neurons / all sections / this label, without a UMAP, gets)
+ALL_CELLS_LABEL = "All cells"             # "Browse All Cells": the same, every cell (neurons and non-neurons), saved as ALL_CELLS_FOLDER
+ALL_CELLS_FOLDER = "browse_all-cells_allsections_All-cells"
+BROWSE_ALL = {"Neurons": (ALL_NEURONS_LABEL, ALL_NEURONS_FOLDER), "All": (ALL_CELLS_LABEL, ALL_CELLS_FOLDER)}   # (cell type: its label and folder)
 LARGE_PROJECT_CELLS = 200_000          # a selection of more cells than this is a "large project": the dialog asks how to handle it
 
 
@@ -277,6 +281,49 @@ ROI_FILE = "roi_coords.csv"          # the ROIs a run was made from: a folder wi
 RUN_FILE = "umap_coords.csv"        # the one file a run needs (see required_cached_run_files in ABC_atlas_browser.py): a folder with it is a run
 
 
+# While a folder is scanned for projects (on threads: see scan_runs), Python's automatic collector is kept off. Left on, a collection can start on a
+# scan thread, which allocates a great deal, and free Tk objects of the windows there: Tcl then ends the program (Windows fatal exception 0x80000003;
+# it happened with a big output folder of many other folders, 2026-12-27). It is switched off and back on only on the main thread, after the
+# collector has run there; the scans count themselves out (scan_finished) as they end, whichever thread they are on.
+_SCANS = {"running": 0, "paused": False}
+_SCAN_LOCK = threading.Lock()
+
+
+def pause_collector():
+    """Main thread, before a scan's thread starts."""
+    with _SCAN_LOCK:
+        if _SCANS["running"] == 0 and gc.isenabled():
+            gc.collect()
+            gc.disable()
+            _SCANS["paused"] = True
+        _SCANS["running"] += 1
+
+
+def scan_finished():
+    """The scan's thread, as it ends."""
+    with _SCAN_LOCK:
+        _SCANS["running"] -= 1
+
+
+def resume_collector():
+    """Main thread: the collector back on once no scan is running. True if it is on (or was never paused)."""
+    with _SCAN_LOCK:
+        if _SCANS["paused"] and _SCANS["running"] <= 0:
+            gc.enable()
+            _SCANS["paused"] = False
+        return not _SCANS["paused"]
+
+
+def resume_collector_later(widget):
+    """Main thread: resume_collector now, or every 200 ms (on `widget`'s Tk) until the scans still running have ended."""
+    if resume_collector():
+        return
+    try:
+        widget.after(200, lambda: resume_collector_later(widget))
+    except tk.TclError:
+        pass
+
+
 def scan_runs(folder, found=None, stopped=lambda: False):
     """The saved runs in `folder`: [(name, path, opened: when it was last opened, or else saved, depth, parent, complete)], the most recent first. A
     run counts as opened when it was made (the time umap_coords.csv was written) and each time it is opened after that (see abc_core.record_run_opened).
@@ -351,6 +398,62 @@ def recent_folders(helpers, current):
     return items
 
 
+FILE_MANAGER = "Finder" if sys.platform == "darwin" else ("File Explorer" if sys.platform.startswith("win") else "the file manager")
+
+
+def open_in_file_manager(folder, parent=None):
+    """`folder` in Windows File Explorer (Finder on a Mac, the file manager on Linux). Says so if it isn't there."""
+    path = Path(os.path.expanduser(str(folder).strip().strip('"')))
+    if not path.is_dir():
+        messagebox.showinfo("Open folder", f"This folder doesn't exist (yet):\n\n{path}", parent=parent)
+        return
+    try:
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except OSError as e:
+        messagebox.showerror("Open folder", f"Could not open {path}:\n\n{e}", parent=parent)
+
+
+def add_open_folder_menu(box):
+    """A right-click menu on a combobox of folders, in its box and on each line of its dropdown list: "Open in File Explorer" (Finder on a Mac) for the
+    folder clicked."""
+    menu = tk.Menu(box, tearoff=False)
+    target = [None]
+    menu.add_command(label=f"Open in {FILE_MANAGER}", command=lambda: target[0] and open_in_file_manager(target[0], box.winfo_toplevel()))
+    buttons = ("<Button-2>", "<Control-Button-1>") if sys.platform == "darwin" else ("<Button-3>",)
+
+    def show(folder, x, y):
+        target[0] = folder
+        menu.tk_popup(x, y)
+
+    for b in buttons:
+        box.bind(b, lambda e: show(box.get(), e.x_root, e.y_root))
+    # (the dropdown list: Tk's own listbox inside the combobox's popdown window. The list is closed first, since it holds the mouse while open.)
+    try:
+        popdown = box.tk.call("ttk::combobox::PopdownWindow", str(box))
+    except tk.TclError:
+        return
+    listbox = f"{popdown}.f.l"
+
+    def on_list(y, x_root, y_root):
+        try:
+            index = int(box.tk.call(listbox, "nearest", int(y)))
+            folder = box.tk.call(listbox, "get", index)
+            box.tk.call("ttk::combobox::Unpost", str(box))
+        except (tk.TclError, ValueError):
+            return
+        if folder:
+            box.after(1, lambda: show(str(folder), int(x_root), int(y_root)))
+    command = box.register(on_list)
+    for b in buttons:
+        box.tk.call("bind", listbox, b, f"{command} %y %X %Y; break")
+
+
+MAIN_BUTTON_OUTLINE = "#2e9e46"           # the launch screen's Browse All Neurons: green round it, the button most want first
 MORE_DATASETS = "More datasets (not usable yet)…"          # the last line of the launch screen's Brain dropdown
 
 
@@ -465,6 +568,8 @@ def show_dataset_info(root, chosen, abc_cache):
         rows.append(("On this computer", here))
     for r, (what, values) in enumerate(rows):
         for c, text in enumerate((what,) + tuple(values)):
+            if c and "\n" in text:                   # (several options in one cell: each begins with a bullet, so it stands apart from a wrapped line)
+                text = "\n".join("• " + line for line in text.split("\n"))
             bold = r == 0 or c == 0
             bg = "#dce9f7" if c and keys[c - 1] == chosen else "#ececec" if bold else "white"
             tk.Label(table, text=text, bg=bg, fg="black", anchor="w", justify=tk.LEFT, padx=10, pady=4, wraplength=0 if c == 0 else 260,
@@ -586,7 +691,10 @@ class RunPicker:
                 scan_runs(folder, lambda *some: found.put(some), lambda: self.found is not found)
             except OSError as e:
                 problem = e.strerror or str(e)
+            finally:
+                scan_finished()
             found.put(problem)                # (not a tuple: the end)
+        pause_collector()                     # (no garbage collection on the scan's threads: see _SCANS)
         threading.Thread(target=look, daemon=True).start()
         self.poll()
 
@@ -643,7 +751,9 @@ class RunPicker:
                     self.scanned, self.problem = True, item
         if news:
             self.fill()
-        if not self.scanned:
+        if self.scanned:
+            resume_collector_later(self.top.master)           # (this scan has ended; an earlier one given up may still be running)
+        else:
             try:
                 self.poll_id = self.top.after(100, self.poll)
             except tk.TclError:
@@ -829,6 +939,7 @@ class RunPicker:
         go off, for a command Tk already deleted with the window: "invalid command name ...poll")."""
         self.stop_polling()
         self.found = None                     # (a scan still running stops)
+        resume_collector_later(self.top.master)               # (the collector back on once it has)
         self.top.destroy()
 
     def stop_polling(self):
@@ -1018,6 +1129,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     folder_box = ttk.Combobox(row, textvariable=folder_var, width=70, postcommand=lambda: folder_box.config(values=recent_items()))
     folder_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
     folder_box.config(values=recent_items())
+    add_open_folder_menu(folder_box)                                # (right-click: open the folder in File Explorer / Finder)
 
     def browse():
         raw = folder_var.get().strip().strip('"')
@@ -1026,13 +1138,13 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         if chosen:
             folder_var.set(os.path.normpath(chosen))
 
-    ttk.Button(row, text="Browse…", command=browse).pack(side=tk.LEFT, padx=(8, 0))
+    ttk.Button(row, text="Choose new…", command=browse).pack(side=tk.LEFT, padx=(8, 0))    # (not "Browse…": it picks a folder, it doesn't open one)
 
     def committed_folder():
         """The folder in the box, made if it doesn't exist; None (after saying why) if it can't be."""
         raw = folder_var.get().strip().strip('"')
         if not raw:
-            messagebox.showerror("Output folder", "Enter an output folder, or click Browse… to pick one.", parent=root)
+            messagebox.showerror("Output folder", "Enter an output folder, or click Choose new… to pick one.", parent=root)
             return None
         path = Path(os.path.expanduser(raw))
         try:
@@ -1099,13 +1211,14 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     def viewer3d():
         helpers["open_3d_viewer"](abc_cache)                # (returns when that window is closed; this one is still here)
 
-    def existing_all_neurons(folder):
-        """The "All neurons" project in `folder`, made on an earlier day, or None. (A UMAP of 500,000 of the neurons, which this button used to make, is
-        a project like another: it is opened with Load Existing, and this button now makes the project of all of them.)"""
+    def existing_all_neurons(folder, cell_type="Neurons"):
+        """The "All neurons" (cell_type 'All': "All cells") project in `folder`, made on an earlier day, or None. (A UMAP of 500,000 of the neurons,
+        which this button used to make, is a project like another: it is opened with Load Existing, and this button now makes the project of all of them.)"""
         import abc_project
         import abc_core
+        name = BROWSE_ALL[cell_type][1]
         tag = abc_core.DATASETS[abc_core.COORD_SETTINGS["dataset"]].tag              # (each atlas brain has its own)
-        path = folder / (ALL_NEURONS_FOLDER.replace("_allsections_", f"_{tag}_allsections_") if tag else ALL_NEURONS_FOLDER)
+        path = folder / (name.replace("_allsections_", f"_{tag}_allsections_") if tag else name)
         return path if abc_project.read_project(path) is not None else None
 
     def open_sequencing():
@@ -1116,30 +1229,32 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         result["outcome"] = ("sequencing", None, sequencing[brain_var.get()], folder)
         root.destroy()
 
-    def make_all_neurons(folder):
+    def make_all_neurons(folder, cell_type="Neurons"):
         helpers["remember_recent_output_folder"](folder)
-        result["outcome"] = ("all_neurons", None, None, folder)
+        result["outcome"] = ("all_neurons", cell_type, None, folder)
         root.destroy()
 
-    def all_neurons():
+    def all_neurons(cell_type="Neurons"):
+        """Browse All Neurons (cell_type 'Neurons') or Browse All Cells ('All')."""
         folder = committed_folder()
         if folder is None:
             return
         # made on an earlier day: simply opened, like any saved run
-        existing = existing_all_neurons(folder)
+        existing = existing_all_neurons(folder, cell_type)
         if existing is not None:
             required = helpers["required_cached_run_files"](existing)
             missing = [f"{label}: {path}" for label, path in required.items() if label not in RECOVERABLE and not path.exists()]
             if missing:
-                messagebox.showerror("Missing cached files", "The saved \"All neurons\" project is missing required cached file(s):\n\n" + "\n".join(missing), parent=root)
+                messagebox.showerror("Missing cached files", f"The saved \"{BROWSE_ALL[cell_type][0]}\" project is missing required cached file(s):\n\n"
+                                     + "\n".join(missing), parent=root)
                 return
             helpers["remember_recent_output_folder"](folder)
-            result["outcome"] = ("all_neurons", None, existing, folder)           # (with the folder: opened, not made)
+            result["outcome"] = ("all_neurons", cell_type, existing, folder)      # (with the folder: opened, not made)
             root.destroy()
             return
         # not made yet: made now, without asking (a few seconds: see create_no_umap_project; the atlas still downloading, the first time, is waited for in
         # a window of its own, which says so)
-        make_all_neurons(folder)
+        make_all_neurons(folder, cell_type)
 
     ttk.Separator(outer).pack(fill=tk.X, pady=(20, 14))
     style = ttk.Style(root)
@@ -1185,11 +1300,26 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         """The two buttons under the dropdown, for what is chosen in it."""
         umap_only = brain_var.get() in sequencing
         browse_button.config(text="Open in the UMAP viewer" if umap_only else "Browse All Neurons", command=open_sequencing if umap_only else all_neurons)
+        if umap_only:                                               # (one button across the row: no cells to choose between)
+            cells_button.grid_remove()
+            browse_frame.grid(row=0, column=0, columnspan=2, sticky="ew", padx=0)
+        else:
+            browse_frame.grid(row=0, column=0, columnspan=1, sticky="ew", padx=(0, 4))
+            cells_button.grid()
         roi_button.state(["disabled"] if umap_only else ["!disabled"])           # (no sections to choose from)
 
     brain_box.bind("<<ComboboxSelected>>", brain_chosen)
-    browse_button = ttk.Button(outer, text="Browse All Neurons", style=big, command=all_neurons)
-    browse_button.pack(fill=tk.X, pady=4)
+    browse_row = ttk.Frame(outer)                                   # (Browse All Neurons and Browse All Cells side by side)
+    browse_row.pack(fill=tk.X, pady=4)
+    browse_row.columnconfigure((0, 1), weight=1, uniform="browse")
+    # (Browse All Neurons is the one most want first: a green outline round it, a frame of that color just bigger than the button, as a ttk
+    # button's own border can't be colored on every system)
+    browse_frame = tk.Frame(browse_row, bg=MAIN_BUTTON_OUTLINE, padx=2, pady=2)
+    browse_frame.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+    browse_button = ttk.Button(browse_frame, text="Browse All Neurons", style=big, command=all_neurons)
+    browse_button.pack(fill=tk.X)
+    cells_button = ttk.Button(browse_row, text="Browse All Cells", style=big, command=lambda: all_neurons("All"))
+    cells_button.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=2)          # (pady: as tall as the outlined one beside it)
     # choosing ROIs and loading a saved ROI project go together: set apart by space above and below the two
     ttk.Frame(outer, height=22).pack(fill=tk.X)
     roi_button = ttk.Button(outer, text="Choose ROI(s) for project", style=big, command=new_run)
@@ -1235,6 +1365,13 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         pass
     root = update_button = None
     gc.collect()
+    deadline = time.monotonic() + 10.0          # (a project scan given up when the window closed ends within moments: then the collector is back on)
+    while not resume_collector() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not resume_collector():                 # (a scan stuck on an unresponsive drive: the collector back on regardless, with no Tk window left)
+        with _SCAN_LOCK:
+            gc.enable()
+            _SCANS["paused"] = False
     return result["outcome"]
 
 

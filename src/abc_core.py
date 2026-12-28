@@ -312,6 +312,13 @@ DATASET_FACTS = (
     ("Genes measured", ("500", "1,122", "1,122 (same as ABCA-1)")),
     ("Shared with the other panel", ("477", "477", "477")),
     ("Imputed genes", ("8,460", "None", "None")),
+    ("Values the browser shows", ("Linear: raw count\nLog: log2(1 + count)\nImputed genes, Log: Allen's imputed log2 values\nImputed genes, Linear: 2^log2 − 1",
+                                  "Linear: raw count\nLog: log2(1 + count)", "Linear: raw count\nLog: log2(1 + count)")),
+    ("Allen's log2 file (worked out from the data)", ("log2(1 + count × 1000 ÷ cell volume in µm³): counts per 1,000 µm³",
+                                                      "log2(1 + count ÷ cell's total × 208): every cell's total made 208",
+                                                      "log2(1 + count ÷ cell's total × 208): every cell's total made 208")),
+    ("Imputed values", ("log2 of 10x counts per million (CPM + 1), averaged over similar 10x cells", "None", "None")),
+    ("Cell volume", ("Worked out from the log2 file: 100 to 3,000 µm³ (median 1,114)", "Not available", "Not available")),
     ("Transcripts per cell (median)", ("about 550", "about 230", "about 180")),
     ("Genes detected per cell (median)", ("about 130", "about 100", "about 85")),
 )
@@ -1987,6 +1994,137 @@ def build_by_gene_copy(path, group="X", progress=None, chunk=16_000_000):
     shutil.rmtree(final, ignore_errors=True)
     os.replace(work, final)
     return final
+
+
+# ---- Cell volumes (Allen 638850 only). Allen's cell table has none, but its log2 file of the panel genes is log2(1 + count x 1000 / volume um3)
+# (Yao et al. 2023: "normalized by cell volume and log2 transformed"; the constant 1000 found from the data: the factors of the 4.3 million cells span
+# exactly the paper's 100 to 3,000 um3 filter), so each cell's volume is 1000 x count / (2 ** log2 - 1), from any gene it has counts of. Both files
+# must be on this computer: the browser downloads the raw counts only, and the log2 file (another 7 GB) is never downloaded just for this.
+VOLUME_SCALE_UM3 = 1000.0
+
+
+def cell_volume_files(abc_cache):
+    """(raw counts file, log2 file) of the brain in use if it is one whose log2 file is volume-normalized and both are on this computer, else None."""
+    ds = dataset()
+    if ds.directory != 'MERFISH-C57BL6J-638850' or abc_cache is None:
+        return None
+    try:
+        raw = Path(abc_cache.get_data_path(directory=ds.directory, file_name=ds.raw_file))     # (already here: the browser cannot run without it)
+    except Exception:
+        return None
+    log2 = raw.with_name(raw.name.replace('-raw.h5ad', '-log2.h5ad'))
+    return (raw, log2) if raw.is_file() and log2.is_file() and log2 != raw else None
+
+
+def cell_volumes(abc_cache):
+    """(cell labels as a pd.Index, volume in um3 for each as float32 (NaN for a cell with no counts)), or None (see cell_volume_files). Worked out
+    from the two files the first time (some 15 seconds for 4.3 million cells) and kept in CACHE_DIR after that."""
+    files = cell_volume_files(abc_cache)
+    if files is None:
+        return None
+    raw, log2 = files
+    st = log2.stat()
+    signature = f"{raw.stat().st_size}|{st.st_size}|{int(st.st_mtime)}"
+    saved = CACHE_DIR / f"cell_volumes_{dataset().cache_name}.npz"
+    if saved.exists():
+        try:
+            with np.load(saved, allow_pickle=False) as z:
+                if str(z["signature"]) == signature:
+                    return pd.Index(z["labels"]), z["volume"]
+        except Exception:
+            pass                                    # (unreadable, or for other files: made again)
+    import h5py
+    with h5py.File(raw, "r") as fr, h5py.File(log2, "r") as fl:
+        indptr = fr["X/indptr"][:]
+        if not np.array_equal(indptr, fl["X/indptr"][:]):
+            return None                             # (not the same cells and genes in the same order: not to be compared)
+        labels = fr["obs"][fr["obs"].attrs["_index"]][:].astype(str)
+        n = len(indptr) - 1
+        first, has = indptr[:-1], np.diff(indptr) > 0
+        volume = np.full(n, np.nan, dtype=np.float32)
+        step = 20_000_000
+        for a in range(0, int(indptr[-1]), step):    # (each cell's first entry: its factor is the same for every gene)
+            b = min(a + step, int(indptr[-1]))
+            rows = np.flatnonzero(has & (first >= a) & (first < b))
+            if not len(rows):
+                continue
+            counts = fr["X/data"][a:b].astype(np.float64)[first[rows] - a]
+            normed = np.exp2(fl["X/data"][a:b].astype(np.float64)[first[rows] - a]) - 1.0
+            volume[rows] = (VOLUME_SCALE_UM3 * counts / normed).astype(np.float32)
+    try:
+        np.savez(saved, labels=labels, volume=volume, signature=np.array(signature))
+    except Exception:
+        pass
+    return pd.Index(labels), volume
+
+
+def raw_counts_file(abc_cache):
+    """The raw counts file of the brain in use, if it is on this computer (it is: the browser cannot run without it), else None."""
+    ds = dataset()
+    if abc_cache is None:
+        return None
+    try:
+        raw = Path(abc_cache.get_data_path(directory=ds.directory, file_name=ds.raw_file))
+    except Exception:
+        return None
+    return raw if raw.is_file() else None
+
+
+def cell_totals(abc_cache, progress=None):
+    """(cell labels as a pd.Index, transcripts per cell (the sum of its raw counts over the panel's genes) as float32, genes detected per cell (genes
+    with a count above 0) as int32), for every cell of the brain in use's raw counts file, or None. Worked out from the file the first time (a pass over
+    it: tens of seconds) and kept in CACHE_DIR after that. `progress(fraction)` is called as it goes."""
+    raw = raw_counts_file(abc_cache)
+    if raw is None:
+        return None
+    st = raw.stat()
+    signature = f"{st.st_size}|{int(st.st_mtime)}"
+    saved = CACHE_DIR / f"cell_totals_{dataset().cache_name}.npz"
+    if saved.exists():
+        try:
+            with np.load(saved, allow_pickle=False) as z:
+                if str(z["signature"]) == signature:
+                    return pd.Index(z["labels"]), z["transcripts"], z["genes"]
+        except Exception:
+            pass
+    import h5py
+    with h5py.File(raw, "r") as f:
+        labels = f["obs"][f["obs"].attrs["_index"]][:].astype(str)
+        X = f["X"]
+        if isinstance(X, h5py.Dataset):            # (a plain table, as in the Zhuang brains)
+            n = X.shape[0]
+            transcripts, genes = np.zeros(n, np.float32), np.zeros(n, np.int32)
+            step = 50_000
+            for a in range(0, n, step):
+                block = X[a:a + step].astype(np.float64)
+                transcripts[a:a + step] = block.sum(axis=1)
+                genes[a:a + step] = (block > 0).sum(axis=1)
+                if progress is not None:
+                    progress(min(a + step, n) / n)
+        else:
+            indptr = X["indptr"][:].astype(np.int64)
+            n, total = len(indptr) - 1, int(indptr[-1])
+            transcripts = np.zeros(n, np.float64)
+            genes = np.zeros(n, np.int64)
+            row_of = None
+            step = 20_000_000
+            for a in range(0, total, step):
+                b = min(a + step, total)
+                data = X["data"][a:b].astype(np.float64)
+                # each entry's cell: the rows whose entries fall in a..b
+                r0 = int(np.searchsorted(indptr, a, side="right") - 1)
+                r1 = int(np.searchsorted(indptr, b, side="left"))
+                row_of = np.repeat(np.arange(r0, r1), np.diff(np.clip(indptr[r0:r1 + 1], a, b)))
+                transcripts += np.bincount(row_of, weights=data, minlength=n)
+                genes += np.bincount(row_of, weights=(data > 0), minlength=n).astype(np.int64)
+                if progress is not None:
+                    progress(b / max(total, 1))
+            transcripts, genes = transcripts.astype(np.float32), genes.astype(np.int32)
+    try:
+        np.savez(saved, labels=labels, transcripts=transcripts, genes=genes, signature=np.array(signature))
+    except Exception:
+        pass
+    return pd.Index(labels), transcripts, genes
 
 
 def open_raw_counts(path):

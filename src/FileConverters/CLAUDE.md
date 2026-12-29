@@ -443,6 +443,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   remembers which kind each Undo took back, level.js keeps tweakRedo; a new edit of either kind forgets all redo.
   Redo of a Level Apply removes the estimate again (_level["unapplied"]). Keys: Ctrl+Y, Ctrl+Shift+Z.
   Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending
+  Undo/Redo show what they change (2026-12-29): edit.js runSteps selects the section the step is on if another is on show, waits
+  LOOK_MS with #stepNote ("Undoing: move of section 3..."; any click or key ends the wait), then does it. Each snapshot's LAST item
+  is the step (section number or None = all sections, words: atlas_edit._step_of; carried between undo and redo), state
+  next_undo / next_redo ({number, id, what}; id null = no jump). Same for Level (level.js nextLevelTweak) and cells (detect_session
+  cell_next). A new kind of edit needs its words in STEP_WORDS / STEP_WORDS_ALL.
   " (from scratch)", not a dir); choosing it returns the scratch folder, the Start from scratch button returns SCRATCH.
   atlas_step5._from_chooser -> (folder, restore): restore unless SCRATCH; start_editing(restore=True) restores a pending
   autosave at once (editor.auto_restored/_undo; the page's #restoredNote until the next edit). _remember_folder records

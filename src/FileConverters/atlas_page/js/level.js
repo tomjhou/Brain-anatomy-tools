@@ -48,6 +48,17 @@ export function tweakLevel(r, ddeg, ddu, ddv) {
     '(adjusted by hand; Undo takes it back, Apply applies it).';
   $('lvStatus').className = 'astatus';
 }
+// What Undo (or Redo) would take back (put back) here, if it is one of these adjustments' turn: {id: the section to show it on
+// (null: the one on show has it), what}; else null
+export function nextLevelTweak(which) {
+  const list = which === 'undo' ? tweakUndo : tweakRedo, u = list[list.length - 1];
+  if (!result || !u || (which === 'undo' && u.after < undoCount)) return null;
+  const rows = u.rows.map(v => byId.get(v.id)).filter(r => r);
+  if (!rows.length) return null;
+  const here = rows.some(r => String(r.id) === String(state.selected));
+  return { id: here ? null : String(rows[0].id),
+           what: rows.length === 1 ? `adjustment of section ${rows[0].n}` : `interpolation of ${rows.length} sections` };
+}
 export function undoLevelTweak() {              // true: the last adjustment was taken back (else Undo is the sections')
   if (!result || !tweakUndo.length) return false;
   if (tweakUndo[tweakUndo.length - 1].after < undoCount) return false;   // (a section edit made after it: that is undone first)

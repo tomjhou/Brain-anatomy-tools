@@ -1307,7 +1307,9 @@ export async function deleteSelectedCells() {      // (main.js: Delete or Backsp
   }
   return true;
 }
-async function cellOp(body) {
+let lastCellOp = Promise.resolve();
+const cellOp = body => (lastCellOp = sendCellOp(body));
+async function sendCellOp(body) {
   const st = await post(Object.assign({ op: 'cell_edit' }, body));
   if (!st) return;
   if (st.error) { alert(st.error); await reloadRunCells(); }    // (refused: the cells as the Section Assembler has them)
@@ -1316,6 +1318,8 @@ async function cellOp(body) {
 state.cellEdits = {
   undo: () => cellOp({ kind: 'undo' }),
   redo: () => cellOp({ kind: 'redo' }),
+  idle: () => lastCellOp,                        // (once the answer to the last edit is in: next is then what the server has)
+  next: which => dstate && (dstate.cell_next || [])[which === 'undo' ? 0 : 1] || null,     // ({id, what}: edit.js runSteps)
   counts: () => [dstate && dstate.cell_undo || 0, dstate && dstate.cell_redo || 0],
 };
 for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () => { forgetCellSelection(); drawCut(); });

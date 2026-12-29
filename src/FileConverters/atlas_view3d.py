@@ -1285,6 +1285,9 @@ class StackInAtlas:
             state["level_current"] = bool(self._level["result"])      # (an estimate is waiting to be applied)
         # (the page knows sections by their id: the anchors' ids and numbers, for its anchor list)
         ids = {self.section_number(s): str(s.frame) for s in self.stack.sections}       # (the page's ids are strings)
+        for key in ("next_undo", "next_redo"):          # (where Undo and Redo are to be shown: edit.js)
+            if state.get(key):
+                state[key]["id"] = ids.get(state[key]["number"])
         state["anchor_ids"] = [[a, ids[a]] for a in state.get("anchors", []) if a in ids]
         return state
 

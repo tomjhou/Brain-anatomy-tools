@@ -7,8 +7,8 @@
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state, movesAlone, cellsMode } from './state.js';
 import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
-import { select, setHoverSection, setStaleSections } from './scene3d.js';
-import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, levelTweaked } from './level.js';
+import { select, sections, setHoverSection, setStaleSections } from './scene3d.js';
+import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, nextLevelTweak, levelTweaked } from './level.js';
 
 const GLOBALS = [
   ['altitude', 'Cutting angle, up-down (°)', -15, 15, 0.05], ['azimuth', 'Cutting angle, left-right (°)', -15, 15, 0.05],
@@ -73,8 +73,13 @@ function kickEdits() {
       showEditState(st, op.id);
     })
     .catch(e => { $('alignStatus').textContent = 'Not connected: ' + e.message; })
-    .finally(() => { editBusy = false; kickEdits(); });
+    .finally(() => {
+      editBusy = false; kickEdits();
+      if (!editBusy) for (const done of whenIdle.splice(0)) done();
+    });
 }
+let whenIdle = [];                                 // (every edit sent and answered: editState is then what the server has)
+const editsIdle = () => editBusy || editQueue.length ? new Promise(done => whenIdle.push(done)) : Promise.resolve();
 export const sendOp = op => sendEdit(op);          // (another module's edit, e.g. level.js's Apply)
 const sendGlobal = (key, value, gesture) =>
   sendEdit({ op: 'global', key, value, gesture, id: state.selected }, (last, op) =>
@@ -173,13 +178,63 @@ function updateRedo() {
   const top = redoKinds[redoKinds.length - 1];
   $('redoBtn').disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
 }
-export const undo = () => {
+// What was changed may be on another section than the one on show. So a step goes there first (nextStep says where), shows it as
+// it is for LOOK_MS, and only then takes the change back; with a note of what it was. Any click or key meanwhile, another
+// Ctrl+Z too, does it at once, so nothing can come in between.
+const LOOK_MS = 900, NOTE_MS = 3000;
+let steps = [], stepping = false, lookOver = null, noteTimer = 0;
+export const undo = () => runSteps('undo');
+export const redo = () => runSteps('redo');
+function nextStep(which) {
+  if (cellsMode()) return state.cellEdits ? state.cellEdits.next(which) : null;
+  if (which === 'undo') return nextLevelTweak('undo') || (editState && editState.can_undo ? editState.next_undo : null);
+  const top = redoKinds[redoKinds.length - 1];
+  return top === 'tweak' ? nextLevelTweak('redo') || {} : top && editState && editState.can_redo ? editState.next_redo : null;
+}
+async function runSteps(which) {
+  steps.push(which);
+  if (lookOver) lookOver();
+  if (stepping) return;
+  stepping = true;
+  try {
+    while (steps.length) {
+      const kind = steps.shift();
+      await (cellsMode() ? state.cellEdits && state.cellEdits.idle() : editsIdle());
+      if (state.disconnected) { steps = []; break; }
+      const next = nextStep(kind), inCells = cellsMode();
+      if (!next) continue;
+      const id = next.id === undefined || next.id === null ? null : String(next.id);
+      if (id !== null && id !== String(state.selected) && sections.has(id)) {
+        select(id, true);
+        showStep(`${kind === 'undo' ? 'Undoing' : 'Redoing'}: ${next.what}…`, false);
+        if (!steps.length) await new Promise(done => { lookOver = done; setTimeout(done, LOOK_MS); });
+        lookOver = null;
+      }
+      if (inCells !== cellsMode() || state.disconnected) { hideStep(); continue; }      // (C or D opened or closed meanwhile)
+      if (kind === 'undo') undoNow(); else redoNow();
+      if (next.what) showStep(`${kind === 'undo' ? 'Undone' : 'Redone'}: ${next.what}`, true);
+    }
+  } finally { stepping = false; lookOver = null; }
+}
+function showStep(text, brief) {
+  clearTimeout(noteTimer);
+  $('stepNote').textContent = text; $('stepNote').hidden = false;
+  if (brief) noteTimer = setTimeout(hideStep, NOTE_MS);
+}
+function hideStep() { clearTimeout(noteTimer); $('stepNote').hidden = true; }
+window.addEventListener('sectionselected', () => { if (!stepping) hideStep(); });     // (left for another section: it is about the one before)
+const hurry = e => {
+  if (!lookOver || (e.type === 'keydown' && (e.repeat || ['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)))) return;
+  lookOver();
+};
+for (const type of ['pointerdown', 'keydown']) window.addEventListener(type, hurry, true);     // (before what it does itself)
+const undoNow = () => {
   if (cellsMode()) { if (state.cellEdits) state.cellEdits.undo(); return; }      // (C or D open: the cells' Undo, detect.js)
   if (undoLevelTweak()) redoKinds.push('tweak');   // (Level's hand adjustments first, when they are the newest)
   else if (editState && editState.can_undo) { sendEdit({ op: 'undo', id: state.selected }); redoKinds.push('edit'); }
   updateRedo();
 };
-export const redo = () => {
+const redoNow = () => {
   if (cellsMode()) { if (state.cellEdits) state.cellEdits.redo(); return; }
   while (redoKinds.length) {
     const kind = redoKinds.pop();
@@ -242,11 +297,11 @@ export function showUndo() {
   if (cellsMode()) {
     const [nu, nr] = state.cellEdits ? state.cellEdits.counts() : [0, 0];
     u.disabled = !nu; r.disabled = !nr;
-    u.title = 'Undo the last change to the cells: a move or a delete (Ctrl+Z)';
+    u.title = 'Undo the last change to the cells: a move or a delete (Ctrl+Z). On another section, it is shown first';
     r.title = 'Redo what Undo took back from the cells (Ctrl+Y, or Ctrl+Shift+Z)';
     return;
   }
-  u.title = 'Undo the last change to the atlas alignment (Ctrl+Z)';
+  u.title = 'Undo the last change to the atlas alignment (Ctrl+Z). On another section, it is shown first';
   r.title = 'Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)';
   u.disabled = !(editState && editState.can_undo) && !levelTweaked();
   const top = redoKinds[redoKinds.length - 1];

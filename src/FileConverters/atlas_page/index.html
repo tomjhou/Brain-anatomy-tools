@@ -230,7 +230,7 @@
     <!-- the atlas overlay's controls: a floating window (#atlasWin, in #cutHost; poswin.js) -->
     <div class="group"><button id="atlasBtn" title="Open the Atlas window: the overlay's regions, which is aligned to which, fill and opacity"><span class="tri">▼</span>Atlas</button>
       <span class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</span></div>
-    <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z)" disabled>Undo</button><button id="redoBtn" title="Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)" disabled>Redo</button></div>
+    <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z). On another section, it is shown first" disabled>Undo</button><button id="redoBtn" title="Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)" disabled>Redo</button></div>
     <div class="group" id="secEdit" hidden><button id="posBtn" title="Open the Position window: this section's rotation and shift as numbers, and Reset. (Dragging on the section does the same: drag on it to move it, outside its outline or with Shift to turn it.)"><span class="tri">▼</span>Position</button></div>
     <div class="group" id="anchorGroup" hidden>
       <button id="secAnchor" class="toggle" title="Toggle whether this section is an anchor: Moving/turning an anchor carries the sections between it and the next anchors along, unless the &lt;Adjust alone&gt; button is pressed">☆ Anchor</button>
@@ -260,7 +260,7 @@
       <label for="secRot">Rotation</label><span><input id="secRot" type="number" step="0.1"> °</span>
       <label for="secX">Shift</label><span><input id="secX" type="number" step="5"> <input id="secY" type="number" step="5" aria-label="Shift up-down"> µm</span></div>
     <div id="secOffset" class="dim" title="A section between anchors follows their line; this is how far its own adjustment takes it off that line"></div>
-    <div class="chanBtns"><button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div></div><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
+    <div class="chanBtns"><button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div></div><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="stepNote" hidden></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
   <div id="where"><span class="dim">Point at the section to name the region there.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->

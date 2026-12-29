@@ -201,6 +201,9 @@ body.lightBg #cutHost { background: #ffffff; }
 body.lightBg #scale2d { color: #111; text-shadow: 0 0 3px #fff, 0 0 3px #fff; }
 body.lightBg #scale2d .line { border-color: #111; filter: drop-shadow(0 0 2px #fff); }
 body.lightBg #cutMsg { color: #555; }
+/* what Undo or Redo is about to change, and then changed (edit.js runSteps) */
+#stepNote { position: absolute; left: 50%; bottom: 44px; transform: translateX(-50%); max-width: 90%; padding: 5px 12px; border-radius: 6px;
+  background: rgba(23, 26, 34, 0.92); border: 1px solid var(--accent); color: var(--text); pointer-events: none; z-index: 40; }
 .arow label { margin: 6px 0 1px; }
 .pair { display: flex; gap: 6px; align-items: center; }
 .pair input[type=range] { flex: 1; min-width: 0; }

@@ -208,6 +208,15 @@ def _rot_z(theta):
     return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
 
 
+STEP_WORDS = {"move": "move", "rotate": "turn", "set_section": "rotation or shift", "reset_section": "reset", "anchor_ap": "place along AP",
+              "anchor_scale": "scale", "anchor_angle": "cutting angle"}
+STEP_WORDS_ALL = {"reset_all": "reset of every section", "anchors_hold": "the anchors' hold on or off", "level": "leveling of the sections",
+                  "auto_anchors": "automatic anchors", "clear_anchors": "clearing of the anchors", "anchors_same_scale": "same scale for all anchors",
+                  "anchors_same_angle": "same cutting angle for all anchors"}
+GLOBAL_WORDS = {"altitude": "cutting angle, up-down", "azimuth": "cutting angle, left-right", "scale_x": "scale left-right",
+                "scale_y": "scale dorsal-ventral", "ap_shift": "move of all along AP", "spacing": "section spacing"}
+
+
 class RegistrationEditor:
     """Edits `reg` (an atlas_alignment.Registration) in place. `pivots` {section number: experiment um (x, y, z)}: each
     section's centre (it stays put when the section is rotated). `frame` (4x4, atlas -> u, v, w): the 2D view's plane frame,
@@ -303,6 +312,7 @@ class RegistrationEditor:
                     "crossing": self.crossing(),
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
+                    "next_undo": self._next_step(self.undo, n), "next_redo": self._next_step(self.redo, n),
                     "pending_restore": self.pending_restore, "pending_kept": self.pending_kept,
                     "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
@@ -335,7 +345,7 @@ class RegistrationEditor:
             kind = op.get("op")
             if kind == "undo":
                 if self.undo:
-                    self.redo.append(self._snapshot())
+                    self.redo.append(self._snapshot(self.undo[-1][-1]))
                     self._restore_snapshot(self.undo.pop())
                     self.undo_count -= 1
                     self.gesture = None
@@ -343,7 +353,7 @@ class RegistrationEditor:
                 return self.state(n)
             if kind == "redo":
                 if self.redo:
-                    self.undo.append(self._snapshot())
+                    self.undo.append(self._snapshot(self.redo[-1][-1]))
                     self.undo_count += 1
                     self._restore_snapshot(self.redo.pop())
                     self.gesture = None
@@ -374,7 +384,7 @@ class RegistrationEditor:
                         "anchor_angle", "anchors_same_angle"):
                 g = op.get("gesture")
                 if g is None or g != self.gesture:            # (a whole drag is one undo step)
-                    self.undo.append(self._snapshot())
+                    self.undo.append(self._snapshot(self._step_of(op, n)))
                     self.undo_count += 1
                     del self.undo[:-UNDO_MAX]
                     self.redo.clear()
@@ -921,15 +931,47 @@ class RegistrationEditor:
         s.versor[2] = o.versor[2]
         s.shift[:2] = o.shift[:2]
 
-    def _snapshot(self):
+    def _step_of(self, op, n):
+        """What an edit is, for Undo and Redo to say and show: (the number of the section it was made on, or None for one of all the
+        sections, what it is in words)."""
+        kind = op.get("op")
+        if kind == "global":
+            return None, GLOBAL_WORDS.get(op.get("key"), "a setting of every section")
+        if kind in STEP_WORDS_ALL:
+            return None, STEP_WORDS_ALL[kind]
+        a = int(op.get("number", n if n is not None else -1)) if kind.startswith("anchor") else n
+        if a not in self.reg.sections:
+            return None, "the last change"
+        name = f"{'anchor' if a in self.anchors else 'section'} {a}"
+        if kind == "anchor":
+            return a, f"section {a} {'made an anchor' if op.get('on', a not in self.anchors) else 'no longer an anchor'}"
+        return a, f"{STEP_WORDS[kind]} of {name}" + (" and every other anchor" if op.get("all") else "")
+
+    def _next_step(self, steps, n):
+        """What Undo (or Redo) would do now: {"number": the section to show it on, or None: any, or the one on show (n) does, "what": in
+        words}; None if there is nothing. One of all the sections is shown on n, if it changes n, else on the nearest that it changes."""
+        if not steps:
+            return None
+        at, what = steps[-1][-1]
+        if at is None and n in self.reg.sections:
+            then = steps[-1][0]
+            for m in sorted(then, key=lambda m: (abs(m - n), m)):
+                a, b = self.reg.sections[m], then[m]
+                if not (np.array_equal(a.versor, b.versor) and np.array_equal(a.shift, b.shift) and np.array_equal(a.scale, b.scale)):
+                    at = m if m != n else None
+                    break
+        return {"number": at, "what": what}
+
+    def _snapshot(self, step=(None, "the last change")):
+        """Everything an edit can change, and last what the edit was (see _step_of)."""
         return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing, list(self.anchors),
                 self.anchors_hold, dict(self.anchor_depth), dict(self.tz0),
                 {a: np.array(v, float) for a, v in self.anchor_scale.items()}, np.array(self.scale_global, float),
-                {a: np.array(v, float) for a, v in self.anchor_angle.items()}, np.array(self.angle_global, float))
+                {a: np.array(v, float) for a, v in self.anchor_angle.items()}, np.array(self.angle_global, float), step)
 
     def _restore_snapshot(self, snap):
         (sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0, scales, scale_global,
-         angles, angle_global) = snap
+         angles, angle_global, _step) = snap
         self.anchors, self.anchor_depth, self.tz0 = list(anchors), dict(depth), dict(tz0)
         self.anchor_scale = {a: np.array(v, float) for a, v in scales.items()}
         self.scale_global = np.array(scale_global, float)
@@ -1019,7 +1061,7 @@ class RegistrationEditor:
         except (OSError, ValueError, AttributeError):
             self.pending_restore = ""
             return
-        self.undo.append(self._snapshot())
+        self.undo.append(self._snapshot((None, "the return of your unsaved edits")))
         self.undo_count += 1
         self.redo.clear()
         for key, d in doc.get("sections", {}).items():

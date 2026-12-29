@@ -265,6 +265,7 @@ class DetectionSession:
                 # the selected marker's kept cells (C's Keep and run); every marker's below
                 "results": self._marker_results(self.active),
                 "cell_undo": len(self.cell_undo), "cell_redo": len(self.cell_redo),
+                "cell_next": [self._cell_step(self.cell_undo), self._cell_step(self.cell_redo)],
                 "markers": [dict(m, **self._marker_results(m["id"])) for m in self.markers],
                 "active": self.active,
                 "symbols": list(MARKER_SYMBOLS),
@@ -530,6 +531,16 @@ class DetectionSession:
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid, "cells": msg,
                               "edit": e["kind"] if kind not in ("undo", "redo") else kind})
         return ""
+
+    @staticmethod
+    def _cell_step(steps):
+        """What the cells' Undo (or Redo) would do now: {"id": its section, "what": in words}, or None."""
+        if not steps:
+            return None
+        e = steps[-1]
+        n = len(e["idx"])
+        return {"id": e["sid"], "what": f"{'point placed' if e['kind'] == 'add' and n == 1 else 'points placed' if e['kind'] == 'add' else 'move of' if e['kind'] == 'move' else 'delete of'}"
+                                        + ("" if e["kind"] == "add" else f" {n} cell{'s' * (n != 1)}")}
 
     def _add_points(self, mid, sid, data):
         """(lock held) cell_edit "add": points placed by hand (s, t: texture units) put in a marker's cells on a section

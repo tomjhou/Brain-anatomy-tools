@@ -1499,11 +1499,17 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     preload = helpers.get("imputed_preload") or {}
     imputed_note = None
     if preload.get("needed", lambda: False)():
+        root.update_idletasks()
+        # (wrapped to the width the buttons ask for, so that the window is no wider for it: the window's width less its padding, less the note's own)
+        pad = outer.cget("padding") or (0,)
+        pad = [int(float(str(p))) for p in (pad.split() if isinstance(pad, str) else pad)] or [0]
+        left, right = pad[0], pad[2] if len(pad) > 2 else pad[0]
+        room = max(outer.winfo_reqwidth() - left - right - 2 * 8 - 4, 200)
         imputed_note = tk.Label(outer, text="Loading the imputed gene dataset in the background. Until it is done, this window may not answer "
                                             "clicks for a few seconds at a time (longer on the first start after a restart).",
-                                background="#fff4ce", foreground="#5c4400", font=("Segoe UI", 10), justify=tk.LEFT, anchor="w", padx=8, pady=6)
+                                background="#fff4ce", foreground="#5c4400", font=("Segoe UI", 10), justify=tk.LEFT, anchor="w", padx=8, pady=6,
+                                wraplength=room)
         imputed_note.pack(fill=tk.X, pady=(10, 0))
-        root.bind("<Configure>", lambda e: imputed_note.winfo_exists() and imputed_note.config(wraplength=max(outer.winfo_width() - 20, 200)), add="+")
 
     def start_imputed():
         """Once the window and its note are drawn: the load starts, and the note goes when it is done."""

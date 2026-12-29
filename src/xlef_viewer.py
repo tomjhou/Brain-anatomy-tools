@@ -7803,8 +7803,10 @@ class XlefViewer:
             "<MouseWheel>", x=e.x + w.winfo_x(), y=e.y + w.winfo_y(), rootx=e.x_root, rooty=e.y_root, delta=e.delta))
 
     def _mark_text(self, item):
-        """The red mark after a row's name: "!" when an image's full-resolution files are missing, "*" while it has unsaved changes."""
-        return ("!" if item in self.item_missing else "") + ("*" if self._is_unsaved(item) else "")
+        """The red mark after a row's name: "!" when an image's full-resolution files are missing, "*" while it has unsaved changes (a
+        project: while anything in it has)."""
+        unsaved = self._any_unsaved(item) if item in self.projects else self._is_unsaved(item)
+        return ("!" if item in self.item_missing else "") + ("*" if unsaved else "")
 
     def _missing_files_note(self, item):
         """The note on a red !: which full-resolution files aren't there."""
@@ -7815,7 +7817,13 @@ class XlefViewer:
         return what + (" (only its metadata and pyramid were copied?): zooming in stops at the pyramid's sharpest copy" if e.pyramid
                        else " (only its metadata was copied?)")
 
+    def _any_unsaved(self, pid):
+        """Has project `pid`, or anything in it, unsaved changes?"""
+        return (self._is_unsaved(pid) or any(self._is_unsaved(i) for i in self._project_items(pid))
+                or any(self.home.get(i) == pid for i in self.deleted))
+
     def _is_unsaved(self, item):
+        """(A project: its own changes, not those of what is in it: see _any_unsaved.)"""
         if item in self.projects:
             root = self.projects[item].get("root")
             return root is not None and root.unsaved
@@ -7852,7 +7860,10 @@ class XlefViewer:
             return False
         what = self._unsaved_what(item)
         notes = [self._missing_files_note(item) + "."] if item in self.item_missing else []
-        if self._is_unsaved(item):
+        if item in self.projects:
+            if self._any_unsaved(item):
+                notes.append("\n".join(["Unsaved changes:", *self._unsaved_summary([item])]))
+        elif self._is_unsaved(item):
             obj = self.entries.get(item)
             notes.append("Unsaved changes" + (": " + ", ".join(what) if what else "") + (
                 ".\nSave writes them into a file beside the image." if obj is not None and not obj.unsaved_edits else
@@ -7898,7 +7909,11 @@ class XlefViewer:
         mark.place(x=left, y=y + (h - mark.winfo_reqheight()) // 2)
 
     def _place_grid_marks(self):
-        self.grid_marks_job = None
+        try:
+            for pid in list(self.projects):     # (a project's mark goes by all that is in it)
+                self._place_unsaved_mark(pid)
+        finally:
+            self.grid_marks_job = None          # (only now: placing a mark asks for this again)
         self.thumb_grid.place_unsaved_marks()
 
     def _fill_tree(self, parent, folder, listings=None):
@@ -8710,9 +8725,10 @@ class XlefViewer:
             swatch.pack(pady=(0, 2))
             swatch.bind("<Button-1>", lambda e, i=i: self.toggle_channel(i))
             for ev in RIGHT_CLICKS:
-                swatch.bind(ev, lambda e, i=i: self.pick_channel_color(i))
+                swatch.bind(ev, lambda e, i=i: self._channel_menu(i, e.x_root, e.y_root))
             name = ch.name + (f" ({ch.dye})" if ch.dye else "") + "\n" if ch.named else ""
-            Tooltip(swatch, name + f"Click to show or hide this channel (or press {i + 1}).\nRight-click to change its color.")
+            Tooltip(swatch, name + f"Click to show or hide this channel (or press {i + 1}).\nRight-click to change its color"
+                            + (", edit it or remove it." if ch.derived is not None else "."))
             slider = RangeSlider(f, ch.max_value, st["lo"], st["hi"], color, command=lambda lo, hi, i=i: self._set_lo_hi(i, lo, hi),
                                  vertical=True)
             slider.pack(fill=tk.Y, expand=True)
@@ -8822,8 +8838,28 @@ class XlefViewer:
         rgb = self.img.entry.channels[i].color
         return "#%02x%02x%02x" % tuple(int(200 * k + 30) for k in rgb)
 
+    def _channel_menu(self, i, x_root, y_root):
+        """Right-click on a channel's swatch: its color; a channel made in this viewer can also be removed, or made anew."""
+        if not self.img or i >= len(self.img.entry.channels):
+            return
+        entry = self.img.entry
+        ch = entry.channels[i]
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="Change color...", command=lambda: self.pick_channel_color(i))
+        busy = "a channel is being added" if self.subtract_job is not None else None
+        reason = "an original channel" if ch.derived is None else busy
+        add_menu_entry(menu, "Remove channel" + (f" ({reason})" if reason else "..."), lambda: self.remove_channel(entry, ch), reason is None)
+        if ch.derived is not None:
+            reason = busy or channel_subtract.why_not(entry) or ("built into the pyramid" if self._built_in(entry, ch) else None)
+            add_menu_entry(menu, "Edit channel" + (f" ({reason})" if reason else "..."), lambda: self.subtract_channels(entry, ch),
+                           reason is None)
+        try:
+            menu.tk_popup(int(x_root), int(y_root))
+        finally:
+            menu.grab_release()
+
     def pick_channel_color(self, i):
-        """Right-click on a channel's swatch or slider: choose its LAS X colour map (see LutChooser)."""
+        """A channel's swatch menu, or a right-click on its slider: choose its LAS X colour map (see LutChooser)."""
         if self.img and i < len(self.img.entry.channels):
             LutChooser(self, i)
 
@@ -12910,13 +12946,6 @@ class XlefViewer:
             reason = "a channel is being added" if self.subtract_job is not None else channel_subtract.why_not(entry)
             add_menu_entry(menu, "Subtract channels (new channel)" + (f" ({reason})" if reason else "..."),
                            lambda: self.subtract_channels(entry), reason is None)
-            for ch in entry.channels:
-                if ch.derived is not None:
-                    fixed = self._built_in(entry, ch)
-                    add_menu_entry(menu, f"Readjust the added channel \"{ch.name}\"" + (" (built into the pyramid)" if fixed else "..."),
-                                   lambda ch=ch: self.subtract_channels(entry, ch), reason is None and not fixed)
-                    add_menu_entry(menu, f"Remove the added channel \"{ch.name}\"...", lambda ch=ch: self.remove_channel(entry, ch),
-                                   self.subtract_job is None)
         pid = self._project_of(item)
         if item in self.projects:                   # (a project's name: closing it, ...)
             self._project_menu(menu, pid)
@@ -14303,7 +14332,7 @@ class RoiManager:
 
 
 class LutChooser:
-    """Right-click on a channel's swatch or slider: choose its colour map, as in LAS X's dialog. Left, LAS X's maps (LUT_ORDER) with a
+    """A channel's swatch menu, or a right-click on its slider: choose its colour map, as in LAS X's dialog. Left, LAS X's maps (LUT_ORDER) with a
     strip showing each; right, a colour picker (hue x saturation, and brightness) for any colour, stored as LAS X does, as
     "Gradient (r,g,b)". The choice shows on the image at once; This section / This sequence (the same channel in every section of
     the LAS X folder it is in: "Sequence 001", say, not the slide's overview in "Additional Data") / All sections (... of the

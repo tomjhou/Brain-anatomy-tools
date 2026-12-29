@@ -2,9 +2,9 @@
 of AF555 into Cy5: new = base - amount x (adjustment - background), never below 0, for every pixel of every plane. The background is
 the adjustment channel's level where nothing is labelled (see find_background): without it, that level is taken away everywhere too,
 and darkens the whole result. (Pixels where the adjustment channel is below its background get a little brighter: leaving them as they
-are would take away the noise's upper half only.) The adjustment channel can be shifted by whole or half pixels first, where the two
+are would take away the noise's upper half only.) The adjustment channel can be shifted by whole or quarter pixels first, where the two
 channels don't quite lie on each other. It is always the original that is shifted, by the whole way at once, so that many small steps lose
-nothing; only for a half pixel is it interpolated (Lanczos-3: a sinc tapered to 6 pixels, which blurs much less than a linear one).
+nothing; only for a part of a pixel is it interpolated (Lanczos-3: a sinc tapered to 6 pixels, which blurs much less than a linear one).
 
     why_not(entry)          None if a section can get such a channel, else the reason
     Job                     makes the new channel's files for one or more sections, in a thread
@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk
 
 import numpy as np
@@ -39,6 +40,7 @@ SETTLE_MS = 120             # ms the view must rest before its sharp pixels are 
 MARGIN = 0.2                # read this much more than the view on each side, so that a small pan needs no new reading
 MIN_ZOOM_OUT, MAX_ZOOM = 0.8, 16.0      # x the fit's zoom; screen pixels per image pixel
 MAX_SHIFT = 500             # pixels the adjustment channel can be shifted, each way
+FINE_SHIFT = 0.25           # pixels: its smallest step
 CHUNK = 512                 # rows subtracted at once
 WORKERS = 4
 
@@ -400,12 +402,13 @@ class SubtractDialog:
         self.common = None                  # the shift for all sections, while "All" is chosen (None: each one's own)
         self.nudged = False
         self.picking = False                # (the next click on the preview picks the background)
+        self.show_after = None              # what was on show before that, to go back to (None: stay with what is)
         self.drag = None
         names = [f"{i + 1}: {c.name}" for i, c in enumerate(entry.channels)]
         self.names = names
 
         win = self.win = tk.Toplevel(viewer.root)
-        win.title("Subtract one channel from another" if made is None else f"Readjust the added channel \"{entry.channels[edit].name}\"")
+        win.title("Subtract one channel from another" if made is None else f"Edit channel \"{entry.channels[edit].name}\"")
         win.transient(viewer.root)
         body = ttk.Frame(win, padding=10)
         body.pack(fill=tk.BOTH, expand=True)
@@ -498,20 +501,21 @@ class SubtractDialog:
         ttk.Label(row, text="Shift the adjustment channel").pack(side=tk.LEFT, padx=(0, 4))
         mac = sys.platform == "darwin"      # (there, Ctrl with an arrow key switches between desktops)
         tip = ("Moves the adjustment channel, if the two channels don't quite lie on each other. Or click on the preview and use the arrow "
-               f"keys: 1 pixel of the image; with {'Option' if mac else 'Ctrl'}, half a pixel; with Shift, 10. Zoom in to see it.")
-        self.step = tk.DoubleVar(win, 1.0)
+               f"keys: they move it as far as is chosen here (\u00bc or 1 pixel of the image); with {'Option' if mac else 'Ctrl'}, always \u00bc "
+               "pixel; with Shift, 10. Zoom in to see it.")
+        self.step = tk.DoubleVar(win, FINE_SHIFT)
         for text, key, x, y in (("\u2190", "Left", -1, 0), ("\u2192", "Right", 1, 0), ("\u2191", "Up", 0, -1), ("\u2193", "Down", 0, 1)):
             b = ttk.Button(row, text=text, width=3, takefocus=0, 
                            command=lambda x=x, y=y: self.move_adjust(x * self.step.get(), y * self.step.get()))
             b.pack(side=tk.LEFT, padx=(2, 0))
             self.xv.Tooltip(b, tip)
-            self.canvas.bind(f"<{key}>", lambda e, x=x, y=y: self.move_adjust(x, y))
+            self.canvas.bind(f"<{key}>", lambda e, x=x, y=y: self.move_adjust(x * self.step.get(), y * self.step.get()))
             self.canvas.bind(f"<Shift-{key}>", lambda e, x=x, y=y: self.move_adjust(10 * x, 10 * y))
-            self.canvas.bind(f"<{'Option' if mac else 'Control'}-{key}>", lambda e, x=x, y=y: self.move_adjust(x / 2, y / 2))
-        for value, text in ((1.0, "1 px"), (0.5, "\u00bd px")):
+            self.canvas.bind(f"<{'Option' if mac else 'Control'}-{key}>", lambda e, x=x, y=y: self.move_adjust(x * FINE_SHIFT, y * FINE_SHIFT))
+        for value, text in ((FINE_SHIFT, "\u00bc px"), (1.0, "1 px")):
             b = ttk.Radiobutton(row, text=text, value=value, variable=self.step, takefocus=0)
             b.pack(side=tk.LEFT, padx=(6, 0))
-            self.xv.Tooltip(b, "How far the arrow buttons move it. " + tip)
+            self.xv.Tooltip(b, "How far the arrow buttons and keys move it. " + tip)
         self.unshift_button = ttk.Button(row, text="Reset", width=6, takefocus=0, command=lambda: self.set_shift((0, 0)))
         self.unshift_button.pack(side=tk.LEFT, padx=(6, 0))
         self.shift_note = ttk.Label(row, text="", style="Muted.TLabel")
@@ -522,7 +526,7 @@ class SubtractDialog:
         ttk.Label(row, text="Show").pack(side=tk.LEFT)
         self.show = tk.StringVar(win, "result")
         for value, text in (("result", "Result"), ("base", "Base channel (before)"), ("adjust", "Adjustment channel")):
-            ttk.Radiobutton(row, text=text, value=value, variable=self.show, command=self._look_changed).pack(side=tk.LEFT, padx=(8, 0))
+            ttk.Radiobutton(row, text=text, value=value, variable=self.show, command=self._show_picked).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(row, text="Fit", width=5, command=self.fit).pack(side=tk.RIGHT)
         self.note = ttk.Label(row, text="", style="Muted.TLabel")
         self.note.pack(side=tk.RIGHT, padx=(0, 10))
@@ -688,6 +692,10 @@ class SubtractDialog:
                                             "#%02x%02x%02x" % tuple(int(200 * k + 30) for k in ch.color), command=changed)
         self.contrast.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 0))
 
+    def _show_picked(self):
+        self.show_after = None              # (picked while the background is being picked: it stays)
+        self._look_changed()
+
     def _look_changed(self):
         self._make_contrast()
         self._draw_soon()
@@ -738,8 +746,8 @@ class SubtractDialog:
         return self.shifts.get(id(self.img.entry), (0, 0))
 
     def set_shift(self, shift):
-        """shift: (x, y) in the image's pixels, to the half."""
-        shift = tuple(round(2 * min(max(s, -MAX_SHIFT), MAX_SHIFT)) / 2 for s in shift)
+        """shift: (x, y) in the image's pixels, to the quarter (see FINE_SHIFT)."""
+        shift = tuple(round(min(max(s, -MAX_SHIFT), MAX_SHIFT) / FINE_SHIFT) * FINE_SHIFT for s in shift)
         self.nudged = True
         if self.everywhere.get():
             self.common = shift
@@ -749,15 +757,15 @@ class SubtractDialog:
         self._view_changed()
 
     def _show_shift(self):
-        """The shift in words, as seen on the screen (a turned or mirrored section's x and y are other ways than the image's)."""
+        """The shift, e.g. "-0.75px (left), +0.5px (down)", as seen on the screen (a turned or mirrored section's x and y are other ways than the image's)."""
         right, down = (sum(s * t for s, t in zip(self.shift, self._turn(*d))) for d in ((1, 0), (0, 1)))
-        words = ([f"{abs(right):g} px {'right' if right > 0 else 'left'}"] if right else []) + (
-            [f"{abs(down):g} px {'down' if down > 0 else 'up'}"] if down else [])
+        words = ([f"{right:+g}px ({'right' if right > 0 else 'left'})"] if right else []) + (
+            [f"{down:+g}px ({'down' if down > 0 else 'up'})"] if down else [])
         if self.everywhere.get():
             only = " (all sections)" if self.common is not None else " (each section keeps its own)"
         else:
             only = " (this section only)" if len(self.entries) > 1 else ""
-        self.shift_note.configure(text=" and ".join(words) + only if words else
+        self.shift_note.configure(text=", ".join(words) + only if words else
                                   "Not shifted" + (only if self.everywhere.get() and self.common is None else
                                                    " (arrow keys: click on the preview first)"))
         self.unshift_button.configure(state=tk.NORMAL if words else tk.DISABLED)
@@ -804,15 +812,24 @@ class SubtractDialog:
         self._use_background(value)
 
     def _start_picking(self):
+        """The next click on the preview picks the background; until then (or Esc) it shows the adjustment channel."""
+        if self.picking:
+            return
         self.picking = True
+        self.show_after = self.show.get()
+        self.show.set("adjust")
         self.canvas.configure(cursor="crosshair")
         self._show_background()
+        self._look_changed()
 
     def _stop_picking(self):
         if self.picking:
             self.picking = False
+            if self.show_after is not None:
+                self.show.set(self.show_after)
             self.canvas.configure(cursor="fleur")
             self._show_background()
+            self._look_changed()
 
     def _pick(self, x, y, r=10):
         """The background from around canvas point (x, y): the median of the adjustment channel's pixels within r of it on screen."""
@@ -1170,13 +1187,20 @@ class SubtractDialog:
             self.canvas.delete("all")
             self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
             self.zero_text = self.canvas.create_text(8, 8, anchor=tk.NW, fill="#d0d0d0", text="")
+            family = tkfont.nametofont("TkDefaultFont", self.canvas).actual("family")
+            self.pick_text = self.canvas.create_text(16, 13, anchor=tk.NW, fill="white", font=(family, 13, "bold"),
+                                                     text="Choose background location", tags="pick")
+            x0, y0, x1, y1 = self.canvas.bbox(self.pick_text)
+            box = self.canvas.create_rectangle(x0 - 8, y0 - 5, x1 + 8, y1 + 5, fill="#202020", outline="#808080", tags="pick")
+            self.canvas.tag_lower(box, self.pick_text)
         else:
             self.photo.paste(picture)
         text = ""
-        if self.show.get() == "result" and self.amount:     # (a sign of too much taken away)
+        if self.show.get() == "result" and self.amount and not self.picking:     # (a sign of too much taken away)
             gone = np.count_nonzero((self.sampled[0][::4, ::4] > 0) & (v[::4, ::4] < 0.5))
             text = f"{100 * gone / n:.0f}% of the pixels in view are at 0"
         self.canvas.itemconfigure(self.zero_text, text=text)
+        self.canvas.itemconfigure("pick", state=tk.NORMAL if self.picking else tk.HIDDEN)
 
     # --- the end
 
@@ -1196,14 +1220,14 @@ class SubtractDialog:
         entries = self._targets()
         if name and not entries:
             mb.showinfo("Subtract channels", f"All {len(self.entries)} sections already have a channel named \"{name}\". Give the new one "
-                        "another name, or readjust the channel that is there (right-click a section).", parent=self.win)
+                        "another name, or edit the channel that is there (right-click its color swatch, above the contrast sliders).", parent=self.win)
             return
         same = [] if self.everywhere.get() else [c for i, c in enumerate(entry.channels) if c.name.lower() == name.lower()
                                                  and (self.edit is None or i != self._at(self.edit))]
         if not name or same:
             mb.showinfo("Subtract channels", "Give the new channel a name that no other channel has."
-                        + (f"\n\nTo change \"{same[0].name}\" instead, close this window, right-click the section and choose Readjust the "
-                           "added channel." if same and same[0].derived is not None else ""), parent=self.win)
+                        + (f"\n\nTo change \"{same[0].name}\" instead, close this window, right-click its color swatch (above the "
+                           "contrast sliders) and choose Edit channel." if same and same[0].derived is not None else ""), parent=self.win)
             return
         self._remember_pair()
         lo, hi = self._levels_of(b)

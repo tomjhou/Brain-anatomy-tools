@@ -303,7 +303,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     tree.bind("<Double-1>", choose)
     tree.bind("<Return>", choose)
 
-    # a right-click on a row: that row selected, and a menu (Open folder: the file's folder in Explorer / Finder)
+    # a right-click on a row: that row selected, and a menu (Open folder: the file's folder in Explorer / Finder; Remove from list: as
+    # the button below)
     menu = tk.Menu(dlg, tearoff=False)
 
     def open_folder():
@@ -312,6 +313,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             messagebox.showerror("Can't open folder", f"This folder no longer exists:\n{os.path.dirname(paths[int(sel[0])])}",
                                  parent=dlg)
     menu.add_command(label="Open folder", command=open_folder)
+    if on_remove:
+        menu.add_command(label="Remove from list", command=lambda: forget())
 
     def row_menu(event):
         row = tree.identify_row(event.y)

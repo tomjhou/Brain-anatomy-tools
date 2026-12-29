@@ -162,8 +162,9 @@ def _gamma_table(top):
     return np.rint(255 * (np.arange(top + 1, dtype=np.float64) / top) ** (1 / gamma_for(top, made_here=True))).astype(np.uint8)
 
 
-def first_level(plane, size, table):
-    """The pyramid's first level: 2 x 2 blocks of the plane averaged, then encoded 8-bit. size: (width, height) of the level."""
+def first_level(plane, size, table, progress=None):
+    """The pyramid's first level: 2 x 2 blocks of the plane averaged, then encoded 8-bit. size: (width, height) of the level.
+    progress: told now and then how much of it is done (0-1)."""
     lw, lh = size
     out = np.empty((lh, lw), np.uint8)
     for r in range(0, lh, 256):                 # (in chunks of rows: a plane is hundreds of MB, its temporaries would be several times that)
@@ -171,6 +172,8 @@ def first_level(plane, size, table):
         blk = plane[2 * r:2 * r1, :2 * lw]
         s = (blk[0::2, 0::2].astype(np.uint32) + blk[0::2, 1::2] + blk[1::2, 0::2] + blk[1::2, 1::2]) >> 2
         out[r:r1] = table[s]
+        if progress is not None:
+            progress(r1 / lh)
     return out
 
 

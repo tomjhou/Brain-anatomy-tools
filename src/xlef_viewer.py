@@ -15,6 +15,7 @@ Metadata used: <Frame File=...> per channel (and z), ChannelScalingInfo (LAS X c
 names), DimensionDescription (size, pixel size). Test headless: build XlefViewer(), root.withdraw(), patch canvas.winfo_width/height,
 SETTINGS_PATH and messagebox, pump root.update(), grab ImageTk.getimage(app.photo).
 """
+import io
 import os
 import re
 import errno
@@ -124,7 +125,7 @@ THUMB_CACHE = (os.path.join(os.path.expanduser("~"), "Library", "Caches", "JhouL
 # macOS: Tk 8.6 reports the right mouse button as button 2 (Tk 8.7 and later, as 3, as elsewhere), and shortcuts use the Command key
 RIGHT_CLICKS = ("<Button-2>", "<Button-3>") if sys.platform == "darwin" else ("<Button-3>",)
 SHORTCUT = "Command" if sys.platform == "darwin" else "Control"
-MAX_RECENT = 20
+MAX_RECENT = 256
 SMOOTH_ZOOM_NOTE = ("On: zoom glides smoothly. Off: zoom jumps in discrete steps\n"
                     "(slightly faster to render, but usually doesn't feel as nice).")
 ZOOM_GLIDE = 0.05            # s: time constant of the zoom's glide to where the wheel clicks have asked for (see XlefViewer._glide_frame)
@@ -3353,8 +3354,21 @@ def memmap_plane(path, page=None):
     return tifffile.memmap(path, mode="r", page=page)
 
 
-def read_whole(path, page=None):
-    """A plane read in full (when it can't be memory-mapped, e.g. a compressed TIFF)."""
+def read_whole(path, page=None, progress=None):
+    """A plane read in full (when it can't be memory-mapped, e.g. a compressed TIFF). progress: told now and then how much of the file
+    is read (0-1)."""
+    if page is None and progress is not None:
+        size = os.path.getsize(path)
+        data = bytearray(size)
+        with open(path, "rb") as fh, memoryview(data) as view:
+            at = 0
+            while at < size:
+                n = fh.readinto(view[at:at + (8 << 20)])
+                if not n:
+                    raise OSError(f"{path}: it ends too early")
+                at += n
+                progress(at / size)
+        return tifffile.imread(io.BytesIO(data))
     if isinstance(page, RawPlane):
         with open(path, "rb") as fh:
             fh.seek(raw_start(path, page))
@@ -6488,11 +6502,15 @@ class XlefViewer:
     def ask_open(self):
         """Open an experiment: one from the list of recently opened ones, or an .xlef browsed for, typed or dragged in (open_file_dialog's
         dialog)."""
+        gone = set()            # drives and shares that can't be reached (each asked once: a server that is off can take many seconds to say so)
+
         def details(path):
-            if not os.path.exists(path) and drive_missing(path):
+            if drive_root(path) in gone or not os.path.exists(path) and drive_missing(path):
+                gone.add(drive_root(path))
                 return {"images": "", "pyramid": "", "when": "(drive not found)"}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
-            if czi_reader.is_czi(path) and (is_online_only(path) or not czi_reader.available()):     # (looking into it would download it)
+            if (czi_reader.is_czi(path) and not czi_reader.available()
+                    or path.lower().endswith((".czi", ".lif", ".vsi")) and is_online_only(path)):    # (looking into it would download it)
                 return {"images": "", "pyramid": "", "when": when}
             n = count_images(path)
             return {"images": str(n), "pyramid": pyramid_note(path, n), "when": when}
@@ -7122,13 +7140,15 @@ class XlefViewer:
 
         def poll():
             alive = self.subtract_thread.is_alive()         # (asked first: what it finished before that is then in the queue)
-            self._subtract_finished()
             bar["value"] = job.done
+            if not job.finished.empty():                   # (showing the section takes a moment too: not with a bar that looks stuck)
+                label.config(text="Showing the new channel ...")
+                dlg.update_idletasks()
+            self._subtract_finished()
             seconds = int(time.monotonic() - started)
-            label.config(text=("Stopping ..." if job.cancel.is_set() else f"{job.name}: plane {min(job.done + 1, job.total)} of {job.total}")
-                         + f"   ({seconds // 60}:{seconds % 60:02d})")
+            label.config(text=("Stopping ..." if job.cancel.is_set() else job.where()) + f"   ({seconds // 60}:{seconds % 60:02d})")
             if alive:
-                self.root.after(150, poll)
+                self.root.after(60, poll)
                 return
             dlg.destroy()
             self.subtract_job = self.subtract_thread = None
@@ -14516,8 +14536,8 @@ PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offere
                      "right-clicking the experiment in the list, or from the File > Make pyramids menu.")
 
 
-def read_plane_whole(entry, z, c):
-    """Plane (z, c) of an ImageEntry, whole (a memory map when the file allows it, else read in full)."""
+def read_plane_whole(entry, z, c, progress=None):
+    """Plane (z, c) of an ImageEntry, whole (a memory map when the file allows it, else read in full: see read_whole for progress)."""
     if entry.vsi:
         return vsi_reader.read(*entry.vsi, c, z, (0, 0, entry.width, entry.height))
     path, page = entry.files[(z, c)], entry.pages.get((z, c))
@@ -14525,7 +14545,7 @@ def read_plane_whole(entry, z, c):
         a = memmap_plane(path, page)
     except (ValueError, OSError):
         try:
-            a = read_whole(path, page)
+            a = read_whole(path, page, progress)
         except (ValueError, OSError) as e:      # (name the file: a damaged one is otherwise only "not a TIFF file: header=...")
             if isinstance(e, OSError) and (is_online_only(path) or getattr(e, "errno", None) == 22):
                 # (Windows: reading a OneDrive file that isn't on this computer fails with EINVAL when OneDrive can't fetch it)

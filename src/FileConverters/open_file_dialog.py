@@ -108,7 +108,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     columns       the list's columns: (key, heading, width, anchor, stretches). The keys "name" and "folder" are filled in from the path; any
                   other key is filled in from `details`
     details       details(path) -> {key: text}, called for each recent file in a background thread (reading a file can be slow, on a network
-                  drive) while the dialog is already up; an OSError makes the row's last detail column read "(missing)". It may
+                  drive) while the dialog is already up, those in view first, until it is closed; an OSError makes the row's last detail column read "(missing)". It may
                   also return "moved_to": the file is at that path now (found again after a rename): the row then names it, and
                   choosing the row returns it
     on_remove     on_remove(path): the caller forgets that path; when given, the dialog has a "Remove from list" button (and it is called after a
@@ -209,6 +209,12 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     cell_font = tkfont.nametofont(ttk.Style(dlg).lookup("Treeview", "font") or "TkDefaultFont")
     head_font = tkfont.nametofont(ttk.Style(dlg).lookup("Treeview.Heading", "font") or "TkHeadingFont")
     fitted = {"total": None, "needs": None}
+    text_widths = {}                                # (each text measured once: the list can be long)
+
+    def text_width(text):
+        if text not in text_widths:
+            text_widths[text] = cell_font.measure(text)
+        return text_widths[text]
 
     def fit_columns(event=None):
         """Share the list's width among the columns by what their text needs (see share_width): widening the window widens the columns
@@ -220,7 +226,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             needs = []
             for key, heading, *_ in columns:
                 texts = [tree.set(i, key) for i in tree.get_children()]
-                needs.append(max([head_font.measure(heading + "  ▼") + 16] + [cell_font.measure(t) + 14 for t in texts]))
+                needs.append(max([head_font.measure(heading + "  ▼") + 16] + [text_width(t) + 14 for t in texts]))
             if (total, needs) == (fitted["total"], fitted["needs"]):
                 return
             fitted["total"], fitted["needs"] = total, needs
@@ -237,9 +243,20 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     for i, p in enumerate(paths):
         tree.insert("", tk.END, iid=str(i), values=row_values(p, "..."))
     found = queue.Queue()
+    closed = threading.Event()
+    in_view = [[]]                                  # (the rows in view, noted by show_details: Tk isn't asked from the thread)
+
+    def note_view():
+        rows = tree.get_children()
+        top, bottom = tree.yview()
+        in_view[0] = [int(i) for i in rows[int(top * len(rows)):int(bottom * len(rows)) + 1]]
 
     def read_details():
-        for i, p in enumerate(paths):
+        left = dict.fromkeys(range(len(paths)))
+        while left and not closed.is_set():
+            i = next((i for i in in_view[0] if i in left), next(iter(left)))
+            del left[i]
+            p = paths[i]
             try:
                 found.put((i, details(p) if details else {}))
             except OSError:
@@ -253,6 +270,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         def show_details():
             changed = False
             try:
+                note_view()
                 while True:
                     i, values = found.get_nowait()
                     moved = values.get("moved_to")
@@ -276,8 +294,12 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             if dlg.winfo_exists():
                 dlg.after(100, show_details)
         dlg.after(50, show_details)
-    tree.pack(fill=tk.BOTH, expand=True)
-    holder.configure(width=tree.winfo_reqwidth(), height=tree.winfo_reqheight())
+    scroll = ttk.Scrollbar(holder, orient=tk.VERTICAL, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    if len(paths) > int(tree.cget("height")):
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    holder.configure(width=tree.winfo_reqwidth() + (scroll.winfo_reqwidth() if scroll.winfo_manager() else 0), height=tree.winfo_reqheight())
     holder.pack_propagate(False)
     holder.pack(fill=tk.BOTH, expand=True)
     ttk.Label(recent_panel, text=f"Double-click {a_noun}, or select it and click Open. Right-click it to open its folder. Click a heading to sort by "
@@ -394,4 +416,5 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     dlg.deiconify()
     dlg.grab_set()
     parent.wait_window(dlg)
+    closed.set()
     return chosen[0] if chosen else None

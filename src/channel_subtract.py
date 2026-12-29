@@ -172,11 +172,12 @@ def in_rows(part, h, rows=CHUNK):
         list(pool.map(lambda r: part(r, min(rows, h - r)), range(0, h, rows)))
 
 
-def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0), cancelled=lambda: False):
-    """subtract() for whole planes (hundreds of MB), a few chunks of rows at a time."""
+def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0), cancelled=lambda: False, progress=None):
+    """subtract() for whole planes (hundreds of MB), a few chunks of rows at a time. progress: told now and then how much is done (0-1)."""
     if base.shape != adjust.shape:
         raise ValueError(f"the two channels differ in size ({base.shape[1]} x {base.shape[0]} and {adjust.shape[1]} x {adjust.shape[0]})")
     out = np.empty(base.shape, np.dtype(base.dtype).newbyteorder("="))
+    lock, rows_done = threading.Lock(), [0]
 
     def part(r, n):
         if cancelled():
@@ -186,7 +187,11 @@ def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0)
             blank = (rows == 0) & (other == 0)
             other = shifted_rows(adjust, base, r, n, shift, background)
         subtract(rows, other, amount, background, top, out[r:r + n], blank)
-    in_rows(part, base.shape[0], 128 if any(shift) else CHUNK)
+        if progress is not None:
+            with lock:
+                rows_done[0] += n
+                progress(rows_done[0] / base.shape[0])
+    in_rows(part, base.shape[0], 128)       # (few rows: from a slow drive, several pieces are read at once before the first is done)
     return out
 
 
@@ -266,7 +271,10 @@ class Task:
 class Job:
     """Makes the files of `tasks`, one plane at a time (a plane of each of the two channels in memory). The section's metadata is not written
     here but by the viewer, in its own thread: each finished task is put in `finished`. cancel stops it (the files of the section being
-    made are deleted; the sections finished before stay). failed: [(task, error)]; a section that fails doesn't stop the others."""
+    made are deleted; the sections finished before stay). failed: [(task, error)]; a section that fails doesn't stop the others.
+    done: how many of the `total` planes are made, the one at work counted in part, by these shares of its time."""
+
+    READ, SUBTRACT, WRITE, LEVEL = 0.35, 0.55, 0.8, 0.95       # how far a plane is once it is read, ..., its first pyramid level made
 
     def __init__(self, tasks, read_plane):
         self.tasks, self.read_plane = tasks, read_plane
@@ -274,20 +282,29 @@ class Job:
         self.finished = queue.Queue()
         self.failed = []
         self.done, self.total = 0, sum(t.entry.nz for t in tasks)
-        self.name = ""
+        self.name = self.step = ""
+        self.at = (0, 0, 1)                 # (the section at work: which one, its plane, of how many)
+
+    def where(self):
+        """What is being done, in words."""
+        k, z, nz = self.at
+        return (self.name + (f" (section {k + 1} of {len(self.tasks)})" if len(self.tasks) > 1 else "")
+                + (f", plane {z + 1} of {nz}" if nz > 1 else "") + (f": {self.step}" if self.step else "")) or "Starting"
 
     def run(self):
-        for t in self.tasks:
+        for k, t in enumerate(self.tasks):
             if self.cancel.is_set():
                 return
-            self.name = t.entry.name
+            self.name, self.at = t.entry.name, (k, 0, t.entry.nz)
             before = self.done
             try:
                 if t.background is None:
+                    self.step = "estimating the background"
                     t.background = measure_background(t.xv, t.entry, t.adjust)
                 for z in range(t.entry.nz):
-                    self._make_plane(t, z)
-                    self.done += 1
+                    self.at = (k, z, t.entry.nz)
+                    self._make_plane(t, z, before + z)
+                    self.done = before + z + 1
                 if self.cancel.is_set():
                     raise Cancelled()
             except BaseException as e:
@@ -299,29 +316,55 @@ class Job:
                 continue
             self.finished.put(t)
 
-    def _write(self, path, a):
+    def _write(self, path, a, progress=lambda part: None):
         if self.cancel.is_set():
             raise Cancelled()
+
+        def bands():
+            for r in range(0, a.shape[0], CHUNK):
+                yield a[r:r + CHUNK]
+                progress(min(r + CHUNK, a.shape[0]) / a.shape[0])       # (the band is written)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".part"
         try:
-            tifffile.imwrite(tmp, a, photometric="minisblack", metadata=None)      # (uncompressed: rows are read straight from the file)
+            # (uncompressed: rows are read straight from the file)
+            tifffile.imwrite(tmp, bands(), shape=a.shape, dtype=a.dtype, photometric="minisblack", metadata=None, rowsperstrip=CHUNK)
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
 
-    def _make_plane(self, t, z):
+    def _make_plane(self, t, z, before):
+        """before: how many planes were made before this one."""
+        def stage(step, start, end):
+            """A stage's progress(part), as a part of the plane's."""
+            self.step, self.done = step, max(self.done, before + start)
+
+            def progress(part):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.done = max(self.done, before + start + (end - start) * part)
+            return progress
+        tell, read = stage("reading", 0, self.READ), {}
+
+        def read_channel(c):
+            def progress(part):
+                read[c] = part
+                tell(sum(list(read.values())) / 2)
+            return self.read_plane(t.entry, z, c, progress)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            base, adjust = pool.map(lambda c: self.read_plane(t.entry, z, c), (t.base, t.adjust))
-        plane = subtract_plane(base, adjust, t.amount, t.background, t.max_value, t.shift, self.cancel.is_set)
+            base, adjust = pool.map(read_channel, (t.base, t.adjust))
+        # (uncompressed files are memory maps, not read yet: they are as the rows are subtracted, which then takes most of the time)
+        tell = stage("subtracting" if read else "reading and subtracting", self.READ if read else 0, self.SUBTRACT)
+        plane = subtract_plane(base, adjust, t.amount, t.background, t.max_value, t.shift, self.cancel.is_set, tell)
         del base, adjust
-        self._write(t.frames[z], plane)
+        self._write(t.frames[z], plane, stage("writing", self.SUBTRACT, self.WRITE if t.levels else 1))
+        tell = stage("making its pyramid", self.WRITE, self.LEVEL) if t.levels else None
         level, size = None, (plane.shape[1], plane.shape[0])
         for lv in t.levels:
             half = (size[0] // 2, size[1] // 2)
             if lv["size"] == half and level is None:
-                level = xlef_pyramids.first_level(plane, half, t.table)
+                level = xlef_pyramids.first_level(plane, half, t.table, tell)
             elif lv["size"] == half:
                 level = xlef_pyramids.next_level(level, half)
             else:                           # (a level that isn't half the one before)

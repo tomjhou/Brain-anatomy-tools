@@ -430,7 +430,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   "Anchor: adjusted alone", orange "Anchor: carries neighbours" otherwise). Preview and drag-adjusting the estimate only
   while leveling is open (previewOn). The chart only marks
   where the anchors are (isAnchorNow = current anchors).
-  3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials).
+  3D anchor arrows: scene3d placeAnchorArrows (orange Lambert, lit by a camera light; only they use lit materials),
+  their tips ARROW.gap above the brain's top in the section's plane or the tissue's, whichever is higher (shownEdge: the picture's
+  alpha, as a read-only JPX has no outlines).
   Each arrow group holds an invisible hit cylinder (userData.arrowHit, radius 2.2 x headR) so a click on the arrow
   selects its section; pointerup raycasts the arrows before the sections. An empty 3D click selects nothing.
   Hover (pointermove, no button down, once a frame): pickHere (the same pick as a click: arrow first, else the nearest
@@ -441,13 +443,13 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Redo: atlas_edit keeps a redo stack (undo pushes the state to it, redo back; any new undo step clears it; state
   can_redo). The page's Undo/Redo interleave the sections' edits with Level's hand adjustments: edit.js redoKinds
   remembers which kind each Undo took back, level.js keeps tweakRedo; a new edit of either kind forgets all redo.
-  Redo of a Level Apply removes the estimate again (_level["unapplied"]). Keys: Ctrl+Y, Ctrl+Shift+Z.
-  Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending
   Undo/Redo show what they change (2026-12-29): edit.js runSteps selects the section the step is on if another is on show, waits
   LOOK_MS with #stepNote ("Undoing: move of section 3..."; any click or key ends the wait), then does it. Each snapshot's LAST item
   is the step (section number or None = all sections, words: atlas_edit._step_of; carried between undo and redo), state
   next_undo / next_redo ({number, id, what}; id null = no jump). Same for Level (level.js nextLevelTweak) and cells (detect_session
   cell_next). A new kind of edit needs its words in STEP_WORDS / STEP_WORDS_ALL.
+  Redo of a Level Apply removes the estimate again (_level["unapplied"]). Keys: Ctrl+Y, Ctrl+Shift+Z.
+  Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending
   " (from scratch)", not a dir); choosing it returns the scratch folder, the Start from scratch button returns SCRATCH.
   atlas_step5._from_chooser -> (folder, restore): restore unless SCRATCH; start_editing(restore=True) restores a pending
   autosave at once (editor.auto_restored/_undo; the page's #restoredNote until the next edit). _remember_folder records

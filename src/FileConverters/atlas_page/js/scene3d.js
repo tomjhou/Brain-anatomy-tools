@@ -116,7 +116,8 @@ export function addSection(info, order, tex = null) {
   const useTexture = t => { t.colorSpace = THREE.SRGBColorSpace;
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
-    entry.image = t.image; noteSectionImage(t.image); if (info.id === state.selected) drawCut(); draw(); };
+    entry.image = t.image; entry.shown = shownEdge(t.image); if (anchorIds.has(info.id)) placeAnchorArrows();
+    noteSectionImage(t.image); if (info.id === state.selected) drawCut(); draw(); };
   const loadTexture = () => loader.load(texUrl(info.id), useTexture, undefined, () => {
     if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
     else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);
@@ -150,8 +151,9 @@ export function addSection(info, order, tex = null) {
 }
 
 // ---- anchors: an orange arrow above each anchor section, on the atlas's midline in the section's own plane, pointing
-// down (ventral) at the top of the atlas brain in that plane (the highest point of the brain's slice there: not the
-// tissue's, which a tear or a missing edge would pull down; without the brain, the tissue's). Placed again whenever the anchors change (edit.js's 'editstate') or a section
+// down (ventral) at the top of the atlas brain in that plane (the highest point of the brain's slice there), or of the
+// tissue where that is higher (a section moved dorsally, which would hide it; lower, as with a tear or a missing edge, the
+// tissue's is not used). Placed again whenever the anchors change (edit.js's 'editstate') or a section
 // moves (main.js calls placeAnchorArrows after 'matrices' and 'add').
 const MIDLINE_X = 5687.5;                        // (um: atlas_alignment.ATLAS_CENTRE_UM's ML)
 const ARROW = { gap: 200, shaft: 330, head: 210, shaftR: 45, headR: 120, color: 0xff8c1a };
@@ -218,6 +220,31 @@ function shellTop(e) {
   return top;
 }
 
+// The upper and lower edges of what a section's picture shows (is not see-through), as [s, t, s, t, ...], or null: its outline
+// if it has one, else what is not black (a JPX opened by itself has no outlines). Lone specks are left out.
+function shownEdge(img) {
+  if (!img || !img.width) return null;
+  const n = 128, c = document.createElement('canvas'), out = [];
+  c.width = c.height = n;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, n, n);
+  const d = ctx.getImageData(0, 0, n, n).data;
+  const on = (x, y) => x >= 0 && y >= 0 && x < n && y < n && d[4 * (y * n + x) + 3] > 127;
+  const solid = (x, y) => {
+    if (!on(x, y)) return false;
+    let k = -1;                                  // (its neighbours, not itself)
+    for (let j = -1; j < 2; j++) for (let i = -1; i < 2; i++) if (on(x + i, y + j)) k++;
+    return k >= 4;
+  };
+  for (let x = 0; x < n; x++) {
+    let a = 0, b = n - 1;
+    while (a < n && !solid(x, a)) a++;
+    if (a === n) continue;
+    while (!solid(x, b)) b--;
+    for (const u of [x / n, (x + 1) / n]) out.push(u, a / n, u, (b + 1) / n);
+  }
+  return out.length ? out : null;
+}
 export function placeAnchorArrows() {
   for (const [id, g] of arrows) if (!anchorIds.has(id) || !sections.has(id)) {
     if (hoverArrow === g) { hoverArrow = null; renderer.domElement.style.cursor = ''; }
@@ -233,12 +260,10 @@ export function placeAnchorArrows() {
     const at = t => { const u = sOf(t); return new THREE.Vector3(e[0] * u + e[4] * t + e[12], e[1] * u + e[5] * t + e[13], e[2] * u + e[6] * t + e[14]); };
     const p0 = at(0), dir = at(1).sub(p0).normalize();
     if (dir.y < 0) dir.negate();                 // (pointing ventral: +y)
-    // the top of the atlas brain in the section's plane (else of the tissue: its outline's most dorsal point, smallest y)
+    // the top of the atlas brain in the section's plane, or of the tissue if higher (what its picture shows; its outline until that is in): the smallest y
     let top = shellTop(e);
-    if (!isFinite(top)) {
-      const o = s.outline;
-      for (let i = 0; i + 1 < o.length; i += 2) top = Math.min(top, e[1] * o[i] + e[5] * o[i + 1] + e[13]);
-    }
+    const o = s.shown || s.outline;
+    for (let i = 0; i + 1 < o.length; i += 2) top = Math.min(top, e[1] * o[i] + e[5] * o[i + 1] + e[13]);
     if (!isFinite(top)) top = Math.min(p0.y, at(1).y);
     const k = Math.abs(dir.y) > 1e-6 ? (top - ARROW.gap - p0.y) / dir.y : 0;   // (the tip: just above the tissue)
     const tip = p0.clone().addScaledVector(dir, k);

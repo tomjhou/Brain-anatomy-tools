@@ -27,6 +27,11 @@ from abc_tk_picker import SectionData, ZoomView, prompt_subregion_selection_tk
 SECTION_Z_LABEL_FONTSIZE = 8          # points: the z label at the top-right of each thumbnail
 SELECT_COLOR, ROI_COLOR = "#ff0000", "#ff8c00"
 HOVER_COLOR = "#3b8eea"              # the outline of the section under the pointer
+SCALEBAR_COLOR = "#333333"            # each thumbnail's scale bar, at its lower left
+SCALEBAR_FRACTION = 0.22             # ... at most this share of the thumbnail's width
+SCALEBAR_MARGIN = 0.06               # ... this share of the thumbnail in from its left and bottom edges
+SCALEBAR_MIN_BOX_PX = 70             # ... none on a thumbnail narrower than this on the screen (too small to read)
+SCALEBAR_LENGTHS_UM = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000)
 DOUBLE_CLICK_MS = 450                 # a double-click's second press this soon after a toggle undoes that toggle
 
 
@@ -121,8 +126,11 @@ class GridWindow:
         self.z_text = {}               # section -> its z label
         self.sel_items = {}
         self.roi_items = {}            # section -> [border item, roi rect items...]
+        self.bar_items = {}            # section -> (its scale bar's line, its length's text)
         for sec in self.sections:
             self.z_items[sec] = c.create_text(0, 0, text="", anchor="se", fill="#444444", font=("Segoe UI", SECTION_Z_LABEL_FONTSIZE), tags="overlay")
+            self.bar_items[sec] = (c.create_line(0, 0, 0, 0, fill=SCALEBAR_COLOR, width=2, state="hidden", tags="overlay"),
+                                   c.create_text(0, 0, text="", anchor="s", fill=SCALEBAR_COLOR, font=("Segoe UI", SECTION_Z_LABEL_FONTSIZE), state="hidden", tags="overlay"))
         self.hover_sec = None
         self.hover_item = c.create_rectangle(0, 0, 0, 0, outline=HOVER_COLOR, width=2, state="hidden", tags="overlay")
         self.view.idle_cursor = "arrow"        # (whole sections are picked here, not exact spots: no crosshair)
@@ -196,12 +204,38 @@ class GridWindow:
         ap = core.paxinos_coords(ccf_ap)[0]
         return f"(z {z:.2f}, AP {ap:+.2f})", f"{z:.2f}"
 
+    def scalebar(self, sec, a, b, x, y):
+        """A thumbnail's scale bar: at its lower left (the box a, b, x, y on the canvas), a round length (1-2-5 micrometers) of at most
+        SCALEBAR_FRACTION of its width; hidden on a thumbnail too small for it to be read."""
+        c = self.view.canvas
+        line, text = self.bar_items[sec]
+        dx0, dx1 = self.layout[sec]["data_xlim"]
+        width_mm = abs(dx1 - dx0)                       # (the sections' x and y are in millimeters)
+        w, h = x - a, y - b
+        if w < SCALEBAR_MIN_BOX_PX or not np.isfinite(width_mm) or width_mm <= 0:
+            c.itemconfig(line, state="hidden")
+            c.itemconfig(text, state="hidden")
+            return
+        fits = [um for um in SCALEBAR_LENGTHS_UM if um <= width_mm * 1000 * SCALEBAR_FRACTION]
+        um = fits[-1] if fits else SCALEBAR_LENGTHS_UM[0]
+        length = um / 1000 / width_mm * w               # (canvas pixels)
+        x0, y0 = a + SCALEBAR_MARGIN * w, y - SCALEBAR_MARGIN * h
+        c.coords(line, x0, y0, x0 + length, y0)
+        c.itemconfig(line, state="normal", width=max(1, min(3, round(w / 120))))
+        c.coords(text, x0 + length / 2, y0 - 2)
+        c.itemconfig(text, state="normal", text=f"{um:g} \u00b5m" if um < 1000 else f"{um / 1000:g} mm")
+
     def place_overlays(self):
         c = self.view.canvas
         cw, ch = self.view.canvas_size()
         for sec in self.sections:
             a, b, x, y = self.box_on_canvas(sec)
             visible = x > 0 and a < cw and y > 0 and b < ch
+            if visible:
+                self.scalebar(sec, a, b, x, y)
+            else:
+                for it in self.bar_items[sec]:
+                    c.itemconfig(it, state="hidden")
             item = self.z_items[sec]
             if visible:
                 c.coords(item, x, b - 1)

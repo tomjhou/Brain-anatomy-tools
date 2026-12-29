@@ -420,38 +420,76 @@ def open_in_file_manager(folder, parent=None):
 
 def add_open_folder_menu(box):
     """A right-click menu on a combobox of folders, in its box and on each line of its dropdown list: "Open in File Explorer" (Finder on a Mac) for the
-    folder clicked."""
+    folder clicked. On a line of the list, the list stays open under the menu, with that line marked (it closes once the folder is opened)."""
     menu = tk.Menu(box, tearoff=False)
-    target = [None]
-    menu.add_command(label=f"Open in {FILE_MANAGER}", command=lambda: target[0] and open_in_file_manager(target[0], box.winfo_toplevel()))
+    target = [None, False]                                   # (the folder, and whether it was clicked in the dropdown list)
+
+    def open_it():
+        folder, from_list = target
+        if from_list:
+            try:
+                box.tk.call("ttk::combobox::Unpost", str(box))
+            except tk.TclError:
+                pass
+        if folder:
+            open_in_file_manager(folder, box.winfo_toplevel())
+
+    menu.add_command(label=f"Open in {FILE_MANAGER}", command=open_it)
     buttons = ("<Button-2>", "<Control-Button-1>") if sys.platform == "darwin" else ("<Button-3>",)
 
     def show(folder, x, y):
-        target[0] = folder
+        target[0], target[1] = folder, False
         menu.tk_popup(x, y)
 
     for b in buttons:
         box.bind(b, lambda e: show(box.get(), e.x_root, e.y_root))
-    # (the dropdown list: Tk's own listbox inside the combobox's popdown window. The list is closed first, since it holds the mouse while open.)
+    # (the dropdown list: Tk's own listbox inside the combobox's popdown window. Tk closes the list when it loses the focus, as it does to the menu, so
+    # that is held off while the menu is up, and the focus and the list's hold on the mouse are given back when the menu goes.)
     try:
         popdown = box.tk.call("ttk::combobox::PopdownWindow", str(box))
     except tk.TclError:
         return
     listbox = f"{popdown}.f.l"
+    flag = f"::abc_folder_menu_{abs(hash(str(box)))}"
+    box.tk.call("set", flag, 0)
+    box.tk.call("bind", listbox, "<FocusOut>", f"if {{[set {flag}]}} break")
+
+    def menu_gone(*_args):
+        if not int(box.tk.call("set", flag)):
+            return
+        box.tk.call("set", flag, 0)
+        try:
+            if int(box.tk.call("winfo", "ismapped", popdown)):
+                box.tk.call("focus", listbox)
+                box.tk.call("grab", "set", popdown)
+        except tk.TclError:
+            pass
+
+    native = box.tk.call("tk", "windowingsystem") == "win32"      # (Windows: tk_popup waits until the menu is closed; elsewhere it returns at once)
+    if not native:
+        menu.bind("<Unmap>", lambda e: box.after_idle(menu_gone))
 
     def on_list(y, x_root, y_root):
         try:
             index = int(box.tk.call(listbox, "nearest", int(y)))
             folder = box.tk.call(listbox, "get", index)
-            box.tk.call("ttk::combobox::Unpost", str(box))
+            box.tk.call(listbox, "selection", "clear", 0, "end")
+            box.tk.call(listbox, "selection", "set", index)
+            box.tk.call(listbox, "activate", index)
         except (tk.TclError, ValueError):
             return
-        if folder:
-            box.after(1, lambda: show(str(folder), int(x_root), int(y_root)))
+        if not folder:
+            return
+        target[0], target[1] = str(folder), True
+        box.tk.call("set", flag, 1)
+        try:
+            menu.tk_popup(int(x_root), int(y_root))
+        finally:
+            if native:
+                box.after_idle(menu_gone)
     command = box.register(on_list)
     for b in buttons:
         box.tk.call("bind", listbox, b, f"{command} %y %X %Y; break")
-
 
 MAIN_BUTTON_OUTLINE = "#2e9e46"           # the launch screen's Browse All Neurons: green round it, the button most want first
 MORE_DATASETS = "More datasets (not usable yet)…"          # the last line of the launch screen's Brain dropdown
@@ -1299,7 +1337,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     def fit_buttons():
         """The two buttons under the dropdown, for what is chosen in it."""
         umap_only = brain_var.get() in sequencing
-        browse_button.config(text="Open in the UMAP viewer" if umap_only else "Browse All Neurons", command=open_sequencing if umap_only else all_neurons)
+        browse_button.config(text="Open in the UMAP viewer" if umap_only else "Browse Neurons Only", command=open_sequencing if umap_only else all_neurons)
         if umap_only:                                               # (one button across the row: no cells to choose between)
             cells_button.grid_remove()
             browse_frame.grid(row=0, column=0, columnspan=2, sticky="ew", padx=0)
@@ -1316,7 +1354,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     # button's own border can't be colored on every system)
     browse_frame = tk.Frame(browse_row, bg=MAIN_BUTTON_OUTLINE, padx=2, pady=2)
     browse_frame.grid(row=0, column=0, sticky="ew", padx=(0, 4))
-    browse_button = ttk.Button(browse_frame, text="Browse All Neurons", style=big, command=all_neurons)
+    browse_button = ttk.Button(browse_frame, text="Browse Neurons Only", style=big, command=all_neurons)
     browse_button.pack(fill=tk.X)
     cells_button = ttk.Button(browse_row, text="Browse All Cells", style=big, command=lambda: all_neurons("All"))
     cells_button.grid(row=0, column=1, sticky="ew", padx=(4, 0), pady=2)          # (pady: as tall as the outlined one beside it)

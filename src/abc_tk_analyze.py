@@ -191,6 +191,25 @@ def shows_working(method):
     return wrapper
 
 
+def in_view(tab):
+    """For a method that draws one tab's plot: it draws in that tab's graph (see AnalyzeWindow.make_view), also while another tab shows."""
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            if getattr(self, "view_tab", tab) == tab:
+                return method(self, *args, **kwargs)
+            shown = self.view_tab
+            self.save_view()
+            self.load_view(tab)
+            try:
+                return method(self, *args, **kwargs)
+            finally:
+                self.save_view()
+                self.load_view(shown)
+        return wrapper
+    return decorate
+
+
 def target_list(target):
     """The group (or groups, combined) Selectivity looks at, as a list of indexes: `target` may be one index, a list of them, or None."""
     if target is None:
@@ -461,10 +480,21 @@ class AnalyzeWindow:
         # the two analyses, a tab each (the tab control is as tall as the taller of them, so nothing below it moves)
         outline = tk.Frame(side, highlightthickness=1, highlightbackground="#7f7f7f", highlightcolor="#7f7f7f", bd=0)      # (a line round the tab control, to see where it is)
         outline.pack(fill=tk.X, pady=(8, 0))
-        self.tabs = ttk.Notebook(outline)
+        style = ttk.Style(top)
+        style.layout("TwoRows.TNotebook.Tab", [])                    # (the notebook's own tabs are not drawn: the buttons above stand for them, in two rows)
+        style.configure("TwoRows.TNotebook", tabmargins=0)
+        style.configure("Tab.Toolbutton", anchor="center", padding=(4, 3))
+        self.tab_bar = ttk.Frame(outline)
+        self.tab_bar.pack(fill=tk.X, padx=3, pady=(3, 0))
+        self.tab_bar.columnconfigure((0, 1), weight=1, uniform="tabs")
+        self.var_tab = tk.IntVar(top, 0)
+        self.tab_buttons = []
+        self.tabs = ttk.Notebook(outline, style="TwoRows.TNotebook")
         self.tabs.pack(fill=tk.X, padx=1, pady=1)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda ev: self.var_tab.set(max(self.tab_index(), 0)), add="+")
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Expression")
+        self.add_tab_button(len(self.tab_buttons), "Expression")
         self.source_radios(page, "expression")
         ttk.Label(page, text="Genes, separated by commas: the first is plotted along x, the second up y.", foreground="gray30", wraplength=285).pack(anchor="w")
         self.var_genes = tk.StringVar(top, viewer.var_gene.get())
@@ -520,6 +550,7 @@ class AnalyzeWindow:
 
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Selectivity")
+        self.add_tab_button(len(self.tab_buttons), "Selectivity")
         self.source_radios(page, "selectivity")
         ttk.Label(page, text="Group number or name (several are combined):", foreground="gray30", wraplength=285).pack(anchor="w")
         self.var_groups = tk.StringVar(top, viewer.var_ids.get())
@@ -582,6 +613,7 @@ class AnalyzeWindow:
         self.slider_job = None
 
         self.build_properties_tab()
+        self.build_inout_tab()
 
         self.btn_analyze = ttk.Button(side, text="Analyze", command=self.analyze)
         self.btn_analyze.pack(fill=tk.X, pady=(10, 0))
@@ -594,53 +626,87 @@ class AnalyzeWindow:
 
         right = ttk.Frame(body)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        self.fig = Figure(figsize=(9.0, 8.4), dpi=100)
-        self.ax = self.fig.add_subplot(111)
-        self.placeholder = self.fig.text(0.5, 0.5, "Choose groups and genes, then click Analyze.", ha="center", va="center", color="gray")      # (of the figure, not the axes: they are a square with margins, off the center)
-        self.ax.set_axis_off()
-        self.hover = None                       # what the pointer can be over (see plot_expression, plot_selectivity)
-        self.background = None
+        self.graph_area = right
         self.last_motion = 0.0
-        self.hover_group = None
-        self.canvas = FigureCanvasTkAgg(self.fig, master=right)
         self.saving = False                     # while a file is being saved (see fit_figure)
         self.fit_job = None
         top.bind("<Map>", self.fit_figure_soon, add="+")              # (the window appears, moves to another screen, or is resized: the figure is the pane's size)
         top.bind("<Configure>", self.fit_figure_soon, add="+")
         top.after(400, self.fit_figure_soon)
-        self.table = None                       # the numbers of the graph on the screen (a DataFrame), for Export CSV
-        self.plot_genes = None                  # the genes of the expression plot on the screen (None for another kind), for the saved files' names
-        self.plot_level = None                  # the group type of the plot on the screen (its name, as the box says it), for the saved files' names
-        self.plot_scale = None                  # "log" or "linear": the scale of the expression plot on the screen
-        self.plot_source = None                 # "imputed_genes" or "panel_genes" for the expression plot on the screen
-        self.plot_property = None               # the property of the Group properties plot on the screen (its name), likewise
         self.prop_values = {}                   # the properties read so far: {key: each run cell's value (NaN: not known)}
-        self.plot_groups = None                 # the groups of the selectivity plot on the screen (their numbers, or names where there are none), likewise
-        self.last_plot = None                   # the arguments of the plot on the screen (a checkbox draws it again)
-        self.cax = None
-        self.legend_room = False                # the plot leaves room at the right for a legend
-        self.canvas.mpl_connect("resize_event", lambda ev: self.place_axes())
-        self.canvas.mpl_connect("draw_event", self.on_draw)
-        self.canvas.mpl_connect("motion_notify_event", self.on_motion)
-        self.canvas.mpl_connect("figure_leave_event", lambda ev: self.hide_hover())
-        self.canvas.mpl_connect("scroll_event", self.on_scroll)
-        self.canvas.mpl_connect("button_press_event", self.on_press)
-        self.canvas.mpl_connect("button_release_event", self.on_release)
+        self.last_plot = None                   # the arguments of the Expression plot (a checkbox draws it again)
         self.group_tip = None                   # the tip of a group's dot, with its Group statistics button (see group_tip_at)
-        self.pan_start = None                   # while the plot is being dragged: the pointer and the limits where it began
-        self.home_view = None                   # the limits of the plot as first drawn (a double-click goes back to them)
-        self.auto_view = None                   # the limits matplotlib chose for the plot, before any range set by hand
         self.fixed_limits = {}                  # ranges set by hand (double-click an axis): {plot kind: {"x" or "y": (from, to)}}, kept for later plots
-        self.plot_key = None                    # the kind of plot on the screen (its axes' units): ("expression", scale) or ("selectivity",)
         self.clamping = False
-        bar = ttk.Frame(right)
-        bar.pack(side=tk.BOTTOM, fill=tk.X)
-        self.toolbar = NavigationToolbar2Tk(self.canvas, bar)
-        self.toolbar.update()
-        self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        # each tab has a graph of its own (see make_view): the one of the tab showing is in the pane, and its figure, axes and what was plotted in it
+        # are this window's (self.fig, self.ax, self.table, ...: see VIEW_ATTRS), so that an analysis on one tab leaves the others' results as they were
+        self.views = [self.make_view(i) for i in range(len(self.tabs.tabs()))]
+        self.view_tab = 0
+        self.load_view(0)
+        self.view_frame.pack(fill=tk.BOTH, expand=True)
         self.working = tk.Label(right, text="Working...", font=("Segoe UI", 20), foreground="#555555", background="white")      # (covers the graph while an analysis is going)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda ev: self.tab_changed(), add="+")
         self.update_labels()
+        self.main_mode_changed()               # (Mixed in the main window: the In vs out tab, showing)
         self.canvas.draw()
+
+    # ---- a graph for each tab
+
+    VIEW_ATTRS = ("fig", "ax", "canvas", "toolbar", "view_frame", "placeholder", "hover", "background", "hover_group", "hover_count", "pluses", "tip", "table",
+                  "plot_genes", "plot_level", "plot_scale", "plot_source", "plot_property", "plot_groups", "cax", "legend_room", "pan_start", "home_view",
+                  "auto_view", "plot_key", "status_text")
+    PLACEHOLDERS = ("Choose groups and genes, then click Analyze.", "Enter a group, then click Analyze.", "Choose what to plot, then click Analyze.",
+                    "Click Analyze: the Mixed view's gene in and out of its circled groups.")
+
+    def make_view(self, i):
+        """Tab i's graph: a figure, its canvas and toolbar, in a frame of the pane (packed while the tab shows); {attribute: value}, see VIEW_ATTRS."""
+        frame = ttk.Frame(self.graph_area)
+        fig = Figure(figsize=(9.0, 8.4), dpi=100)
+        ax = fig.add_subplot(111)
+        ax.set_axis_off()
+        text = self.PLACEHOLDERS[i] if i < len(self.PLACEHOLDERS) else "Click Analyze."
+        placeholder = fig.text(0.5, 0.5, text, ha="center", va="center", color="gray")      # (of the figure, not the axes: they are a square with margins, off the center)
+        canvas = FigureCanvasTkAgg(fig, master=frame)
+        canvas.mpl_connect("resize_event", lambda ev: self.place_axes())
+        canvas.mpl_connect("draw_event", self.on_draw)
+        canvas.mpl_connect("motion_notify_event", self.on_motion)
+        canvas.mpl_connect("figure_leave_event", lambda ev: self.hide_hover())
+        canvas.mpl_connect("scroll_event", self.on_scroll)
+        canvas.mpl_connect("button_press_event", self.on_press)
+        canvas.mpl_connect("button_release_event", self.on_release)
+        bar = ttk.Frame(frame)
+        bar.pack(side=tk.BOTTOM, fill=tk.X)
+        toolbar = NavigationToolbar2Tk(canvas, bar)
+        toolbar.update()
+        canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        view = dict.fromkeys(self.VIEW_ATTRS)
+        view.update(fig=fig, ax=ax, canvas=canvas, toolbar=toolbar, view_frame=frame, placeholder=placeholder, legend_room=False, status_text="", hover_count=0)
+        return view
+
+    def save_view(self):
+        view = self.views[self.view_tab]
+        for name in self.VIEW_ATTRS:
+            view[name] = self.var_status.get() if name == "status_text" else getattr(self, name, None)
+
+    def load_view(self, i):
+        self.view_tab = i
+        for name, value in self.views[i].items():
+            if name == "status_text":
+                self.var_status.set(value or "")
+            else:
+                setattr(self, name, value)
+
+    def tab_changed(self):
+        """Another tab: its own graph goes in the pane, as it was left (plot, zoom, the numbers Export CSV saves, the status line)."""
+        i = self.tab_index()
+        if i < 0 or i == self.view_tab or not hasattr(self, "views"):
+            return
+        self.hide_hover()
+        self.save_view()
+        self.view_frame.pack_forget()
+        self.load_view(i)
+        self.view_frame.pack(fill=tk.BOTH, expand=True)
+        self.fit_figure_soon()
 
     def file_stem(self):
         """'analysis_graph', with the genes of an expression plot, or the groups of a selectivity plot, after it, joined with underscores
@@ -886,12 +952,14 @@ class AnalyzeWindow:
             self.expression()
         elif tab == 1:
             self.selectivity()
-        else:
+        elif tab == 2:
             self.properties()
+        else:
+            self.inout()
 
     def show_working(self):
         """Cover the graph with the Working... note (painted now: reading and drawing a big plot holds the window up)."""
-        self.working.place(in_=self.canvas.get_tk_widget(), relx=0, rely=0, relwidth=1, relheight=1)
+        self.working.place(in_=self.graph_area, relx=0, rely=0, relwidth=1, relheight=1)
         self.top.update()
 
     def check_working(self):
@@ -1016,6 +1084,7 @@ class AnalyzeWindow:
         if self.last_plot is not None:
             self.plot_expression(*self.last_plot, self.var_per.get())
 
+    @in_view(0)
     def plot_expression(self, level, codes, chosen, uniques, typed, genes, values, imputed, scale, per):
         gx, gy = genes
         self.plot_property = None
@@ -1303,6 +1372,7 @@ class AnalyzeWindow:
         self.sel = dict(meta, data=data)
         self.plot_selectivity()
 
+    @in_view(1)
     def plot_selectivity(self):
         s = self.sel
         level, target, uniques, imputed = s["level"], s["target"], s["uniques"], s["imputed"]
@@ -1396,6 +1466,7 @@ class AnalyzeWindow:
         top = self.top
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Group properties")
+        self.add_tab_button(len(self.tab_buttons), "Group properties")
         self.prop_choices = self.property_choices()
         names = [c[1] for c in self.prop_choices]
         ttk.Label(page, text="X axis:", foreground="gray30").pack(anchor="w")
@@ -1591,6 +1662,7 @@ class AnalyzeWindow:
         axis.set_major_formatter(LogFormatter(labelOnlyBase=False))           # (plain numbers, not powers of ten)
         axis.set_minor_formatter(LogFormatter(labelOnlyBase=False, minor_thresholds=(2, 0.5)))
 
+    @in_view(2)
     def plot_properties(self, level, picked, ychoice, yvalues, xchoice=None, xvalues=None):
         codes, chosen, uniques, _typed = picked
         scatter = xchoice is not None
@@ -1739,6 +1811,293 @@ class AnalyzeWindow:
                             + (f" {dropped} with fewer than {least} cells with a value left out." if dropped else "")
                             + (f" {missing:,} cells have no value{' of both' if scatter else ''}{logs}." if missing else "")
                             + " Hover a dot for its group; double-click an axis to set its range.")
+
+    # ---- In vs out of group: the histogram of the Mixed view's gene in its circled groups' cells and in the project's other cells
+
+    INOUT_TAB = 3
+    INOUT_BINS = 40
+    INOUT_COLORS = ("#d62728", "#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#17becf", "#e377c2", "#8c564b", "#bcbd22")     # (not the circles' colors: those can be gray)
+
+    def build_inout_tab(self):
+        top = self.top
+        page = ttk.Frame(self.tabs, padding=6)
+        self.tabs.add(page, text="In vs out")
+        self.add_tab_button(len(self.tab_buttons), "In vs out")
+        ttk.Label(page, text="The main window's Mixed view: its gene, in the cells of its circled groups against the project's other cells "
+                             "(in an ROI project, only the cells in the ROIs).", foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w")
+        self.var_io_what = tk.StringVar(top, "")
+        ttk.Label(page, textvariable=self.var_io_what, wraplength=285, justify=tk.LEFT).pack(anchor="w", pady=(6, 0))
+        box = ttk.LabelFrame(page, text="Circled groups", padding=(6, 2))
+        box.pack(fill=tk.X, pady=(8, 0))
+        self.var_io_split = tk.StringVar(top, "together")
+        for value, text in (("together", "Together, as one"), ("each", "Each on its own")):
+            ttk.Radiobutton(box, text=text, value=value, variable=self.var_io_split, command=self.inout_redraw).pack(anchor="w")
+        box = ttk.LabelFrame(page, text="Height of the bars", padding=(6, 2))
+        box.pack(fill=tk.X, pady=(8, 0))
+        self.var_io_y = tk.StringVar(top, "share")
+        for value, text in (("share", "Share of each set's cells (%)"), ("count", "Number of cells")):
+            ttk.Radiobutton(box, text=text, value=value, variable=self.var_io_y, command=self.inout_redraw).pack(anchor="w")
+        self.var_io_zero = tk.BooleanVar(top, False)
+        ttk.Checkbutton(page, text="Leave out cells with no expression (0)", variable=self.var_io_zero, command=self.inout_redraw).pack(anchor="w", pady=(8, 0))
+        row = ttk.Frame(page)
+        row.pack(anchor="w", pady=(6, 0))
+        ttk.Label(row, text="Bins:").pack(side=tk.LEFT)
+        self.var_io_bins = tk.StringVar(top, str(self.INOUT_BINS))
+        e = ttk.Entry(row, textvariable=self.var_io_bins, width=5)
+        e.pack(side=tk.LEFT, padx=(4, 0))
+        e.bind("<Return>", lambda ev: self.inout_redraw())
+        e.bind("<FocusOut>", lambda ev: self.inout_redraw())
+        row = ttk.Frame(page)
+        row.pack(anchor="w", pady=(8, 0))
+        ttk.Label(row, text="Scale:", foreground="gray30").pack(side=tk.LEFT, padx=(0, 8))
+        self.var_io_scale = tk.StringVar(top, "linear")
+        for value, text in (("linear", "Linear"), ("log", "Log")):
+            ttk.Radiobutton(row, text=text, value=value, variable=self.var_io_scale, command=self.inout).pack(side=tk.LEFT, padx=(0, 12))
+        self.io_values = {}                     # each gene's values read so far: {(gene, imputed, scale): each run cell's value}
+        self.io_last = None                     # what the histogram on the screen was drawn from (a box redraws it)
+        self.io_shown = None                    # whether the tab is in the notebook (it is only while the main window shows Mixed)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda ev: self.inout_labels() if self.tab_index() == self.INOUT_TAB else None, add="+")
+
+    def add_tab_button(self, i, text):
+        """The button that stands for tab i: two to a row."""
+        b = ttk.Radiobutton(self.tab_bar, text=text, value=i, variable=self.var_tab, style="Tab.Toolbutton", command=lambda: self.tabs.select(i))
+        b.grid(row=i // 2, column=i % 2, sticky="ew", padx=1, pady=1)
+        self.tab_buttons.append(b)
+
+    def tab_index(self):
+        try:
+            return self.tabs.index(self.tabs.select())
+        except tk.TclError:
+            return -1
+
+    def main_mode_changed(self, select=True):
+        """The main window's Color by changed (or the window is shown again): the In vs out tab is there only for Mixed, and is then the one showing."""
+        try:
+            hybrid = self.v.mode == "hybrid"
+            if hybrid != self.io_shown:
+                self.io_shown = hybrid
+                if hybrid:
+                    self.tabs.add(self.tabs.tabs()[self.INOUT_TAB])          # (a hidden tab comes back where it was)
+                    self.tab_buttons[self.INOUT_TAB].grid()
+                else:
+                    if self.tab_index() == self.INOUT_TAB:
+                        self.tabs.select(0)
+                    self.tabs.hide(self.INOUT_TAB)
+                    self.tab_buttons[self.INOUT_TAB].grid_remove()
+            if hybrid and select:
+                self.tabs.select(self.INOUT_TAB)
+            if hybrid:
+                self.inout_labels()
+        except tk.TclError:
+            pass
+
+    def inout_setup(self):
+        """What the main window's Mixed view shows: {gene (as typed), imputed, units (the circled groups switched on), inside (each run cell: 1 + the
+        number of its group in `units`, or 0), outside (the run cells of no circled group)}, or a str saying what is missing."""
+        v = self.v
+        if v.mode != "hybrid":
+            return "The main window is not showing Mixed: choose Mixed in Color by, with a gene and groups to circle."
+        names = core.parse_gene_names(v.var_gene.get().strip())
+        if len(names) != 1:
+            return "Enter one gene in the main window's Gene box." if not names else "Mixed shows one gene: keep one in the main window's Gene box."
+        rings = getattr(v, "rings", None)
+        if rings is None or not rings["units"]:
+            return "Enter one or more groups to circle in the main window."
+        units = list(rings["units"])
+        on = [u for u in units if u not in v.off_groups]
+        if not on:
+            return "Every circled group is switched off in the main window's list."
+        hit = np.asarray(rings["hit"])
+        inside = np.zeros(len(hit), np.int32)
+        for j, u in enumerate(on):
+            inside[hit == units.index(u) + 1] = j + 1
+        return {"gene": names[0], "imputed": bool(v.has_imputed and v.var_hybrid_imputed.get()), "units": on, "inside": inside, "outside": hit == 0,
+                "lut": {u: hexcolor(rings["lut"][units.index(u) + 1]) for u in on}, "off": len(units) - len(on)}
+
+    def inout_labels(self):
+        s = self.inout_setup()
+        if isinstance(s, str):
+            self.var_io_what.set(s)
+            return
+        groups = ", ".join(f"{self.v.circle_text(u)} ({int((s['inside'] == j + 1).sum()):,})" for j, u in enumerate(s["units"]))
+        self.var_io_what.set(f"Gene: {s['gene']}" + (" (imputed)" if s["imputed"] else "") + f"\nIn: {groups}\nOut: the other {int(s['outside'].sum()):,} cells"
+                             + (f"\n({s['off']} circled group{'s' if s['off'] > 1 else ''} switched off: left out of both)" if s["off"] else ""))
+
+    @shows_working
+    def inout(self):
+        """Analyze on the In vs out tab (and its Scale): the gene is read (once for each scale), then drawn."""
+        v = self.v
+        if self.tab_index() != self.INOUT_TAB:
+            return
+        s = self.inout_setup()
+        self.inout_labels()
+        if isinstance(s, str):
+            self.var_status.set(s)
+            return
+        imputed = s["imputed"]
+        source = v.imputed_state["adata"] if imputed else v.adata
+        if v.own is None:
+            if imputed and source is None:
+                self.var_status.set("The imputed dataset is not loaded: tick Imputed again in the main window.")
+                return
+            if not imputed and not v.has_counts:
+                self.var_status.set("No raw counts on this dataset (layers['counts'] missing).")
+                return
+            _cols, resolved, missing = core.resolve_gene_names(source, [s["gene"]])
+            if missing:
+                self.var_status.set(f"{s['gene']} is not in the {'imputed' if imputed else 'standard'} dataset.")
+                return
+            gene = resolved[0]
+        else:
+            gene = s["gene"]
+        scale = self.var_io_scale.get()
+        key = (gene, imputed, scale)
+
+        def plot(vals):
+            self.io_last = (s, gene, imputed, scale, vals)
+            self.plot_inout(*self.io_last)
+
+        if key in self.io_values:
+            plot(self.io_values[key])
+            return
+        if v.busy:
+            self.var_status.set("The viewer is busy reading something: try again in a moment.")
+            return
+
+        def done(res):
+            if isinstance(res, BaseException):
+                self.var_status.set(f"Could not read {gene}: {res}")
+                return
+            self.io_values[key] = res
+            plot(res)
+
+        self.var_status.set(f"Reading {gene}...")
+        if not v.job(f"Reading {gene}...", lambda: v.read_run_gene(gene, imputed, scale), done):
+            self.var_status.set("The viewer is busy reading something: try again in a moment.")
+
+    @shows_working
+    def inout_redraw(self):
+        """A box of the tab: the same values drawn again (nothing is read again)."""
+        if self.io_last is not None and self.tab_index() == self.INOUT_TAB:
+            self.plot_inout(*self.io_last)
+
+    def io_bins(self):
+        try:
+            return min(max(int(self.var_io_bins.get().strip()), 2), 500)
+        except ValueError:
+            return self.INOUT_BINS
+
+    @staticmethod
+    def hist_edges(values, discrete, scale, n_bins):
+        """The bins' edges: for whole counts, bins of whole counts (on a log axis, log2(1 + count) of their edges); else n_bins equal ones."""
+        lo, hi = (float(values.min()), float(values.max())) if len(values) else (0.0, 1.0)
+        if discrete:
+            top = int(round(np.exp2(hi) - 1)) if scale == "log" else int(round(hi))
+            first = int(round(np.exp2(lo) - 1)) if scale == "log" else int(round(lo))
+            width = max(1, int(np.ceil((top - first + 1) / n_bins)))
+            edges = np.arange(first - 0.5, top + width, width, dtype=float)
+            if scale == "log":
+                edges = np.log2(1.0 + np.maximum(edges, -0.5))
+            return edges
+        if hi <= lo:
+            hi = lo + 1.0
+        return np.linspace(lo, hi, n_bins + 1)
+
+    @staticmethod
+    def compare_stats(a, b):
+        """(Mann-Whitney U test's two-sided p, the AUC: the chance that a cell of `a` has a higher value than one of `b`, ties counted half), or (None, None)."""
+        if len(a) < 1 or len(b) < 1:
+            return None, None
+        try:
+            from scipy.stats import mannwhitneyu
+            res = mannwhitneyu(a, b, alternative="two-sided", method="asymptotic")
+            return float(res.pvalue), float(res.statistic) / (len(a) * len(b))
+        except Exception:
+            return None, None
+
+    @in_view(3)
+    def plot_inout(self, s, gene, imputed, scale, vals):
+        v = self.v
+        own = v.own
+        continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
+        ok = np.isfinite(vals)
+        zero = 0.0                                                   # (no expression: 0 on both scales, as log2(1 + 0) = 0)
+        if self.var_io_zero.get():
+            ok &= vals > zero
+        each = self.var_io_split.get() == "each" and len(s["units"]) > 1
+        sets = []                                                     # (name, color, values: the groups in clear colors, the other cells gray)
+        if each:
+            for j, u in enumerate(s["units"]):
+                sets.append((v.circle_text(u), self.INOUT_COLORS[j % len(self.INOUT_COLORS)], vals[(s["inside"] == j + 1) & ok]))
+        else:
+            sets.append((", ".join(v.circle_text(u) for u in s["units"]), self.INOUT_COLORS[0], vals[(s["inside"] > 0) & ok]))
+        out_vals = vals[s["outside"] & ok]
+        sets.append(("Other cells", "#7f7f7f", out_vals))
+        everything = np.concatenate([x for _n, _c, x in sets])
+        edges = self.hist_edges(everything, not continuous, scale, self.io_bins())
+        share = self.var_io_y.get() == "share"
+        fig, ax = self.fig, self.ax
+        if self.cax is not None:
+            self.cax.remove()
+            self.cax = None
+        self.clear_placeholder()
+        ax.clear()
+        ax.set_axis_on()
+        self.hover = None
+        self.hover_group = None
+        self.home_view = None
+        unit = units(imputed, scale, own)
+        self.plot_key = ("inout", scale, "share" if share else "count")
+        self.plot_level = None
+        self.plot_genes = [gene, "in-vs-out", "-".join(re.sub(r"\s+", "", v.circle_text(u)) for u in s["units"])[:60]]
+        self.plot_groups = None
+        self.plot_property = None
+        self.plot_scale = scale
+        self.plot_source = "imputed_genes" if imputed else "panel_genes" if own is None else None
+        table = {"bin from": edges[:-1], "bin to": edges[1:]}
+        lines, legend = [], {}
+        for name, _color, x in sets:
+            n = len(x)
+            if not n:
+                lines.append(f"{name}: no cells")
+                continue
+            lin = np.exp2(x) - 1.0 if scale == "log" else x
+            expressing = float((x > zero).mean() * 100.0)
+            facts = f"{expressing:.1f}% > 0, mean {float(lin.mean()):.3g}, median {float(np.median(lin)):.3g}"
+            text = f"{name}: {n:,} cells, {facts}"
+            label = f"{name} ({n:,} cells)\n{facts}"
+            if name != "Other cells":
+                p, auc = self.compare_stats(x, out_vals)
+                if p is not None:
+                    vs = f"vs other cells: AUC {auc:.2f}, Mann-Whitney p " + (f"{p:.2g}" if p > 0 else "< 1e-300")
+                    text += f"; {vs}"
+                    label += f"\n{vs}"
+            lines.append(text)
+            legend[name] = label
+        handles = {}
+        for name, color, x in reversed(sets):                         # (the other cells first, underneath)
+            counts, _ = np.histogram(x, bins=edges)
+            heights = counts / max(len(x), 1) * 100.0 if share else counts
+            if len(x):
+                ax.stairs(heights, edges, fill=True, color=color, alpha=0.30 if name != "Other cells" else 0.35, linewidth=0)
+                handles[name] = ax.stairs(heights, edges, color=color, linewidth=1.4, label=legend.get(name, name))
+            table[f"{name}: cells"] = counts
+            table[f"{name}: % of its cells"] = counts / max(len(x), 1) * 100.0
+        self.table = pd.DataFrame(table)
+        ax.set_xlabel(f"{gene} ({unit})")
+        ax.set_ylabel("% of the set's cells" if share else "cells")
+        dropped = " (cells with 0 left out)" if self.var_io_zero.get() else ""
+        ax.set_title(f"{gene}{' (imputed)' if imputed else ''} in vs out of the circled groups{dropped}", fontsize=10)
+        shown = [handles[name] for name, _c, _x in sets if name in handles]           # (the groups first, the other cells last)
+        ax.legend(handles=shown, loc="best", fontsize=8, frameon=True, labelspacing=0.8)
+        ax.grid(True, alpha=0.25)
+        ax.margins(x=0.02)
+        ax.set_ylim(bottom=0)
+        self.legend_room = False
+        self.place_axes()
+        self.canvas.draw()
+        self.remember_view()
+        self.var_status.set(" ".join(l + "." for l in lines) + " Mean and median on the linear scale.")
 
     # ---- zoom: the wheel, about the pointer; a double-click goes back (the toolbar's zoom and pan tools work as well)
 
@@ -1974,6 +2333,7 @@ class AnalyzeWindow:
         self.top.deiconify()
         self.top.lift()
         self.top.focus_force()
+        self.main_mode_changed()
 
     def group_tip_at(self, h, i, text):
         """The pointer is on a group's dot (a plot whose points are groups: h["labels"]): the group is described in a tip that the pointer can go

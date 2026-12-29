@@ -4053,6 +4053,9 @@ class UmapWindow(ExportsMixin):
         self.update_frames()
         self.update_group_buttons()
         self.recolor()
+        win = getattr(self, "analyze_window", None)          # (the Analyze window's In vs out tab is for Mixed)
+        if win is not None:
+            win.main_mode_changed()
 
     def on_level(self):
         if self.busy:

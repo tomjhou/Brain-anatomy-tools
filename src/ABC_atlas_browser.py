@@ -7035,10 +7035,12 @@ def prompt_startup_panel(out_folder):
         'settings_dialog': show_coordinate_settings_dialog,
         'atlas_download_running': atlas_download_running,
         'launch_screen_shown': record_startup_timing,
+        'imputed_preload': {'needed': imputed_preload_needed, 'start': start_imputed_preload},
     })
     if outcome is None:
         print("No selection made; exiting.")
         sys.exit(0)
+    start_imputed_preload()                    # (if the launch screen didn't: it is wanted all the same)
     return outcome
 
 
@@ -9212,14 +9214,32 @@ raw_backed_cache = {}
 # it's opened read-only (backed='r'), and consumers only read it or copy
 # subsets out of it.
 session_imputed_state = {'adata': None, 'load_thread': None, 'load_error': None}
-# "I plan to use imputed genes" ticked: opened now, in the background, while the launch screen is up (nothing is being zoomed yet, so
-# its seconds of Python work get in no one's way), so it is ready by the time an imputed gene is asked for. Only if the file is already
-# here (preload_imputed_gene_dataset never starts a download); anyone who wants it before it is open waits for this same load.
-if COORD_SETTINGS['use_imputed'] is True:
+# "I plan to use imputed genes" ticked: opened in the background while the launch screen is up (nothing is being zoomed yet), so it is
+# ready by the time an imputed gene is asked for. Only if the file is already here (preload_imputed_gene_dataset never starts a download);
+# anyone who wants it before it is open waits for this same load. Started by the launch screen once it is drawn, with a note on it (see
+# imputed_preload_needed): opening it holds Python's lock for seconds at a time, and the window can't answer a click meanwhile.
+
+
+def imputed_preload_needed():
+    """Whether the imputed gene dataset is to be opened in the background now (ticked, on this computer, not open or opening yet)."""
+    st = session_imputed_state
+    if COORD_SETTINGS['use_imputed'] is not True or st['adata'] is not None or st['load_thread'] is not None:
+        return False
+    try:
+        return is_data_file_cached(abc_cache, IMPUTED_DATASET_DIRECTORY, IMPUTED_DATASET_FILE_NAME) is True
+    except Exception:
+        return False
+
+
+def start_imputed_preload():
+    """Open the imputed gene dataset in the background if it is to be (see imputed_preload_needed): the thread doing it, or None."""
+    if not imputed_preload_needed():
+        return None
     try:
         preload_imputed_gene_dataset(session_imputed_state, abc_cache)
     except Exception as e:
         print(f"Could not start loading the imputed genes in the background ({e}); they load when first chosen.", flush=True)
+    return session_imputed_state['load_thread']
 # Seeded with the last folder used (persisted across launches — see
 # remember_recent_output_folder), or the historical default on a first run,
 # then overridden per-session by whatever the startup panel's output-folder

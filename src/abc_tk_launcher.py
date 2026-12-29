@@ -769,7 +769,13 @@ class RunPicker:
         top.transient(parent)
         entry.focus_set()
         self.poll_id = None                   # (the next look at the queue: cancelled when the window closes, see close)
-        self.scan()
+        self.found = None                     # (the running scan's queue: none yet)
+        self.closed = False
+        self.start_id = None
+        self.counted = None
+        self.scanned = False
+        self.problem = None
+        self.say(f"Looking for projects in\n{self.folder}\n…")       # (the scan starts once the window is on the screen: see show)
 
     def scan(self):
         """Look for the runs in `folder`, on a thread (a network drive can take a while); the list grows as they are found. Each scan has a
@@ -1049,10 +1055,22 @@ class RunPicker:
             self.result = Path(chosen)
             self.close()
 
+    def first_scan(self):
+        self.start_id = None
+        if not self.closed and self.found is None and not self.scanned:           # (not if a folder was chosen in the dropdown first: its scan is going)
+            self.scan()
+
     def close(self):
         """Close the window, and the look at the folder scan's queue that is due (closed before the scan is done, its timer would still
         go off, for a command Tk already deleted with the window: "invalid command name ...poll")."""
+        self.closed = True
         self.stop_polling()
+        if self.start_id is not None:        # (closed before the first scan started)
+            try:
+                self.top.after_cancel(self.start_id)
+            except tk.TclError:
+                pass
+            self.start_id = None
         self.found = None                     # (a scan still running stops)
         resume_collector_later(self.top.master)               # (the collector back on once it has)
         self.top.destroy()
@@ -1073,7 +1091,15 @@ class RunPicker:
         y = parent.winfo_rooty() + 40
         self.top.geometry(f"+{x}+{y}")
         self.top.grab_set()
-        self.top.wait_window()
+        # the window is drawn first, with its "Looking for projects" note, and only then is anything asked of the drive (or memory tidied, see
+        # pause_collector): a network drive waking up, or a big folder, used to hold the window back with nothing on the screen
+        self.top.update()
+        try:
+            if not self.closed:
+                self.start_id = self.top.after(30, self.first_scan)
+                self.top.wait_window()
+        except tk.TclError:                                    # (closed while it was being drawn)
+            pass
         return self.result
 
 
@@ -1204,7 +1230,8 @@ def restart():
 
 def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     """`helpers`: load_recent_output_folders(), remember_recent_output_folder(folder), required_cached_run_files(folder) ->
-    {label: Path}, open_3d_viewer(abc_cache), settings_dialog(abc_cache), and (optional) atlas_download_running() -> how far the atlas
+    {label: Path}, open_3d_viewer(abc_cache), settings_dialog(abc_cache), (optional) imputed_preload: {"needed": () -> whether the imputed gene
+    dataset is to be opened in the background, "start": () -> the thread opening it, or None}, and (optional) atlas_download_running() -> how far the atlas
     download has got, as text, while it runs (else None)."""
     root = tk.Tk()
     root.title("AllenABC UMAP Explorer")
@@ -1278,9 +1305,12 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         root.destroy()
 
     def load_existing():
-        folder = committed_folder()
-        if folder is None:
+        raw = folder_var.get().strip().strip('"')
+        if not raw:
+            messagebox.showerror("Output folder", "Enter an output folder, or click Choose new… to pick one.", parent=root)
             return
+        folder = Path(os.path.expanduser(raw))         # (not made, as for a new run, nor even checked here: that is a trip to the drive, done by the list's
+                                                       # scan once its window shows, and it says if the folder can't be read)
         picker = RunPicker(root, folder, helpers, brain=brains.get(brain_var.get()))
         chosen_path = picker.show()
         if picker.opened_folder != folder:                  # (switched in that window, even if then cancelled: this one follows, so it opens there again)
@@ -1463,6 +1493,30 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
 
     ttk.Button(outer, text="Exit", style=big, command=exit_app).pack(fill=tk.X, pady=4)
 
+    # The imputed gene dataset ("I plan to use imputed genes"), opened in the background once this window is up. Opening it holds Python's lock for
+    # a second or more at a time (millions of cell names made into Python text in one go), and the window can't take a click or redraw until it is
+    # let go: on the first start after a restart, when the file comes off the disk, that can be many seconds. So it says so while it lasts.
+    preload = helpers.get("imputed_preload") or {}
+    imputed_note = None
+    if preload.get("needed", lambda: False)():
+        imputed_note = tk.Label(outer, text="Loading the imputed gene dataset in the background. Until it is done, this window may not answer "
+                                            "clicks for a few seconds at a time (longer on the first start after a restart).",
+                                background="#fff4ce", foreground="#5c4400", font=("Segoe UI", 10), justify=tk.LEFT, anchor="w", padx=8, pady=6)
+        imputed_note.pack(fill=tk.X, pady=(10, 0))
+        root.bind("<Configure>", lambda e: imputed_note.winfo_exists() and imputed_note.config(wraplength=max(outer.winfo_width() - 20, 200)), add="+")
+
+    def start_imputed():
+        """Once the window and its note are drawn: the load starts, and the note goes when it is done."""
+        root.update()
+        thread = preload.get("start", lambda: None)()
+
+        def check():
+            if thread is not None and thread.is_alive():
+                root.after(300, check)
+            elif imputed_note is not None and imputed_note.winfo_exists():
+                imputed_note.pack_forget()
+        check()
+
     root.protocol("WM_DELETE_WINDOW", exit_app)
     root.update_idletasks()
     screen_area.restore_monitor("launcher")         # (the monitor it was last on, if that one is still there as it was)
@@ -1471,6 +1525,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
     screen_area.remember_monitor(root, "launcher")  # (and which monitor that is, for the next start)
     bring_to_front(root)
     root.after(50, helpers.get("launch_screen_shown", lambda: None))           # (the window is up: the start-up time is logged)
+    root.after(150, start_imputed)
     root.mainloop()
     # Anything of this window still waiting for the cyclic collector is freed now, here, on the main thread: freed later by a worker thread
     # (the analysis's threads call gc.collect()), Tcl ends the program ("Tcl_AsyncDelete: async handler deleted by the wrong thread").

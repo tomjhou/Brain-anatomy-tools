@@ -19,6 +19,7 @@ import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
+import ast
 import abc_core as core
 from abc_tk_umap import rank_color, plural_name
 from abc_tk_umap_export import hexcolor
@@ -208,6 +209,106 @@ def in_view(tab):
                 self.load_view(shown)
         return wrapper
     return decorate
+
+
+# ---- arithmetic on genes (the In vs out tab's box): "Sox2, Sox14, Sox2*Sox14"
+
+EXPR_FUNCS = {"log2": np.log2, "log10": np.log10, "log": np.log, "ln": np.log, "exp": np.exp, "sqrt": np.sqrt, "abs": np.abs,
+              "min": np.minimum, "max": np.maximum}
+EXPR_OPS = {ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide, ast.Pow: np.power}
+_EXPR_TOKEN = re.compile(r'"[^"]*"|\'[^\']*\'|(?<![\w.])[A-Za-z_][\w.]*')
+
+
+def split_entries(text):
+    """The comma-separated entries of a gene box, stripped (a comma inside parentheses or quotes, as in max(Sox2, Sox14), does not split)."""
+    entries, depth, quote, start = [], 0, None, 0
+    text = text or ""
+    for i, ch in enumerate(text):
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        elif ch == "," and depth == 0:
+            entries.append(text[start:i])
+            start = i + 1
+    entries.append(text[start:])
+    return [e.strip() for e in entries if e.strip()]
+
+
+def is_plain_gene(entry):
+    """An entry that may be one gene's name as it is (H2-K1, 4930xxx), with no operator but maybe a hyphen."""
+    return re.fullmatch(r"[^\s+*/()^,\"\']+", entry) is not None and re.fullmatch(r"[\d.]+(e[-+]?\d+)?", entry, re.I) is None
+
+
+def parse_expression(entry):
+    """An entry of arithmetic on genes: + - * / ** (or ^), numbers, parentheses and log2 log10 ln exp sqrt abs min max. Names are genes (in
+    quotes for a name with a hyphen or that starts with a digit: "H2-K1" * Sox2). Returns (the gene names as typed, evaluate): evaluate(get) is
+    the result in each cell, get(name) a gene's values. ValueError: not arithmetic this understands."""
+    names = []
+
+    def name_of(m):
+        tok = m.group(0)
+        if tok[0] in "\"'":
+            tok = tok[1:-1].strip()
+        elif tok in EXPR_FUNCS and entry[m.end():].lstrip().startswith("("):
+            return tok
+        if not tok:
+            raise ValueError("an empty name in quotes")
+        if tok not in names:
+            names.append(tok)
+        return f"_g{names.index(tok)}"
+
+    code = _EXPR_TOKEN.sub(name_of, entry).replace("^", "**")
+    try:
+        tree = ast.parse(code, mode="eval").body
+    except SyntaxError:
+        raise ValueError("not arithmetic on genes (put a name with a hyphen in quotes, or spaces around a minus)") from None
+
+    def check(node):
+        if isinstance(node, ast.BinOp) and type(node.op) in EXPR_OPS:
+            check(node.left), check(node.right)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            check(node.operand)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            pass
+        elif isinstance(node, ast.Name) and re.fullmatch(r"_g\d+", node.id):
+            pass
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in EXPR_FUNCS and not node.keywords and node.args:
+            if node.func.id in ("min", "max"):
+                if len(node.args) < 2:
+                    raise ValueError(f"{node.func.id}( ) needs two or more values")
+            elif len(node.args) != 1:
+                raise ValueError(f"{node.func.id}( ) takes one value")
+            for a in node.args:
+                check(a)
+        else:
+            raise ValueError("only + - * / ** (or ^), numbers, parentheses and " + " ".join(EXPR_FUNCS) + " can be used")
+
+    check(tree)
+
+    def evaluate(get):
+        def ev(node):
+            if isinstance(node, ast.BinOp):
+                return EXPR_OPS[type(node.op)](ev(node.left), ev(node.right))
+            if isinstance(node, ast.UnaryOp):
+                return -ev(node.operand) if isinstance(node.op, ast.USub) else ev(node.operand)
+            if isinstance(node, ast.Constant):
+                return float(node.value)
+            if isinstance(node, ast.Name):
+                return np.asarray(get(names[int(node.id[2:])]), dtype=float)
+            args = [ev(a) for a in node.args]
+            if node.func.id in ("min", "max"):
+                return functools.reduce(EXPR_FUNCS[node.func.id], args)
+            return EXPR_FUNCS[node.func.id](args[0])
+        with np.errstate(all="ignore"):
+            out = np.asarray(ev(tree), dtype=float)
+        return np.where(np.isfinite(out), out, np.nan)
+
+    return names, evaluate
 
 
 def target_list(target):
@@ -1827,13 +1928,19 @@ class AnalyzeWindow:
         self.add_tab_button(len(self.tab_buttons), "In vs out")
         ttk.Label(page, text="The main window's Mixed view: a gene in the cells of its circled groups against the project's other cells "
                              "(in an ROI project, only the cells in the ROIs).", foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w")
-        ttk.Label(page, text="Gene, or several separated by commas (to begin with, the main window's):", foreground="gray30", wraplength=285,
-                  justify=tk.LEFT).pack(anchor="w", pady=(6, 0))
+        ttk.Label(page, text="Genes, separated by commas (to begin with, the main window's); arithmetic too, as Sox2, Sox14, Sox2*Sox14:",
+                  foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w", pady=(6, 0))
         self.var_io_genes = tk.StringVar(top, "")
         self.io_auto_genes = ""                 # (what the box was last filled with from the main window: while it still says that, it follows the main window)
         self.io_genes_entry = ttk.Entry(page, textvariable=self.var_io_genes)
         self.io_genes_entry.pack(fill=tk.X, pady=(2, 0))
         self.io_genes_entry.bind("<Return>", lambda ev: self.analyze())
+        from abc_tk_umap import HoverTip
+        HoverTip(self.io_genes_entry, lambda: "Each entry, between commas, is a gene or arithmetic on genes: + - * / and ** or ^ (a power), numbers, "
+                                              "parentheses, and log2( ) log10( ) ln( ) exp( ) sqrt( ) abs( ) min( , ) max( , ). For example "
+                                              "Sox2*Sox14, Sox2/(Sox14 + 1), max(Gad1, Gad2). It is worked out on each cell's linear values (counts, "
+                                              "or the imputed values unlogged); Log then shows log2(1 + the result). A gene name with a hyphen or "
+                                              "starting with a digit goes in quotes inside arithmetic: \"H2-K1\" * Sox2.")
         self.var_io_genes.trace_add("write", lambda *a: self.io_genes_entry.configure(foreground=""))
         box = ttk.LabelFrame(page, text="Plot", padding=(6, 2))
         box.pack(fill=tk.X, pady=(8, 0))
@@ -1872,7 +1979,7 @@ class AnalyzeWindow:
         self.var_io_scale = tk.StringVar(top, "linear")
         for value, text in (("linear", "Linear"), ("log", "Log")):
             ttk.Radiobutton(row, text=text, value=value, variable=self.var_io_scale, command=self.inout).pack(side=tk.LEFT, padx=(0, 12))
-        self.io_values = {}                     # each gene's values read so far: {(gene, imputed, scale): each run cell's value}
+        self.io_values = {}                     # each gene's values read so far: {(gene, imputed): each run cell's linear value}
         self.io_last = None                     # what the histogram on the screen was drawn from (a box redraws it)
         self.io_shown = None                    # whether the tab is in the notebook (it is only while the main window shows Mixed)
         self.tabs.bind("<<NotebookTabChanged>>", lambda ev: self.inout_labels() if self.tab_index() == self.INOUT_TAB else None, add="+")
@@ -1934,9 +2041,9 @@ class AnalyzeWindow:
                 "lut": {u: hexcolor(rings["lut"][units.index(u) + 1]) for u in on}, "off": len(units) - len(on)}
 
     def io_gene_names(self):
-        """The genes of the tab's box (empty: the main window's)."""
+        """The entries of the tab's box, genes or arithmetic on them (empty: the main window's genes)."""
         typed = self.var_io_genes.get().strip()
-        return list(dict.fromkeys(core.parse_gene_names(typed if typed else self.v.var_gene.get().strip())))
+        return list(dict.fromkeys(split_entries(typed) if typed else core.parse_gene_names(self.v.var_gene.get().strip())))
 
     def io_follow_main(self):
         """The box shows the main window's gene, unless something else was typed in it."""
@@ -1962,7 +2069,7 @@ class AnalyzeWindow:
 
     @shows_working
     def inout(self):
-        """Analyze on the In vs out tab (and its Scale): the gene is read (once for each scale), then drawn."""
+        """Analyze on the In vs out tab (and its Scale): the genes are read (once), the box's arithmetic worked out, then drawn."""
         v = self.v
         if self.tab_index() != self.INOUT_TAB:
             return
@@ -1980,23 +2087,61 @@ class AnalyzeWindow:
             if not imputed and not v.has_counts:
                 self.var_status.set("No raw counts on this dataset (layers['counts'] missing).")
                 return
-            _cols, resolved, missing = core.resolve_gene_names(source, s["genes"])
-        else:
-            known = {str(g).lower(): str(g) for g in v.own.gene_names}
-            resolved = [known[n.lower()] for n in s["genes"] if n.lower() in known]
-            missing = [n for n in s["genes"] if n.lower() not in known]
+
+        def resolve(names):
+            """{name as typed: its spelling in the dataset} of those found, and the names not found."""
+            if v.own is None:
+                cols, canon, _missing = core.resolve_gene_names(source, names)
+                found = {n: c for n, col, c in zip(names, cols, canon) if col is not None}
+            else:
+                known = {str(g).lower(): str(g) for g in v.own.gene_names}
+                found = {n: known[n.lower()] for n in names if n.lower() in known}
+            return found, [n for n in names if n not in found]
+
+        entries = s["genes"]
+        found, _ = resolve([e for e in entries if is_plain_gene(e)])       # (a whole entry that is a gene's name: H2-K1 is a gene, not H2 minus K1)
+        parsed = []                                                       # (label, the genes it needs, evaluate or None for one gene)
+        for e in entries:
+            if e in found:
+                parsed.append((found[e], [e], None))
+                continue
+            try:
+                names, evaluate = parse_expression(e)
+            except ValueError as err:
+                self.io_genes_entry.configure(foreground="red")
+                self.var_status.set(f"{e}: {err}.")
+                return
+            parsed.append((re.sub(r"\s+", " ", e), names, evaluate))
+        found_too, missing = resolve(list(dict.fromkeys(n for _l, names, ev in parsed if ev is not None for n in names)))
         if missing:
             self.io_genes_entry.configure(foreground="red")
             self.var_status.set(f"Not found in the {'imputed' if imputed else 'standard'} dataset: {', '.join(missing)}.")
             return
-        genes = list(dict.fromkeys(resolved))
+        found.update(found_too)
+        parsed = [(label, [found[n] for n in names], ev if ev is None else (lambda get, ev=ev, m={n: found[n] for n in names}: ev(lambda n: get(m[n]))))
+                  for label, names, ev in parsed]                         # (evaluate gets the genes by their spelling in the dataset)
+        parsed = list({label: (label, names, ev) for label, names, ev in parsed}.values())
+        genes = list(dict.fromkeys(g for _l, names, _e in parsed for g in names))
         scale = self.var_io_scale.get()
+        whole = not imputed and (v.own is None or (v.own.kind == "counts" and v.own.normalization == "none"))     # (the values are whole counts)
 
         def plot():
-            self.io_last = (s, genes, imputed, scale, [self.io_values[(g, imputed, scale)] for g in genes])
+            labels, values, discrete = [], [], whole
+            for label, names, ev in parsed:
+                if ev is None:
+                    lin = np.asarray(self.io_values[(names[0], imputed)], dtype=float)
+                else:
+                    lin = ev(lambda g: self.io_values[(g, imputed)])
+                    fin = lin[np.isfinite(lin)]
+                    discrete = discrete and bool(np.all(fin >= 0) and np.all(fin == np.round(fin)))
+                if scale == "log":                                    # (log2(1 + x); a negative result, as of Sox2 - Sox14, mirrored: -log2(1 + |x|))
+                    lin = np.sign(lin) * np.log2(1.0 + np.abs(lin))
+                labels.append(label)
+                values.append(lin)
+            self.io_last = (s, labels, imputed, scale, values, discrete)
             self.plot_inout(*self.io_last)
 
-        need = [g for g in genes if (g, imputed, scale) not in self.io_values]
+        need = [g for g in genes if (g, imputed) not in self.io_values]
         if not need:
             plot()
             return
@@ -2009,12 +2154,12 @@ class AnalyzeWindow:
                 self.var_status.set(f"Could not read {', '.join(need)}: {res}")
                 return
             for g, vals in res.items():
-                self.io_values[(g, imputed, scale)] = vals
+                self.io_values[(g, imputed)] = vals
             plot()
 
         what = ", ".join(need)
         self.var_status.set(f"Reading {what}...")
-        if not v.job(f"Reading {what}...", lambda: {g: v.read_run_gene(g, imputed, scale) for g in need}, done):
+        if not v.job(f"Reading {what}...", lambda: {g: v.read_run_gene(g, imputed, "linear") for g in need}, done):
             self.var_status.set("The viewer is busy reading something: try again in a moment.")
 
     @shows_working
@@ -2074,10 +2219,11 @@ class AnalyzeWindow:
         return x, y, values
 
     @in_view(3)
-    def plot_inout(self, s, genes, imputed, scale, values):
+    def plot_inout(self, s, genes, imputed, scale, values, discrete):
+        """`genes`: the box's entries (a gene, or arithmetic on genes), `values` theirs in each run cell; `discrete`: all are whole counts."""
         v = self.v
         own = v.own
-        continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
+        continuous = not discrete
         roc = self.var_io_plot.get() == "roc"
         zero = 0.0                                                   # (no expression: 0 on both scales, as log2(1 + 0) = 0)
         drop_zero = self.var_io_zero.get()
@@ -2096,7 +2242,7 @@ class AnalyzeWindow:
         for g_i, (g, vals) in enumerate(zip(genes, values)):
             ok = np.isfinite(vals)
             if drop_zero:
-                ok &= vals > zero
+                ok &= vals != zero
             for j, (name, mask) in enumerate(ins):
                 if many:
                     color = colors[(k if each else g_i) % len(colors)]
@@ -2121,7 +2267,7 @@ class AnalyzeWindow:
         unit = units(imputed, scale, own)
         groups_text = "-".join(re.sub(r"\s+", "", v.circle_text(u)) for u in s["units"])[:60]
         self.plot_level = None
-        self.plot_genes = list(genes) + ["ROC" if roc else "in-vs-out", groups_text]
+        self.plot_genes = [g.replace("*", "x").replace("/", "-over-") for g in genes] + ["ROC" if roc else "in-vs-out", groups_text]
         self.plot_groups = None
         self.plot_property = None
         self.plot_scale = None if roc else scale
@@ -2132,7 +2278,7 @@ class AnalyzeWindow:
             if not n:
                 lines.append(f"{label}: no cells")
                 continue
-            lin = np.exp2(x) - 1.0 if scale == "log" else x
+            lin = np.sign(x) * (np.exp2(np.abs(x)) - 1.0) if scale == "log" else x
             facts = f"{float((x > zero).mean() * 100.0):.1f}% > 0, mean {float(lin.mean()):.3g}, median {float(np.median(lin)):.3g}"
             text = f"{label}: {n:,} cells, {facts}"
             legend[label] = f"{label} ({n:,} cells)" + ("" if roc else f"\n{facts}")
@@ -2158,7 +2304,7 @@ class AnalyzeWindow:
                     continue
                 px, py, thresholds = self.roc_points(x, b)
                 handles.append(ax.plot(px, py, color=color, linewidth=1.6, label=legend.get(label, label), zorder=3)[0])
-                lin_t = np.exp2(thresholds) - 1.0 if scale == "log" else thresholds
+                lin_t = np.sign(thresholds) * (np.exp2(np.abs(thresholds)) - 1.0) if scale == "log" else thresholds
                 rows.append(pd.DataFrame({"curve": label, f"threshold ({units(imputed, 'linear', own)})": lin_t,
                                           "% of other cells at or above": px, "% of circled cells at or above": py}))
             self.table = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()

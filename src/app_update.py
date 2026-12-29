@@ -109,8 +109,23 @@ def repo_root(start=None):
 def check(root):
     """Returns the one-line summaries of the changes waiting on GitHub (newest first; empty: up to date)."""
     if _is_clone(root):
-        return _git_check(root) if git_exe() else _clone_check_without_git(root)
-    return _zip_check(root)
+        changes = _git_check(root) if git_exe() else _clone_check_without_git(root)
+    else:
+        changes = _zip_check(root)
+    if changes:
+        LAST_FOUND[:] = changes
+    return changes
+
+
+LAST_FOUND = []          # what check() last found waiting in this run: the automatic update's restart question lists it as what is new
+
+CHANGES_SHOWN = 12       # (how many the questions list; then how many more there are)
+
+
+def changes_text(changes):
+    """The changes as a list with bullets, newest first, for a question."""
+    more = len(changes) - CHANGES_SHOWN
+    return "\n".join("  \u2022 " + line for line in changes[:CHANGES_SHOWN]) + (f"\n  ... and {more} more" if more > 0 else "")
 
 
 def no_pull_reason(root):
@@ -643,8 +658,8 @@ class AutoUpdate(_OnWindow):
                 pass
 
     def ask_restart(self):
-        """The update is in place: "Restart now" or "Restart later" (also Escape, or closing the question). True for now. Over the
-        window that has the input (the app's own, or a dialog of it), on its monitor."""
+        """The update is in place: what is new (LAST_FOUND), and "Restart now" or "Restart later" (also Escape, or closing the question).
+        True for now. Over the window that has the input (the app's own, or a dialog of it), on its monitor."""
         import tkinter as tk
         from tkinter import ttk
         owner = self.root.grab_current() or self.root
@@ -656,9 +671,20 @@ class AutoUpdate(_OnWindow):
         dlg.resizable(False, False)
         body = ttk.Frame(dlg, padding=16)
         body.pack(fill=tk.BOTH, expand=True)
-        ttk.Label(body, text=f"A new version of the {app} was downloaded.\n\nRestart the {app} now to use it? Unsaved changes are asked about "
-                             f"first.\nRestart later: the new version runs the next time the {app} starts.", justify=tk.LEFT,
-                  wraplength=420).pack(anchor=tk.W)
+        ttk.Label(body, text=f"A new version of the {app} was downloaded.").pack(anchor=tk.W)
+        if LAST_FOUND:
+            ttk.Label(body, text="What's new in the Brain-anatomy-tools apps:").pack(anchor=tk.W, pady=(12, 2))
+            for line in LAST_FOUND[:CHANGES_SHOWN]:             # (a row each: a long one's second line starts under its first, not under the bullet)
+                row = ttk.Frame(body)
+                row.pack(anchor=tk.W, padx=(8, 0), pady=1)
+                ttk.Label(row, text="\u2022").pack(side=tk.LEFT, anchor=tk.N)
+                ttk.Label(row, text=line, justify=tk.LEFT, wraplength=470).pack(side=tk.LEFT, padx=(5, 0))
+            more = len(LAST_FOUND) - CHANGES_SHOWN
+            if more > 0:
+                ttk.Label(body, text=f"... and {more} more").pack(anchor=tk.W, padx=(8, 0))
+        ttk.Label(body, text=f"Restart the {app} now to use it? Unsaved changes are asked about first.\n"
+                             f"Restart later: the new version runs the next time the {app} starts.", justify=tk.LEFT,
+                  wraplength=500).pack(anchor=tk.W, pady=(12, 0))
         answer = []
 
         def pick(now):
@@ -795,8 +821,7 @@ class UpdateCheck(_OnWindow):
         self.hook("found", changes)
         if not changes:
             return self.finish(newest_text(self.folder))
-        shown = "\n".join("  \u2022 " + line for line in changes[:12]) + (f"\n  ... and {len(changes) - 12} more" if len(changes) > 12 else "")
-        news = f"{len(changes)} new change{'s' if len(changes) != 1 else ''} on GitHub:\n\n{shown}\n\n"
+        news = f"{len(changes)} new change{'s' if len(changes) != 1 else ''} on GitHub:\n\n{changes_text(changes)}\n\n"
         reason = no_pull_reason(self.folder)
         if reason:                                      # (a git clone, and no git: what is new, and how to get it)
             return self.finish(news + reason)

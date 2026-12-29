@@ -1643,6 +1643,111 @@ class CCFBrowser:
         self.root.after(100, self.poll_work)
         self.root.after(200, self.start_atlas)
         self.root.protocol('WM_DELETE_WINDOW', self.close)
+        self.update_changes = []       # what the check at launch found new on GitHub
+        self.update_check = self.update_error = None
+        if not getattr(sys, 'frozen', False):       # (a packaged program is not a folder from GitHub: nothing to update)
+            import app_update
+            app_update.watch_for_update(self.root, self.updates_found)
+
+    # ---- updates (app_update.py does them, for all the apps; what is this browser's own is here)
+    def show_update(self, text=None, command=None):
+        """The button at the bottom right that says there is an update, or what became of it; None: no button (nothing new)."""
+        if text is None:
+            self.update_button.pack_forget()
+            return
+        self.update_button.configure(text=text, command=command or (lambda: None))
+        self.update_button.state(['!disabled'] if command else ['disabled'])
+        self.update_button.pack(side='right', padx=(8, 0), before=self.slice_label)     # (first: the slider gives way, not the button)
+
+    def show_update_idle(self):
+        n = len(self.update_changes)
+        self.show_update(f"Update available ({n} change{'s' if n != 1 else ''})" if n else None,
+                         lambda: self.check_for_update(self.update_changes))
+
+    def updates_found(self, changes):
+        """The check at launch found newer commits: the button says so and, with "Download updates automatically" on (one setting for all the
+        apps), they are downloaded and the restart offered (app_update.AutoUpdate)."""
+        import app_update
+        self.update_changes = changes
+        if self.update_check is not None and self.update_check.active:
+            return                                          # (the user's own check is under way)
+        self.show_update_idle()
+        if not app_update.auto_update_enabled():
+            return
+
+        def status(text):
+            if text is None:
+                self.show_update_idle()
+            else:
+                self.show_update(text, None if text == "Updating..." else self.restart)
+
+        def failed(text):
+            self.update_error = text
+            self.show_update(app_update.AUTO_FAILED_LABEL, lambda: self.check_for_update(self.update_changes))
+        app_update.AutoUpdate(self.root, {
+            "busy": lambda: self.update_check is not None and self.update_check.active, "blocked": self.update_blocked,
+            "status": status, "keep_open": self.unsaved_paint, "restart": self.restart, "failed": failed, "app": "CCF browser"}).start()
+
+    def update_blocked(self):
+        """Whether the automatic update must wait: something is loading or being saved, Settings is open, or a dialog or question has the input."""
+        if self.busy_label or (self.settings_window is not None and self.settings_window.winfo_exists()):
+            return True
+        try:
+            if self.root.grab_current() is not None:
+                return True
+        except (tk.TclError, KeyError):                     # (KeyError: a window tkinter did not make, e.g. a drop-down list)
+            return True
+        if sys.platform == 'win32':                         # (Windows' own message and file boxes: they disable the window they are over)
+            import ctypes
+            user32 = ctypes.windll.user32
+            return not user32.IsWindowEnabled(user32.GetAncestor(self.root.winfo_id(), 2))
+        return False
+
+    def unsaved_paint(self):
+        """Why not to offer a restart now, or None: painted changes that are not saved would be lost."""
+        return "there are painted changes that are not saved" if self.edit_version != self.saved_version or self.overlay_count else None
+
+    def check_for_update(self, changes=None):
+        """Check for updates (Settings, or the button at the bottom right): what is new, and on a yes downloads it and offers to restart.
+        changes: those already found. After a failed automatic update, it first says why."""
+        import app_update
+
+        def parent():
+            return self.settings_window if self.settings_window is not None and self.settings_window.winfo_exists() else self.root
+        if self.update_error:
+            error, self.update_error = self.update_error, None
+            again = messagebox.askyesno("Update failed", error + "\n\nTry the update again now?", icon='warning', parent=parent())
+            self.show_update_idle()
+            if not again:
+                return
+        if self.update_check is None:
+            def busy(label, updating):
+                if label is None:
+                    self.show_update_idle()
+                else:
+                    self.show_update(label or "Update available")
+
+            def found(new_changes):
+                self.update_changes = new_changes
+
+            def keep_open():
+                why = self.unsaved_paint()
+                return why and f"The CCF browser is not restarted now: {why}."
+            self.update_check = app_update.UpdateCheck(self.root, "CCF browser", {
+                "busy": busy, "found": found, "parent": parent, "keep_open": keep_open, "restart": lambda over: self.restart()})
+        self.update_check.start(changes)
+
+    def restart(self):
+        """Close (which asks about unsaved changes: No leaves the browser as it is) and start again, for an update."""
+        if self.busy_label:
+            self.message.configure(text="Still busy; try again when it finishes.")
+            return
+        self.close()
+        try:
+            self.root.winfo_exists()
+        except tk.TclError:                                 # (closed)
+            import app_update
+            app_update.relaunch()
 
     # ---- recent files of the CSV boxes
     RECENT_CSV_MAX = 12
@@ -1774,6 +1879,7 @@ class CCFBrowser:
         self.slice_label.pack(side='left')
         self.scrollbar = tk.Scrollbar(bottom, orient='horizontal', command=self.on_scrollbar)
         self.scrollbar.pack(side='left', fill='x', expand=True)
+        self.update_button = ttk.Button(bottom)          # (shown when there is an update: see show_update)
 
         self.canvas = tk.Canvas(root, bg='#181818', highlightthickness=0, cursor='crosshair')
         self.canvas.pack(fill='both', expand=True)
@@ -2696,6 +2802,14 @@ class CCFBrowser:
             "The CCF does not define it; the default follows the IBL atlas convention, and sources differ by a few "
             "hundred um, so enter your lab's values. The info window then also gives positions relative to bregma "
             "(AP + anterior, DV + dorsal).")).grid(row=1, column=0, columnspan=7, sticky='w', pady=(6, 0))
+        if not getattr(sys, 'frozen', False):
+            import app_update
+            update_box = ttk.LabelFrame(body, text="Updates", padding=8)
+            update_box.pack(fill='x', pady=(12, 0))
+            auto_var = tk.BooleanVar(window, app_update.auto_update_enabled())
+            ttk.Checkbutton(update_box, text="Download updates automatically (all the Brain-anatomy-tools apps on this computer)", variable=auto_var,
+                            command=lambda: app_update.set_auto_update(auto_var.get())).pack(side='left')
+            ttk.Button(update_box, text="Check for updates", command=self.check_for_update).pack(side='right')
         status = ttk.Label(body, textvariable=self.settings_status, foreground='#7a3b00')
         status.pack(anchor='w', pady=(8, 0))
 

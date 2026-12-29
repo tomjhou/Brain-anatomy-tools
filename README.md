@@ -32,7 +32,7 @@ The first time each app starts, it will do a lot of setting up: it first install
 
 ## 1. XLEF viewer
 
-A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Zeiss `.czi` files, Olympus `.vsi` files and ImageJ TIFFs):
+A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, also views Zeiss `.czi` files, Olympus `.vsi` files, `.jpx` section stacks (NeuroInfo or the Section Assembler) and ImageJ TIFFs):
 
 - **Open experiments quickly**, even large ones on a network drive or in OneDrive: it reads only at the resolution needed for the current view.
   It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.
@@ -65,7 +65,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   too, fainter the more planes away they are. A histogram shows the cells' sizes, or how bright each channel is inside
   them: drag its limits to fade those too small, too large or too dim, and delete them all at once.
 - **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
-- **Save back into LAS X's own files**, (`.lif` and `.czi` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too.)
+- **Save back into LAS X's own files**, (`.lif`, `.czi` and `.jpx` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too. For a `.jpx`, pick which sections to copy, with or without the blank borders around them. File > Subtract channels on a `.jpx` writes a new `.jpx` with the subtracted channel added, or in place of the original one, for NeuroInfo.)
 
 To open an experiment, use File > Open, or drag its `.xlef` file onto the window.
 

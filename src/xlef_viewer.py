@@ -6,10 +6,10 @@ view of a 680 MB image reads a few tens of MB. OneDrive/SharePoint data: a file 
 of it is read, so the list marks such images and the viewer asks before opening one.
 
 Also opens, read only: a LAS X .lif (see load_lif), and an Olympus cellSens / VS200 .vsi, each scanned region of the slide an image (see
-load_vsi and vsi_reader; needs the slideio package), or a Zeiss .czi (the same way; see czi_reader, needs czifile); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
+load_vsi and vsi_reader; needs the slideio package), or a Zeiss .czi (the same way; see czi_reader, needs czifile), or a .jpx stack of sections (NeuroInfo's or the Section Assembler's: see jpx_reader); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
 laid over it (see XlefViewer.load_rois).
 
-Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.czi | file.tif]
+Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.czi | file.jpx | file.tif]
 
 Metadata used: <Frame File=...> per channel (and z), ChannelScalingInfo (LAS X contrast), WideFieldChannelInfo UserDefName (channel
 names), DimensionDescription (size, pixel size). Test headless: build XlefViewer(), root.withdraw(), patch canvas.winfo_width/height,
@@ -89,7 +89,9 @@ import app_update          # (the Update menu)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import czi_reader           # (Zeiss .czi files, read with czifile)
-import czi_to_xlef          # (a .czi saved as an .xlef: see XlefViewer.save_as_xlef)
+import czi_to_xlef          # (a .czi or .jpx saved as an .xlef: see XlefViewer.save_as_xlef)
+import jpx_reader           # (.jpx stacks of sections, NeuroInfo's or the Section Assembler's)
+import jpx_add_channel      # (such a stack written anew with a subtracted channel: see XlefViewer._make_jpx)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
@@ -656,7 +658,7 @@ class ImageEntry:
         self.lif_block = None    # its data block, when it is an image in a .lif (or a pyramid level in a .lifext; see load_lif)
         self.read_only = False   # from a .lif: shown, never written (changes made in the viewer are only for viewing)
         self.vsi = None          # (.vsi path, scene index) when it is a scanned region of an Olympus .vsi, or a scene of a Zeiss .czi (read only;
-                                 # see load_vsi). What is said of a .vsi below goes for a .czi too, unless `czi` is asked
+                                 # see load_vsi). What is said of a .vsi below goes for a .czi and a .jpx too, unless `czi` or `jpx` is asked
         self.tiff = None         # (path, 0) when it is a TIFF opened by itself, as ImageJ saves one (read only; see load_tiff)
         self.sidecar = None      # a .vsi's or TIFF's: the file next to it that its edits are saved in, as they can't go into it (see write_vsi_edits)
 
@@ -675,10 +677,20 @@ class ImageEntry:
         return self.vsi is not None and czi_reader.is_czi(self.vsi[0])
 
     @property
+    def jpx(self):
+        """A section of a .jpx stack."""
+        return self.vsi is not None and jpx_reader.is_jpx(self.vsi[0])
+
+    @property
+    def slide_kind(self):
+        """What kind of file a .vsi's (.czi's, .jpx's) image is in, to say."""
+        return "Zeiss .czi" if self.czi else ".jpx" if self.jpx else "Olympus .vsi"
+
+    @property
     def whole_blocks(self):
         """A pixel read at a step stands for its whole block of step x step pixels (a .vsi); else for the one at the block's top-left
-        corner (every step-th pixel of a TIFF, and the levels of a .czi: see czi_reader)."""
-        return self.vsi is not None and not self.czi
+        corner (every step-th pixel of a TIFF, and the levels of a .czi or .jpx: see czi_reader)."""
+        return self.vsi is not None and not self.czi and not self.jpx
 
     @property
     def ann_um(self):
@@ -1119,6 +1131,8 @@ def count_images(path, _seen=None):
         return 1
     if czi_reader.is_czi(path):
         return czi_reader.count(path)[0]
+    if jpx_reader.is_jpx(path):
+        return jpx_reader.count(path)[0]
     seen = set() if _seen is None else _seen
     key = os.path.normcase(os.path.abspath(path))
     if key in seen:
@@ -1152,6 +1166,8 @@ def pyramid_note(path, n_images):
     try:
         if czi_reader.is_czi(path):
             k = czi_reader.count(path)[1]
+        elif jpx_reader.is_jpx(path):
+            k = jpx_reader.count(path)[1]
         elif path.lower().endswith(".lif"):
             groups = _lif_header(os.path.splitext(path)[0] + ".lifext")[0].findall("ChildrenOf")
             k = sum(1 for g in groups if any("_pmd_" in (e.get("Name") or "") for e in g.findall("Element")))
@@ -1198,12 +1214,12 @@ def storage_notes(entries, path):
     download it), and whether LAS X made pyramids (see pyramid_note). A list of lines."""
     shown = [e for e in entries if e.width and e.files]
     n = len(shown)
-    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "czi": [], "ij": []}
+    kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "czi": [], "jpx": [], "ij": []}
     for e in shown:
         raw = e.lif_block is not None or any(isinstance(p, RawPlane) for p in e.pages.values())
-        kinds["czi" if e.czi else "vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
+        kinds["czi" if e.czi else "jpx" if e.jpx else "vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
     names = {"raw": "raw data (.lof / .lif)", "ome": "OME-TIFF (all channels in one file)", "tiff": "separate TIFFs (one per channel and layer)",
-             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "czi": "Zeiss .czi (one file)",
+             "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "czi": "Zeiss .czi (one file)", "jpx": ".jpx (one file: JPEG 2000, which loses a little)",
              "ij": "one TIFF (all its channels and layers)"}
     present = [k for k in kinds if kinds[k]]
     lines = []
@@ -1228,6 +1244,8 @@ def storage_notes(entries, path):
         lines.append("Compression: not checked (the files are online-only)")
     if n and len(kinds["vsi"]) == n:            # (a .vsi has its own pyramid, in its .ets files; LAS X's kind is not asked about)
         lines.append("Pyramids: yes (the .vsi's own)")
+    elif n and len(kinds["jpx"]) == n:
+        lines.append("Pyramids: yes (the .jpx's own)")
     elif n and len(kinds["czi"]) == n:
         k = sum(1 for e in shown if e.vsi_pyramid)
         lines.append("Pyramids: " + ("yes (the .czi's own)" if k == n else f"{k} of {n} (the .czi's own)" if k else "none"))
@@ -1482,7 +1500,7 @@ def _read_text(path):
 def _write_text(path, new_text, bom):
     """Write a LAS X file the careful way: a copy of it as it was before the viewer first changed it is kept next to it (BACKUP_SUFFIX),
     and the new text goes to a temporary file first, which then replaces the old one. Returns the backup's path."""
-    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".czi", ".ets", ".tif", ".tiff")):
+    if path.lower().endswith((".lif", ".lifext", ".lof", ".vsi", ".czi", ".jpx", ".ets", ".tif", ".tiff")):
         raise ValueError(f"{os.path.basename(path)} is read only here")       # (never written into: see ImageEntry.read_only)
     path = _real_case(path)          # (so that the file keeps its name exactly as it is: LAS X's references are lower case)
     backup =next((path + s for s in OLD_BACKUP_SUFFIXES if os.path.exists(path + s)), path + BACKUP_SUFFIX)
@@ -2524,8 +2542,8 @@ def load_vsi(path):
     """An Olympus cellSens / VS200 .vsi as a FolderEntry, as load_lif gives a .lif: an ImageEntry for each scanned region (scene) of
     the slide, its channels named as in cellSens and with the contrast (display limits) set there, colored by their names (see
     vsi_reader.lut_for). Read only. Its pixels are read with slideio (see vsi_reader), from the .ets files next to it.
-    Or a Zeiss .czi, each scene an image, in ZEN's colors and contrast (see czi_reader)."""
-    reader = czi_reader if czi_reader.is_czi(path) else vsi_reader
+    Or a Zeiss .czi, each scene an image, in ZEN's colors and contrast (see czi_reader); or a .jpx, each section one (see jpx_reader)."""
+    reader = czi_reader if czi_reader.is_czi(path) else jpx_reader if jpx_reader.is_jpx(path) else vsi_reader
     if not reader.available():
         raise RuntimeError(reader.MISSING)
     project = FolderEntry(os.path.splitext(os.path.basename(path))[0])
@@ -2702,13 +2720,13 @@ def without_repeats(entry, annotations):
 
 
 def load_experiment(path):
-    """The .xlef (or .lif, see load_lif; an Olympus .vsi or a Zeiss .czi, see load_vsi; or a TIFF, see load_tiff) as a FolderEntry (its images and
+    """The .xlef (or .lif, see load_lif; an Olympus .vsi, a Zeiss .czi or a .jpx, see load_vsi; or a TIFF, see load_tiff) as a FolderEntry (its images and
     sub-folders)."""
     if imagej_tiff.is_tiff(path):
         return load_tiff(path)
     if path.lower().endswith(".lif"):
         return load_lif(path)
-    if path.lower().endswith((".vsi", ".czi")):
+    if path.lower().endswith((".vsi", ".czi", ".jpx")):
         return load_vsi(path)
     entry = load_entry(path)
     if isinstance(entry, FolderEntry):
@@ -5292,6 +5310,7 @@ class XlefViewer:
         self.subtract_pair = None    # the names of the (base, adjustment) channels last picked in Subtract channels, this session
         self.subtract_amount = 0.0   # and the amount
         self.subtract_job = self.subtract_thread = None     # a channel being made, if any (see subtract_channels)
+        self.jpx_job = self.jpx_thread = None               # a .jpx being written with a new channel, if any (see _make_jpx)
         self.xlef_job = self.xlef_thread = None             # a .lif being saved as an .xlef, if any (see save_as_xlef)
         self.canvas_message = ""
         self.thumbs_go = threading.Event()      # cleared while a chosen image loads: the thumbnail thread waits, so the image comes first
@@ -6172,7 +6191,7 @@ class XlefViewer:
             messagebox.showinfo("ImageJ ROIs", "Open the image they belong to first, then drop the ROI files on it.", parent=self.root)
             return False
         if entry.side_source is None or not entry.ann_um or not entry.width:
-            messagebox.showinfo("ImageJ ROIs", f"ImageJ ROIs can be laid over a TIFF, a Zeiss .czi or an Olympus .vsi image, but {entry.name} is "
+            messagebox.showinfo("ImageJ ROIs", f"ImageJ ROIs can be laid over a TIFF, a Zeiss .czi, a .jpx or an Olympus .vsi image, but {entry.name} is "
                                 + ("in a LAS X experiment, whose files have no place for them." if entry.side_source is None
                                    else "an image without a size or pixel size."), parent=self.root)
             return False
@@ -6463,6 +6482,9 @@ class XlefViewer:
         if self.xlef_job is not None and not asked and not messagebox.askyesno(
                 "Quit", "A file is being saved as .xlef. Stop that and quit? (What has been written is taken back.)", parent=self.root):
             return
+        if self.jpx_job is not None and not asked and not messagebox.askyesno(
+                "Quit", "A new .jpx is being written. Stop that and quit? (What has been written is taken back.)", parent=self.root):
+            return
         jobs = [what for what, _, _ in self.analysis.jobs()]
         if jobs and not asked and not messagebox.askyesno("Quit", f"The viewer is busy {jobs[0]}. Stop that and quit?", parent=self.root):
             return
@@ -6477,6 +6499,9 @@ class XlefViewer:
             for t in self.subtract_job.tasks:
                 if t not in self.subtract_job.kept:
                     channel_subtract.take_back(t)
+        if self.jpx_job is not None:                   # (likewise, once the section it is at is compressed)
+            self.jpx_job.cancel.set()
+            self.jpx_thread.join(40)
         if self.xlef_job is not None:                  # (likewise)
             self.xlef_job.cancel.set()
             self.xlef_thread.join(10)
@@ -6510,7 +6535,7 @@ class XlefViewer:
                 return {"images": "", "pyramid": "", "when": "(drive not found)"}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
             if (czi_reader.is_czi(path) and not czi_reader.available()
-                    or path.lower().endswith((".czi", ".lif", ".vsi")) and is_online_only(path)):    # (looking into it would download it)
+                    or path.lower().endswith((".czi", ".jpx", ".lif", ".vsi")) and is_online_only(path)):    # (looking into it would download it)
                 return {"images": "", "pyramid": "", "when": when}
             n = count_images(path)
             return {"images": str(n), "pyramid": pyramid_note(path, n), "when": when}
@@ -6537,8 +6562,8 @@ class XlefViewer:
     def _ask_open_file(self, details):
         return ask_open_file(
             self.root, self.settings["recent_files"], title="Open a Leica experiment", noun="experiment",
-            filetypes=[("Leica, Zeiss, Olympus or TIFF", "*.xlef *.xlif *.lif *.czi *.vsi *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
-                       ("Zeiss ZEN", "*.czi"), ("Olympus cellSens", "*.vsi"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
+            filetypes=[("Leica, Zeiss, Olympus, JPX or TIFF", "*.xlef *.xlif *.lif *.czi *.vsi *.jpx *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
+                       ("Zeiss ZEN", "*.czi"), ("Olympus cellSens", "*.vsi"), ("Section stack (NeuroInfo, Section Assembler)", "*.jpx"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
             columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False),
                      ("folder", "Folder", 420, "w", True), ("when", "Modified", 130, "w", False)],
             details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None,
@@ -6559,11 +6584,12 @@ class XlefViewer:
                     self._pending_rois(pid)
                 return
         kind = os.path.splitext(path)[1].lower()
-        if offer_copy and kind in (".lif", ".czi"):       # (saved as an .xlef before, see save_as_xlef: that copy can be edited)
+        if offer_copy and kind in (".lif", ".czi", ".jpx"):       # (saved as an .xlef before, see save_as_xlef: that copy can be edited)
             copy_path = self._xlef_copy_of(path)
             if copy_path:
                 pick = ask_choice(self.root, "Open the .xlef copy?",
                                   (f"This {kind} was saved as an .xlef, which can be edited and opens more quickly:\n\n{copy_path}" if kind == ".lif"
+                                   else f"This .jpx was saved as an .xlef, which zooms in more quickly:\n\n{copy_path}" if kind == ".jpx"
                                    else f"This .czi was saved as an .xlef, which can have new channels made:\n\n{copy_path}"),
                                   [("Open the .xlef", "xlef"), (f"Open the {kind}" + (" (read only)" if kind == ".lif" else ""), "lif")])
                 if pick is None:
@@ -6573,7 +6599,7 @@ class XlefViewer:
                     self.pending_rois.pop(os.path.normcase(path), None)
                     self.open_xlef(copy_path, offer_pyramids=offer_pyramids)
                     return
-        if (imagej_tiff.is_tiff(path) or czi_reader.is_czi(path)) and needs_asking_all([path]) and not messagebox.askokcancel(
+        if (imagej_tiff.is_tiff(path) or czi_reader.is_czi(path) or jpx_reader.is_jpx(path)) and needs_asking_all([path]) and not messagebox.askokcancel(
                 "Download from OneDrive?", f"{os.path.basename(path)} is online-only: opening it downloads all of it "
                 f"({size_text(os.path.getsize(path))}).", parent=self.root):
             self.pending_rois.pop(os.path.normcase(path), None)
@@ -7048,13 +7074,14 @@ class XlefViewer:
     def subtract_channels(self, entry=None, edit=None):
         """File > Subtract channels, or a section's right-click: pick two of its channels and how much of one to take from the other, with
         a preview, then make the new channel (in this section, or in all of its project with these two channels). None: the section shown.
+        A .jpx's go, all of them, into a new .jpx (see _make_jpx).
         edit: a channel made so before, to be made anew in its place."""
         title = "Subtract channels"
         entry = entry or (self.img.entry if self.img is not None else None)
         if entry is None:
             messagebox.showinfo(title, "Open a section first.", parent=self.root)
             return
-        for busy, what in ((self.subtract_job, "A channel is being added already."), (self.pyramid_job, "Pyramids are being made: wait until "
+        for busy, what in ((self.subtract_job, "A channel is being added already."), (self.jpx_job, "A .jpx is being written already."), (self.pyramid_job, "Pyramids are being made: wait until "
                                                                                        "they are done.")):
             if busy is not None:
                 messagebox.showinfo(title, what, parent=self.root)
@@ -7069,8 +7096,113 @@ class XlefViewer:
         if i is not None:                   # (the sections with such a channel, which can be made anew)
             at = [(e, channel_subtract.channel_at(entry, i, e)) for e in others]
             others = [e for e, k in at if k is not None and e.channels[k].derived is not None and not self._built_in(e, e.channels[k])]
-        self.subtract_dialog = channel_subtract.SubtractDialog(self, entry, others, self._make_subtracted, i)
+        self.subtract_dialog = channel_subtract.SubtractDialog(self, entry, others, self._make_jpx if entry.jpx else self._make_subtracted, i)
         return self.subtract_dialog
+
+    def _make_jpx(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None, had=0):
+        """The channel picked in the dialog (as for _make_subtracted), for a .jpx's sections (`entries`: all of them): ask whether it is one
+        more or takes the base channel's place, and where to; then write the new .jpx in the background, and offer to open it."""
+        path, title = entries[0].vsi[0], "Save as a new .jpx"
+        why = channel_subtract.files_why_not(entries[0], (), is_online_only)
+        if why is not None:
+            messagebox.showinfo(title, f"The new .jpx can't be made: {why}.", parent=self.root)
+            return
+        try:
+            picked = JpxChannelDialog(self.root, path, entries[0].channels[base[0]].name, name).result
+        except (OSError, ValueError) as e:
+            messagebox.showerror(title, f"{os.path.basename(path)} can't be read:\n\n{e}", parent=self.root)
+            return
+        if picked is None:
+            return
+        replace, color = picked
+        stack = jpx_reader.stack(path)
+        why = jpx_add_channel.why_not(stack, replace)
+        if why is not None:
+            messagebox.showinfo(title, f"The new .jpx can't be made: {why}.", parent=self.root)
+            return
+        stem = re.sub(r'[<>:"/\\|?*]+', "_", f"{os.path.splitext(os.path.basename(path))[0]} - {name}").rstrip(" .")
+        same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))       # noqa: E731
+        while True:
+            out = filedialog.asksaveasfilename(parent=self.root, title=title, initialdir=os.path.dirname(os.path.abspath(path)), initialfile=stem,
+                                               defaultextension=".jpx", filetypes=[("Section stack", "*.jpx")])
+            if not out:
+                return
+            if not out.lower().endswith(".jpx"):
+                out += ".jpx"
+                if os.path.exists(out) and not messagebox.askyesno(title, f"{out} is there already. Replace it?", parent=self.root):
+                    continue
+            if not any(same(out, q) for q in [path, *(p["path"] for p in self.projects.values())]):
+                break
+            messagebox.showinfo(title, f"{os.path.basename(out)} is open here: give the new stack another name.", parent=self.root)
+        need = jpx_add_channel.needed_bytes(stack, replace)
+        try:
+            free = shutil.disk_usage(os.path.dirname(os.path.abspath(out))).free
+        except OSError:
+            free = None
+        if free is not None and free < need:
+            messagebox.showerror(title, f"There may not be enough room on that drive: the new stack takes up to {size_text(need)}, and "
+                                        f"{size_text(free)} is free.", parent=self.root)
+            return
+        job = jpx_add_channel.Job(path, out, base[0], adjust[0], amount, name, color, {e.vsi[1]: b for e, b in zip(entries, backgrounds)},
+                                  shifts[0] if shifts else (0, 0), replace, entries[0].channels[base[0]].max_value)
+        self._run_jpx_job(job)
+
+    def _run_jpx_job(self, job):
+        """Run a jpx_add_channel.Job in a thread, with a window that shows how far it has got."""
+        title, state = "Save as a new .jpx", {"error": None, "stopped": False}
+
+        def work():
+            try:
+                job.run()
+            except (jpx_add_channel.Cancelled, channel_subtract.Cancelled):
+                state["stopped"] = True
+            except MemoryError:
+                state["error"] = "there is not enough memory free (a section takes some 12 GB while it is compressed): close other programs"
+            except Exception as e:
+                state["error"] = e
+        self.jpx_job, self.jpx_thread = job, threading.Thread(target=work, daemon=True)
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Writing a new .jpx")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        label = ttk.Label(body, text="Starting ...", width=74)
+        label.pack(anchor=tk.W)
+        bar = ttk.Progressbar(body, length=500, maximum=1000)
+        bar.pack(fill=tk.X, pady=(8, 8))
+        note = ttk.Label(body, text="The original .jpx is not changed. Stopping takes back what has been written.", style="Muted.TLabel")
+        note.pack(anchor=tk.W)
+        ttk.Button(body, text="Cancel", command=job.cancel.set).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
+        dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
+        started = time.monotonic()
+        self.jpx_thread.start()
+
+        def clock(s):
+            return f"{int(s) // 60}:{int(s) % 60:02d}"
+
+        def poll():
+            seconds = time.monotonic() - started
+            if self.jpx_thread.is_alive():
+                bar["value"] = 1000 * job.done / job.total
+                left = f", about {clock(seconds * (job.total - job.done) / job.done)} left" if job.done >= 1 else ""
+                label.config(text="Stopping, once this section is done ..." if job.cancel.is_set() else f"{job.where}   ({clock(seconds)}{left})")
+                self.root.after(200, poll)
+                return
+            dlg.destroy()
+            self.jpx_job = self.jpx_thread = None
+            if state["stopped"]:
+                self.status.config(text="Stopped; no new .jpx was made")
+            elif state["error"] is not None:
+                self.status.config(text="The new .jpx was not made")
+                messagebox.showerror(title, f"The new .jpx could not be made (what was written is taken back):\n\n{state['error']}", parent=self.root)
+            else:
+                self.status.config(text=f"Wrote {os.path.basename(job.out_path)} in {clock(seconds)}")
+                if ask_choice(self.root, "New .jpx saved", f"Saved in {clock(seconds)} ({size_text(os.path.getsize(job.out_path))}):\n\n{job.out_path}\n\n"
+                              "Open it now?", [("Open it", "open"), ("Not now", None)]) == "open":
+                    self.open_xlef(job.out_path)
+        poll()
 
     def _make_subtracted(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None,
                          had=0):
@@ -7323,17 +7455,19 @@ class XlefViewer:
         return root is not None and root.read_only and not root.vsi and not root.tiff
 
     def _xlef_source(self, pid):
-        """What project `pid` is, if it can be saved as an .xlef: ".lif" or ".czi"; else None."""
+        """What project `pid` is, if it can be saved as an .xlef: ".lif", ".czi" or ".jpx"; else None."""
         if self._is_lif_project(pid):
             return ".lif"
         project = self.projects.get(pid, {})
-        return ".czi" if project.get("root") is not None and czi_reader.is_czi(project["path"]) else None
+        if project.get("root") is None:
+            return None
+        return ".czi" if czi_reader.is_czi(project["path"]) else ".jpx" if jpx_reader.is_jpx(project["path"]) else None
 
     def save_as_xlef_command(self):
-        """File > Save as .xlef...: for the .lif or .czi of the selected row, or the only experiment open."""
+        """File > Save as .xlef...: for the .lif, .czi or .jpx of the selected row, or the only experiment open."""
         pid = self._pyramid_project()
         if pid is None or self._xlef_source(pid) is None:
-            messagebox.showinfo("Save as .xlef", "Open a .lif or .czi file, and select it or one of its images, first.", parent=self.root)
+            messagebox.showinfo("Save as .xlef", "Open a .lif, .czi or .jpx file, and select it or one of its images, first.", parent=self.root)
             return
         self.save_as_xlef(pid)
 
@@ -7383,7 +7517,7 @@ class XlefViewer:
     def save_as_xlef(self, pid):
         """Ask where (the folder to put the copy's own new folder in, see _ask_xlef_target), then save .lif project `pid` as an .xlef
         there (see lif_to_xlef), in the background, with a window to show how far it has got; then write into the copy what was
-        changed while viewing the .lif, and offer to open it. A .czi likewise (see czi_to_xlef)."""
+        changed while viewing the .lif, and offer to open it. A .czi likewise (see czi_to_xlef), and a .jpx, whose sections to copy are asked first."""
         if self.xlef_job is not None:
             messagebox.showinfo("Save as .xlef", "A file is being saved as .xlef already.", parent=self.root)
             return
@@ -7398,12 +7532,19 @@ class XlefViewer:
                 self._open_copy_instead(pid, copy_path)
             if pick != "again":
                 return
+        trim, need = False, None
+        if kind == ".jpx":
+            picked = JpxCopyDialog(self.root, path, entries, self._selected_entries(pid)).result
+            if picked is None:
+                return
+            entries, trim, need = picked
         target = self._ask_xlef_target(path)
         if target is None:
             return
         xlef, folder = target
         try:
-            need = lif_to_xlef.needed_bytes(path) if kind == ".lif" else czi_to_xlef.needed_bytes([czi_to_xlef.picture(e) for e in entries])
+            if need is None:
+                need = lif_to_xlef.needed_bytes(path) if kind == ".lif" else czi_to_xlef.needed_bytes([czi_to_xlef.picture(e) for e in entries])
             where = folder
             while not os.path.isdir(where) and os.path.dirname(where) != where:     # (the nearest folder there is: the new one isn't yet)
                 where = os.path.dirname(where)
@@ -7418,17 +7559,19 @@ class XlefViewer:
         seconds = need / XLEF_COPY_RATE
         time_text = "a minute or two" if seconds < 90 else f"roughly {max(2, round(seconds / 60))} minutes"
         edits = self._viewing_edits(pid)
-        if kind == ".czi":
+        if kind in (".czi", ".jpx"):
             outlines = sum(a.kind in ("polygon", "polyline") for e in entries for a in e.annotations)
             message = (f"This writes a copy of \"{name}\" as an .xlef experiment, in this folder:\n\n{folder}\n\n"
                        f"{'Each of its ' + str(len(entries)) + ' images' if len(entries) != 1 else 'Its image'} is written as uncompressed TIFF files, at full resolution, with a pyramid: about "
-                       f"{size_text(need)} of disk space (the .czi is {size_text(os.path.getsize(path))}) and {time_text}.\n\n"
-                       "The .czi itself is not changed. In the copy, new channels can be made (File > Subtract channels). Names, colors, "
+                       f"{size_text(need)} of disk space (the {kind} is {size_text(os.path.getsize(path))}) and {time_text}.\n\n"
+                       + ("These are the .jpx's pictures: turned to fit the stack, and compressed with a little loss. For exact measurements of "
+                          "brightness, use the original scans.\n\n" if kind == ".jpx" else "") +
+                       f"The {kind} itself is not changed. In the copy, new channels can be made (File > Subtract channels). Names, colors, "
                        "contrast, flips, annotations and marked cells go along; the microscope's settings do not."
                        + (f"\n\n{outlines} ImageJ outline{'s' * (outlines != 1)} can't go along: LAS X's files have no place for them."
                           if outlines else "")
                        + ("\n\nOnly what is shown is copied: the first of the time points (or angles, ...)."
-                          if czi_reader.slide(path).others else ""))
+                          if kind == ".czi" and czi_reader.slide(path).others else ""))
         else:
             message = (f"This writes a copy of \"{name}\" as an .xlef experiment, in this folder:\n\n{folder}\n\n"
                        f"Every image's pixels are copied into TIFF files, as LAS X saves an .xlef (LAS X's reduced copies too), so it takes "
@@ -7439,17 +7582,32 @@ class XlefViewer:
                           if edits else ""))
         if ask_choice(self.root, "Save as .xlef?", message, [("Save as .xlef", "save"), ("Cancel", None)]) != "save":
             return
-        self._run_save_as_xlef(pid, xlef)
+        self._run_save_as_xlef(pid, xlef, entries if kind == ".jpx" else None, trim)
 
-    def _run_save_as_xlef(self, pid, xlef_path):
+    def _selected_entries(self, pid):
+        """The images of project `pid` selected in the list (those in the folders selected, too; none, if the project itself is)."""
+        mine, out = self._entries_of(pid), []
+        for item in self.tree.selection():
+            if item in mine:
+                out.append(mine[item])
+        return out
+
+    def _run_save_as_xlef(self, pid, xlef_path, entries=None, trim=False):
         """Save the .lif (or .czi) as an .xlef in a thread and show a window with the progress and a Cancel button; when done, write the viewing
-        edits into the copy and offer to open it in place of the .lif."""
+        edits into the copy and offer to open it in place of the .lif. entries, trim: a .jpx's sections to copy, and whether without the blank
+        canvas around them."""
         state = {"done": 0, "total": 0, "name": "", "finished": False, "result": None, "error": None}
         lif_path, kind = self.projects[pid]["path"], self._xlef_source(pid)
         progress = lambda d, t, n: state.update(done=d, total=t, name=n)
-        if kind == ".czi":
-            entries = list(self._entries_of(pid).values())       # (as they are at the end, should the project be closed meanwhile)
-            job = czi_to_xlef.Job(lif_path, [czi_to_xlef.picture(e) for e in entries], progress=progress, xlef_path=xlef_path)
+        if kind in (".czi", ".jpx"):
+            entries = entries or list(self._entries_of(pid).values())       # (as they are at the end, should the project be closed meanwhile)
+            for e in entries if trim else ():
+                if e.cells is None:             # (those saved beside it, not read yet: the trimming leaves them in)
+                    try:
+                        e.cells = e.cells_saved = cells.read(cells.cells_path(e), (e.width, e.height))
+                    except (OSError, ValueError):
+                        pass                    # (said at the end: see _copy_viewing_edits)
+            job = czi_to_xlef.Job(lif_path, [czi_to_xlef.picture(e, trim) for e in entries], progress=progress, xlef_path=xlef_path)
         else:
             entries = None
             job = lif_to_xlef.Job(lif_path, progress=progress, xlef_path=xlef_path)
@@ -7514,7 +7672,7 @@ class XlefViewer:
                 self.status.config(text="Saving as .xlef stopped; nothing was kept")
                 return
             self._remember_xlef_copy(lif_path, state["result"])
-            failed = self._copy_viewing_edits(pid, job.written, entries) if entries or pid in self.projects else []
+            failed = self._copy_viewing_edits(pid, job.written, entries, getattr(job, "crops", {})) if entries or pid in self.projects else []
             self.status.config(text=f"Saved as .xlef in {clock(seconds)}")
             if failed:
                 messagebox.showerror("Save as .xlef", f"The copy was made, but these changes made while viewing the {kind} could not be "
@@ -7527,10 +7685,11 @@ class XlefViewer:
                 self._open_copy_instead(pid, state["result"])
         poll()
 
-    def _copy_viewing_edits(self, pid, written, scenes=None):
+    def _copy_viewing_edits(self, pid, written, scenes=None, crops={}):
         """Write what was changed while viewing .lif project `pid` into the images' new .xlif files (written: the .lif's UniqueIDs ->
         those files, see lif_to_xlef.Job). The list of what failed. scenes: a .czi's images, instead: all of what they show now is written,
-        changed or not (their edits may have been saved, beside the .czi), into the files of their scenes' numbers."""
+        changed or not (their edits may have been saved, beside the .czi), into the files of their scenes' numbers. crops: {scene: the
+        (x, y, w, h) of it that was copied}: what is marked on it moves along."""
         failed = []
         for e in self._viewing_edits(pid).values() if scenes is None else scenes:
             target = written.get(e.vsi[1] if scenes is not None else getattr(e, "ref_uuid", "") or "")
@@ -7540,6 +7699,13 @@ class XlefViewer:
             steps = []
             everything = scenes is not None
             notes = [a for a in e.annotations if a.kind not in ("polygon", "polyline")] if everything else e.annotations   # (see write_annotations)
+            x0, y0, cw, ch = crops.get(e.vsi[1] if everything else None) or (0, 0, e.width, e.height)
+            size = cw, ch
+            if (x0, y0, cw, ch) != (0, 0, e.width, e.height) and notes:
+                k = (e.ann_um or 0) * 1e-6              # (annotations are placed from the image's middle, in metres)
+                notes = copy.deepcopy(notes)
+                for a in notes:
+                    a.set_pose((a._f("transTransX") - (x0 + cw / 2 - e.width / 2) * k, a._f("transTransY") - (y0 + ch / 2 - e.height / 2) * k))
             if everything:
                 steps.append(("the name", lambda: write_element_name(target, e.name)))
             if notes if everything else e.annotations_changed:
@@ -7548,7 +7714,7 @@ class XlefViewer:
                 steps.append(("color maps", lambda: write_luts(target, [c.lut for c in e.channels])))
             if e.contrast_changed or everything:
                 steps.append(("contrast", lambda: write_contrast(target, [(c.black, c.white) for c in e.channels],
-                                                                 [c.max_value for c in e.channels])))
+                                                                 _saved_tops(target) if crops else [c.max_value for c in e.channels])))
             if (e.flipped or e.rotated) if everything else e.flip_changed:
                 steps.append(("flip", lambda: write_flip(target, e.flipped, e.rotated)))
             if e.channel_names_changed or everything:
@@ -7556,8 +7722,10 @@ class XlefViewer:
             if e.cells or e.cells is None:          # (those saved beside the .lif, too: a file of their own beside the copy)
                 def copy_cells():
                     marked = e.cells if e.cells is not None else cells.read(cells.cells_path(e), (e.width, e.height))
+                    if marked and (x0 or y0):
+                        marked = [c.changed(out={z: p - (x0, y0) for z, p in c.out.items()}) for c in marked]
                     if marked:
-                        cells.write(target + cells.SUFFIX, marked, (e.width, e.height), [c.name for c in e.channels])
+                        cells.write(target + cells.SUFFIX, marked, size, [c.name for c in e.channels])
                 steps.append(("cells", copy_cells))
             for what, step in steps:            # (each run here, before the next image: the lambdas use this one's e and target)
                 try:
@@ -7575,7 +7743,7 @@ class XlefViewer:
         """Close .lif project `pid` (nothing in it is saved: it is only read) and open its .xlef copy, offered pyramids as any .xlef
         opened is (a .lif can't have them made: it never was). A .czi's unsaved edits (which go beside it) are asked about first."""
         if pid in self.projects:
-            self.close_project(pid, ask=self._xlef_source(pid) == ".czi")
+            self.close_project(pid, ask=self._xlef_source(pid) in (".czi", ".jpx"))
             if pid in self.projects:            # (cancelled)
                 return
         self.open_xlef(xlef_path)
@@ -7730,6 +7898,8 @@ class XlefViewer:
         self._projects_changed()
         if czi_reader.is_czi(path):
             czi_reader.forget(path)             # (else it could not be moved or deleted while the viewer runs)
+        elif jpx_reader.is_jpx(path):
+            jpx_reader.forget(path)             # (gigabytes, once zoomed in)
 
     def _label_item(self, item):
         """An image's or folder's name in the list: its name (a cloud after an image with online-only files), a red * after it (see _place_unsaved_mark) while it has
@@ -7981,7 +8151,7 @@ class XlefViewer:
         root = self.projects[pid].get("root")
         if root is None or not root.read_only:
             return self.projects[pid]["name"]
-        return self.projects[pid]["name"] + (("   (.czi)" if czi_reader.is_czi(self.projects[pid]["path"]) else "   (.vsi)") if root.vsi else "   (TIFF)" if root.tiff else "   (.lif: read only)")   # (a .vsi's
+        return self.projects[pid]["name"] + (f"   ({os.path.splitext(self.projects[pid]['path'])[1].lower()})" if root.vsi else "   (TIFF)" if root.tiff else "   (.lif: read only)")   # (a .vsi's
         # or TIFF's edits: in its sidecar)
 
     def _grid_rows_all(self):
@@ -12492,7 +12662,7 @@ class XlefViewer:
                         f"{' and more' if n_del > 5 else ''}. Their files go to the Recycle Bin (on a network drive, which has "
                         f"none: into a \"Deleted by XLEF viewer\" folder in the experiment's folder)." if n_del else ""))
             kinds = " and ".join(k for k, there in (("TIFF", any(e.tiff for _, e in side)), ("Olympus .vsi", any(e.whole_blocks for _, e in side)),
-                                                   ("Zeiss .czi", any(e.czi for _, e in side)))
+                                                   ("Zeiss .czi", any(e.czi for _, e in side)), (".jpx", any(e.jpx for _, e in side)))
                                  if there)
             vsi_note = (f"The edits of {len(side)} image{'s' * (len(side) != 1)} in {kinds} files go into a small file next to each "
                         f"(named like it, ending in {VSI_EDITS_SUFFIX}); the image file itself is never changed." if side else "")
@@ -12963,7 +13133,7 @@ class XlefViewer:
             if pyramid is not None:
                 add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])
             entry = self.entries[item]
-            reason = "a channel is being added" if self.subtract_job is not None else channel_subtract.why_not(entry)
+            reason = "a channel is being added" if self.subtract_job is not None else "a .jpx is being written" if self.jpx_job is not None else channel_subtract.why_not(entry)
             add_menu_entry(menu, "Subtract channels (new channel)" + (f" ({reason})" if reason else "..."),
                            lambda: self.subtract_channels(entry), reason is None)
         pid = self._project_of(item)
@@ -13220,9 +13390,9 @@ class XlefViewer:
         parent = self.tree.parent(item)
         container = self._container(parent)
         if entry is not None and entry.vsi:
-            messagebox.showinfo("Can't delete", f"This is a scanned region of {'a Zeiss .czi' if entry.czi else 'an Olympus .vsi'} file, which this "
+            messagebox.showinfo("Can't delete", f"This is a {'section' if entry.jpx else 'scanned region'} of {'an' if entry.whole_blocks else 'a'} {entry.slide_kind} file, which this "
                                                 "viewer never changes."
-                                                + ("\n\nFile > Save as .xlef makes a copy that can be edited." if entry.czi else ""),
+                                                + ("\n\nFile > Save as .xlef makes a copy that can be edited." if entry.czi or entry.jpx else ""),
                                 parent=self.root)
             return
         if entry is not None and entry.tiff:
@@ -14530,10 +14700,191 @@ class LutChooser:
 
 PYRAMID_MENU = "Make pyramids for the selected experiment..."
 SAVE_XLEF_MENU = "Save as .xlef..."
-SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef (to add channels)..."}
+SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef (to add channels)...", ".jpx": "Save as .xlef..."}
 XLEF_COPY_RATE = 100e6      # bytes/s copying a .lif to an .xlef beside it, for the estimate (measured 2026-11: ~110 MB/s on one hard disk)
 PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offered pyramids again when opened. You can still make them later by "
                      "right-clicking the experiment in the list, or from the File > Make pyramids menu.")
+
+
+class JpxChannelDialog:
+    """What a .jpx's new channel is to be in the new stack: one more, or in the place of the one it was made from; and its color. result:
+    (replace, (r, g, b)), or None if cancelled."""
+
+    def __init__(self, parent, path, base_name, name):
+        self.result = None
+        self.stack = stack = jpx_reader.stack(path)
+        n, name = stack.sizes[0][2], jpx_add_channel.plain_name(name)
+        used = [tuple(c) for c in stack.colors[:n]]
+        self.color = next((c for c in ((255, 0, 255), (0, 255, 255), (255, 255, 0), (255, 128, 0)) if c not in used), (255, 255, 255))
+        i = next((i for i, c in enumerate(stack.names[:n]) if c.strip() == base_name), None)
+        self.base_color = used[i] if i is not None and i < len(used) else self.color
+        dlg = self.dlg = tk.Toplevel(parent)
+        dlg.title("Save as a new .jpx")
+        dlg.transient(parent)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=f"Put \"{name}\" into the new stack:").pack(anchor=tk.W)
+        self.replace = tk.BooleanVar(dlg, False)
+        ttk.Radiobutton(body, text=f"As one more channel ({n + 1} in all)", value=False, variable=self.replace, command=self.show).pack(
+            anchor=tk.W, pady=(6, 0))
+        ttk.Radiobutton(body, text=f"In place of \"{base_name}\" ({n} channels, as now)", value=True, variable=self.replace, command=self.show).pack(
+            anchor=tk.W, pady=(2, 0))
+        row = ttk.Frame(body)
+        row.pack(anchor=tk.W, pady=(8, 0))
+        ttk.Label(row, text="Its color").pack(side=tk.LEFT)
+        self.swatch = ColorButton(row, text="      ", bd=2, cursor="hand2", command=self.pick_color)
+        self.swatch.keep_colors = True
+        self.swatch.pack(side=tk.LEFT, padx=(8, 0))
+        self.note = ttk.Label(body, wraplength=460, justify=tk.LEFT)
+        self.note.pack(anchor=tk.W, pady=(10, 0))
+        ttk.Label(body, wraplength=460, justify=tk.LEFT, style="Muted.TLabel",
+                  text="The original .jpx is not changed. Section names, pixel size, spacing and alignment go along; annotations and marked cells "
+                       "stay with the original. Align the sections first: one that is edited in the Section Assembler afterwards is "
+                       "drawn from its scan again, without this channel.").pack(anchor=tk.W, pady=(8, 0))
+        row = ttk.Frame(body)
+        row.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
+        ttk.Button(row, text="Save as...", command=self.accept).pack(side=tk.RIGHT, padx=(0, 6))
+        dlg.bind("<Return>", lambda e: self.accept())
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        self.picked = {}                     # (replace: the color picked for it)
+        self.show()
+        dlg.update_idletasks()
+        x, y = parent.winfo_rootx() + 160, parent.winfo_rooty() + 100
+        left, top, right, bottom = monitor_area(parent, x, y)
+        dlg.geometry(f"+{max(left, min(x, right - dlg.winfo_reqwidth() - 20))}+{max(top, min(y, bottom - dlg.winfo_reqheight() - 60))}")
+        dlg.grab_set()
+        parent.wait_window(dlg)
+
+    def chosen(self):
+        replace = self.replace.get()
+        return self.picked.get(replace, self.base_color if replace else self.color)
+
+    def show(self):
+        replace = self.replace.get()
+        color = "#%02x%02x%02x" % self.chosen()
+        self.swatch.config(bg=color, activebackground=color)
+        minutes = jpx_add_channel.seconds(self.stack, replace) / 60
+        n = len(self.stack.sections)
+        self.note.config(text=f"{n} section{'s' * (n != 1)}: up to {size_text(jpx_add_channel.needed_bytes(self.stack, replace))}, and "
+                              + (f"roughly {round(minutes)} minutes." if minutes >= 1.5 else "about a minute."))
+
+    def pick_color(self):
+        from tkinter import colorchooser
+        rgb, _ = colorchooser.askcolor(color="#%02x%02x%02x" % self.chosen(), parent=self.dlg, title="The new channel's color")
+        if rgb is not None:
+            self.picked[self.replace.get()] = tuple(int(v) for v in rgb)
+            self.show()
+
+    def accept(self):
+        self.result = self.replace.get(), self.chosen()
+        self.dlg.destroy()
+
+
+class JpxCopyDialog:
+    """Which sections of a .jpx to save as an .xlef, and whether without the blank canvas around them; with the room they take, exact once
+    each has been looked at (in the background). result: (entries, trim, bytes), or None if cancelled."""
+
+    def __init__(self, parent, path, entries, selected):
+        self.entries, self.result = entries, None
+        self.stack, self.boxes, self.stop = jpx_reader.stack(path), {}, threading.Event()
+        dlg = self.dlg = tk.Toplevel(parent)
+        dlg.title("Save as .xlef: which sections?")
+        dlg.transient(parent)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text="Sections to copy (Ctrl+click or Shift+click picks several):").pack(anchor=tk.W)
+        holder = ttk.Frame(body)
+        holder.pack(fill=tk.BOTH, expand=True, pady=(4, 6))
+        self.list = tk.Listbox(holder, selectmode=tk.EXTENDED, exportselection=False, width=60, height=min(max(len(entries), 4), 18))
+        bar = ttk.Scrollbar(holder, command=self.list.yview)
+        self.list.configure(yscrollcommand=bar.set)
+        bar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        for k, e in enumerate(entries):
+            self.list.insert(tk.END, f"{k + 1}.  {e.name}")
+            if not selected or len(selected) == 1 or e in selected:      # (one is always selected, being on show: then all)
+                self.list.selection_set(k)
+        row = ttk.Frame(body)
+        row.pack(fill=tk.X)
+        ttk.Button(row, text="All", width=6, command=lambda: (self.list.selection_set(0, tk.END), self.count())).pack(side=tk.LEFT)
+        ttk.Button(row, text="None", width=6, command=lambda: (self.list.selection_clear(0, tk.END), self.count())).pack(side=tk.LEFT, padx=6)
+        self.trim = tk.BooleanVar(dlg, True)
+        check = ttk.Checkbutton(body, text="Trim the blank borders", variable=self.trim, command=self.count)
+        check.pack(anchor=tk.W, pady=(8, 0))
+        Tooltip(check, "Every section of a .jpx is on a canvas of the same size, much of it empty. Trimmed, each image is only as large as its "
+                       "section, which takes less room. Not trimmed, the sections stay lined up with one another.")
+        self.note = ttk.Label(body, text="")
+        self.note.pack(anchor=tk.W, pady=(8, 0))
+        row = ttk.Frame(body)
+        row.pack(fill=tk.X, pady=(12, 0))
+        ttk.Button(row, text="Cancel", command=self.close).pack(side=tk.RIGHT)
+        self.go = ttk.Button(row, text="Next...", command=self.accept)
+        self.go.pack(side=tk.RIGHT, padx=(0, 6))
+        self.list.bind("<<ListboxSelect>>", lambda e: self.count())
+        dlg.bind("<Return>", lambda e: self.accept())
+        dlg.bind("<Escape>", lambda e: self.close())
+        dlg.protocol("WM_DELETE_WINDOW", self.close)
+        dlg.update_idletasks()
+        x, y = parent.winfo_rootx() + 160, parent.winfo_rooty() + 80
+        left, top, right, bottom = monitor_area(parent, x, y)
+        dlg.geometry(f"+{max(left, min(x, right - dlg.winfo_reqwidth() - 20))}+{max(top, min(y, bottom - dlg.winfo_reqheight() - 60))}")
+        self.thread = threading.Thread(target=self.measure, daemon=True)
+        self.thread.start()
+        self.count()
+        self.poll()
+        dlg.grab_set()
+        parent.wait_window(dlg)
+
+    def measure(self):
+        for e in self.entries:
+            if self.stop.is_set():
+                return
+            try:
+                self.boxes[e.vsi[1]] = self.stack.content_box(e.vsi[1])
+            except Exception:                        # (unreadable: the copy will say so)
+                self.boxes[e.vsi[1]] = (0, 0, e.width, e.height)
+
+    def poll(self):
+        if self.dlg.winfo_exists():
+            self.count()
+            if self.thread.is_alive() or len(self.boxes) < len(self.entries) and not self.stop.is_set():
+                self.dlg.after(200, self.poll)
+
+    def picked(self):
+        return [self.entries[k] for k in self.list.curselection()]
+
+    def size(self):
+        """(bytes the copy takes, whether that is exact by now: a section not looked at yet counts whole)."""
+        total, exact = 0, True
+        for e in self.picked():
+            p = czi_to_xlef.picture(e)
+            if self.trim.get():
+                box = self.boxes.get(e.vsi[1])
+                exact = exact and box is not None
+                p.width, p.height = box[2:] if box else (e.width, e.height)
+            total += czi_to_xlef.needed_bytes([p])
+        return total, exact
+
+    def count(self):
+        n, (total, exact) = len(self.list.curselection()), self.size()
+        self.note.configure(text=f"{n} section{'s' * (n != 1)}: {'about' if exact else 'at most'} {size_text(total)}" if n else "No section picked")
+        self.go.configure(state=tk.NORMAL if n else tk.DISABLED)
+
+    def accept(self):
+        if self.picked():
+            self.result = self.picked(), self.trim.get(), self.size()[0]
+            self.close()
+
+    def close(self):
+        self.stop.set()
+        self.dlg.destroy()
+
+
+def _saved_tops(xlif_path):
+    """The highest value of each channel an .xlif just written says (see czi_to_xlef)."""
+    return [round(float(d.get("Max"))) for d in ET.parse(xlif_path).getroot().iter("ChannelDescription")]
 
 
 def read_plane_whole(entry, z, c, progress=None):

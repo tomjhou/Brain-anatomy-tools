@@ -1,4 +1,4 @@
-"""A Zeiss .czi saved as an .xlef experiment (File > Save as .xlef), so that what works only on LAS X's files (new channels made by
+"""A Zeiss .czi (or a .jpx stack of sections) saved as an .xlef experiment (File > Save as .xlef), so that what works only on LAS X's files (new channels made by
 subtraction, ...) works on it. The .czi is only read.
 
 Laid out as lif_to_xlef lays out a .lif's copy (see its notes), with each scene an image of the experiment:
@@ -6,7 +6,11 @@ Laid out as lif_to_xlef lays out a .lif's copy (see its notes), with each scene 
 and with reduced copies, made as the pixels go by (they are read once), just as Make pyramids makes them and where it puts them:
     <name>/<name>_pyramid/Pyramid/ ...       (so the viewer decodes them as its own: see xlef_viewer.pyramid_made_here)
 The pixels are the .czi's own values, a tile's over the one before it where they overlap (as they are shown: see czi_reader). The metadata
-is new, and says only what is known: size, pixel size, z step, and each channel's name (as its dye), color map, bit depth and contrast."""
+is new, and says only what is known: size, pixel size, z step, and each channel's name (as its dye), color map, bit depth and contrast.
+
+A .jpx (NeuroInfo's or the Section Assembler's: see jpx_reader) likewise, each section an image: all of its canvas, or, trimmed, only the
+part that isn't blank (picture's crop; Job.crops says what was taken, as what is marked on the image has to move along). Its values are
+those of the .jpx, less what its compression added past the camera's highest."""
 
 import os
 import types
@@ -17,6 +21,7 @@ import numpy as np
 import tifffile
 
 import czi_reader
+import jpx_reader
 import lif_to_xlef
 import xlef_pyramids
 from lif_to_xlef import Cancelled           # noqa: F401  (raised by run)
@@ -24,9 +29,15 @@ from lif_to_xlef import Cancelled           # noqa: F401  (raised by run)
 BAND_ROWS = 2048                # rows read at a time, about (a scan's tiles are 2040 high)
 
 
-def picture(entry):
-    """What of a .czi's ImageEntry the copy is made from, as it is now (the viewer's own object may change while the copy is made)."""
-    return types.SimpleNamespace(index=entry.vsi[1], name=entry.name, width=entry.width, height=entry.height, nz=entry.nz,
+def picture(entry, trim=False):
+    """What of a .czi's (or .jpx's) ImageEntry the copy is made from, as it is now (the viewer's own object may change while the copy is
+    made). trim: leave out the blank canvas around a .jpx's section (but nothing with a marked cell or an annotation on it)."""
+    marked = [p for c in entry.cells or [] for p in c.out.values()] if trim else []
+    if trim and entry.ann_um:                   # (annotations: metres from the image's middle)
+        marked += [np.asarray(a.points(), float).reshape(-1, 2) * 1e6 / entry.ann_um + (entry.width / 2, entry.height / 2)
+                   for a in entry.annotations if len(a.points())]
+    keep = (np.floor(np.min([p.min(axis=0) for p in marked], axis=0)), np.ceil(np.max([p.max(axis=0) for p in marked], axis=0))) if marked else None
+    return types.SimpleNamespace(trim=trim, keep=keep, at=(0, 0), index=entry.vsi[1], name=entry.name, width=entry.width, height=entry.height, nz=entry.nz,
                                  pixel_um=entry.pixel_um, z_um=entry.z_um, dtype=np.dtype(entry.vsi_dtype),
                                  channels=[types.SimpleNamespace(name=c.name, lut=c.lut, max_value=c.max_value, black=c.black, white=c.white)
                                            for c in entry.channels])
@@ -34,6 +45,18 @@ def picture(entry):
 
 def _values(p):
     return p.width * p.height * p.nz * len(p.channels)
+
+
+def crop_box(source, p):
+    """(x, y, w, h) of a .jpx's section that is copied (see picture)."""
+    if not p.trim:
+        return 0, 0, p.width, p.height
+    x, y, w, h = source.content_box(p.index)
+    x1, y1 = x + w, y + h
+    if p.keep is not None:
+        (a, b), (c, d) = p.keep
+        x, y, x1, y1 = max(0, min(x, int(a))), max(0, min(y, int(b))), min(p.width, max(x1, int(c))), min(p.height, max(y1, int(d)))
+    return x, y, x1 - x, y1 - y
 
 
 def has_pyramid(p):
@@ -91,17 +114,26 @@ class Job(lif_to_xlef.Job):
         super().__init__(path, progress, cancel, xlef_path)
         self.pictures = list(pictures)
         self.big = []                   # names of the images with planes too big for a classic TIFF
+        self.crops = {}                 # a .jpx's section -> the (x, y, w, h) of it that was copied
 
     def _write_all(self):
-        self.total = sum(_values(p) * p.dtype.itemsize for p in self.pictures)
         self._make_dir(self.folder)
         # (its own opening of the file, and memory of tiles: the viewer's stays quick for what is on screen)
-        self.source = czi_reader.CziSlide(self.lif_path)
+        self.source = jpx_reader.Stack(self.lif_path) if jpx_reader.is_jpx(self.lif_path) else czi_reader.CziSlide(self.lif_path)
+        if isinstance(self.source, jpx_reader.Stack):
+            for p in self.pictures:
+                self.check_cancelled()
+                box = self.crops[p.index] = crop_box(self.source, p)
+                p.at, p.width, p.height = box[:2], box[2], box[3]
+        self.total = sum(_values(p) * p.dtype.itemsize for p in self.pictures)
         self.levels = xlef_pyramids.Job(self.xlef, [], None)            # (for the names and metadata of the reduced copies)
         self._unique(self.folder, os.path.basename(self.levels.folder))
         self._unique(self.folder, lif_to_xlef.META)
         refs = []
         for p in self.pictures:
+            self.check_cancelled()
+            if self.crops:
+                self._prepare(p)
             el = self._write_picture(p)
             refs.append((self.written[p.index], el.get("UniqueID")))
         top = ET.Element("Element", {"Name": os.path.basename(self.xlef), "Visibility": "1", "CopyOption": "1",
@@ -111,6 +143,15 @@ class Job(lif_to_xlef.Job):
         self._set_children(top, refs, self.folder)
         self.check_cancelled()
         self._save(self.xlef, lif_to_xlef.xml_text(top))
+
+    def _prepare(self, p):
+        """A .jpx's section, before it is written: its channels' highest value, from all its pixels (jpx_reader looked at small copies)."""
+        if self.progress is not None:
+            self.progress(self.done, self.total, p.name)
+        whole = self.source.level(p.index, 0)                   # (decoded once, for all its channels: some seconds)
+        top = jpx_reader.top_for(int(whole.max()), self.source.sizes[p.index][3])
+        for ch in p.channels:
+            ch.max_value = max(ch.max_value, top)
 
     def _write_picture(self, p):
         stem = self._unique(self.folder, lif_to_xlef.safe_name(p.name))
@@ -149,7 +190,9 @@ class Job(lif_to_xlef.Job):
             for y in range(0, p.height, rows):
                 self.check_cancelled()
                 h = min(rows, p.height - y)
-                a = self.source.read(p.index, c, z, (0, y, p.width, h))
+                a = self.source.read(p.index, c, z, (p.at[0], p.at[1] + y, p.width, h))
+                if self.crops:                                  # (the values compression took past the camera's highest)
+                    a = np.minimum(a, a.dtype.type(p.channels[c].max_value))
                 small = None
                 for k, (lw, _) in enumerate(sizes):
                     size = (lw, h >> (k + 1))

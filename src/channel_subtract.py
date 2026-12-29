@@ -13,7 +13,7 @@ nothing; only for a part of a pixel is it interpolated (Lanczos-3: a sinc tapere
 The new channel's pixels go into TIFFs of their own: full resolution beside the section's (<section>--sub01--z00.tif, uncompressed), and,
 if the section has a pyramid, a reduced copy per level beside that level's files, encoded as the level's own channels are. LAS X's files are
 not touched but for the section's .xlif, where the channel is listed in this viewer's own attachment (see xlef_viewer.add_derived_channel):
-LAS X itself doesn't show it.
+LAS X itself doesn't show it. (A .jpx's sections all get it, in a new .jpx: see jpx_add_channel, which this window hands over to.)
 
 The viewer runs as __main__, so it is not imported here (that would load it a second time): its functions are reached through the module
 that the viewer object's class is from (_viewer_module)."""
@@ -199,6 +199,8 @@ def why_not(entry):
     """None if `entry` can get a channel made by subtraction, else why not (from what is known already: no file is looked at)."""
     if entry.czi:
         return "it is in a .czi: save that as an .xlef first (File > Save as .xlef)"
+    if entry.jpx:
+        return None if len(entry.channels) > 1 else "it has only one channel"
     if entry.vsi or entry.tiff:
         return "only for sections of a LAS X experiment (.xlef)"
     if entry.read_only or entry.lif_block is not None:
@@ -214,6 +216,8 @@ def why_not(entry):
 
 def files_why_not(entry, channels, is_online_only):
     """None if every plane of these channels can be read on this computer, else why not."""
+    if entry.jpx:
+        return "its file is online-only (download it first)" if is_online_only(entry.vsi[0]) else None
     files = [entry.files.get((z, c)) for z in range(entry.nz) for c in channels]
     if not all(files) or not all(os.path.exists(f) for f in files):
         return "some of its full-resolution files are missing"
@@ -424,6 +428,7 @@ class SubtractDialog:
         self.edit = edit
         made = None if edit is None else entry.channels[edit].derived
         self.v, self.xv = viewer, _viewer_module(viewer)
+        self.jpx = entry.jpx                # (a stack that is written anew: all of its sections get the channel, or none)
         self.home, self.everyone, self.on_accept = entry, entries, on_accept       # (home: the section whose channels are listed)
         self.entries = [entry]              # those of `everyone` with both channels picked (see _find_entries)
         self.results = queue.Queue()
@@ -591,16 +596,20 @@ class SubtractDialog:
         self.everywhere = tk.BooleanVar(win, False)
         if len(entries) > 1:
             self.all_button = ttk.Radiobutton(row, value=True, variable=self.everywhere, command=self._everywhere_changed)
-            self.all_button.pack(side=tk.RIGHT)
+            if not self.jpx:
+                self.all_button.pack(side=tk.RIGHT)
             self.xv.Tooltip(self.all_button, "The same channels, amount and shift for every section of the project that has both channels. A "
                                              "section that already has a channel with the new one's name is skipped.")
-            ttk.Radiobutton(row, text="This section", value=False, variable=self.everywhere, command=self._everywhere_changed).pack(
-                side=tk.RIGHT, padx=(0, 8))
-            ttk.Label(row, text="Add it to" if edit is None else "Replace it in").pack(side=tk.RIGHT, padx=(0, 6))
+            if self.jpx:
+                ttk.Label(row, text=f"For all {len(entries)} sections of the stack").pack(side=tk.RIGHT)
+            else:
+                ttk.Radiobutton(row, text="This section", value=False, variable=self.everywhere, command=self._everywhere_changed).pack(
+                    side=tk.RIGHT, padx=(0, 8))
+                ttk.Label(row, text="Add it to" if edit is None else "Replace it in").pack(side=tk.RIGHT, padx=(0, 6))
 
         row = ttk.Frame(bottom)
         row.pack(fill=tk.X, pady=(10, 0))
-        self.accept_button = ttk.Button(row, text="Add channel" if edit is None else "Replace channel", command=self.accept)
+        self.accept_button = ttk.Button(row, text="Next..." if self.jpx else "Add channel" if edit is None else "Replace channel", command=self.accept)
         ttk.Button(row, text="Cancel", command=self.close).pack(side=tk.RIGHT)
         self.accept_button.pack(side=tk.RIGHT, padx=(0, 6))
         self.size_note = ttk.Label(row, text="", style="Muted.TLabel", wraplength=560, justify=tk.LEFT)
@@ -627,6 +636,9 @@ class SubtractDialog:
         self._channels_picked(read=False)
         self.set_amount(amount)
         self._open(entry)
+        if self.jpx and len(entries) > 1:
+            self.everywhere.set(True)
+            self._everywhere_changed()
         self.name.trace_add("write", lambda *a: self._later("name", 150, self._size_note))
         self.slider.focus_set()
         win.grab_set()
@@ -643,6 +655,8 @@ class SubtractDialog:
         return self.names.index(self.base.get()), self.names.index(self.adjust.get())
 
     def _at(self, i, entry=None):
+        if self.jpx:                        # (the same channels in every section, whatever they were renamed to here)
+            return i
         return channel_at(self.home, i, entry or (self.img.entry if self.img is not None else self.home))
 
     def _find_entries(self):
@@ -667,6 +681,8 @@ class SubtractDialog:
 
     def _targets(self):
         """The sections that the channel would be added to."""
+        if self.jpx:
+            return [] if any(map(self._has_name, self.entries)) else self.entries
         return [e for e in self.entries if not self._has_name(e)] if self.everywhere.get() else [self.img.entry]
 
     def _everywhere_changed(self):
@@ -887,6 +903,10 @@ class SubtractDialog:
         self._use_background(float(np.median(a)))
 
     def _size_note(self):
+        if self.jpx:
+            self.size_note.configure(text="Makes a new .jpx, next: this one is not changed. The contrast here is only for looking: a .jpx has no "
+                                          "place for it.")
+            return
         targets = self._targets()
         n, extra = len(targets), sum(map(extra_bytes, targets))
         had = len(self.entries) - n if self.everywhere.get() else 0
@@ -1261,6 +1281,9 @@ class SubtractDialog:
                         parent=self.win)
             return
         entries = self._targets()
+        if self.jpx and name and not entries:
+            mb.showinfo("Subtract channels", f"The stack already has a channel named \"{name}\". Give the new one another name.", parent=self.win)
+            return
         if name and not entries:
             mb.showinfo("Subtract channels", f"All {len(self.entries)} sections already have a channel named \"{name}\". Give the new one "
                         "another name, or edit the channel that is there (right-click its color swatch, above the contrast sliders).", parent=self.win)

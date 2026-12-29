@@ -30,6 +30,7 @@ import threading
 import numpy as np
 
 import czi_reader               # (a Zeiss .czi is shown the same way: describe() and read() pass it on)
+import jpx_reader               # (and a .jpx stack of sections)
 
 try:
     import slideio
@@ -153,6 +154,8 @@ def describe(path):
     max value, black, white)], ets (its .ets file, or None) and bytes (that file's size, or None). Reads only the metadata."""
     if czi_reader.is_czi(path):
         return czi_reader.describe(path)
+    if jpx_reader.is_jpx(path):
+        return jpx_reader.describe(path)
     s = _slide(path)
     volumes = _volumes(s.raw_metadata)
     infos = [_volume_info(v) for v in volumes]
@@ -329,6 +332,8 @@ def read(path, index, c, z, rect, size=None):
     plane (see EtsFile)."""
     if czi_reader.is_czi(path):
         return czi_reader.read(path, index, c, z, rect, size)
+    if jpx_reader.is_jpx(path):
+        return jpx_reader.read(path, index, c, z, rect, size)
     if z == EFI:
         ets = efi_file(path, index)
         if ets is None:

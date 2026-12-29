@@ -325,7 +325,8 @@ def resume_collector_later(widget):
 
 
 def scan_runs(folder, found=None, stopped=lambda: False):
-    """The saved runs in `folder`: [(name, path, opened: when it was last opened, or else saved, depth, parent, complete)], the most recent first. A
+    """The saved runs in `folder`: [(name, path, opened: when it was last opened, or else saved, depth, parent, complete, brain: the atlas brain it
+    was made from, a key of abc_core.DATASETS, or None if that can't be told)], the most recent first. A
     run counts as opened when it was made (the time umap_coords.csv was written) and each time it is opened after that (see abc_core.record_run_opened).
     A subfolder without umap_coords.csv is not a run (the folder of old outputs, say) and is left out. Slow on a network drive: call it from a thread.
     `found(runs, done, total)`, if given, is called (on this thread) with each folder's runs as they are known, in the order of the folders' names, the
@@ -352,7 +353,16 @@ def scan_runs(folder, found=None, stopped=lambda: False):
     return runs
 
 
-def _runs_of(name, path, opened, abc_core, depth=0, parent=None):
+def _brain_of(path):
+    """The atlas brain a project was made from (see abc_project.dataset_of), or None if it can't be read."""
+    import abc_project
+    try:
+        return abc_project.dataset_of(path)
+    except Exception:
+        return None
+
+
+def _runs_of(name, path, opened, abc_core, depth=0, parent=None, brain=None):
     """The run in the folder `path`, followed by its subsets (Analyze subset in the viewer), kept in subfolders of it, and theirs in turn, as scan_runs
     lists them; [] if it is not a run. The folder is listed once and everything read from that: each further question is a round trip to a network drive."""
     import abc_project
@@ -372,21 +382,23 @@ def _runs_of(name, path, opened, abc_core, depth=0, parent=None):
     when = lambda t: max(t, opened.get(abc_core._run_key(path), 0.0))
     made = saved(RUN_FILE)
     if made is not None:
-        runs = [(name, Path(path), when(made), depth, parent, True)]
+        if depth == 0:
+            brain = _brain_of(path)                     # (a subset is of its project's brain)
+        runs = [(name, Path(path), when(made), depth, parent, True, brain)]
         if depth < MAX_SUBSET_DEPTH:
             for e in inside.values():
                 if e.name.startswith(SUBSET_PREFIX) and e.is_dir():
-                    runs += _runs_of(e.name, e.path, opened, abc_core, depth + 1, Path(path))
+                    runs += _runs_of(e.name, e.path, opened, abc_core, depth + 1, Path(path), brain)
         return runs
     if depth:
         return []
     # A project made without a UMAP: its project file says so, and it is a finished project.
     project = saved(abc_project.PROJECT_FILE)
     if project is not None and not abc_project.has_umap(path):
-        return [(name, Path(path), when(project), 0, None, True)]
+        return [(name, Path(path), when(project), 0, None, True, _brain_of(path))]
     # No UMAP: a run that stopped before it was made. If it saved its ROIs it is listed, as unfinished, to be finished from them.
     rois = saved(ROI_FILE) if name.startswith("umap_") else None
-    return [(name, Path(path), rois, 0, None, False)] if rois is not None else []
+    return [(name, Path(path), rois, 0, None, False, _brain_of(path))] if rois is not None else []
 
 
 def recent_folders(helpers, current):
@@ -624,16 +636,57 @@ def show_dataset_info(root, chosen, abc_cache):
     close.focus_set()
 
 
+class SimpleTip:
+    """A hint that shows when the pointer rests on `widget` and goes when it leaves."""
+
+    def __init__(self, widget, text, delay_ms=400, wrap=360):
+        self.widget, self.text, self.delay, self.wrap = widget, text, delay_ms, wrap
+        self.tip, self.job = None, None
+        widget.bind("<Enter>", self.enter, add="+")
+        widget.bind("<Leave>", self.leave, add="+")
+        widget.bind("<ButtonPress>", self.leave, add="+")
+
+    def enter(self, _e=None):
+        self.cancel()
+        self.job = self.widget.after(self.delay, self.show)
+
+    def cancel(self):
+        if self.job is not None:
+            self.widget.after_cancel(self.job)
+            self.job = None
+
+    def show(self):
+        self.job = None
+        if self.tip is not None or not self.widget.winfo_exists():
+            return
+        self.tip = tk.Toplevel(self.widget)
+        self.tip.wm_overrideredirect(True)
+        tk.Label(self.tip, text=self.text, background="#ffffe0", relief="solid", borderwidth=1, wraplength=self.wrap, justify=tk.LEFT,
+                 padx=6, pady=4).pack()
+        x = self.widget.winfo_rootx()
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        self.tip.wm_geometry(f"+{x}+{y}")
+
+    def leave(self, _e=None):
+        self.cancel()
+        if self.tip is not None:
+            self.tip.destroy()
+            self.tip = None
+
+
 class RunPicker:
     """A list of the saved runs in a folder, by name to start with (a click on the Run or the Saved heading sorts by that, and again the other way
     round): click one to highlight it (the one opened most recently starts highlighted), then OK (or Enter, or a double-click) to take it; Cancel (or Escape)
     to go back. Browse... picks a run folder from anywhere else with the system's dialog. A box above the list
     narrows it to the names that hold what is typed. The dropdown at the top lists the folders used before (Other folder... adds one), and
     choosing one lists the runs in it instead, and is remembered at once, whether or not a run is then opened. `result` is the chosen run's folder
-    (a Path), or None; `opened_folder` is the last folder that could be listed (one on a drive that is not connected doesn't count)."""
+    (a Path), or None; `opened_folder` is the last folder that could be listed (one on a drive that is not connected doesn't count).
+    `brain`: the atlas brain chosen on the launch screen (a key of abc_core.DATASETS): only its projects are listed, unless "Show all projects" is ticked
+    (None: every project)."""
 
-    def __init__(self, parent, folder, helpers=None):
+    def __init__(self, parent, folder, helpers=None, brain=None):
         self.result = None
+        self.brain = brain
         self.folder = self.opened_folder = Path(folder)
         self.helpers = helpers or {}
         self.scanned = False                  # the folders have been looked into
@@ -663,6 +716,17 @@ class RunPicker:
         entry = ttk.Entry(row, textvariable=self.var_filter)
         entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(6, 0))
         self.var_filter.trace_add("write", lambda *a: self.fill())
+        self.var_all = tk.BooleanVar(top, brain is None)
+        import abc_core
+        brain_name = abc_core.DATASETS[brain].title.split(" (")[0] if brain in abc_core.DATASETS else "the chosen brain"
+        self.brain_name = brain_name
+        box = ttk.Checkbutton(row, text="Show all projects", variable=self.var_all, command=self.fill)
+        box.pack(side=tk.LEFT, padx=(12, 0))
+        if brain is None:
+            box.state(["disabled"])
+        SimpleTip(box, f"Unticked, only the projects made from {brain_name} (the brain chosen on the launch screen) are listed.\n\n"
+                       "Ticked, the projects of every brain are listed, each from another brain marked with its name. Opening one of those is not "
+                       "likely to work: choose its brain on the launch screen first.")
         frame = ttk.Frame(body)
         frame.pack(fill=tk.BOTH, expand=True)
         import tkinter.font as tkfont
@@ -823,11 +887,17 @@ class RunPicker:
         # (the projects in the sorted order, each followed by its subsets, sorted the same way: a project that matches the filter brings its subsets,
         # and a subset that matches brings the projects it is under)
         children, parent_of = {}, {}
+        self.runs_by_path = {r[1]: r for r in self.runs}
         for r in self.runs:
             children.setdefault(r[4], []).append(r)
             parent_of[r[1]] = r[4]
         show = set()
+        every = self.var_all.get() or self.brain is None
+        other = 0                                         # (the projects of other brains left out)
         for r in self.runs:
+            if not every and r[6] is not None and r[6] != self.brain:
+                other += r[3] == 0
+                continue
             if text in r[0].casefold():
                 stack = [r]
                 while stack:
@@ -835,7 +905,7 @@ class RunPicker:
                     show.add(item[1])
                     stack.extend(children.get(item[1], []))
                 up = parent_of.get(r[1])
-                while up is not None:
+                while up is not None and (every or self.runs_by_path.get(up, (None,) * 7)[6] in (None, self.brain)):
                     show.add(up)
                     up = parent_of.get(up)
         key = (lambda r: r[0].casefold()) if column == "name" else (lambda r: r[2])
@@ -848,8 +918,11 @@ class RunPicker:
                     emit(r[1])
         emit(None)
         self.tree.delete(*self.tree.get_children())
-        for i, (name, _path, saved, depth, _parent, complete) in enumerate(self.shown):
+        import abc_core
+        for i, (name, _path, saved, depth, _parent, complete, brain) in enumerate(self.shown):
             shown_name = "      " * depth + "\u21b3 " + name if depth else name           # (a subset: under its project, indented)
+            if depth == 0 and self.brain is not None and brain is not None and brain != self.brain:
+                shown_name += f"     [{abc_core.DATASETS[brain].title.split(' (')[0] if brain in abc_core.DATASETS else brain}]"
             if not complete:
                 shown_name += "     (incomplete: no UMAP yet; OK finishes it from its saved ROIs)"
             self.tree.insert("", tk.END, iid=str(i), values=(shown_name, time.strftime("%Y-%m-%d %H:%M", time.localtime(saved))),
@@ -870,6 +943,9 @@ class RunPicker:
             self.say(f"Looking for projects in\n{self.folder}\n{self.looked()}")
         elif not self.runs:
             self.say("No saved projects in this folder.\n\nChoose another folder above, or use Browse… to pick a project folder from somewhere else.")
+        elif not self.shown and other and not text:
+            self.say(f"No projects of {self.brain_name} in this folder.\n\n{other} project{'s' if other != 1 else ''} of other brains "
+                     f"{'are' if other != 1 else 'is'} hidden: tick Show all projects to see {'them' if other != 1 else 'it'}.")
         elif not self.shown:
             self.say("No project's name matches the filter.")
         else:
@@ -883,7 +959,8 @@ class RunPicker:
         if not self.runs or not self.scanned:
             self.var_status.set("")
         else:
-            self.var_status.set(f"{len(self.shown)} of {len(self.runs)} projects" if text else f"{len(self.runs)} projects, subsets under the project they were made from.")
+            hidden = f" ({other} of other brains hidden: see Show all projects)" if other else ""
+            self.var_status.set(f"{len(self.shown)} of {len(self.runs)} projects{hidden}" if text or other else f"{len(self.runs)} projects, subsets under the project they were made from.")
 
     def double_clicked(self, event):
         if not self.tree.identify_row(event.y):
@@ -1204,7 +1281,7 @@ def prompt_startup_panel_tk(out_folder, abc_cache, helpers):
         folder = committed_folder()
         if folder is None:
             return
-        picker = RunPicker(root, folder, helpers)
+        picker = RunPicker(root, folder, helpers, brain=brains.get(brain_var.get()))
         chosen_path = picker.show()
         if picker.opened_folder != folder:                  # (switched in that window, even if then cancelled: this one follows, so it opens there again)
             folder = picker.opened_folder

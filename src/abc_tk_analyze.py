@@ -621,6 +621,8 @@ class AnalyzeWindow:
         row.pack(fill=tk.X, pady=(6, 0))
         ttk.Button(row, text="Save graph", command=self.save_graph).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
         ttk.Button(row, text="Export CSV", command=self.export_csv).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(3, 0))
+        self.var_square = tk.BooleanVar(top, True)          # (the graph a square, or as wide and tall as the pane: every tab's graph)
+        ttk.Checkbutton(side, text="Keep the graph square", variable=self.var_square, command=self.square_changed).pack(anchor="w", pady=(6, 0))
         self.var_status = tk.StringVar(top, "")
         ttk.Label(side, textvariable=self.var_status, foreground="gray30", wraplength=305, justify=tk.LEFT).pack(anchor="w", pady=(10, 0))
 
@@ -1823,8 +1825,21 @@ class AnalyzeWindow:
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="In vs out")
         self.add_tab_button(len(self.tab_buttons), "In vs out")
-        ttk.Label(page, text="The main window's Mixed view: its gene, in the cells of its circled groups against the project's other cells "
+        ttk.Label(page, text="The main window's Mixed view: a gene in the cells of its circled groups against the project's other cells "
                              "(in an ROI project, only the cells in the ROIs).", foreground="gray30", wraplength=285, justify=tk.LEFT).pack(anchor="w")
+        ttk.Label(page, text="Gene, or several separated by commas (to begin with, the main window's):", foreground="gray30", wraplength=285,
+                  justify=tk.LEFT).pack(anchor="w", pady=(6, 0))
+        self.var_io_genes = tk.StringVar(top, "")
+        self.io_auto_genes = ""                 # (what the box was last filled with from the main window: while it still says that, it follows the main window)
+        self.io_genes_entry = ttk.Entry(page, textvariable=self.var_io_genes)
+        self.io_genes_entry.pack(fill=tk.X, pady=(2, 0))
+        self.io_genes_entry.bind("<Return>", lambda ev: self.analyze())
+        self.var_io_genes.trace_add("write", lambda *a: self.io_genes_entry.configure(foreground=""))
+        box = ttk.LabelFrame(page, text="Plot", padding=(6, 2))
+        box.pack(fill=tk.X, pady=(8, 0))
+        self.var_io_plot = tk.StringVar(top, "hist")
+        for value, text in (("hist", "Histogram"), ("roc", "ROC curve (% of each set's cells above a threshold)")):
+            ttk.Radiobutton(box, text=text, value=value, variable=self.var_io_plot, command=self.io_plot_changed).pack(anchor="w")
         self.var_io_what = tk.StringVar(top, "")
         ttk.Label(page, textvariable=self.var_io_what, wraplength=285, justify=tk.LEFT).pack(anchor="w", pady=(6, 0))
         box = ttk.LabelFrame(page, text="Circled groups", padding=(6, 2))
@@ -1835,8 +1850,11 @@ class AnalyzeWindow:
         box = ttk.LabelFrame(page, text="Height of the bars", padding=(6, 2))
         box.pack(fill=tk.X, pady=(8, 0))
         self.var_io_y = tk.StringVar(top, "share")
+        self.io_hist_only = []                  # (the controls only a histogram has: greyed for an ROC curve)
         for value, text in (("share", "Share of each set's cells (%)"), ("count", "Number of cells")):
-            ttk.Radiobutton(box, text=text, value=value, variable=self.var_io_y, command=self.inout_redraw).pack(anchor="w")
+            b = ttk.Radiobutton(box, text=text, value=value, variable=self.var_io_y, command=self.inout_redraw)
+            b.pack(anchor="w")
+            self.io_hist_only.append(b)
         self.var_io_zero = tk.BooleanVar(top, False)
         ttk.Checkbutton(page, text="Leave out cells with no expression (0)", variable=self.var_io_zero, command=self.inout_redraw).pack(anchor="w", pady=(8, 0))
         row = ttk.Frame(page)
@@ -1845,6 +1863,7 @@ class AnalyzeWindow:
         self.var_io_bins = tk.StringVar(top, str(self.INOUT_BINS))
         e = ttk.Entry(row, textvariable=self.var_io_bins, width=5)
         e.pack(side=tk.LEFT, padx=(4, 0))
+        self.io_hist_only.append(e)
         e.bind("<Return>", lambda ev: self.inout_redraw())
         e.bind("<FocusOut>", lambda ev: self.inout_redraw())
         row = ttk.Frame(page)
@@ -1897,9 +1916,9 @@ class AnalyzeWindow:
         v = self.v
         if v.mode != "hybrid":
             return "The main window is not showing Mixed: choose Mixed in Color by, with a gene and groups to circle."
-        names = core.parse_gene_names(v.var_gene.get().strip())
-        if len(names) != 1:
-            return "Enter one gene in the main window's Gene box." if not names else "Mixed shows one gene: keep one in the main window's Gene box."
+        names = self.io_gene_names()
+        if not names:
+            return "Enter a gene in the box above (or in the main window's Gene box)."
         rings = getattr(v, "rings", None)
         if rings is None or not rings["units"]:
             return "Enter one or more groups to circle in the main window."
@@ -1911,16 +1930,34 @@ class AnalyzeWindow:
         inside = np.zeros(len(hit), np.int32)
         for j, u in enumerate(on):
             inside[hit == units.index(u) + 1] = j + 1
-        return {"gene": names[0], "imputed": bool(v.has_imputed and v.var_hybrid_imputed.get()), "units": on, "inside": inside, "outside": hit == 0,
+        return {"genes": names, "imputed": bool(v.has_imputed and v.var_hybrid_imputed.get()), "units": on, "inside": inside, "outside": hit == 0,
                 "lut": {u: hexcolor(rings["lut"][units.index(u) + 1]) for u in on}, "off": len(units) - len(on)}
 
+    def io_gene_names(self):
+        """The genes of the tab's box (empty: the main window's)."""
+        typed = self.var_io_genes.get().strip()
+        return list(dict.fromkeys(core.parse_gene_names(typed if typed else self.v.var_gene.get().strip())))
+
+    def io_follow_main(self):
+        """The box shows the main window's gene, unless something else was typed in it."""
+        main = ", ".join(core.parse_gene_names(self.v.var_gene.get().strip()))
+        if self.var_io_genes.get().strip() == self.io_auto_genes and main != self.io_auto_genes:
+            self.var_io_genes.set(main)
+            self.io_auto_genes = main
+
+    def io_plot_changed(self):
+        for w in self.io_hist_only:
+            w.state(["disabled"] if self.var_io_plot.get() == "roc" else ["!disabled"])
+        self.inout_redraw()
+
     def inout_labels(self):
+        self.io_follow_main()
         s = self.inout_setup()
         if isinstance(s, str):
             self.var_io_what.set(s)
             return
         groups = ", ".join(f"{self.v.circle_text(u)} ({int((s['inside'] == j + 1).sum()):,})" for j, u in enumerate(s["units"]))
-        self.var_io_what.set(f"Gene: {s['gene']}" + (" (imputed)" if s["imputed"] else "") + f"\nIn: {groups}\nOut: the other {int(s['outside'].sum()):,} cells"
+        self.var_io_what.set(f"Gene{'s' if len(s['genes']) > 1 else ''}: {', '.join(s['genes'])}" + (" (imputed)" if s["imputed"] else "") + f"\nIn: {groups}\nOut: the other {int(s['outside'].sum()):,} cells"
                              + (f"\n({s['off']} circled group{'s' if s['off'] > 1 else ''} switched off: left out of both)" if s["off"] else ""))
 
     @shows_working
@@ -1943,22 +1980,25 @@ class AnalyzeWindow:
             if not imputed and not v.has_counts:
                 self.var_status.set("No raw counts on this dataset (layers['counts'] missing).")
                 return
-            _cols, resolved, missing = core.resolve_gene_names(source, [s["gene"]])
-            if missing:
-                self.var_status.set(f"{s['gene']} is not in the {'imputed' if imputed else 'standard'} dataset.")
-                return
-            gene = resolved[0]
+            _cols, resolved, missing = core.resolve_gene_names(source, s["genes"])
         else:
-            gene = s["gene"]
+            known = {str(g).lower(): str(g) for g in v.own.gene_names}
+            resolved = [known[n.lower()] for n in s["genes"] if n.lower() in known]
+            missing = [n for n in s["genes"] if n.lower() not in known]
+        if missing:
+            self.io_genes_entry.configure(foreground="red")
+            self.var_status.set(f"Not found in the {'imputed' if imputed else 'standard'} dataset: {', '.join(missing)}.")
+            return
+        genes = list(dict.fromkeys(resolved))
         scale = self.var_io_scale.get()
-        key = (gene, imputed, scale)
 
-        def plot(vals):
-            self.io_last = (s, gene, imputed, scale, vals)
+        def plot():
+            self.io_last = (s, genes, imputed, scale, [self.io_values[(g, imputed, scale)] for g in genes])
             self.plot_inout(*self.io_last)
 
-        if key in self.io_values:
-            plot(self.io_values[key])
+        need = [g for g in genes if (g, imputed, scale) not in self.io_values]
+        if not need:
+            plot()
             return
         if v.busy:
             self.var_status.set("The viewer is busy reading something: try again in a moment.")
@@ -1966,13 +2006,15 @@ class AnalyzeWindow:
 
         def done(res):
             if isinstance(res, BaseException):
-                self.var_status.set(f"Could not read {gene}: {res}")
+                self.var_status.set(f"Could not read {', '.join(need)}: {res}")
                 return
-            self.io_values[key] = res
-            plot(res)
+            for g, vals in res.items():
+                self.io_values[(g, imputed, scale)] = vals
+            plot()
 
-        self.var_status.set(f"Reading {gene}...")
-        if not v.job(f"Reading {gene}...", lambda: v.read_run_gene(gene, imputed, scale), done):
+        what = ", ".join(need)
+        self.var_status.set(f"Reading {what}...")
+        if not v.job(f"Reading {what}...", lambda: {g: v.read_run_gene(g, imputed, scale) for g in need}, done):
             self.var_status.set("The viewer is busy reading something: try again in a moment.")
 
     @shows_working
@@ -2015,27 +2057,57 @@ class AnalyzeWindow:
         except Exception:
             return None, None
 
+    ROC_POINTS = 2000                           # (the most points of an ROC curve drawn and exported: the rest are on the lines between them)
+
+    @staticmethod
+    def roc_points(a, b):
+        """An ROC curve of `a` (the circled groups' cells) against `b` (the other cells): (x, y, thresholds), x the % of b's cells and y the % of a's
+        cells with a value of the threshold or more, from the highest threshold (0, 0) to the lowest (100, 100)."""
+        values = np.unique(np.concatenate([a, b]))[::-1]
+        a_s, b_s = np.sort(a), np.sort(b)
+        y = (len(a) - np.searchsorted(a_s, values, side="left")) / len(a) * 100.0
+        x = (len(b) - np.searchsorted(b_s, values, side="left")) / len(b) * 100.0
+        x, y, values = np.r_[0.0, x], np.r_[0.0, y], np.r_[np.inf, values]
+        if len(x) > AnalyzeWindow.ROC_POINTS:
+            keep = np.unique(np.linspace(0, len(x) - 1, AnalyzeWindow.ROC_POINTS).round().astype(int))
+            x, y, values = x[keep], y[keep], values[keep]
+        return x, y, values
+
     @in_view(3)
-    def plot_inout(self, s, gene, imputed, scale, vals):
+    def plot_inout(self, s, genes, imputed, scale, values):
         v = self.v
         own = v.own
         continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
-        ok = np.isfinite(vals)
+        roc = self.var_io_plot.get() == "roc"
         zero = 0.0                                                   # (no expression: 0 on both scales, as log2(1 + 0) = 0)
-        if self.var_io_zero.get():
-            ok &= vals > zero
+        drop_zero = self.var_io_zero.get()
+        many = len(genes) > 1
         each = self.var_io_split.get() == "each" and len(s["units"]) > 1
-        sets = []                                                     # (name, color, values: the groups in clear colors, the other cells gray)
+        merged = each and many and not roc                            # (a histogram of several genes: their circled groups together, or it is unreadable)
+        each = each and not merged
         if each:
-            for j, u in enumerate(s["units"]):
-                sets.append((v.circle_text(u), self.INOUT_COLORS[j % len(self.INOUT_COLORS)], vals[(s["inside"] == j + 1) & ok]))
+            ins = [(v.circle_text(u), s["inside"] == j + 1) for j, u in enumerate(s["units"])]
         else:
-            sets.append((", ".join(v.circle_text(u) for u in s["units"]), self.INOUT_COLORS[0], vals[(s["inside"] > 0) & ok]))
-        out_vals = vals[s["outside"] & ok]
-        sets.append(("Other cells", "#7f7f7f", out_vals))
-        everything = np.concatenate([x for _n, _c, x in sets])
-        edges = self.hist_edges(everything, not continuous, scale, self.io_bins())
-        share = self.var_io_y.get() == "share"
+            ins = [(", ".join(v.circle_text(u) for u in s["units"]), s["inside"] > 0)]
+        colors = self.INOUT_COLORS
+        # the sets of cells drawn: (gene, label, color, values, "in" or "out"); the other cells of a gene come after its groups'
+        sets = []
+        k = 0
+        for g_i, (g, vals) in enumerate(zip(genes, values)):
+            ok = np.isfinite(vals)
+            if drop_zero:
+                ok &= vals > zero
+            for j, (name, mask) in enumerate(ins):
+                if many:
+                    color = colors[(k if each else g_i) % len(colors)]
+                    label = f"{g}: {name}" if each else g
+                else:
+                    color, label = colors[j % len(colors)], name
+                k += 1
+                sets.append((g, label, color, vals[mask & ok], "in"))
+            sets.append((g, f"{g}: other cells" if many else "Other cells", colors[g_i % len(colors)] if many else "#7f7f7f",
+                         vals[s["outside"] & ok], "out"))
+        out_of = {g: x for g, _l, _c, x, kind in sets if kind == "out"}
         fig, ax = self.fig, self.ax
         if self.cax is not None:
             self.cax.remove()
@@ -2047,57 +2119,90 @@ class AnalyzeWindow:
         self.hover_group = None
         self.home_view = None
         unit = units(imputed, scale, own)
-        self.plot_key = ("inout", scale, "share" if share else "count")
+        groups_text = "-".join(re.sub(r"\s+", "", v.circle_text(u)) for u in s["units"])[:60]
         self.plot_level = None
-        self.plot_genes = [gene, "in-vs-out", "-".join(re.sub(r"\s+", "", v.circle_text(u)) for u in s["units"])[:60]]
+        self.plot_genes = list(genes) + ["ROC" if roc else "in-vs-out", groups_text]
         self.plot_groups = None
         self.plot_property = None
-        self.plot_scale = scale
+        self.plot_scale = None if roc else scale
         self.plot_source = "imputed_genes" if imputed else "panel_genes" if own is None else None
-        table = {"bin from": edges[:-1], "bin to": edges[1:]}
         lines, legend = [], {}
-        for name, _color, x in sets:
+        for g, label, _color, x, kind in sets:
             n = len(x)
             if not n:
-                lines.append(f"{name}: no cells")
+                lines.append(f"{label}: no cells")
                 continue
             lin = np.exp2(x) - 1.0 if scale == "log" else x
-            expressing = float((x > zero).mean() * 100.0)
-            facts = f"{expressing:.1f}% > 0, mean {float(lin.mean()):.3g}, median {float(np.median(lin)):.3g}"
-            text = f"{name}: {n:,} cells, {facts}"
-            label = f"{name} ({n:,} cells)\n{facts}"
-            if name != "Other cells":
-                p, auc = self.compare_stats(x, out_vals)
+            facts = f"{float((x > zero).mean() * 100.0):.1f}% > 0, mean {float(lin.mean()):.3g}, median {float(np.median(lin)):.3g}"
+            text = f"{label}: {n:,} cells, {facts}"
+            legend[label] = f"{label} ({n:,} cells)" + ("" if roc else f"\n{facts}")
+            if kind == "in":
+                p, auc = self.compare_stats(x, out_of[g])
                 if p is not None:
-                    vs = f"vs other cells: AUC {auc:.2f}, Mann-Whitney p " + (f"{p:.2g}" if p > 0 else "< 1e-300")
-                    text += f"; {vs}"
-                    label += f"\n{vs}"
+                    vs = f"AUC {auc:.2f}, Mann-Whitney p " + (f"{p:.2g}" if p > 0 else "< 1e-300")
+                    text += f"; vs other cells: {vs}"
+                    legend[label] += f"\n{vs}" if roc else f"\nvs other cells: {vs}"
             lines.append(text)
-            legend[name] = label
-        handles = {}
-        for name, color, x in reversed(sets):                         # (the other cells first, underneath)
-            counts, _ = np.histogram(x, bins=edges)
-            heights = counts / max(len(x), 1) * 100.0 if share else counts
-            if len(x):
-                ax.stairs(heights, edges, fill=True, color=color, alpha=0.30 if name != "Other cells" else 0.35, linewidth=0)
-                handles[name] = ax.stairs(heights, edges, color=color, linewidth=1.4, label=legend.get(name, name))
-            table[f"{name}: cells"] = counts
-            table[f"{name}: % of its cells"] = counts / max(len(x), 1) * 100.0
-        self.table = pd.DataFrame(table)
-        ax.set_xlabel(f"{gene} ({unit})")
-        ax.set_ylabel("% of the set's cells" if share else "cells")
-        dropped = " (cells with 0 left out)" if self.var_io_zero.get() else ""
-        ax.set_title(f"{gene}{' (imputed)' if imputed else ''} in vs out of the circled groups{dropped}", fontsize=10)
-        shown = [handles[name] for name, _c, _x in sets if name in handles]           # (the groups first, the other cells last)
-        ax.legend(handles=shown, loc="best", fontsize=8, frameon=True, labelspacing=0.8)
+        dropped = " (cells with 0 left out)" if drop_zero else ""
+        shown_genes = ", ".join(genes)
+        if roc:
+            self.plot_key = ("inout", "roc")
+            ax.plot([0, 100], [0, 100], linestyle="--", color="#7f7f7f", linewidth=1.0, zorder=1)
+            rows = []
+            handles = []
+            for g, label, color, x, kind in sets:
+                if kind != "in":
+                    continue
+                b = out_of[g]
+                if not len(x) or not len(b):
+                    continue
+                px, py, thresholds = self.roc_points(x, b)
+                handles.append(ax.plot(px, py, color=color, linewidth=1.6, label=legend.get(label, label), zorder=3)[0])
+                lin_t = np.exp2(thresholds) - 1.0 if scale == "log" else thresholds
+                rows.append(pd.DataFrame({"curve": label, f"threshold ({units(imputed, 'linear', own)})": lin_t,
+                                          "% of other cells at or above": px, "% of circled cells at or above": py}))
+            self.table = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+            ax.set_xlim(0, 100)
+            ax.set_ylim(0, 100)
+            ax.set_xlabel("Other cells at or above the threshold (%)")
+            ax.set_ylabel("Circled groups' cells at or above the threshold (%)")
+            ax.set_title(f"{shown_genes}{' (imputed)' if imputed else ''}: ROC, in vs out of the circled groups{dropped}", fontsize=10)
+            if handles:
+                ax.legend(handles=handles, loc="lower right", fontsize=8, frameon=True, labelspacing=0.8)
+        else:
+            share = self.var_io_y.get() == "share"
+            self.plot_key = ("inout", scale, "share" if share else "count")
+            everything = np.concatenate([x for _g, _l, _c, x, _k in sets])
+            edges = self.hist_edges(everything, not continuous, scale, self.io_bins())
+            table = {"bin from": edges[:-1], "bin to": edges[1:]}
+            handles = {}
+            for g, label, color, x, kind in sorted(sets, key=lambda t: t[4] != "out"):        # (the other cells first, underneath)
+                counts, _ = np.histogram(x, bins=edges)
+                heights = counts / max(len(x), 1) * 100.0 if share else counts
+                if len(x):
+                    if kind == "in" or not many:
+                        ax.stairs(heights, edges, fill=True, color=color, alpha=0.30 if kind == "in" else 0.35, linewidth=0)
+                    handles[label] = ax.stairs(heights, edges, color=color, linewidth=1.4, linestyle="--" if kind == "out" and many else "-",
+                                               label=legend.get(label, label))
+            for _g, label, _c, x, _k in sets:                                                # (the table: each gene's groups, then its other cells)
+                counts, _ = np.histogram(x, bins=edges)
+                table[f"{label}: cells"] = counts
+                table[f"{label}: % of its cells"] = counts / max(len(x), 1) * 100.0
+            self.table = pd.DataFrame(table)
+            ax.set_xlabel(f"{'expression' if many else genes[0]} ({unit})")
+            ax.set_ylabel("% of the set's cells" if share else "cells")
+            ax.set_title(f"{shown_genes}{' (imputed)' if imputed else ''} in vs out of the circled groups{dropped}", fontsize=10)
+            shown = [handles[label] for _g, label, _c, _x, _k in sets if label in handles]     # (each gene's groups, then its other cells)
+            ax.legend(handles=shown, loc="best", fontsize=8, frameon=True, labelspacing=0.8)
+            ax.margins(x=0.02)
+            ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.25)
-        ax.margins(x=0.02)
-        ax.set_ylim(bottom=0)
         self.legend_room = False
         self.place_axes()
         self.canvas.draw()
         self.remember_view()
-        self.var_status.set(" ".join(l + "." for l in lines) + " Mean and median on the linear scale.")
+        note = " With several genes, the histogram has the circled groups together (Each on its own: use the ROC curve)." if merged else ""
+        self.var_status.set(" ".join(l + "." for l in lines) + ("" if roc else " Mean and median on the linear scale.") + note)
 
     # ---- zoom: the wheel, about the pointer; a double-click goes back (the toolbar's zoom and pan tools work as well)
 
@@ -2273,17 +2378,33 @@ class AnalyzeWindow:
             self.placeholder.remove()
             self.placeholder = None
 
+    def square_changed(self):
+        """Keep the graph square ticked or not: every tab's graph is placed again (the hidden ones too, so they are right when shown)."""
+        self.hide_hover()
+        self.save_view()
+        shown = self.view_tab
+        try:
+            for i in range(len(self.views)):
+                self.load_view(i)
+                self.place_axes()
+                self.canvas.draw_idle()
+        finally:
+            self.load_view(shown)
+
     def place_axes(self):
-        """The graph is a square, as big as the window allows: its side is the smaller of the room across and the room down (margins for the
-        labels, and at the right for a legend when there is one)."""
+        """The graph is as big as the window allows: a square (Keep the graph square), its side the smaller of the room across and the room down, or the
+        whole room (margins for the labels, and at the right for a legend when there is one)."""
         W, H = self.fig.get_size_inches() * self.fig.dpi
         grow = self.fig.dpi / 100.0                                       # (the text is bigger on a screen with scaling: so are the margins)
         left, bottom, top = 110.0 * grow, 65.0 * grow, 40.0 * grow
         right = (250.0 if self.legend_room else 30.0) * grow
+        square = self.var_square.get() if getattr(self, "var_square", None) is not None else True
         for _ in range(3):
-            side = max(min(W - left - right, H - bottom - top), 50.0)
-            y0 = bottom + (H - bottom - top - side) / 2                   # (centered up and down when the width is what limits it)
-            self.ax.set_position([left / W, y0 / H, side / W, side / H])
+            across, down = max(W - left - right, 50.0), max(H - bottom - top, 50.0)
+            if square:
+                across = down = min(across, down)
+            y0 = bottom + max(H - bottom - top - down, 0.0) / 2           # (centered up and down when the width is what limits it)
+            self.ax.set_position([left / W, y0 / H, across / W, down / H])
             try:                                                          # (then what the axes' text really takes is measured, and the margins widened to fit)
                 box = self.ax.get_tightbbox(self.canvas.get_renderer())
             except Exception:

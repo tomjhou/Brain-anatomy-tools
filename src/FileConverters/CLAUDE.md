@@ -461,8 +461,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Opening leveling with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
   by hand and applied without estimating (also again after an Apply while it is open). Estimate {"keep": true} keeps the
   tweaked rows as they are; a stopped/failed estimate puts back what there was. Page lost (SSE error > 1.5 s): main.js
-  greys everything out under #disconnected and swallows input until the news reconnects. Two pages of one Step 6 ("Show in
-  browser again"): tabs.js, BroadcastChannel 'step6-page' (per origin = per Step 6 port); the newest says "in-use" on start
+  greys everything out under #disconnected and swallows input until the news reconnects. Two pages of one Step 6 ("Open in new
+  browser tab"): tabs.js, BroadcastChannel 'step6-page' (per origin = per Step 6 port); the newest says "in-use" on start
   and older ones pause under #otherTab (preview off via detect.stopPreview, keydown swallowed in capture), "Use this tab
   instead" takes over and pauses the other. Cell editing (C or D open: state.cellsMode): edit.startEditDrag refuses, so
   the section never moves and a drag off a cell pans; #secEdit / #anchorGroup hidden and the badge off; opening C or D

@@ -1,4 +1,4 @@
-// One Step 6 page in use at a time. "Show in browser again" opens a new tab even when one is already open, and the two
+// One Step 6 page in use at a time. "Open in new browser tab" opens a new tab even when one is already open, and the two
 // would share everything kept in the Section Assembler (edits, Undo, markers, the selected section) but each have its own
 // preview and settings: two previews with different settings make the Section Assembler redo the section for each in
 // turn. So the newest page takes over: on starting it says so on a BroadcastChannel (only pages of this Step 6 hear it:

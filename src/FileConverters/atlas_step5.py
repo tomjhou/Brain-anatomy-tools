@@ -1432,7 +1432,7 @@ class StandaloneAtlasView:
         row = ttk.Frame(f)
         row.pack(fill=tk.X, pady=(14, 0))
         ttk.Button(row, text="Close (ends the session)", command=self.ask_close).pack(side=tk.RIGHT)
-        self.show_button = ttk.Button(row, text="Show in the browser again", command=self.show, state="disabled")
+        self.show_button = ttk.Button(row, text="Open in new browser tab", command=self.show, state="disabled")
         self.show_button.pack(side=tk.RIGHT, padx=(0, 6))
         ttk.Button(row, text="Settings…", command=self.open_settings).pack(side=tk.LEFT)   # (the atlas: the open page follows a change)
         self.root.protocol("WM_DELETE_WINDOW", self.ask_close)

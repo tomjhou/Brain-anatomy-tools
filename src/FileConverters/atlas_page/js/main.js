@@ -71,6 +71,12 @@ document.querySelectorAll('button[data-view]').forEach(b => b.addEventListener('
 // Ctrl+Y (or Ctrl+Shift+Z) redoes it; with C or D open Delete removes the selected cells and Esc unselects them
 window.addEventListener('keydown', e => {
   if (e.key === 'Escape') { cancelGauge(); stopAdding(); if (cellsMode()) forgetCellSelection(); }
+  // Page Up / Down with a slider or a number box last used: still the previous / next section. (A slider would take them for its own
+  // big steps: one of B's anchors slid along AP, its arrow with it.) Left first, so that a number just typed goes to the section
+  // it was typed for, and the arrow keys then move the new section, not the slider
+  if ((e.key === 'PageUp' || e.key === 'PageDown') && ['range', 'number'].includes(e.target.type) && !e.target.closest('dialog')) {
+    e.target.blur(); step(e.key === 'PageUp' ? -1 : 1); e.preventDefault(); return;
+  }
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.tagName === 'SELECT') return;
   if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)

@@ -675,7 +675,7 @@ export function startEditDrag(e) {              // true: this press edits the se
   if (row) beginLevelTweak(row);
   const pivot = row ? levelPivot(row) : editState && editState.section && editState.section.pivot;
   // (a drag on the section moves it; outside its outline, or with Shift, it turns it: fewer trips to the Shift key)
-  editDrag = { rotate: (e.shiftKey || !overSection(e)) && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId), row };
+  editDrag = { id: state.selected, rotate: (e.shiftKey || !overSection(e)) && !!pivot, last: viewPoint(e), pivot, gesture: 'd' + (++gestureId), row };
   return true;
 }
 export const editDragging = () => editDrag !== null;
@@ -699,6 +699,7 @@ export function nudgeSection(du, dv, repeat) {
 export function endEditDrag() { editDrag = null; }
 export function moveEditDrag(e) {
   const p = viewPoint(e), d = editDrag;
+  if (d.id !== state.selected) return;           // (Page Up / Down during the drag: it does not go on with the new section)
   if (d.rotate) {
     const a0 = Math.atan2(d.last[1] - d.pivot[1], d.last[0] - d.pivot[0]), a1 = Math.atan2(p[1] - d.pivot[1], p[0] - d.pivot[0]);
     let deg = (a1 - a0) * 180 / Math.PI; if (deg > 180) deg -= 360; if (deg < -180) deg += 360;

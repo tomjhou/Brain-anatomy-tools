@@ -106,6 +106,8 @@ def level_sizes(width, height):
 
 def why_not(entry, is_online_only):
     """None if `entry` (an ImageEntry) can get a pyramid, else the reason it cannot (for the list the user is shown)."""
+    if getattr(entry, "copy_of", None):
+        return "it is a copy from another project that isn't saved yet (save first)"
     if getattr(entry, "vsi", None):
         return f"it is in a {entry.slide_kind} file, which is only read here" if entry.czi or entry.jpx else "it is in an Olympus .vsi file, which has its own pyramid"
     if getattr(entry, "tiff", None):

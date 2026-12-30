@@ -20,6 +20,7 @@ import os
 import re
 import errno
 import sys
+import contextlib
 import copy
 import json
 import time
@@ -93,6 +94,7 @@ import czi_to_xlef          # (a .czi or .jpx saved as an .xlef: see XlefViewer.
 import jpx_reader           # (.jpx stacks of sections, NeuroInfo's or the Section Assembler's)
 import jpx_add_channel      # (such a stack written anew with a subtracted channel: see XlefViewer._make_jpx)
 import vsi_reader           # (Olympus cellSens .vsi files, read with slideio: see load_vsi)
+import project_copy         # (an .xlef saved as another, and sections copied into another project: see XlefViewer.save_project_as)
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
@@ -651,6 +653,14 @@ class ImageEntry:
         self.cells_error = None  # why that file couldn't be read: nothing may then be saved over it
         self.cells_changed = False           # (saved in a file of their own, for every kind of image: see cells.cells_path)
         self.stage_um = None     # (x, y) of the image's CENTRE on the microscope stage, um (its <Tile PosX/PosY>), to place it on the slide
+        self.acquired = None     # when its first exposure was (a Windows file time), if its metadata says
+        self.project_name = None  # the LAS X project it was scanned in, as its metadata says it
+        self.scanned_in = None   # the LAS X project it was scanned in, lower case, if its metadata says (an overview's: see link_slides)
+        self.slide_mark = None   # brought from another experiment: the id of the overview (slide) it is on, as written in its file (see
+                                 # write_slide); an overview's: its id there
+        self.slide_of = None     # the id of the overview it is on (an overview's: its own), or None: see link_slides
+        self.copy_of = None      # (path, name) of the project it is copied from, while it is a copy that isn't saved yet: its files are still that
+                                 # project's, and must not be written to (see XlefViewer._insert_copy)
         self.saved_name = name   # its name in the file (self.name may be a rename not saved yet)
         self.parent_file = None  # the .xlef/.xlcf whose <Children> refer to this image's .xlif (None: unknown)
         self.flipped = self.saved_flipped = False    # "Flip this section": as changed in the viewer / as in the file (see write_flip)
@@ -733,7 +743,7 @@ class ImageEntry:
 
     @property
     def unsaved(self):
-        return self.unsaved_edits or self.cells_changed
+        return self.unsaved_edits or self.cells_changed or self.copy_of is not None
 
     def cells_note(self):
         """How its cells differ from those saved, e.g. "3 deleted, 9 kept"."""
@@ -1083,6 +1093,14 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
     mine = next((at for at in element.iter("Attachment") if at.get("Name") == VIEWER_ATTACHMENT), None)
     entry.flipped = entry.saved_flipped = mine is not None and mine.get("FlipX") == "1"
     entry.rotated = entry.saved_rotated = _quarter_turns(mine)
+    entry.slide_mark = (mine.get("Slide") or None) if mine is not None else None
+    entry.project_name = (element.findtext(".//SamplePattern/ProjectName") or "").strip() or None
+    entry.scanned_in = ((mine.get("SlideProject") if mine is not None else None) or entry.project_name or "").strip().lower() or None
+    stamps = next(element.iter("TimeStampList"), None)
+    try:
+        entry.acquired = int(stamps.text.split(None, 1)[0], 16)
+    except (AttributeError, IndexError, ValueError):
+        pass
     renamed = _channel_names(mine)               # (channels renamed in this viewer: see write_channel_names)
     if renamed and len(renamed) == len(entry.channels):
         for ch, nm in zip(entry.channels, renamed):
@@ -1442,6 +1460,7 @@ def polygon_holds(pts, p):
 ANNOTATIONS_BLOCK = re.compile(r'([ \t]*)(<Attachment\b[^>]*\bName="Annotations"[^>]*?)(/>|>.*?</Attachment>)', re.S)
 BACKUP_SUFFIX = ".bak"
 OLD_BACKUP_SUFFIXES = (".before_xlef_viewer.bak",)       # (what earlier versions called it: such a backup is the original too)
+NO_SLIDE = "-"           # (ImageEntry.slide_mark of an image brought from an experiment that has no overview)
 VIEWER_ATTACHMENT = "JhouXlefViewer"     # this viewer's own <Attachment> in an image's .xlif: what LAS X has no place for (see write_flip)
 
 
@@ -1602,6 +1621,14 @@ FLIP_NOTE = ("On: flip/mirror and rotation status is saved into the section's me
              "with the files to other computers. LAS X keeps this field when it saves (tested with LAS X 6.2), but doesn't read it.\n"
              "Off: flip and rotation status are kept on this computer only, and LAS X's files are unmodified.")
 BAD_NAME_CHARS = '\\/:*?"<>|'
+
+
+def load_name(path):
+    """The <Element Name> of a LAS X file, or None."""
+    try:
+        return ET.parse(path).getroot().find("Element").get("Name")
+    except (OSError, ET.ParseError, AttributeError):
+        return None
 
 
 def with_element_name(text, new_name):
@@ -1806,6 +1833,13 @@ def write_flip(path, flipped, rotated=0):
     back; backed up (see _write_text)."""
     q = int(rotated) % 4
     return _write_viewer_attachment(path, {"FlipX": "1" if flipped else "0", "Rotate": str(q * 90), "Rotate180": "1" if q == 2 else "0"})
+
+
+def write_slide(path, slide, project=None):
+    """Write which overview (its id, or None: none) an image dragged into another experiment is on, into its .xlif, in this viewer's own
+    attachment (see write_flip): Slide="4b33168e-...". An overview's own id likewise, so that it is known to be another slide's than the one
+    the sections there are on; and `project`, the one it was scanned in, which LAS X writes in the sections' files only."""
+    return _write_viewer_attachment(path, {"Slide": slide or NO_SLIDE, **({"SlideProject": project} if project else {})})
 
 
 def _write_viewer_attachment(path, values, text=None, bom=None):
@@ -2018,23 +2052,40 @@ def _moved_text(text, old_dir, new_dir, moved):
     return re.sub(r'(\bFile=")([^"]*)(")', fix, text)
 
 
-def plan_move_image(entry, src_root, dst_container, dst_root):
+def point_at(entry, new):
+    """`entry`'s files are at new places (new: old path -> new path): it refers to them there."""
+    entry.xlif_path = new(entry.xlif_path)
+    entry.files = {k: new(f) for k, f in entry.files.items()}
+    entry.pyramid = new(entry.pyramid) if entry.pyramid else None
+    for ch in entry.channels:
+        if ch.derived is not None:
+            ch.derived["frames"] = {z: new(f) for z, f in ch.derived["frames"].items()}
+            ch.derived["levels"] = {k: {z: new(f) for z, f in fs.items()} for k, fs in ch.derived["levels"].items()}
+
+
+def plan_move_image(entry, src_root, dst_container, dst_root, taken=(), new_uuid=None):
     """Moving an image into another experiment (or folder), files and all, as a carry_out() plan: its .xlif goes to the destination's
     Metadata folder, the files beside it (channel TIFFs) to the destination's folder, LAS X's reduced copies (in the experiment's Pyramid
     folder) to the destination experiment's Pyramid folder; the references inside the moved .xlif files are rewritten for their new
-    places. src_root/dst_root: the two experiments' folders. Checked first: raises ValueError (nothing done) if a file is missing,
-    lies outside its experiment, or its new name is taken. Returns (plan, {normcase(old path): new path})."""
+    places. src_root/dst_root: the two experiments' folders. If a name is taken there (or in `taken`: normcased paths), the files named after
+    the image get another: "Section 1-2" for "Section 1", or -3, ... new_uuid: (old, new) id to write in its .xlif files, if its own is taken
+    there. Checked first: raises ValueError (nothing done) if a file is missing or lies outside its experiment. Returns (plan,
+    {normcase(old path): new path})."""
     meta = os.path.dirname(entry.xlif_path)          # (an image's .xlif: <folder>/Metadata/<name>.xlif)
     src_home = os.path.dirname(meta) if os.path.basename(meta).lower() == "metadata" else meta
     dst_home = experiment_home(dst_container)
     files = owned_files(entry.xlif_path)
     moved = {}
+    stem = os.path.splitext(os.path.basename(_real_case(entry.xlif_path)))[0]
+    made = os.path.dirname(os.path.dirname(entry.pyramid)) if pyramid_made_here(entry) else None      # (its Pyramid folder, if this viewer made it)
     for f in files:
         f = _real_case(f)
         if not os.path.exists(f):
             raise ValueError(f"{os.path.basename(f)} is missing")
         pyramid = os.path.join(src_root, "Pyramid")
-        if os.path.normcase(f).startswith(os.path.normcase(pyramid + os.sep)):
+        if made and os.path.normcase(f).startswith(os.path.normcase(made + os.sep)):       # (it stays known as such: see pyramid_made_here)
+            new = os.path.join(dst_root, os.path.basename(dst_root) + xlef_pyramids.SUFFIX, "Pyramid", os.path.relpath(f, made))
+        elif os.path.normcase(f).startswith(os.path.normcase(pyramid + os.sep)):
             new = os.path.join(dst_root, "Pyramid", os.path.relpath(f, pyramid))
         elif os.path.normcase(f).startswith(os.path.normcase(src_home + os.sep)):
             new = os.path.join(dst_home, os.path.relpath(f, src_home))
@@ -2042,15 +2093,28 @@ def plan_move_image(entry, src_root, dst_container, dst_root):
             new = os.path.join(dst_root, os.path.relpath(f, src_root))
         else:
             raise ValueError(f"{os.path.basename(f)} lies outside its experiment's folder")
-        if os.path.exists(new):
-            raise ValueError(f"{new} already exists")
         moved[os.path.normcase(f)] = new
+    in_use = lambda p: os.path.normcase(p) in taken or os.path.exists(p)        # noqa: E731
+    first, k = moved, 1
+    while any(in_use(p) for p in moved.values()) or in_use(moved[os.path.normcase(_real_case(entry.xlif_path))] + cells.SUFFIX):
+        k += 1
+        moved = {}
+        for old, new in first.items():
+            folder, base = os.path.split(new)
+            if base.lower().startswith(stem.lower()):
+                new = os.path.join(folder, f"{stem}-{k}{base[len(stem):]}")
+            elif in_use(new):                       # (not named after the image)
+                new = os.path.join(folder, f"{stem}-{k}--{base}")
+            moved[old] = new
     plan = [("mkdir", d, None) for d in sorted({os.path.dirname(n) for n in moved.values()})]
     for f in files:
         if f.lower().endswith(".xlif"):
             new = moved[os.path.normcase(_real_case(f))]
             text, _ = _read_text(f)
-            plan.append(("text", _real_case(f), _moved_text(text, os.path.dirname(f), os.path.dirname(new), moved)))
+            text = _moved_text(text, os.path.dirname(f), os.path.dirname(new), moved)
+            if new_uuid:
+                text = re.sub(re.escape(new_uuid[0]), new_uuid[1], text, flags=re.I)
+            plan.append(("text", _real_case(f), text))
     plan += [("move", _real_case(f), moved[os.path.normcase(_real_case(f))]) for f in files]
     return plan, moved
 
@@ -4013,6 +4077,8 @@ class RangeSlider(tk.Canvas):
 
     HANDLE_W = 7
     MIN_GAP = 12             # (px: the handles are drawn at least this far apart; their values may still meet)
+    NUMBER_GAP = 10          # (px, vertical: between the numbers, which are clicked to type, and the ends of the track: a handle at its end
+                             # reaches half its width into it, and a press that just misses the handle still takes it, not the number)
     typing = None            # (the level being typed, in any slider: its commit function; see edit)
 
     def __init__(self, parent, max_value, lo, hi, color, command=None, vertical=False):
@@ -4021,7 +4087,8 @@ class RangeSlider(tk.Canvas):
         super().__init__(parent, highlightthickness=0, background=bg, cursor="sb_v_double_arrow" if vertical else "sb_h_double_arrow",
                          **size)
         self.max_value, self.color, self.command, self.vertical = max_value, color, command, vertical
-        self.pad = 16 if vertical else 8        # (vertical: room for the values above and below the track)
+        self.number_h = max(16, tkfont.Font(root=self, font=("Segoe UI", 8)).metrics("linespace") + 2) if vertical else 0
+        self.pad = self.number_h + self.NUMBER_GAP if vertical else 8       # (vertical: room for the values above and below the track)
         self.active = True                      # (False: drawn grey, for a channel that is switched off; it can still be moved)
         self.lo, self.hi = lo, hi
         self.drag = None
@@ -4117,7 +4184,7 @@ class RangeSlider(tk.Canvas):
         """Vertical: "hi" for a point on the white level's number (above the track), "lo" on the black level's (below it), else None."""
         if not self.vertical:
             return None
-        return "hi" if event.y < self.pad else "lo" if event.y > self._length() - self.pad else None
+        return "hi" if event.y < self.number_h else "lo" if event.y > self._length() - self.number_h else None
 
     @staticmethod
     def _click_elsewhere(event):
@@ -4635,13 +4702,15 @@ class SlideOverview(ttk.Frame):
         self.tip = None           # (the name's note while the pointer is on an outline: [window, label, item])
         self.canvas = tk.Canvas(self, height=SLIDE_HEIGHT, background="#202020", highlightthickness=0)
         self.canvas.keep_colors = True        # (dark in both themes, like LAS X's)
+        self.title = ttk.Label(self, font=("Segoe UI", 9, "bold"))       # (which overview it is, when there are several: see set_title)
         self.canvas.pack(fill=tk.X)
+        self.canvas.bind("<Configure>", lambda e: self.title.configure(wraplength=max(e.width - 4, 60)), add="+")
         self.extent = None        # (left, top, width, height) of the overview on the stage, um
         self.boxes = []           # (item, (x0, y0, x1, y1) stage um)
         self.picture = None       # PIL image of the slide
         self.photo = None
         self.current = None
-        self.canvas.bind("<Configure>", lambda e: self.draw())
+        self.canvas.bind("<Configure>", lambda e: self.draw(), add="+")
         self.canvas.bind("<ButtonPress-1>", self._click)
         self.canvas.bind("<Motion>", self._hover)
         self.canvas.bind("<Leave>", lambda e: self._hide_tip())
@@ -4650,6 +4719,16 @@ class SlideOverview(ttk.Frame):
         self.extent, self.boxes, self.picture, self.current = extent, boxes, None, None
         self._hide_tip()
         self.draw()
+
+    def set_title(self, text):
+        """The overview's name, above it ("": none)."""
+        if text == self.title.cget("text") and bool(text) == bool(self.title.winfo_manager()):
+            return
+        self.title.configure(text=text)
+        if text:
+            self.title.pack(fill=tk.X, pady=(0, 2), before=self.canvas)
+        else:
+            self.title.pack_forget()
 
     def set_picture(self, image):
         self.picture = image
@@ -4745,23 +4824,64 @@ class PointerTip:
         self.win.destroy()
 
 
-def slide_layout(entries):
-    """For the slide overview: (overview entry, its extent (left, top, width, height) in stage um, [(item, box in stage um)]), or None
-    when the experiment has no overview image with a stage position. `entries` is {item: ImageEntry}."""
-    def extent(e):
-        w, h = e.width * e.pixel_um, e.height * e.pixel_um
-        return e.stage_um[0] - w / 2, e.stage_um[1] - h / 2, w, h
-    placed = {i: e for i, e in entries.items() if e.stage_um and e.width and e.pixel_um}
-    overviews = [e for e in placed.values() if "overview" in e.name.lower()]
-    if not overviews:
-        return None
-    ov = max(overviews, key=lambda e: e.width * e.height * e.pixel_um ** 2)
-    boxes = []
-    for item, e in placed.items():
-        if e is not ov:
-            x0, y0, w, h = extent(e)
-            boxes.append((item, (x0, y0, x0 + w, y0 + h)))
-    return ov, extent(ov), boxes
+def is_overview(e):
+    """LAS X's scan of the whole slide ("Sample Overview"), placed on the stage."""
+    return "overview" in e.name.lower() and bool(e.stage_um and e.width and e.pixel_um)
+
+
+def _stage_box(e):
+    """An image's (left, top, right, bottom) on the stage, um."""
+    w, h = e.width * e.pixel_um, e.height * e.pixel_um
+    return e.stage_um[0] - w / 2, e.stage_um[1] - h / 2, e.stage_um[0] + w / 2, e.stage_um[1] + h / 2
+
+
+BY_PROJECT = "project:"      # (ImageEntry.slide_of of an image known only by the project it was scanned in: this, then its name)
+
+
+def link_slides(entries, name=""):
+    """The experiment `name` was read: which overview each of its images is on (its slide_of: that
+    overview's id). One brought from another experiment says so in its file (slide_mark). The others are on an overview that wasn't
+    brought here: the experiment's own. If it has several, the last one taken before the image, of those the image lies on (stage
+    positions alone can't tell: those of all slides are alike). If it has one, but its images were scanned in different projects (scanned_in:
+    they were brought together before slide_mark was written), it is that of one project only: the one the experiment is named after,
+    else the one whose images were taken soonest after it, else the one of most of them; the others are known by their project's name, for when that one's overview is brought too (see on_slide)."""
+    overviews = [e for e in entries if is_overview(e)]
+    for e in overviews:
+        e.slide_of = (e.slide_mark or getattr(e, "ref_uuid", "") or e.xlif_path).lower()
+    own = sorted((e for e in overviews if not e.slide_mark), key=lambda e: -e.width * e.height * e.pixel_um ** 2)       # (the largest first)
+    rest = [e for e in entries if not is_overview(e) and not e.slide_mark]
+    projects = collections.Counter(e.scanned_in for e in rest if e.scanned_in)
+    main = next((p for p in sorted(projects, key=len, reverse=True) if name.lower().startswith(p)), None)
+    if main is None and len(projects) > 1 and own and own[0].acquired:
+        first = {p: min((e.acquired for e in rest if e.scanned_in == p and e.acquired), default=0) for p in projects}
+        main = min((p for p in first if first[p] >= own[0].acquired), key=first.get, default=None)
+    main = main or next((p for p, _ in projects.most_common(1)), None)
+    for e in entries:
+        if not is_overview(e) and e.slide_mark:
+            e.slide_of = None if e.slide_mark == NO_SLIDE else e.slide_mark.lower()
+    for e in rest:
+        on = own[0] if own and (len(own) > 1 or e.scanned_in in (None, main)) else None
+        if len(own) > 1 and e.stage_um:
+            under = [o for o in own if _stage_box(o)[0] <= e.stage_um[0] <= _stage_box(o)[2] and _stage_box(o)[1] <= e.stage_um[1] <= _stage_box(o)[3]]
+            before = [o for o in under if e.acquired and o.acquired and o.acquired <= e.acquired]
+            on = max(before, key=lambda o: o.acquired) if before else (under or own)[0]
+        e.slide_of = on.slide_of if on is not None else BY_PROJECT + e.scanned_in if e.scanned_in else None
+    for o in own:                       # (an overview's own file doesn't say its project: that of the images on it does)
+        on_it = collections.Counter(e.scanned_in for e in rest if e.scanned_in and e.slide_of == o.slide_of)
+        o.scanned_in = o.scanned_in or next((p for p, _ in on_it.most_common(1)), None)
+
+
+def on_slide(e, ov):
+    """Is image `e` on the overview `ov`? (See link_slides.)"""
+    return e.slide_of is not None and (e.slide_of == ov.slide_of or bool(ov.scanned_in) and e.slide_of == BY_PROJECT + ov.scanned_in)
+
+
+def slide_layout(entries, ov):
+    """For the slide overview `ov`: (its extent (left, top, width, height) in stage um, [(item, box in stage um)] of the images on it).
+    `entries` is {item: ImageEntry}."""
+    x0, y0, x1, y1 = _stage_box(ov)
+    return (x0, y0, x1 - x0, y1 - y0), [(i, _stage_box(e)) for i, e in entries.items()
+                                       if on_slide(e, ov) and not is_overview(e) and e.stage_um and e.width and e.pixel_um]
 
 
 def turned(image, quarters):
@@ -4800,6 +4920,8 @@ class ThumbGrid(ttk.Frame):
         self.thumbs = {}          # item -> (PhotoImage or None, state, PIL image or None, the _look() the PhotoImage was made with)
         self.dimmed = set()       # items whose names are dimmed (nothing of the image in memory yet: see set_dimmed)
         self.selected = None
+        self.marked = set()       # several selected together (see set_marked)
+        self.alone = None         # (one of them pressed: selected alone when let go, if it isn't dragged)
         self.cols = 1
         self.tile_y = {}          # item -> y of its tile
         self.canvas.bind("<Configure>", lambda e: self.layout())
@@ -4936,6 +5058,12 @@ class ThumbGrid(ttk.Frame):
                 self.canvas.itemconfigure(f"bg:{it}", fill=self._bg(it), outline=self._outline(it))
         self.see(item)
 
+    def set_marked(self, items):
+        """Several images are selected (to be dragged together); none: only `selected` is."""
+        old, self.marked = self.marked, set(items)
+        for it in (old ^ self.marked) | ({self.selected} - {None}):
+            self.canvas.itemconfigure(f"bg:{it}", fill=self._bg(it), outline=self._outline(it))
+
     def see(self, item):
         y = self.tile_y.get(item)
         total = float(self.canvas.cget("scrollregion").split()[3]) if self.canvas.cget("scrollregion") else 0
@@ -4947,10 +5075,10 @@ class ThumbGrid(ttk.Frame):
             self.canvas.yview_moveto(max(0, y - self.GAP) / total)
 
     def _bg(self, item):
-        return PAL["tile_sel"] if item == self.selected else PAL["tile"]
+        return PAL["tile_sel"] if item == self.selected and not self.marked or item in self.marked else PAL["tile"]
 
     def _outline(self, item):
-        return PAL["selected"] if item == self.selected else PAL["tile_line"]
+        return PAL["selected"] if item == self.selected and not self.marked or item in self.marked else PAL["tile_line"]
 
     def layout(self):
         c = self.canvas
@@ -5086,13 +5214,20 @@ class ThumbGrid(ttk.Frame):
         self.canvas.focus_set()
         item = self._item_at(event)
         self.press = (item, event.x, event.y, False) if item is not None else None
+        self.alone = None
         if item is not None:
-            self.on_click(item)
+            how = ("range" if event.state & 0x0001 else "toggle" if event.state & (0x0004 | (0x0008 if sys.platform == "darwin" else 0)) else None)
+            if how:
+                self.on_click(item, how)
+            elif item in self.marked:           # (they stay selected while the button is down, to be dragged)
+                self.alone = item
+            else:
+                self.on_click(item)
 
     def _drop_at(self, event, dragged):
         """The thumbnail under the pointer while dragging, and whether the pointer is on its right half: (target, after, its box)."""
         target = self._item_at(event)
-        box = self.canvas.coords(f"bg:{target}") if target is not None and target != dragged else None
+        box = self.canvas.coords(f"bg:{target}") if target is not None and target != dragged and not {target, dragged} <= self.marked else None
         if not box:
             return None
         return target, self.canvas.canvasx(event.x) > (box[0] + box[2]) / 2, box
@@ -5119,7 +5254,10 @@ class ThumbGrid(ttk.Frame):
 
     def _release(self, event):
         press, self.press = self.press, None
+        alone, self.alone = self.alone, None
         if press is None or not press[3]:
+            if alone is not None:
+                self.on_click(alone)
             return
         self.canvas.delete("dropline")
         self.canvas.configure(cursor="")
@@ -5258,8 +5396,11 @@ class XlefViewer:
                                      # ("chname", [(entry, channel, old name)]),
                                      # ("range", [(entry, channel, old black, old white)]),
                                      # ("move", (item, old parent, old index)) or ("delete", (item, entry, old parent, old index))
+        self.step_group = self.structure_held = None     # (while several changes of the list are made as one: see _one_step)
+        self.drag_answer = None      # "copy" or "move": what dragging a section into another project does, once answered for the rest of the session
         self.home = {}               # list item -> the project it was read from (an image dragged to another moves there on Save)
         self.deleted = {}            # list item -> ImageEntry, for images deleted and not saved yet (out of the list; Save recycles them)
+        self.drag_items, self.select_only = [], None     # (what is being dragged: see _dragged_with; the item a click selects alone: _tree_press)
         self.drag_item = None        # (a name pressed in the list: (item, y, dragging yet); see _tree_drag)
         self.drop_line = None
         self.enlarge_method = self.settings.get("enlarge_method", "mitchell")     # (zoomed-in pixels: see ENLARGE_METHODS)
@@ -5405,6 +5546,8 @@ class XlefViewer:
         self.slide = SlideOverview(left, on_click=self.select_item,       # (packed when the experiment has a slide overview)
                                    name_of=lambda item: self.entries[item].name if item in self.entries else "")
         self.slide_gen = 0
+        self.slide_entry = None         # (the overview on show)
+        self.slide_pictures = weakref.WeakKeyDictionary()       # (overview -> its picture as last made)
         self.list_bar = ttk.Frame(left)
         self.list_bar.pack(fill=tk.X, padx=4, pady=(4, 0))
         ttk.Button(self.list_bar, text="Open...", command=self.ask_open).pack(side=tk.LEFT)
@@ -5429,7 +5572,7 @@ class XlefViewer:
         tree_frame = ttk.Frame(left)
         tree_frame.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
         self.list_frame = ttk.Frame(tree_frame)
-        self.tree = ttk.Treeview(self.list_frame, show="tree", selectmode="browse", columns=("size",))
+        self.tree = ttk.Treeview(self.list_frame, show="tree", selectmode="extended", columns=("size",))
         self.tree.column("#0", stretch=True)
         self.tree.column("size", width=72, minwidth=60, stretch=False, anchor=tk.E)   # (full resolution's size: see _show_sizes)
         sb = ttk.Scrollbar(self.list_frame, orient=tk.VERTICAL, command=self.tree.yview)
@@ -6525,7 +6668,7 @@ class XlefViewer:
         self._save_settings()
 
     def ask_open(self):
-        """Open an experiment: one from the list of recently opened ones, or an .xlef browsed for, typed or dragged in (open_file_dialog's
+        """Open an experiment: one (or several) from the list of recently opened ones, or an .xlef browsed for, typed or dragged in (open_file_dialog's
         dialog)."""
         gone = set()            # drives and shares that can't be reached (each asked once: a server that is off can take many seconds to say so)
 
@@ -6544,20 +6687,26 @@ class XlefViewer:
             result = self._ask_open_file(details)
         finally:
             self.open_dialog_up = False
-        if result:
-            path, from_list = result
-            if from_list and not os.path.isfile(path):
-                root = drive_missing(path)
+        away, lost = {}, []                     # {drive: experiments on it}; those that aren't there any more
+        for path, from_list in result or ():
+            if from_list and (drive_root(path) in away or not os.path.isfile(path)):
+                root = drive_root(path) if drive_root(path) in away else drive_missing(path)
                 if root:                        # (the drive isn't there right now: the experiment may well be, so it stays on the list)
-                    messagebox.showerror("Can't open", f"Can't reach {root}, so this experiment can't be opened now:\n{path}\n\n"
-                                         "The drive may be unplugged, or the network or VPN down. It stays on the recent list: "
-                                         "try again once the drive is back.", parent=self.root)
-                    return
-                messagebox.showerror("Can't open", f"This experiment no longer exists:\n{path}\n\n"
-                                     "It has been taken off the recent list.", parent=self.root)
-                self.remove_recent(path)
-                return
+                    away.setdefault(drive_root(path), []).append(path)
+                else:
+                    lost.append(path)
+                    self.remove_recent(path)
+                continue
             self.open_xlef(path)
+        for root, paths in away.items():
+            one = len(paths) == 1
+            messagebox.showerror("Can't open", f"Can't reach {root}, so {'this experiment' if one else 'these experiments'} can't be opened now:\n"
+                                 + "\n".join(paths) + "\n\nThe drive may be unplugged, or the network or VPN down. "
+                                 f"{'It stays' if one else 'They stay'} on the recent list: try again once the drive is back.", parent=self.root)
+        if lost:
+            one = len(lost) == 1
+            messagebox.showerror("Can't open", f"{'This experiment no longer exists' if one else 'These experiments no longer exist'}:\n"
+                                 + "\n".join(lost) + f"\n\n{'It has' if one else 'They have'} been taken off the recent list.", parent=self.root)
 
     def _ask_open_file(self, details):
         return ask_open_file(
@@ -6566,7 +6715,7 @@ class XlefViewer:
                        ("Zeiss ZEN", "*.czi"), ("Olympus cellSens", "*.vsi"), ("Section stack (NeuroInfo, Section Assembler)", "*.jpx"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
             columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False),
                      ("folder", "Folder", 420, "w", True), ("when", "Modified", 130, "w", False)],
-            details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None,
+            details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None, multiple=True,
             heading_tips={"pyramid": "A pyramid is a set of lower-resolution copies of each image, made by LAS X. When zoomed out, the "
                                      "viewer shows these smaller copies instead of reading the full-resolution image, so it displays much "
                                      "faster at low magnification.\n\nYes: every image has one. No: none do. \"5 of 29\": only some."})
@@ -6654,6 +6803,7 @@ class XlefViewer:
         self._fill_tree(pid, experiment)
         self._measure_sizes(pid)
         mine = self._entries_of(pid)
+        link_slides(list(mine.values()), self.projects[pid]["name"])
         n_cloud = sum(1 for i in mine if i in self.item_cloud)        # (as _fill_tree found them: not asked of each file again)
         if n_cloud:
             self._maybe_test_speed()
@@ -6691,6 +6841,13 @@ class XlefViewer:
         remembered for the experiment)."""
         if pid not in self.projects or self.pyramid_job is not None:
             return
+        try:
+            asking = QUESTIONS["open"] or self.root.tk.call("grab", "current", self.root._w)
+        except tk.TclError:
+            asking = False
+        if asking:                              # (another question is up, e.g. this one for an experiment opened together with it: after that)
+            self.root.after(500, lambda: self._offer_pyramids(pid))
+            return
         path = self.projects[pid]["path"]
         if os.path.splitext(path)[0].endswith(xlef_pyramids.SUFFIX) or os.path.normcase(path) in self.settings.get("pyramid_declined", []):
             return
@@ -6701,8 +6858,8 @@ class XlefViewer:
     def _pyramid_project(self):
         """The experiment File > Make pyramids is for: that of the selected row (an image, folder or the experiment itself), else the only
         experiment open; None if neither (several are open and nothing is selected)."""
-        selected = self.tree.selection()
-        pid = self._project_of(selected[0]) if selected else None
+        selected = self._main_selected()
+        pid = self._project_of(selected) if selected else None
         if pid is None and len(self.projects) == 1:
             pid = next(iter(self.projects))
         return pid if pid is not None and "root" in self.projects[pid] else None
@@ -6721,7 +6878,9 @@ class XlefViewer:
         else:
             label, usable = f"Make pyramids for \"{name}\"...", True
         menu_entry(self.file_menu, self.pyramid_menu_index, usable, self.make_pyramids_command, label=label)
-        if pid is None or self._xlef_source(pid) is None:
+        if pid is not None and self._is_xlef_project(pid):
+            label, usable = f"Save \"{name}\" as...", self.xlef_job is None
+        elif pid is None or self._xlef_source(pid) is None:
             label, usable = SAVE_XLEF_MENU, False
         elif self.xlef_job is not None:
             label, usable = "Save as .xlef (being saved)...", False
@@ -7464,8 +7623,11 @@ class XlefViewer:
         return ".czi" if czi_reader.is_czi(project["path"]) else ".jpx" if jpx_reader.is_jpx(project["path"]) else None
 
     def save_as_xlef_command(self):
-        """File > Save as .xlef...: for the .lif, .czi or .jpx of the selected row, or the only experiment open."""
+        """File > Save as .xlef...: for the .lif, .czi or .jpx of the selected row, or the only experiment open. For an .xlef: Save as (a copy)."""
         pid = self._pyramid_project()
+        if pid is not None and self._is_xlef_project(pid):
+            self.save_project_as(pid)
+            return
         if pid is None or self._xlef_source(pid) is None:
             messagebox.showinfo("Save as .xlef", "Open a .lif, .czi or .jpx file, and select it or one of its images, first.", parent=self.root)
             return
@@ -7493,16 +7655,16 @@ class XlefViewer:
             del copies[k]
         self._save_settings()
 
-    def _ask_xlef_target(self, lif_path):
+    def _ask_xlef_target(self, lif_path, title="Save as .xlef", here=None, name=None):
         """A Save dialog for the copy's place and name (proposed: the .lif's folder and name). The copy is a new folder of that name
         holding <name>.xlef, the folder and the experiment named alike, as LAS X lays one out (see lif_to_xlef.named_paths). A name
         Windows doesn't allow, or a folder of that name with files in it, is refused, saying why, and asked again. (the new .xlef,
-        its folder), or None if cancelled."""
-        here = os.path.dirname(os.path.abspath(lif_path))
-        name = os.path.splitext(os.path.basename(lif_path))[0]
+        its folder), or None if cancelled. here, name: other ones to propose."""
+        here = here or os.path.dirname(os.path.abspath(lif_path))
+        name = name or os.path.splitext(os.path.basename(lif_path))[0]
         while True:
             chosen = filedialog.asksaveasfilename(
-                parent=self.root, title="Save as .xlef: the name for the copy's folder and its .xlef", initialdir=here,
+                parent=self.root, title=f"{title}: the name for the copy's folder and its .xlef", initialdir=here,
                 initialfile=name, defaultextension=".xlef", filetypes=[("LAS X experiment", "*.xlef")], confirmoverwrite=False)
             if not chosen:
                 return None
@@ -7512,7 +7674,291 @@ class XlefViewer:
             try:
                 return lif_to_xlef.named_paths(here, name)
             except ValueError as e:
-                messagebox.showerror("Save as .xlef", str(e), parent=self.root)
+                messagebox.showerror(title, str(e), parent=self.root)
+
+    # --- an .xlef saved as another (Save as), and copying files for it or for sections dragged into another project
+
+    def _is_xlef_project(self, pid):
+        root = self.projects.get(pid, {}).get("root")
+        return root is not None and not root.read_only and self.projects[pid]["path"].lower().endswith(".xlef")
+
+    def save_project_as(self, pid):
+        """Save as, for an .xlef: the whole experiment copied into a new folder, under a new name (see project_copy.Plan), then open in place of
+        the old one. What isn't saved yet goes into the copy only: the project open here is pointed at the copied files, then saved."""
+        title = "Save as"
+        if self.xlef_job is not None or self.pyramid_job is not None or self.subtract_job is not None:
+            messagebox.showinfo(title, "Files are being written already (a copy, pyramids or an added channel). Try again when that is done.",
+                                parent=self.root)
+            return
+        name, path = self.projects[pid]["name"], self.projects[pid]["path"]
+        away = [e.name for i, e in self.entries.items() if self.home.get(i) == pid != self._project_of(i)]
+        if away:
+            messagebox.showinfo(title, f"Sections of \"{name}\" were dragged into another project ({', '.join(away[:5])}"
+                                       f"{' and more' if len(away) > 5 else ''}). Save or undo that first.", parent=self.root)
+            return
+        folder = os.path.dirname(os.path.abspath(path))
+        alone = os.path.basename(folder).lower() == name.lower()        # (its folder is its own: the new one goes beside it)
+        target = self._ask_xlef_target(path, title, os.path.dirname(folder) if alone else folder, name + " copy")
+        if target is None:
+            return
+        xlef, folder = target
+        gone = [i for i in self.deleted if self.home.get(i) == pid]
+        self.root.config(cursor="watch")
+        self.status.config(text=f"Looking at the files of {name} ...")
+        self.root.update_idletasks()
+        try:
+            plan = project_copy.Plan(path, xlef, [self.deleted[i].xlif_path for i in gone])
+            free = self._free_space(folder)
+        except (OSError, ValueError) as e:
+            messagebox.showerror(title, f"\"{name}\" can't be copied:\n\n{e}", parent=self.root)
+            return
+        finally:
+            self.root.config(cursor="")
+            self.status.config(text="")
+        if free < plan.bytes + (1 << 30):
+            messagebox.showerror(title, f"Not enough room on that drive: the copy needs about {size_text(plan.bytes)}, and {size_text(free)} is "
+                                        "free.", parent=self.root)
+            return
+        dragged_in = [i for i in self._project_items(pid) if i in self.entries and self.home.get(i) != pid]
+        message = (f"This copies all of \"{name}\" ({len(plan.copies):,} files, {size_text(plan.bytes)}) into a new folder:\n\n{folder}\n\n"
+                   "The copy is then open here in place of the original."
+                   + (" Changes not saved yet go into the copy only; the original stays as it was last saved."
+                      if self._any_unsaved(pid) else " The original is not changed."))
+        if dragged_in:
+            message += (f"\n\n{len(dragged_in)} section{'s' * (len(dragged_in) != 1)} moved into it from another project: you are asked next "
+                        "whether to go ahead with that.")
+        if plan.online:
+            message += f"\n\n{size_text(plan.online)} of it is online-only, and is downloaded from OneDrive first."
+        if plan.missing:
+            message += (f"\n\n{len(plan.missing)} file{'s' * (len(plan.missing) != 1)} the experiment refers to can't be found, and will be missing in "
+                        "the copy too: " + ", ".join(os.path.basename(p) for p in plan.missing[:4]) + (", ..." if len(plan.missing) > 4 else ""))
+        if ask_choice(self.root, title, message, [("Save as", "save"), ("Cancel", None)]) != "save":
+            return
+        if not self._run_copy(plan.copies, title, f"Copying \"{name}\"") or pid not in self.projects:
+            return
+        # The open project now stands for the copy: Save then writes what wasn't saved into it.
+        for i in gone:                                      # (left out of the copy; its lists of contents, written by Save, leave them out too)
+            if self.tree.exists(i):
+                self.tree.delete(i)
+            for d in (self.deleted, self.home, self.entries):
+                d.pop(i, None)
+        root = self.projects[pid]["root"]
+        todo = [root]
+        while todo:                                         # (what its files list, whether or not shown now)
+            f = todo.pop()
+            f.path, f.parent_file = plan.new_path(f.path), plan.new_path(f.parent_file)
+            for c in f.children:
+                if isinstance(c, FolderEntry):
+                    todo.append(c)
+                else:
+                    point_at(c, plan.new_path)
+                    c.parent_file = plan.new_path(c.parent_file)
+        self.projects[pid].update(path=xlef, name=os.path.splitext(os.path.basename(xlef))[0])
+        root.name = root.saved_name = load_name(xlef) or root.name
+        self._structure_changed()
+        if self._any_unsaved(pid):
+            self.save_annotations([pid], confirmed=True)
+        for _, new, _ in plan.copies:                       # (backups of files just made: nothing to go back to)
+            if new.lower().endswith(project_copy.XML):
+                try:
+                    os.remove(new + BACKUP_SUFFIX)
+                except OSError:
+                    pass
+        if pid in self.projects:                            # (else read again by Save already)
+            if self._any_unsaved(pid):                      # (stopped at a question, or not all could be written: it said so)
+                self.add_recent(xlef)
+                self._projects_changed()
+                self.status.config(text=f"Saved as {xlef}, but for the changes marked *")
+                return
+            self.close_project(pid, ask=False)
+            self.open_xlef(xlef, offer_pyramids=False)
+        self.status.config(text=f"Saved as {xlef}")
+
+    @staticmethod
+    def _free_space(folder):
+        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:     # (the nearest folder there is: a new one isn't yet)
+            folder = os.path.dirname(folder)
+        return shutil.disk_usage(folder).free
+
+    def _run_copy(self, copies, title, what):
+        """Copy files (see project_copy.Job) in a thread, behind a window with the progress and a Cancel button, and wait for it. True when
+        done; False if it was stopped or failed (said so), with nothing of it left."""
+        state = {}
+        try:
+            job = project_copy.Job(copies)
+        except OSError as e:
+            messagebox.showerror(title, f"Nothing was copied:\n\n{e}", parent=self.root)
+            return False
+
+        def work():
+            try:
+                job.run()
+            except Exception as e:
+                state["error"] = e
+            state["finished"] = True
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text=what).pack(anchor=tk.W)
+        label = ttk.Label(body, text="Starting ...", width=66)
+        label.pack(anchor=tk.W, pady=(4, 0))
+        bar = ttk.Progressbar(body, length=460, maximum=1000)
+        bar.pack(fill=tk.X, pady=(8, 0))
+        ttk.Button(body, text="Cancel", command=job.cancel.set).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
+        dlg.bind("<Escape>", lambda e: job.cancel.set())
+        dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
+        dlg.grab_set()                  # (nothing is changed in the viewer meanwhile)
+        self.xlef_job, self.xlef_thread = job, threading.Thread(target=work, daemon=True)
+        started = time.monotonic()
+        self.xlef_thread.start()
+
+        def poll():
+            if state.get("finished"):
+                dlg.destroy()
+                return
+            seconds = time.monotonic() - started
+            bar["value"] = 1000 * job.done / job.total if job.total else 0
+            left = f", about {duration_text(seconds * (job.total - job.done) / job.done)} left" if job.done and seconds > 5 else ""
+            label.config(text="Stopping ..." if job.cancel.is_set() else f"{size_text(job.done)} of {size_text(job.total)}{left}")
+            dlg.after(150, poll)
+        poll()
+        if not state.get("finished"):
+            self.root.wait_window(dlg)
+        self.xlef_job = self.xlef_thread = None
+        error = state.get("error")
+        if error is None and state.get("finished"):
+            return True
+        if job.cancel.is_set() or not state.get("finished"):        # (stopped, or the viewer was closed)
+            try:
+                self.status.config(text="Stopped; nothing of the copy was kept")
+            except tk.TclError:
+                pass
+            return False
+        messagebox.showerror(title, f"This could not be copied (what was written is taken back):\n\n{error}", parent=self.root)
+        return False
+
+    def _free_name(self, entry, parent, item=None, taken=()):
+        """(its own name, its name there) for image `entry`, dragged under `parent` from another project: its own, or if one there has that
+        (or it is in `taken`: lower case), with a number: "Section 1-2". (A number given so before is not added to: see _name_dragged.)"""
+        name, given = getattr(entry, "dragged_name", None) or (entry.name, entry.name)
+        name = name if entry.name == given else entry.name
+        others = {(self.entries.get(k) or self.folders.get(k)).name.lower() for k in self.tree.get_children(parent) if k != item} | set(taken)
+        new, n = name, 1
+        while new.lower() in others:
+            n += 1
+            new = f"{name}-{n}"
+        return name, new
+
+    @staticmethod
+    def _name_dragged(entry, names):
+        """Give a dragged image its name there (names: its own, and the one it gets: see _free_name)."""
+        entry.dragged_name, entry.name = names, names[1]
+
+    def _taken_uuid(self, item):
+        """(its id, a new one) if the project image `item` was dragged into lists one with the same id already (as when one project was made
+        from the other); else None."""
+        entry, pid = self.entries[item], self._project_of(item)
+        own = (getattr(entry, "ref_uuid", "") or "").lower()
+        if own and any((getattr(e, "ref_uuid", "") or "").lower() == own for i, e in self._entries_of(pid).items() if i != item):
+            return entry.ref_uuid, str(uuid.uuid4())
+        return None
+
+    def _put_back(self, item):
+        """An image that could not go to the project it was dragged into: back in the list where it was read from."""
+        entry, home = self.entries[item], self.home[item]
+        folder = next((k for k, o in [(home, self._container(home))] + list(self.folders.items())
+                       if o is not None and entry in o.children), home)
+        self._place(item, folder, self._container(folder).children.index(entry) if entry in self._container(folder).children else 0)
+
+    def _copy_dragged(self, away, failed):
+        """Save, for the images copied from another project (see _insert_copy): their files copied, and the images pointed at the copies,
+        so that what else Save writes of them goes there. The images copied; None if stopped (nothing is changed). One that can't be copied
+        (said in `failed`) is taken out of the list."""
+        jobs, copies, taken = [], [], set()
+        for item in away:
+            entry, pid = self.entries[item], self._project_of(item)
+            ids = self._taken_uuid(item)
+            try:
+                plan, moved = plan_move_image(entry, os.path.dirname(entry.copy_of[0]), self._container(
+                    self.tree.parent(item)).path, os.path.dirname(self.projects[pid]["path"]), taken, ids)
+                texts = {os.path.normcase(a): (text, _read_text(a)[1]) for kind, a, text in plan if kind == "text"}
+            except (OSError, ValueError) as err:
+                failed.append(f"copying {entry.name}: {err} (it was taken out of the list again)")
+                self._remove_copy(item)
+                continue
+            mine = [(a, b, texts.get(os.path.normcase(a))) for kind, a, b in plan if kind == "move" and not a.lower().endswith(".bak")]
+            taken |= {os.path.normcase(b) for _, b, _ in mine}
+            jobs.append((item, entry, moved, ids))
+            copies += mine
+        if not copies:
+            return []
+        need, online = sum(os.path.getsize(a) for a, _, _ in copies), sum(os.path.getsize(a) for a, _, _ in copies if is_online_only(a))
+        room = {}
+        for _, b, _ in copies:
+            room.setdefault(os.path.splitdrive(b)[0].lower(), b)
+        free = min(self._free_space(os.path.dirname(b)) for b in room.values())
+        if free < need + (1 << 30):
+            messagebox.showerror("Save changes", f"Nothing was saved: copying these sections needs about {size_text(need)}, and {size_text(free)} "
+                                                 "is free on that drive.", parent=self.root)
+            return None
+        if online > AUTO_DOWNLOAD_MAX and ask_choice(
+                self.root, "Download from OneDrive?", f"{size_text(online)} of the sections to copy is online-only: copying them downloads it "
+                "from OneDrive first.", [("Download and copy", "go"), ("Cancel (save nothing)", None)]) != "go":
+            return None
+        if not self._run_copy(copies, "Copying sections", f"Copying {len(jobs)} section{'s' * (len(jobs) != 1)} into the project"):
+            return None
+        for item, entry, moved, ids in jobs:
+            point_at(entry, lambda p: moved.get(os.path.normcase(p), moved.get(os.path.normcase(_real_case(p)), p)))      # noqa: B023
+            if ids:
+                entry.ref_uuid = ids[1]
+            entry.copy_of = None
+        done = [entry for _, entry, _, _ in jobs]           # (they are there now: Undo can't take that back)
+        def kept(steps):
+            steps = [(k, kept(d)) if k == "several" else (k, d) for k, d in steps if k != "copied" or d[1] not in done]
+            return [s for s in steps if s[0] != "several" or s[1]]
+        self.history, self.redone = kept(self.history), kept(self.redone)
+        return done
+
+    def _insert_copy(self, item, parent, index, names):
+        """A section of one project copied into another: a second image in the list, as `item` is now (its changes not saved yet too), whose files
+        Save copies (see _copy_dragged). Until then it shows the other project's files, and nothing writes to them."""
+        entry, pid = copy.deepcopy(self.entries[item]), self._project_of(item)
+        entry.copy_of = self.projects[pid]["path"], self.projects[pid]["name"]
+        entry.undo, entry.parent_file = [], None
+        self._name_dragged(entry, names)
+        new = self.tree.insert(parent, tk.END, text=entry.name)
+        for marked in (self.item_cloud, self.item_missing):
+            if item in marked:
+                marked.add(new)
+        self._put_copy(new, entry, parent, index)
+        self._did("copied", (new, entry, parent, index))
+        return new
+
+    def _put_copy(self, item, entry, parent, index):
+        self.entries[item], self.home[item] = entry, self._project_of(parent)
+        self._place(item, parent, index)
+        self._structure_changed(members=True)
+        self._label_item(item)
+
+    def _remove_copy(self, item):
+        """A copy not saved yet out of the list again: it has no files of its own. Returns what puts it back (see _go_back)."""
+        data = self._take_out(item)
+        del self.deleted[item]
+        self.home.pop(item, None)
+        self._structure_changed(members=True)
+        return data
+
+    def _bring_3d_settings(self, entry, name, source, target):
+        """The z-stack view's settings of an image brought from experiment `source` into `target`'s file, under its name there."""
+        import stack_view
+        settings = stack_view.read_project3d(stack_view.project3d_path(source)).get("stacks", {}).get(name)
+        there = stack_view.project3d_path(target)
+        if settings is not None and entry.name not in stack_view.read_project3d(there).get("stacks", {}):
+            stack_view.write_project3d(there, entry.name, settings)
 
     def save_as_xlef(self, pid):
         """Ask where (the folder to put the copy's own new folder in, see _ask_xlef_target), then save .lif project `pid` as an .xlef
@@ -7892,7 +8338,7 @@ class XlefViewer:
         self.tree.delete(pid)
         path = self.projects.pop(pid)["path"]
         if self.slide_project == pid:
-            self.slide_project = None
+            self.slide_project = self.slide_entry = None
             self.slide_gen += 1
             self.slide.pack_forget()
         self._projects_changed()
@@ -7905,6 +8351,8 @@ class XlefViewer:
         """An image's or folder's name in the list: its name (a cloud after an image with online-only files), a red * after it (see _place_unsaved_mark) while it has
         unsaved changes (a rename, or edited annotations), and how far the reading of its preview has got ("45% preview": in the background, or as it is opened) while that runs. An
         image with nothing of it in memory yet (not open, not kept or preloaded: see _loaded_entries) is dimmed."""
+        if self.slide_entry is not None and self.entries.get(item) is self.slide_entry:
+            self._name_slide()                  # (renamed?)
         obj = self.entries.get(item) or self.folders.get(item)
         if obj is None or not self.tree.exists(item):
             return
@@ -8026,6 +8474,8 @@ class XlefViewer:
         if obj is None:
             return []
         marked = [f"cells ({obj.cells_note() or 'changed'})"] if getattr(obj, "cells_changed", False) else []
+        if getattr(obj, "copy_of", None):
+            marked.insert(0, f"copied from {obj.copy_of[1]}")
         if isinstance(obj, ImageEntry) and not obj.unsaved_edits:       # (a .lif's other changes are only for viewing)
             return marked
         what = []
@@ -8422,23 +8872,47 @@ class XlefViewer:
                 self._label_item(item)
         self.shown_loaded = now
 
+    def _name_slide(self):
+        """Above the slide overview on show, when its project has several: its name, and the project it was scanned in (they look alike)."""
+        ov, entries = self.slide_entry, self._entries_of(self.slide_project)
+        if ov is None or sum(is_overview(e) for e in entries.values()) < 2:
+            self.slide.set_title("")
+            return
+        project = next((e.project_name for e in entries.values() if ov.scanned_in and e.scanned_in == ov.scanned_in and e.project_name), None)
+        project = project or ov.scanned_in           # (its images, if any, have the name as it was typed)
+        self.slide.set_title(ov.name + (f"  ({project})" if project else ""))
+
+    def _slide_for(self, item):
+        """The overview, in its project, that image `item` is on (or is); None if there is none."""
+        e = self.entries.get(item)
+        if e is None or is_overview(e):
+            return e
+        mine = [o for o in self._entries_of(self._project_of(item)).values() if is_overview(o) and on_slide(e, o)]
+        return max(mine, key=lambda o: o.width * o.height * o.pixel_um ** 2, default=None)
+
     def _start_slide(self, pid):
-        """Show the slide overview of project `pid` above the list (the project of the image selected), when it has one: outlines at
-        once, the picture of the slide made in the background (like a thumbnail: from LAS X's pyramid if possible, never from
-        online-only files; cached)."""
+        """Show a slide overview of project `pid` above the list (the project of the image selected), when it has one: the one the image
+        selected is on (a project can hold sections, and overviews, of several slides); outlines at once, the picture of the slide made
+        in the background (like a thumbnail: from LAS X's pyramid if possible, never from online-only files; cached)."""
         self.slide_gen += 1
         self.slide_project = pid
-        layout = slide_layout(self._entries_of(pid)) if pid else None
-        if layout is None:
+        entries = self._entries_of(pid) if pid else {}
+        overviews = [e for e in entries.values() if is_overview(e)]
+        sel = self._main_selected()
+        ov = self._slide_for(sel) if sel in entries else None
+        if ov is None and overviews:            # (nothing selected, or on no overview here: the one on show stays, else the largest)
+            ov = self.slide_entry if self.slide_entry in overviews else max(overviews, key=lambda e: e.width * e.height * e.pixel_um ** 2)
+        self.slide_entry = ov
+        if ov is None:
             self.slide.pack_forget()
             return
-        ov, extent, boxes = layout
-        self.slide_entry = ov
-        self.slide.set_slide(extent, boxes)
+        self.slide.set_slide(*slide_layout(entries, ov))
+        self._name_slide()
+        if ov in self.slide_pictures:           # (as last made: at once, so that going from slide to slide doesn't blink)
+            self.slide.set_picture(self.slide_pictures[ov])
         self.slide.pack(fill=tk.X, padx=4, pady=(4, 0), before=self.list_bar)
-        sel = self.tree.selection()
         if sel:
-            self.slide.set_current(sel[0])
+            self.slide.set_current(sel)
         self._make_slide_picture()
 
     def _make_slide_picture(self):
@@ -8454,9 +8928,20 @@ class XlefViewer:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def select_item(self, item):
-        """A click (or arrow key) in the thumbnail grid: select that image in the list, which opens it."""
-        if self.tree.exists(item):
+    def select_item(self, item, how=None):
+        """A click (or arrow key) in the thumbnail grid: select that image in the list, which opens it. how: "toggle" (Ctrl-click), it is
+        added to those selected or taken out of them; "range" (Shift-click), all from the last one clicked to it are selected."""
+        if how and self.tree.exists(item):
+            images = [r[1] for r in self.thumb_grid.rows if r[0] == "image"]
+            start = self.tree.focus()
+            if how == "range" and start in images and item in images:
+                a, b = sorted((images.index(start), images.index(item)))
+                self.tree.selection_set(images[a:b + 1])
+            else:
+                self.tree.selection_toggle(item)
+                self.tree.focus(item)
+        elif self.tree.exists(item):
+            self.tree.focus(item)
             self.tree.selection_set(item)
             self.tree.see(item)
             self.thumb_grid.set_selected(item)
@@ -8614,18 +9099,32 @@ class XlefViewer:
         self.regions.clear()
         self._kept_changed()
 
-    def on_select(self, event=None):
+    def _main_selected(self):
+        """The one selected in the list, or if several are, the one of them on show (else the first); None if nothing is."""
         sel = self.tree.selection()
-        if sel and sel[0] in self.loading_rows.values():           # (the "Loading..." row: nothing to show yet)
-            self.tree.selection_remove(sel[0])
+        shown = self._item_of(self.img.entry) if self.img is not None and len(sel) > 1 else None
+        return shown if shown in sel else sel[0] if sel else None
+
+    def on_select(self, event=None):
+        """Something was selected in the list: it is shown. Several (Ctrl- or Shift-click, to drag them together): what is on show stays."""
+        sel = self.tree.selection()
+        loading = [i for i in sel if i in self.loading_rows.values()]        # (the "Loading..." row: nothing to show yet)
+        if loading:
+            self.tree.selection_remove(*loading)
+            return
+        main = self._main_selected()
+        self.thumb_grid.set_marked(sel if len(sel) > 1 else ())
+        if len(sel) > 1:
+            n = sum(i in self.entries for i in sel)
+            self.status.config(text=f"{n} section{'s' * (n != 1)} selected: drag one of them to move them all, or right-click one to delete them")
             return
         if sel:
-            self.thumb_grid.set_selected(sel[0])
-            project = self._project_of(sel[0])
-            if project != self.slide_project:
+            self.thumb_grid.set_selected(main)
+            project = self._project_of(main)
+            if project != self.slide_project or self._slide_for(main) not in (None, self.slide_entry):
                 self._start_slide(project)
-            self.slide.set_current(sel[0])
-        entry = self.entries.get(sel[0]) if sel else None
+            self.slide.set_current(main)
+        entry = self.entries.get(main) if sel else None
         if entry is None or (self.img and self.img.entry is entry):
             return
         if entry.problem:
@@ -12125,6 +12624,9 @@ class XlefViewer:
 
     def _did(self, kind, data):
         """A change was made (or is about to be), which Undo can take back: see self.history. What was undone before can't be redone now."""
+        if self.step_group is not None:         # (one of several, undone together: see _one_step)
+            self.step_group.append((kind, data))
+            return
         self.history = self.history[-199:] + [(kind, data)]
         self.redone_before, self.redone = self.redone, []
 
@@ -12390,15 +12892,51 @@ class XlefViewer:
                 self.status.config(text=f"{done}: {what} on {e.name}")
                 return
             if kind == "move":
-                item, parent, index = data
-                if not (self.tree.exists(item) and self.tree.exists(parent)) or item in self.deleted:
+                item, parent, index, names = data            # (names: [before, after], when it was given another there)
+                obj = self.entries.get(item) or self.folders.get(item)
+                if not (self.tree.exists(item) and self.tree.exists(parent)) or obj is None:
                     continue
                 crossed = self._project_of(item) != self._project_of(parent)
-                others.append((kind, (item, self.tree.parent(item), self.tree.index(item))))
+                others.append((kind, (item, self.tree.parent(item), self.tree.index(item), names and names[::-1])))
                 self._place(item, parent, index)
+                if names and obj.name == names[1]:
+                    obj.name = names[0]
+                    self._label_item(item)
                 self._structure_changed(members=crossed)
                 self.tree.see(item)
                 self.status.config(text=f"{done}: moving {(self.entries.get(item) or self.folders.get(item)).name}")
+                return
+            if kind == "several":                                # (sections dragged, or deleted, together)
+                kinds = {k for k, _ in data}
+                back, data = [], list(data)
+                self.structure_held = []
+                try:
+                    while data:
+                        self._go_back(data, back, redo)
+                finally:
+                    held, self.structure_held = self.structure_held, None
+                if not back:
+                    continue
+                self._structure_changed(members=any(held))
+                others.append((kind, back))
+                here = [d[0] for k, d in back if k == "delete" and self.tree.exists(d[0]) and d[0] in self.entries]
+                if here:                        # (deleted, and back again: selected as they were)
+                    self.tree.selection_set(*here)
+                what = "deleting" if "delete" in kinds else "dragging" if "move" in kinds else "the change to"
+                self.status.config(text=f"{done}: {what} {len(back)} section{'s' * (len(back) != 1)}")
+                return
+            if kind == "copied":                                 # (a copy not saved yet: put in the list, or deleted from it)
+                item, e, parent, index = data
+                if self.entries.get(item) is e:
+                    others.append((kind, self._remove_copy(item)))
+                    self.status.config(text=f"{done}: the copy of {e.saved_name} is out of the list again")
+                    return
+                if not (self.tree.exists(item) and self.tree.exists(parent)):
+                    continue
+                self._put_copy(item, e, parent, index)
+                others.append((kind, data))
+                self.tree.see(item)
+                self.status.config(text=f"{done}: {e.name} is in the list again")
                 return
             if kind == "delete":
                 item, e, parent, index = data
@@ -12611,13 +13149,14 @@ class XlefViewer:
             self.status.config(text="Not saved: files are in use")
         return result == "done"
 
-    def save_annotations(self, pids=None, closing=()):
+    def save_annotations(self, pids=None, closing=(), confirmed=False):
         """The Save all button (or, with `pids`, "Save project" in a project's right-click menu, or closing a project: just those
         projects, and any linked to them, see _linked_projects): write every change not saved yet into LAS X's files (only ever when it
         is clicked): edited annotations, color
         maps, contrast and flips (into each image's .xlif) and renames (the Name in the .xlif / .xlcf; with "Also rename the files and folders on disk" in Settings,
         the files and folders too, see plan_disk_rename), the list's order (dragged, deleted: see _save_structure). Each changed file is
-        backed up first (BACKUP_SUFFIX). Projects whose files changed are read again, except those in `closing` (just closed)."""
+        backed up first (BACKUP_SUFFIX). Projects whose files changed are read again, except those in `closing` (just closed).
+        confirmed: what is written need not be confirmed (Save as did), but for images moved to another project."""
         only = self._linked_projects(self.projects if pids is None else pids)
         items = [(i, o) for i, o in list(self.entries.items()) + list(self.folders.items())
                  + [(pid, p.get("root")) for pid, p in self.projects.items()]
@@ -12644,10 +13183,14 @@ class XlefViewer:
         flips = [(i, o) for i, o in items if isinstance(o, ImageEntry) and o.flip_changed]
         renames = [(i, o) for i, o in items if o.name != o.saved_name]
         on_disk = bool(renames) and self.settings.get("rename_files", False)
-        away = [o for i, o in self.entries.items() if self.home.get(i) not in (None, self._project_of(i)) and self.home[i] in only]
+        dragged = [i for i in self.entries if self.home.get(i) not in (None, self._project_of(i)) and self.home[i] in only]
+        away = [self.entries[i] for i in dragged]
+        to_copy = [i for i, o in self.entries.items() if o.copy_of and self._project_of(i) in only]
+        came = {self.entries[i]: (self.projects[self.home[i]]["path"], self.projects[self._project_of(i)]["path"]) for i in dragged}
+        came.update({self.entries[i]: (self.entries[i].copy_of[0], self.projects[self._project_of(i)]["path"]) for i in to_copy})
         reordered = any(getattr(o, "order_changed", False) for _, o in items)
         structure = reordered or bool(deleted)
-        if not self.save_warned or deleted or away:
+        if (not self.save_warned and not confirmed) or deleted or away:
             n_del, n_away = len(deleted), len(away)
             what = ([f"the annotations of {len(notes)} image{'s' * (len(notes) != 1)}"] if notes else []) + \
                    ([f"the color maps of {len(maps)} image{'s' * (len(maps) != 1)}"] if maps else []) + \
@@ -12658,8 +13201,10 @@ class XlefViewer:
                     if renames else []) + (["the new order of the list"] if reordered else [])
             extra = ((f"\n\n{n_away} image{'s' * (n_away != 1)} dragged into another project move{'s' * (n_away == 1)} there, files "
                       "and all." if away else "")
+                     + (f"\n\nThe files of {len(to_copy)} image{'s' * (len(to_copy) != 1)} dragged from another project are copied into this one."
+                        if to_copy else "")
                      + (f"\n\nDeleted: {', '.join(e.name for e in list(deleted.values())[:5])}"
-                        f"{' and more' if n_del > 5 else ''}. Their files go to the Recycle Bin (on a network drive, which has "
+                        f"{f' and {n_del - 5} more' if n_del > 5 else ''}. Their files go to the Recycle Bin (on a network drive, which has "
                         f"none: into a \"Deleted by XLEF viewer\" folder in the experiment's folder)." if n_del else ""))
             kinds = " and ".join(k for k, there in (("TIFF", any(e.tiff for _, e in side)), ("Olympus .vsi", any(e.whole_blocks for _, e in side)),
                                                    ("Zeiss .czi", any(e.czi for _, e in side)), (".jpx", any(e.jpx for _, e in side)))
@@ -12685,11 +13230,20 @@ class XlefViewer:
             self.save_warned = True
         if (structure or (renames and on_disk)) and not self._files_free_for_moving():
             return                      # (nothing written yet: the jobs that hold files open weren't stopped)
+        failed, copied = [], []
+        if to_copy:                     # (first, so that all that is written below of these images goes into the copies)
+            copied = self._copy_dragged(to_copy, failed)
+            if copied is None:
+                return
+            out = [i for i in to_copy if i not in self.entries]         # (could not be copied: nothing of them is written)
+            names, notes, maps, ranges, flips, renames, items_all, everything = (
+                [x for x in part if x[0] not in out] for part in (names, notes, maps, ranges, flips, renames, items_all, everything))
+        was_at = {e: e.xlif_path for e in away}
+        on_disk = bool(renames) and self.settings.get("rename_files", False)
         # (first, as moving files ends with reading the projects again; and only now, as a search stopped just above gives its cells)
         if not self._save_cells(only) and (structure or (renames and on_disk)):
             self._update_annotations_check()
             return
-        failed = []
         by_vsi = {}
         for item, e in side:
             by_vsi.setdefault(os.path.normcase(e.side_source[0]), []).append(e)
@@ -12763,12 +13317,28 @@ class XlefViewer:
             time.sleep(0.3)
         if structure:
             touched, binned, aside = self._save_structure(failed, only)
+            for e in away + copied:
+                if e not in copied and e.xlif_path == was_at[e]:
+                    continue                    # (it did not go)
+                try:
+                    self._bring_3d_settings(e, e.saved_name, *came[e])
+                except (OSError, ValueError) as err:
+                    failed.append(f"the 3D view's settings of {e.name}: {err}")
+                self._write_slide_of(e, failed)
+            for ov in [e for e in away if is_overview(e) and e.xlif_path != was_at[e]]:
+                for e in self.entries.values():             # (the sections it left behind: they still know it if it comes back)
+                    if e.slide_of == ov.slide_of and not e.slide_mark and not e.copy_of and not e.read_only and not is_overview(e) and e not in away:
+                        self._write_slide_of(e, failed)
+        renames = [r for r in renames if r[1].name != r[1].saved_name]
         if renames and on_disk:
             ordered = ([r for r in renames if isinstance(r[1], ImageEntry)] +          # (images first, then folders, deepest first)
                        sorted([r for r in renames if isinstance(r[1], FolderEntry)], key=lambda r: -self._tree_depth(r[0])))
             for item, o in ordered:
                 try:
-                    carry_out(plan_disk_rename(o, o.name))
+                    if isinstance(o, ImageEntry) and os.path.basename(_real_case(o.xlif_path)) == o.name + ".xlif":
+                        write_element_name(o.path, o.name)          # (its files are called that already)
+                    else:
+                        carry_out(plan_disk_rename(o, o.name))
                     o.saved_name = o.name
                 except Exception as err:
                     failed.append(f"{o.saved_name} -> {o.name}: {err}")
@@ -12812,6 +13382,14 @@ class XlefViewer:
             self.close_project(pid, ask=False)
             if pid not in closing:
                 self.open_xlef(path, offer_pyramids=False)
+
+    def _write_slide_of(self, e, failed):
+        """Which overview image `e` is on, into its file (it, or its overview, was dragged into another project)."""
+        try:
+            write_slide(e.xlif_path, e.slide_of, e.scanned_in if is_overview(e) else None)
+            e.slide_mark = e.slide_of or NO_SLIDE
+        except Exception as err:
+            failed.append(f"the slide of {e.name}: {err}")
 
     def _save_cells(self, only):
         """Write the cells changed in the projects `only`, each image's into a file beside it (see cells.cells_path); LAS X's files are not
@@ -13104,6 +13682,8 @@ class XlefViewer:
             if "root" in self.projects[pid] and self.pyramid_job is None and self._pyramid_candidates(pid)[0]:
                 menu.add_command(label=f"Make pyramids for {self.projects[pid]['name']}...",
                                  command=lambda: self.make_pyramids(pid))
+            if self._is_xlef_project(pid) and self.xlef_job is None:
+                menu.add_command(label=f"Save project {self.projects[pid]['name']} as...", command=lambda: self.save_project_as(pid))
             if self._xlef_source(pid) and self.xlef_job is None:
                 menu.add_command(label=SAVE_XLEF_LABELS[self._xlef_source(pid)], command=lambda: self.save_as_xlef(pid))
             add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid]),
@@ -13150,7 +13730,9 @@ class XlefViewer:
             self._project_menu(menu, pid)
         menu.add_separator()
         if item in self.entries:
-            menu.add_command(label="Delete section", command=lambda: self.delete_section(item))
+            chosen = self._dragged_with(item)           # (all those selected, if it is one of them)
+            menu.add_command(label="Delete section" if len(chosen) == 1 else f"Delete {len(chosen)} sections",
+                             command=lambda: self.delete_sections(chosen))
         target = self._disk_location(item)
         if target is not None:
             menu.add_command(label=REVEAL_LABEL, command=lambda: reveal_in_file_manager(*target))
@@ -13277,11 +13859,19 @@ class XlefViewer:
             self.rename_job = None
 
     def _tree_press(self, event):
-        """A click in the list: on the name of an image or folder that is already selected, start renaming it (after a moment, so that
+        """A click in the list (Ctrl or Shift: selects several, which are then dragged together): on the name of an image or folder that is already selected, start renaming it (after a moment, so that
         a double-click, which opens or closes a folder, doesn't)."""
         self._cancel_rename_job()
         item = self.tree.identify_row(event.y)
         self.drag_item = (item, event.y, False) if item in self.entries or item in self.folders else None
+        self.select_only = None
+        if event.state & (0x0001 | 0x0004 | (0x0008 if sys.platform == "darwin" else 0)):         # (Shift, Ctrl, Command: selecting several)
+            return
+        if (item in self.entries and len(self._dragged_with(item)) > 1
+                and "indicator" not in self.tree.identify_element(event.x, event.y)):
+            self.select_only = item             # (one of several selected: they stay so while the button is down, to be dragged; if they
+            self.tree.focus_set()               # are not, letting go selects this one alone: see _tree_drop)
+            return "break"
         if (item and item in self.tree.selection() and (item in self.entries or item in self.folders)
                 and "text" in self.tree.identify_element(event.x, event.y)):
             self.rename_job = self.root.after(600, lambda: self.start_rename(item))
@@ -13360,15 +13950,21 @@ class XlefViewer:
 
     def _place(self, item, parent, index):
         """Put `item` in the list under `parent`, at position `index` among parent's other children."""
-        others = [k for k in self.tree.get_children(parent) if k != item]
-        self.tree.move(item, parent, self.tree.index(others[index]) if index < len(others) else tk.END)
+        self.tree.detach(item)              # (first: whether `move` counts the item itself, where it was, depends on Tk's version)
+        self.tree.move(item, parent, index)
 
     def _structure_changed(self, members=False):
         """After images were dragged or deleted (or that was undone): the folders and projects that now list something other than
         their files do ("unsaved" after the name; Save), the thumbnails' order, and (members: images came or went) the slide."""
+        if self.structure_held is not None:     # (once, after the last of several: see _one_step)
+            self.structure_held.append(members)
+            return
         for item, obj in list(self.folders.items()) + [(pid, p.get("root")) for pid, p in self.projects.items()]:
             if obj is None:
                 continue
+            for k in self.tree.get_children(item):              # (a copy not saved yet belongs where it is now)
+                if getattr(self.entries.get(k), "copy_of", None):
+                    self.home[k] = self._project_of(item)
             obj.order_changed = self._shown_children(item) != obj.children
             if item in self.projects:
                 self.tree.item(item, text=self._project_label(item))
@@ -13378,10 +13974,32 @@ class XlefViewer:
         self._update_annotations_check()
         self.thumb_grid.rows = self._grid_rows_all()
         self.thumb_grid.layout()
+        bare = [i for i, e in self.entries.items() if e.copy_of and i not in self.thumb_grid.thumbs]
+        if bare:
+            self._refresh_thumbnails(bare)
         self.root.after_idle(self._place_list_bars)         # (rows moved: their progress bars with them)
         self._show_sizes()                                  # (the folders' and projects' totals)
         if members and self.slide_project in self.projects:
             self._start_slide(self.slide_project)
+
+    def delete_sections(self, items):
+        """Right-click > Delete section(s), for all those selected: one step of Undo (see delete_section)."""
+        items = [i for i in items if i in self.entries]
+
+        def can(item):
+            e, container = self.entries[item], self._container(self.tree.parent(item))
+            return not (e.vsi or e.tiff or e.read_only or container is None or container.path is None)
+        able = [i for i in items if can(i)]
+        if len(items) == 1 or not able:         # (none can be: said why, once)
+            if items:
+                self.delete_section(items[0])
+            return
+        with self._one_step():
+            for item in able:
+                self.delete_section(item)
+        left = len(items) - len(able)
+        self.status.config(text=f"Deleted {len(able)} section{'s' * (len(able) != 1)}: not saved yet (Save moves their files to the Recycle Bin; Ctrl+Z undoes it)"
+                                + (f". {left} can't be deleted here (read only)" if left else ""))
 
     def delete_section(self, item):
         """Right-click > Delete section: out of the list at once; Save takes it out of LAS X's files and moves its files (its .xlif,
@@ -13406,6 +14024,10 @@ class XlefViewer:
         if entry is None or container is None or container.path is None:
             messagebox.showerror("Can't delete", "The file that lists this image is unreadable, so it can't be deleted here.",
                                  parent=self.root)
+            return
+        if entry.copy_of:
+            self._did("copied", self._remove_copy(item))
+            self.status.config(text=f"Removed {entry.name}, a copy that was not saved yet (Ctrl+Z puts it back)")
             return
         self._did("delete", self._take_out(item))
         self.status.config(text=f"Deleted {entry.name}: not saved yet (Save moves its files to the Recycle Bin; Ctrl+Z undoes it)")
@@ -13441,21 +14063,27 @@ class XlefViewer:
         target, source = self._container(parent), self._container(self.tree.parent(item))
         return not (target is None or target.path is None or source is None or source.path is None)
 
-    def _drop_target(self, item, y):
-        """Where dropping `item` at height y of the list puts it: (parent, index among the parent's other children), or None. On the
+    def _dragged_with(self, item):
+        """What dragging `item` takes along, in the list's order: all the images selected, if it is one of them; else itself."""
+        if item in self.entries and item in self.tree.selection():
+            return [i for i in self.tree.selection() if i in self.entries]
+        return [item]
+
+    def _drop_target(self, items, y):
+        """Where dropping `items` at height y of the list puts them: (parent, index among the parent's other children), or None. On the
         upper or lower half of a name: before or after it; on the middle of a folder's name, or on a project's: into it, at the end."""
         row = self.tree.identify_row(y)
-        box = self.tree.bbox(row) if row and row != item else None
+        box = self.tree.bbox(row) if row and row not in items else None
         if not box:
             return None
         rel = (y - box[1]) / max(box[3], 1)
         if row in self.projects or (row in self.folders and 0.25 <= rel <= 0.75):
-            parent, index = row, len([k for k in self.tree.get_children(row) if k != item])
+            parent, index = row, len([k for k in self.tree.get_children(row) if k not in items])
         else:
             parent = self.tree.parent(row)
-            others = [k for k in self.tree.get_children(parent) if k != item]
+            others = [k for k in self.tree.get_children(parent) if k not in items]
             index = others.index(row) + (rel >= 0.5)
-        return (parent, index) if parent and self._drop_ok(item, parent) else None
+        return (parent, index) if parent and all(self._drop_ok(i, parent) for i in items) else None
 
     def _show_drop(self, target):
         """A line in the list where a dragged name would go (None: no line)."""
@@ -13464,7 +14092,7 @@ class XlefViewer:
                 self.drop_line.place_forget()
             return
         parent, index = target
-        others = [k for k in self.tree.get_children(parent) if k != self.drag_item[0]]
+        others = [k for k in self.tree.get_children(parent) if k not in self.drag_items]
         if index < len(others):
             box, edge = self.tree.bbox(others[index]), 0
         else:
@@ -13490,48 +14118,130 @@ class XlefViewer:
                 return
             self._cancel_rename_job()
             self._hide_tree_tip()
-            self.drag_item = (item, y0, True)
+            self.drag_item, self.drag_items = (item, y0, True), self._dragged_with(item)
             self.tree.configure(cursor="fleur")
         if event.y < 12:
             self.tree.yview_scroll(-1, "units")
         elif event.y > self.tree.winfo_height() - 12:
             self.tree.yview_scroll(1, "units")
-        self._show_drop(self._drop_target(item, event.y))
+        self._show_drop(self._drop_target(self.drag_items, event.y))
         return "break"
 
     def _tree_drop(self, event):
         drag, self.drag_item = self.drag_item, None
+        only, self.select_only = self.select_only, None
         if drag is None or not drag[2]:
+            if only is not None and self.tree.exists(only):
+                self.tree.selection_set(only)
+                self.tree.focus(only)
             return
         self._show_drop(None)
         self.tree.configure(cursor="")
-        target = self._drop_target(drag[0], event.y)
+        items = [i for i in self.drag_items if self.tree.exists(i)]
+        target = self._drop_target(items, event.y) if items else None
         if target is not None:
-            self.move_item(drag[0], *target)
+            self.move_items(items, *target)
         return "break"
 
     def _grid_drop(self, item, target, after):
-        """A thumbnail dropped before (or after) another: it goes there in the list too."""
-        parent = self.tree.parent(target)
-        others = [k for k in self.tree.get_children(parent) if k != item]
-        if target in others and self._drop_ok(item, parent):
-            self.move_item(item, parent, others.index(target) + after)
+        """A thumbnail (and those selected with it) dropped before (or after) another: it goes there in the list too."""
+        parent, items = self.tree.parent(target), self._dragged_with(item)
+        others = [k for k in self.tree.get_children(parent) if k not in items]
+        if target in others and all(self._drop_ok(i, parent) for i in items):
+            self.move_items(items, parent, others.index(target) + after)
 
     def move_item(self, item, parent, index):
-        """Move an image (or a folder, within its project) to `parent`, at `index` among the others there: shown at once, written by
-        Save (into another project: its files move there too). Undoable."""
+        self.move_items([item], parent, index)
+
+    def move_items(self, items, parent, index):
+        """Move images (or a folder, within its project) to `parent`, one after another, at `index` among the others there: shown at once,
+        written by Save. Into another project: asked whether to copy or move them (once, or each time: see drag_answer), and given a name
+        of their own if one there has theirs; Save copies or moves their files. One step of Undo."""
+        others = [k for k in self.tree.get_children(parent) if k not in items]
+        if others[:index] + list(items) + others[index:] == list(self.tree.get_children(parent)):          # (they are there already)
+            return
+        before = others[index] if index < len(others) else None             # (the one they go before)
+        target = self._project_of(parent)
+        # (those to ask about: not a copy, or one moved already, that goes elsewhere or back)
+        new = [i for i in items if i in self.entries and not self.entries[i].copy_of and self._project_of(i) == self.home[i] != target]
+        answer = self.drag_answer
+        if new and not answer:
+            answer = self._ask_copy_or_move(new, parent)
+            if answer is None:
+                return
+        copied = moved = 0
+        with self._one_step():
+            for item in items:
+                rest = [k for k in self.tree.get_children(parent) if k != item]
+                at = rest.index(before) if before is not None else len(rest)
+                if item in new and answer == "copy":
+                    last = self._insert_copy(item, parent, at, self._free_name(self.entries[item], parent))
+                    copied += 1
+                elif self._move_one(item, parent, at):
+                    last = item
+                    moved += 1
+        if not copied + moved:
+            return
+        self.tree.see(last)
+        obj = self.entries.get(last) or self.folders.get(last)
+        what = obj.name if copied + moved == 1 else f"{copied + moved} sections"
+        where = f" into {self.projects[target]['name']}" if new else ""
+        self.status.config(text=f"{'Moved' if moved else 'Copied'} {what}{where}: not saved yet (Save "
+                                + ("copies the files" if copied and not moved else "writes the new order" + (", and moves the files" if new else ""))
+                                + "; Ctrl+Z undoes it)")
+
+    def _move_one(self, item, parent, index):
+        """Move one item (see move_items); False if it is there already."""
         old = (self.tree.parent(item), self.tree.index(item))
         if old == (parent, index):
-            return
-        crossed = self._project_of(item) != self._project_of(parent)
+            return False
+        crossed, named, entry = self._project_of(item) != self._project_of(parent), None, self.entries.get(item)
+        if crossed and entry is not None:
+            names = self._free_name(entry, parent, item)
+            named = (entry.name, names[1]) if names[1] != entry.name else None
+            self._name_dragged(entry, names)
         self._place(item, parent, index)
-        self._did("move", (item,) + old)
+        self._did("move", (item,) + old + (named,))
+        if named:
+            self._label_item(item)
         self._structure_changed(members=crossed)
-        self.tree.see(item)
-        obj = self.entries.get(item) or self.folders.get(item)
-        away = self._project_of(item) != self.home.get(item)
-        self.status.config(text=f"Moved {obj.name}: not saved yet (Save writes the new order"
-                                + (", and moves its files into that project" if away else "") + "; Ctrl+Z undoes it)")
+        return True
+
+    @contextlib.contextmanager
+    def _one_step(self):
+        """Changes of the list made in here are one step of Undo, and what follows from them (_structure_changed) is done once, at the end."""
+        self.step_group, self.structure_held = [], []
+        try:
+            yield
+        finally:
+            steps, held = self.step_group, self.structure_held
+            self.step_group = self.structure_held = None
+            if steps:
+                self._did(*(steps[0] if len(steps) == 1 else ("several", steps)))
+            if held:
+                self._structure_changed(members=any(held))
+
+    def _ask_copy_or_move(self, items, parent):
+        """Sections were dropped into another project: "copy", "move" or None (cancelled). Ticked, the answer is kept for the session."""
+        n, entries = len(items), [self.entries[i] for i in items]
+        source = " and ".join(f"\"{self.projects[p]['name']}\"" for p in dict.fromkeys(self._project_of(i) for i in items))
+        target, taken, changed = self.projects[self._project_of(parent)]["name"], set(), []
+        for e in entries:
+            name, there = self._free_name(e, parent, taken=taken)
+            taken.add(there.lower())
+            if there != e.name:
+                changed.append(f"\"{e.name}\" is called \"{there}\" there")
+        message = ((f"\"{entries[0].name}\" was" if n == 1 else f"{n} sections were") + f" dragged from {source} into \"{target}\".\n\n"
+                   f"Copy: {source} keep{'s' * (' and ' not in source)} {'it' if n == 1 else 'them'} too.\n"
+                   f"Move: {'it leaves' if n == 1 else 'they leave'} {source}, files and all."
+                   + (f"\n\n\"{target}\" has {'that name' if len(changed) == 1 else 'these names'} already, so:\n"
+                      + "\n".join("• " + c for c in changed[:6]) + (f"\n• and {len(changed) - 6} more" if len(changed) > 6 else "") if changed else "")
+                   + "\n\nNo files change until you save. Until then, Undo (Ctrl+Z) takes this back.")
+        answer, always = ask_choice(self.root, f"Copy or move the section{'s' * (n != 1)}?", message, [("Copy", "copy"), ("Move", "move"), ("Cancel", None)],
+                                    check="Do the same for other sections I drag, until the viewer is closed")
+        if answer and always:
+            self.drag_answer = answer
+        return answer
 
     def _save_structure(self, failed, only=None):
         """Save, for the list's order: images dragged into another project move there, files and all (see plan_move_image); each
@@ -13548,22 +14258,22 @@ class XlefViewer:
             if pid is None or home is None or pid == home or pid not in only:
                 continue
             touched |= {pid, home}
+            ids = self._taken_uuid(item)
             try:
                 plan, moved = plan_move_image(entry, os.path.dirname(self.projects[home]["path"]), self._container(
-                    self.tree.parent(item)).path, os.path.dirname(self.projects[pid]["path"]))
+                    self.tree.parent(item)).path, os.path.dirname(self.projects[pid]["path"]), new_uuid=ids)
                 carry_out(plan)
             except Exception as err:
+                own, given = getattr(entry, "dragged_name", None) or (None, None)
+                entry.name = own if entry.name == given and own else entry.name
                 failed.append(f"moving {entry.name}: {err}")
-                folder = next((k for k, o in [(home, self._container(home))] + list(self.folders.items())
-                               if o is not None and entry in o.children), home)
-                self._place(item, folder, self._container(folder).children.index(entry)
-                            if entry in self._container(folder).children else 0)
+                self._put_back(item)
                 continue
-            new = lambda p: moved.get(os.path.normcase(p), p)       # noqa: E731
             old_path[entry] = entry.xlif_path
-            entry.xlif_path = new(entry.xlif_path)
-            entry.files = {k: new(f) for k, f in entry.files.items()}
-            entry.pyramid = new(entry.pyramid) if entry.pyramid else None
+            point_at(entry, lambda p: moved.get(os.path.normcase(p), p))        # noqa: B023
+            self.home[item] = pid
+            if ids:
+                entry.ref_uuid = ids[1]
         # 2. the lists of references
         written = set()
         for item, obj in list(self.folders.items()) + [(pid, p.get("root")) for pid, p in self.projects.items()]:
@@ -13760,7 +14470,8 @@ class XlefViewer:
                 if kind in ("loaded", "error") and gen == self.generation:
                     self.thumbs_go.set()                # (the chosen image is in: the thumbnails go on)
                 if kind == "slide":
-                    if gen == self.slide_gen and data is not None:
+                    if gen == self.slide_gen and data is not None and self.slide_entry is not None:
+                        self.slide_pictures[self.slide_entry] = data
                         self.slide.set_picture(data)
                     continue
                 if kind in ("progress", "error", "loaded", "overview", "quick", "sharp") and self.img is None:
@@ -14908,9 +15619,9 @@ def read_plane_whole(entry, z, c, progress=None):
     return a
 
 
-def ask_choice(parent, title, message, choices):
+def ask_choice(parent, title, message, choices, check=None):
     """A question with a button for each of `choices` [(label, value) or (label, value, tooltip)], the first the default (Return);
-    Escape or closing gives None."""
+    Escape or closing gives None. check: the text of a checkbox under the message; the result is then (value, whether it was ticked)."""
     dlg = tk.Toplevel(parent)
     dlg.title(title)
     dlg.transient(parent)
@@ -14918,6 +15629,9 @@ def ask_choice(parent, title, message, choices):
     body = ttk.Frame(dlg, padding=14)
     body.pack(fill=tk.BOTH, expand=True)
     ttk.Label(body, text=message, wraplength=520, justify=tk.LEFT).pack(anchor=tk.W)
+    ticked = tk.BooleanVar(dlg, False)
+    if check:
+        ttk.Checkbutton(body, text=check, variable=ticked).pack(anchor=tk.W, pady=(12, 0))
     bar = ttk.Frame(body)
     bar.pack(fill=tk.X, pady=(14, 0))
     result = []
@@ -14936,7 +15650,8 @@ def ask_choice(parent, title, message, choices):
     dlg.geometry(f"+{parent.winfo_rootx() + 140}+{parent.winfo_rooty() + 100}")
     dlg.grab_set()
     parent.wait_window(dlg)
-    return result[0] if result else None
+    value = result[0] if result else None
+    return (value, ticked.get()) if check else value
 
 
 NO_ASK_TIP = ("Don't ask again about downloading this section: zooming in on it then stops at the sharpest copy on this computer. "

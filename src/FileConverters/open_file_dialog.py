@@ -98,7 +98,8 @@ def share_width(total, needs, bases, stretch, least=40):
 
 
 def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All files", "*.*"),), columns=DEFAULT_COLUMNS, details=None,
-                  on_remove=None, allow_delete=False, delete_note="", drop=True, initial_dir=None, heading_tips=None):
+                  on_remove=None, allow_delete=False, delete_note="", drop=True, initial_dir=None, heading_tips=None,
+                  multiple=False):
     """Show the dialog over `parent` and wait for it. Returns (path, from_list) for the file chosen (from_list: it was picked in the list, not
     typed, browsed for or dropped), or None if the dialog was cancelled.
 
@@ -117,7 +118,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     delete_note   a few words after the Delete button's text, e.g. "raw files remain intact"
     drop          allow a file to be dragged in from Windows Explorer (if tkinterdnd2 and the window allow it)
     initial_dir   where the Browse dialog starts (default: the folder of the newest recent file)
-    heading_tips  {column key: text}: a note shown when the pointer rests on that column's heading (what the column means)"""
+    heading_tips  {column key: text}: a note shown when the pointer rests on that column's heading (what the column means)
+    multiple      several files can be selected in the list (Ctrl- or Shift-click, Ctrl+A): the result is then a list of (path, from_list), in the
+                  list's order (or None). Remove from list takes all that are selected"""
     paths = list(recent)
     a_noun = ("an " if noun[:1].lower() in "aeiou" else "a ") + noun          # ("an experiment", "a project")
     dlg = tk.Toplevel(parent)
@@ -172,7 +175,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     keys = [c[0] for c in columns]
     detail_keys = [k for k in keys if k not in ("name", "folder")]
     holder = ttk.Frame(recent_panel)      # (its size doesn't follow the list's widths, set by fit_columns: else the dialog would shrink to them)
-    tree = ttk.Treeview(holder, columns=keys, show="headings", selectmode="browse", height=min(max(len(paths), 4), 12))
+    tree = ttk.Treeview(holder, columns=keys, show="headings", selectmode="extended" if multiple else "browse", height=min(max(len(paths), 4), 12))
     headings = {c[0]: c[1] for c in columns}
     order = {"key": None, "down": False}            # (the column the list is sorted by: None, the recent order, newest first)
 
@@ -302,7 +305,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     holder.configure(width=tree.winfo_reqwidth() + (scroll.winfo_reqwidth() if scroll.winfo_manager() else 0), height=tree.winfo_reqheight())
     holder.pack_propagate(False)
     holder.pack(fill=tk.BOTH, expand=True)
-    ttk.Label(recent_panel, text=f"Double-click {a_noun}, or select it and click Open. Right-click it to open its folder. Click a heading to sort by "
+    ttk.Label(recent_panel, text=(f"Double-click {a_noun}, or select one or more (Ctrl-click or Shift-click) and click Open. Right-click one to open its folder. Click a "
+                                       "heading to sort by it (again: the other way; a third time: the recent order).") if multiple else f"Double-click {a_noun}, or select it and click Open. Right-click it to open its folder. Click a heading to sort by "
                                     "it (again: the other way; a third time: the recent order).", foreground=hint, wraplength=760, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
     if paths:
         tree.selection_set("0")
@@ -319,10 +323,10 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             sel = tree.selection()
             if not sel:
                 return
-            chosen.append((paths[int(sel[0])], True))
+            chosen.extend((paths[int(i)], True) for i in tree.get_children() if i in sel)
         dlg.destroy()
     entry.bind("<Return>", choose)
-    tree.bind("<Double-1>", choose)
+    tree.bind("<Double-1>", lambda e: choose() if tree.identify_row(e.y) else None)       # (not on a heading: that sorts)
     tree.bind("<Return>", choose)
 
     # a right-click on a row: that row selected, and a menu (Open folder: the file's folder in Explorer / Finder; Remove from list: as
@@ -331,8 +335,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
 
     def open_folder():
         sel = tree.selection()
-        if sel and not open_enclosing_folder(paths[int(sel[0])]):
-            messagebox.showerror("Can't open folder", f"This folder no longer exists:\n{os.path.dirname(paths[int(sel[0])])}",
+        row = tree.focus() if tree.focus() in sel else sel[0] if sel else None         # (the one right-clicked)
+        if row and not open_enclosing_folder(paths[int(row)]):
+            messagebox.showerror("Can't open folder", f"This folder no longer exists:\n{os.path.dirname(paths[int(row)])}",
                                  parent=dlg)
     menu.add_command(label="Open folder", command=open_folder)
     if on_remove:
@@ -342,7 +347,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         row = tree.identify_row(event.y)
         if not row:
             return
-        tree.selection_set(row)
+        if row not in tree.selection():         # (one of several selected: they stay so)
+            tree.selection_set(row)
         tree.focus(row)
         try:
             menu.tk_popup(event.x_root, event.y_root)
@@ -354,10 +360,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         tree.bind("<Control-Button-1>", row_menu)
 
     def forget():
-        sel = tree.selection()
-        if sel:
-            on_remove(paths[int(sel[0])])
-            tree.delete(sel[0])
+        for i in tree.selection():
+            on_remove(paths[int(i)])
+            tree.delete(i)
 
     def delete():
         sel = tree.selection()
@@ -387,7 +392,16 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     if allow_delete:
         ttk.Button(list_buttons, text=f"Delete {noun} file" + (f" ({delete_note})" if delete_note else ""), command=delete).pack(side=tk.LEFT, padx=8)
     ttk.Button(bar, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)       # (packed first: the rightmost)
-    ttk.Button(bar, text="Open", command=choose).pack(side=tk.RIGHT, padx=(0, 8))
+    open_button = ttk.Button(bar, text="Open", command=choose)
+    open_button.pack(side=tk.RIGHT, padx=(0, 8))
+
+    def label_open(event=None):
+        n = len(tree.selection()) if mode.get() == "recent" else 1
+        open_button.configure(text=f"Open {n} {noun}s" if n > 1 else "Open")
+    if multiple:
+        tree.bind("<<TreeviewSelect>>", label_open, add="+")
+        for key in ("<Control-a>", "<Command-a>") if dlg.tk.call("tk", "windowingsystem") == "aqua" else ("<Control-a>",):
+            tree.bind(key, lambda e: (tree.selection_set(tree.get_children()), "break")[1])
 
     # ---- the toggle: the panel showing is the one Open acts on
     def show_mode(which):
@@ -406,6 +420,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             browse_panel.pack(fill=tk.BOTH, expand=True)
             list_buttons.pack_forget()
             entry.focus_set()
+        label_open()
     for key, text in (("recent", f"Recent {noun}s"), ("browse", f"Browse for {a_noun}")):
         b = ColorButton(toggle, text=text, font=("Segoe UI", 10, "bold"), bd=2, padx=16, pady=4, cursor="hand2", command=lambda k=key: show_mode(k))
         b.pack(side=tk.LEFT, padx=(0, 6))
@@ -417,4 +432,4 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     dlg.grab_set()
     parent.wait_window(dlg)
     closed.set()
-    return chosen[0] if chosen else None
+    return (chosen if multiple else chosen[0]) if chosen else None

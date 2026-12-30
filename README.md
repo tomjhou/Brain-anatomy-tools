@@ -64,7 +64,10 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   one channel but bright in the other as well is marked for you to check. In a z-stack, the outlines of cells in other planes can be shown
   too, fainter the more planes away they are. A histogram shows the cells' sizes, or how bright each channel is inside
   them: drag its limits to fade those too small, too large or too dim, and delete them all at once.
-- **Organize**: rename images and folders, put them in a different order, move them to another experiment, or delete them.
+- **Organize**: rename images and folders, put them in a different order, copy or move them to another experiment, or delete them.
+  To combine two experiments: open the first and use File > Save as to copy it into a new folder, open the second, drag its sections into place (Ctrl- or Shift-click selects several)
+  in the list, choose Copy, then save. A section whose name is taken gets a number after it ("Section 1-2").
+  Drag the "Sample Overview" image across too: the overview above the list is then the one of the slide that the selected section is on.
 - **Save back into LAS X's own files**, (`.lif`, `.czi` and `.jpx` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too. For a `.jpx`, pick which sections to copy, with or without the blank borders around them. File > Subtract channels on a `.jpx` writes a new `.jpx` with the subtracted channel added, or in place of the original one, for NeuroInfo.)
 
 To open an experiment, use File > Open, or drag its `.xlef` file onto the window.

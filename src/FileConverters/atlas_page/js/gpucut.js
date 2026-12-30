@@ -7,6 +7,7 @@
 //
 // Three r160 GLSL3: declare `out` / `in` and the fragment output yourself (no gl_FragColor, no varying).
 import * as THREE from 'three';
+import { planeMatrix } from './sagittal.js';
 import { $, state, overlayOpacity } from './state.js';
 import { outlineDark } from './tone.js';
 import { borders, sections, applyVisibility, isAnchorId } from './scene3d.js';
@@ -97,7 +98,7 @@ function setCutLook(mat) {
   u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
   u.dark.value = outlineDark() ? 1 : 0;
-  u.thick.value = isAnchorId(state.selected) ? 1 : 0;      // (an anchor: the brain's outline twice as thick)
+  u.thick.value = isAnchorId(state.selected) && !state.sagittal ? 1 : 0;      // (an anchor: the brain's outline orange and twice as thick)
   const o = overlayOpacity();
   u.opacity.value = lv === 'off' ? 0 : o.scale;
   u.boost.value = lv === 'off' ? 0 : o.boost;
@@ -178,7 +179,7 @@ export async function loadGpu() {
     }
     Object.assign(gpu, { ready: true, header, labels, dims: [nx, ny, nz], origin: header.origin });
     forgetServerCut();
-    if (state.selected !== null) placeGpuBorders();
+    if (state.selected !== null || state.sagittal) placeGpuBorders();
     applyVisibility(); drawCut();
   } catch (e) {
     if (seq !== gpuSeq) return;
@@ -201,8 +202,9 @@ export async function loadGpu() {
 }
 
 export function placeGpuBorders() {             // (the 3D borders lie on the selected section's own square)
-  const s = sections.get(state.selected); if (!s) return;
-  borders.matrix.copy(s.mesh.matrix); borders.matrixWorldNeedsUpdate = true;
+  const s = sections.get(state.selected); if (!s && !state.sagittal) return;
+  borders.matrix.copy(state.sagittal ? planeMatrix() : s.mesh.matrix);     // (or on the sagittal plane)
+  borders.matrixWorldNeedsUpdate = true;
   setCutLook(mat3);
 }
 
@@ -227,9 +229,13 @@ export function drawGpuCut(s, v, w, h, dpr) {
   // the view when a cutting angle turns the frame, and the section (with its atlas) can leave that window (user, 2026-12-08).
   // Outside the volume the shader draws nothing.
   const rect = aligned() ? [-v.ox / v.k, -v.oy / v.k, (w - v.ox) / v.k, (h - v.oy) / v.k] : [0, 0, 1, s.aspect];
+  drawGpuPlane(viewToAtlasMatrix(s), rect, v, w, h, dpr);
+}
+// the atlas cut along any plane: toAtlas, the view's coordinates (x, y, 0, 1) -> atlas um; rect: the part of the view to draw
+export function drawGpuPlane(toAtlas, rect, v, w, h, dpr) {
   const [x0, y0, x1, y1] = rect, pos = quad2.geometry.attributes.position;
   pos.array.set([x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y1, 0]); pos.needsUpdate = true;
-  mat2.uniforms.toAtlas.value.copy(viewToAtlasMatrix(s));
+  mat2.uniforms.toAtlas.value.copy(toAtlas);
   setCutLook(mat2);
   cam2.projectionMatrix.set(2 * v.k / w, 0, 0, 2 * v.ox / w - 1,     // (view coordinates -> clip space, y down)
                             0, -2 * v.k / h, 0, 1 - 2 * v.oy / h,
@@ -241,6 +247,10 @@ export function drawGpuCut(s, v, w, h, dpr) {
 
 export function regionHere(s, u, t) {            // (the volume in this page: names without asking the server)
   const p = new THREE.Vector3(u, t, 0).applyMatrix4(s.mesh.matrix);
+  return regionAtlas(p.x, p.y, p.z);
+}
+export function regionAtlas(x, y, z) {           // (at a place in the atlas, um)
+  const p = { x, y, z };
   const [nx, ny, nz] = gpu.dims, [ox0, oy0, oz0] = gpu.origin;
   const ix = Math.floor(p.x / 25) - ox0, iy = Math.floor(p.y / 25) - oy0, iz = Math.floor(p.z / 25) - oz0;
   const inside = ix >= 0 && iy >= 0 && iz >= 0 && ix < nx && iy < ny && iz < nz;

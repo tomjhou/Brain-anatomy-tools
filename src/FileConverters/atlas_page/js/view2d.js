@@ -21,6 +21,7 @@ import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway,
          valueText } from './detect.js';
 import { setScaleBar } from './scalebar.js';
+import { drawSagittal, setSagittal } from './sagittal.js';
 import { previewTransform } from './level.js';
 import { outlineDark } from './tone.js';
 
@@ -73,7 +74,8 @@ export function forgetServerCut() { cutImage = null; cutBoost = 0; $('cutMsg').t
 // picture is then drawn as it is), below it the picture's own colours are scaled (state.js overlayOpacity)
 export function cutAlpha() { return cutBoost > 0 ? 1 : overlayOpacity().scale; }
 export function refreshCut() {   // (at most every 60 ms, even while edits keep coming; one request at a time, a change meanwhile asks again)
-  if (gpu.ready) { if (state.selected !== null) placeGpuBorders(); applyVisibility(); drawCut(); return; }
+  if (gpu.ready) { if (state.selected !== null || state.sagittal) placeGpuBorders(); applyVisibility(); drawCut(); return; }
+  if (state.sagittal) { applyVisibility(); drawCut(); return; }      // (the server cuts along sections only)
   if (cutTimer) return;
   cutTimer = setTimeout(() => {
     cutTimer = null;
@@ -109,7 +111,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
 export const cut = $('cut');
 const ctx = cut.getContext('2d');
 export function layout() {
-  const split = state.selected !== null || state.waiting != null;   // (waiting: scene3d's goTo)
+  const split = state.selected !== null || state.waiting != null || state.sagittal;   // (waiting: scene3d's goTo)
   document.body.classList.toggle('split', split);
   resize();
 }
@@ -152,7 +154,10 @@ function frameBox(s) {
   const du = proj(P, 0) - proj(F, 0), dv = proj(P, 1) - proj(F, 1);
   return [box[0] + du, box[1] + dv, box[2] + du, box[3] + dv];
 }
-export function drawCut() { paintCut(); updateScale2d(); }
+export function drawCut() {
+  if (state.sagittal) { drawSagittal(); return; }
+  paintCut(); updateScale2d();
+}
 function updateScale2d() {                       // um per CSS pixel: the view is in um when aligned, else in the section's own width
   const s = sections.get(state.selected), el = $('scale2d');
   if (!s || !document.body.classList.contains('split')) { el.hidden = true; return; }
@@ -374,7 +379,7 @@ function askWhere() {                            // (the newest pointer position
   fetch(`region?id=${id}&s=${u}&t=${v}`).then(r => r.json()).then(showWhere)
     .catch(() => {}).finally(() => { whereBusy = false; if (whereNext) askWhere(); });
 }
-function showWhere(info) {
+export function showWhere(info) {
   if (info.error) { $('where').textContent = info.error; return; }
   const lv = info.levels || {}, a = info.atlas || [0, 0, 0];
   const at = `<span class="dim">ML ${a[0]}, DV ${a[1]}, AP ${a[2]} µm</span><span id="whereVal">${valueText()}</span>`;
@@ -389,7 +394,7 @@ cut.addEventListener('pointerleave', () => { whereNext = null; clearCellHover();
 // the bar
 $('prev').addEventListener('click', () => step(-1));
 $('next').addEventListener('click', () => step(1));
-$('close2d').addEventListener('click', () => select(null, false));   // (the panel shows whenever a section is selected)
+$('close2d').addEventListener('click', () => { setSagittal(false); select(null, false); });   // (the panel shows whenever a section is selected)
 $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 window.addEventListener('outlinetone', () => { restyleBorders(); refreshCut(); draw(); });   // (the Atlas window's Outlines: tone.js)

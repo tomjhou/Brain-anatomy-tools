@@ -49,6 +49,8 @@ class FrameTiles:
         threading.Thread(target=self._reader, daemon=True, name="frame-tiles").start()
         sia.view.routes[("GET", "/frame/info")] = self.info
         sia.view.routes[("GET", "/frame/tile")] = self.tile
+        import ribbon_tiles                              # (the sagittal view's, from the same frames)
+        self.ribbons = ribbon_tiles.RibbonTiles(self)
 
     def info(self, query, data):
         return {"available": True, "w": self.W, "h": self.H, "tile": TILE}
@@ -69,6 +71,7 @@ class FrameTiles:
     def close(self):
         """The view is closed: the decoded frames go, and the reading thread ends."""
         self.closed = True
+        self.ribbons.close()
         with self.lock:
             self.wanted.clear()
             for c in self.cache.values():

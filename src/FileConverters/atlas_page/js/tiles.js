@@ -164,6 +164,7 @@ export const hasFrameTiles = () => !!frameInfo;
 let frameInfo = null;                 // {w, h, tile} of the JPX frames, or null (no frame tiles here)
 let framesGen = 0;                    // (the Channels window's levels they are coloured by: channels.js; new levels, new tiles)
 export function setFramesGen(g) { framesGen = g || 0; }
+export const currentGen = () => framesGen;
 export async function startFrameTiles() {
   try { const r = await fetch('frame/info'); if (r.ok) { const j = await r.json(); if (j.available) frameInfo = j; } } catch (e) {}
 }

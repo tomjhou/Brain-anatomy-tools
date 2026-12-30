@@ -26,6 +26,8 @@
   <details class="fold" id="viewFold">
   <summary title="Show or hide the view settings">A: View</summary>
   <div class="foldBody">
+  <div class="row viewRow" title="What the 2D panel shows"><span>2D view:</span>
+    <button id="viewCoronal" class="toggle on" title="The selected section, as it was cut">Coronal</button><button id="viewSagittal" class="toggle" title="The brain from the side, cut at one left-right place: a ribbon of each section, side by side. The slider at the bottom moves the cut">Sagittal</button></div>
   <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
   <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="39">
   <label for="every">Interval between sections: <span id="everyN">1</span></label>
@@ -226,10 +228,11 @@
     <!-- the section's name, and what a drag in the view moves (view2d.js showMode) -->
     <div class="title" id="twodTitle"><span id="twodName"></span><span id="modeBadge" hidden></span></div>
     <button id="close2d" title="Close the 2D panel (deselects the section; pick one to open it again)">✕</button>
-    <div class="group"><button id="prev" title="Previous section (←)">◄</button><button id="next" title="Next section (→)">►</button></div>
+    <div class="group"><button id="prev" title="Previous section (sagittal view: the cut 25 µm to one side)">◄</button><button id="next" title="Next section (sagittal view: the cut 25 µm to the other side)">►</button></div>
     <!-- the atlas overlay's controls: a floating window (#atlasWin, in #cutHost; poswin.js) -->
     <div class="group"><button id="atlasBtn" title="Open the Atlas window: the overlay's regions, which is aligned to which, fill and opacity"><span class="tri">▼</span>Atlas</button>
       <span class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</span></div>
+    <div class="group" id="sagWidthGroup" hidden title="How wide each section's ribbon is drawn, as a share of the distance between sections (100%: no gaps). Across a ribbon you see left-right, as in the coronal view; its middle line is the cut"><label for="sagWidth">Ribbon width</label><input id="sagWidth" type="range" min="10" max="100" value="80" step="5"></div>
     <div class="group" id="undoGroup"><button id="undoBtn" title="Undo the last change to the atlas alignment (Ctrl+Z). On another section, it is shown first" disabled>Undo</button><button id="redoBtn" title="Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)" disabled>Redo</button></div>
     <div class="group" id="secEdit" hidden><button id="posBtn" title="Open the Position window: this section's rotation and shift as numbers, and Reset. (Dragging on the section does the same: drag on it to move it, outside its outline or with Shift to turn it.)"><span class="tri">▼</span>Position</button></div>
     <div class="group" id="anchorGroup" hidden>
@@ -261,13 +264,14 @@
       <label for="secRot">Rotation</label><span><input id="secRot" type="number" step="0.1"> °</span>
       <label for="secX">Shift</label><span><input id="secX" type="number" step="5"> <input id="secY" type="number" step="5" aria-label="Shift up-down"> µm</span></div>
     <div id="secOffset" class="dim" title="A section between anchors follows their line; this is how far its own adjustment takes it off that line"></div>
-    <div class="chanBtns"><button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div></div><canvas id="cut"></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="stepNote" hidden></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
+    <div class="chanBtns"><button id="secReset" title="Back to NeuroInfo's registration for this section" disabled>Reset</button></div></div><canvas id="cut"></canvas><canvas id="sag" hidden></canvas><canvas id="cutGL"></canvas><div id="scale2d" class="scaleBar" hidden></div><div id="cutMsg"></div><div id="stepNote" hidden></div><div id="detailMsg" hidden>Loading…</div><div id="detectMsg" hidden><div class="dmTitle">Calculating detections…</div><div id="dmStep"></div><div class="dmTrack"><div id="dmBar"></div></div></div></div>
   <div id="where"><span class="dim">Point at the section to name the region there.</span></div>
 </div>
 <!-- under the 3D view: how many sections there are (loading: how many are in), and a slider that follows the selected one -->
 <div id="sectionBar"><span id="loadStatus"></span>
   <div id="secSliderWrap"><canvas id="secTicks"></canvas>
-    <input id="secSlider" type="range" min="0" max="0" value="0" step="1" tabindex="-1" disabled title="The selected section: drag to step through them (ticks: the sections; orange: the anchors)"></div>
+    <input id="secSlider" type="range" min="0" max="0" value="0" step="1" tabindex="-1" disabled title="The selected section: drag to step through them (ticks: the sections; orange: the anchors)">
+    <input id="sagSlider" type="range" min="-5700" max="5700" value="0" step="25" tabindex="-1" hidden title="Where the sagittal view cuts the brain, left-right. (Left and right are the brain's, as in the cells' lists; right on this slider is right in the coronal view)"></div>
   <span id="secSliderLabel"></span></div>
 <div id="scale3d" class="scaleBar" hidden title="The scale at the centre of the view (the 3D view is in perspective: nearer things are larger, farther ones smaller)"></div>
 <!-- the mouse's help, in a strip above the section bar: the 3D view's under it (also its news: main.js), the 2D view's under

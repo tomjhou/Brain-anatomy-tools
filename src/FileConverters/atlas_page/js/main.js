@@ -8,6 +8,8 @@
 //   view2d.js   the 2D panel: picture, cut, zoom / pan, region names, its bar
 //   edit.js     editing the registration (left panel's alignment box, the section's fields, drag / Shift-drag)
 //   detect.js   cell detection (left panel's Cell detection, cells in 2D and 3D, loading _points.csv files)
+//   sagittal.js the 2D panel's sagittal view: ribbons of the sections, side by side along the brain, and its plane in 3D
+//   ribbons.js  its ribbons in more detail when zoomed in
 //   level.js    Level the sections (the top bar's Level sections…: the strip charts over the 3D view, Apply)
 //   tiles.js    the 2D panel's sharper pictures as tiles (detection's channel; the normal view's colour picture)
 //   main.js     this: the left panel, the keyboard, the server's events, starting up
@@ -27,6 +29,8 @@ import { startFrameTiles, onFrameReady } from './tiles.js';
 import { startChannels, onLevels } from './channels.js';
 import './poswin.js';                          // (the Position window: Rotation, Shift, Reset)
 import { onLevelEvent, startLevel } from './level.js';
+import { moveCut, unfitSagittal } from './sagittal.js';
+import { onRibbonReady, onRibbonStage } from './ribbons.js';
 
 window.pageStarted = true;                     // (every module arrived: index.html's watchdog need not reload the page)
 try { sessionStorage.removeItem('pageReloads'); } catch (e) {}
@@ -83,6 +87,7 @@ window.addEventListener('keydown', e => {
   if (e.key === 'PageDown') { step(1); e.preventDefault(); return; }
   const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
   if (!arrow) return;
+  if (state.sagittal) { moveCut(arrow[0] + arrow[1] < 0 ? -1 : 1, e.shiftKey); e.preventDefault(); return; }
   const um = e.shiftKey ? NUDGE_BIG_UM : NUDGE_UM;
   if (!nudgeSection(arrow[0] * um, arrow[1] * um, e.repeat)) step(arrow[0] + arrow[1] < 0 ? -1 : 1);
   e.preventDefault();
@@ -91,7 +96,7 @@ const NUDGE_UM = 5, NUDGE_BIG_UM = 50;
 
 window.addEventListener('resize', () => {
   try { const saved = parseFloat(localStorage.getItem(DIVIDER_KEY)); if (Number.isFinite(saved)) setTwodWidth(saved); } catch (e) {}
-  unfitViews(); resize();
+  unfitViews(); unfitSagittal(); resize();
 });
 
 // the divider between the 3D and 2D views: the 2D panel's share of the width, from 20% up to where the 3D view keeps room
@@ -135,6 +140,8 @@ events.onmessage = e => {
   if (msg.kind.startsWith('detect')) onDetectEvent(msg);
   else if (msg.kind === 'level') onLevelEvent(msg);
   else if (msg.kind === 'frame_ready') onFrameReady(msg);
+  else if (msg.kind === 'ribbon_ready') onRibbonReady(msg);
+  else if (msg.kind === 'ribbon_stage') onRibbonStage(msg);
   else if (msg.kind === 'levels') onLevels(msg);
   else if (msg.kind === 'reload') loadScene();
   else if (msg.kind === 'add') {
@@ -149,7 +156,8 @@ events.onmessage = e => {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
     placeAnchorArrows();                         // (the anchors' arrows go with their sections)
     cellsFollow(Object.keys(msg.m));             // (and the cells' 3D dots)
-    if (state.selected !== null && msg.m[state.selected]) {
+    if (state.sagittal) drawCut();               // (its ribbons)
+    else if (state.selected !== null && msg.m[state.selected]) {
       if (gpu.ready) setMatrix(borders, msg.m[state.selected]);        // (drawn here: always where the section is)
       else if (!aligned()) setMatrix(borders, msg.m[state.selected]);  // (the old borders move with it until the new cut arrives)
       drawCut();                                 // (aligned: the picture moves in the still atlas)

@@ -12,6 +12,7 @@ import { askState } from './edit.js';
 import { onSectionSelected } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { noteSectionImage } from './tone.js';
+import { sagittalLabel, moveCut, brainChanged } from './sagittal.js';
 
 const host = $('view');
 export const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -60,6 +61,13 @@ export const borders = new THREE.Mesh(quad, new THREE.MeshBasicMaterial({ transp
 borders.matrixAutoUpdate = false; borders.visible = false; borders.renderOrder = 5;
 scene.add(borders);
 
+// the brain's extent (atlas um): the shell's, or the CCF's box while there is none
+export function brainBox() {
+  if (!shell) return { min: { x: 0, y: 0, z: 0 }, max: { x: 11400, y: 8000, z: 13200 } };
+  if (!shell.geometry.boundingBox) shell.geometry.computeBoundingBox();
+  return shell.geometry.boundingBox;
+}
+
 async function loadShell(info) {
   shellTops.clear();                             // (the arrows' heights: from this brain)
   if (shell) { scene.remove(shell); shell.geometry.dispose(); shell = null; }
@@ -76,6 +84,7 @@ async function loadShell(info) {
   shell = new THREE.Mesh(g, shellMaterial);
   shell.renderOrder = 10;                        // after the sections, so they show through it
   scene.add(shell);
+  brainChanged();
 }
 
 // a line drawn shifted on screen by whole device pixels (dx right, dy down), whatever the zoom
@@ -117,7 +126,7 @@ export function addSection(info, order, tex = null) {
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
     entry.image = t.image; entry.shown = shownEdge(t.image); if (anchorIds.has(info.id)) placeAnchorArrows();
-    noteSectionImage(t.image); if (info.id === state.selected) drawCut(); draw(); };
+    noteSectionImage(t.image); if (info.id === state.selected || state.sagittal) drawCut(); draw(); };
   const loadTexture = () => loader.load(texUrl(info.id), useTexture, undefined, () => {
     if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
     else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);
@@ -370,17 +379,18 @@ export function setHoverSection(id) {
 export function applyVisibility() {
   const every = +$('every').value;
   const only = $('only').checked && state.selected !== null;
+  const sag = state.sagittal;                         // (the sagittal view: the selected section only framed, not drawn over the plane)
   const op = (+$('secOp').value / 100) ** 2;          // (the slider is the square root: finer steps where it is faint)
   $('everyN').textContent = every;
   for (const [id, s] of sections) {
     const isSel = id === state.selected, isHov = !isSel && id === hoverId;
     // (at 0 only the selected section is drawn: the brain on its own)
     s.mesh.visible = isHov || (only || op === 0 ? isSel : (isSel || s.order % every === 0));
-    s.mesh.material.opacity = isSel ? 1 : isHov ? Math.max(0.35, op + (1 - op) * 0.4) : op;
-    s.mesh.material.alphaTest = op < 1 && !isSel ? 0.01 : 0.5;
-    s.mesh.material.depthWrite = isSel || op >= 1;
+    s.mesh.material.opacity = isSel && !sag ? 1 : isHov ? Math.max(0.35, op + (1 - op) * 0.4) : op;
+    s.mesh.material.alphaTest = op < 1 && !(isSel && !sag) ? 0.01 : 0.5;
+    s.mesh.material.depthWrite = isSel && !sag || op >= 1;
     s.mesh.material.needsUpdate = true;
-    s.over.visible = isSel || isHov;
+    s.over.visible = isSel && !sag || isHov;
     s.over.material.opacity = isSel ? SELECTED_SHOW : HOVER_SHOW;
     s.edge.visible = isSel || isHov;
     s.edge.material.color.setHex(isSel ? 0xffd166 : 0xb8964a);     // (hovered: a dim amber, apart from the brain's white)
@@ -388,8 +398,8 @@ export function applyVisibility() {
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
-  borders.visible = $('borders3d').checked && state.selected !== null && $('level').value !== 'off' &&
-                    (gpu.ready || !!borders.material.map);
+  borders.visible = $('borders3d').checked && (sag || state.selected !== null) && $('level').value !== 'off' &&
+                    (gpu.ready || !!borders.material.map && !sag);
   draw();
 }
 
@@ -416,6 +426,7 @@ export function updateSectionBar() {
   if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not in yet)`;
   else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
+  if (state.sagittal) sagittalLabel();
   drawSliderTicks();
 }
 // Ticks under the slider's track at each step's thumb centre (as level.js's chart lines up with them): blue for a section,
@@ -522,6 +533,7 @@ export function neighbour(id, delta) {           // the section `delta` steps fr
 }
 
 export function step(delta) {                    // the previous / next section in the stack (loaded or not yet)
+  if (state.sagittal) { moveCut(delta); return; }                  // (the sagittal view: the cut's next place)
   const list = sliderSteps();
   if (!list.length) return;
   const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);

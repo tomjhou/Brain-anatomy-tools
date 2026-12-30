@@ -537,6 +537,21 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   move by D(middle) as a reopened scratch would), then the aligner's field + project on the Tk thread. Exports with no
   distance write 0 (padded: SPACING_ROOM) so it can be patched in later; Step 6 asking for a missing one writes it too
   (record_spacing).
+- `atlas_page/js/sagittal.js` (2026-12-30): A's "2D view: Coronal | Sagittal" (state.sagittal, body.sagittal). Sagittal draws,
+  on its own canvas (#sag, over #cut, under #cutGL), a ribbon of EVERY section (not A's interval: that thins the 3D only) at
+  its place along AP: across the view is atlas z, down it y, but WITHIN a ribbon across is atlas x (left-right, 1:1), its
+  middle line being the cut; atlas borders are the true sagittal plane's (gpucut.drawGpuPlane), so they fit a ribbon only at
+  that line. Width: #sagWidth, a share of the median section spacing (a missing section stays a wide gap). No blending between
+  sections (user's choice). #sagSlider replaces #secSlider (25 um steps, labelled from detect_session's MIDLINE_UM); arrows /
+  PgUp / PgDn / the bar's ◄ ► move the cut; a click on a ribbon selects its section; view only (nothing is edited). C, D or
+  leveling opened go back to Coronal. Drawn from the 3D view's pictures (TEXTURE_MAX_PX); zoomed in, `ribbons.js` + `ribbon_tiles.py` add
+  the JPX's own frames (only where frame_tiles runs): the page posts the bands in view at the screen's level once it rests, zoomed in 1.8x or more
+  (/ribbon/want, those with nothing sharp yet first, then middle first, replacing the list before), the server decodes 3 frames at a time, keeps a band around the cut
+  (MARGIN_UM; at most 6 GB in all, or a quarter of the free memory) and says ribbon_ready; Step 5's JPX has no packet index, so each frame is read whole; a band is shrunk from a finer one in hand where
+  that reaches far enough (_finer). Of each frame read a small whole copy (level 4) stays too, and the zoomed-out view is
+  drawn from those in hand (it asks for none, as that would read the whole JPX: sections never zoomed into stay soft). Slow
+  bands are noted in %LOCALAPPDATA%/JhouLab/ribbon_timing.log (waited / read / decoded). Borders need WebGL2;
+  cells are not drawn on the ribbons.
 - `atlas_page/js/floatwin.js` (2026-12-07): floatWin({win, head, btn, close, key, defaultOpen, corner, shownWith}), a
   shared floating window over the 2D view (drag by its title; open state and place kept in localStorage key+'Open' /
   key+'Pos'). poswin.js makes two: Position (below) and Atlas (#atlasWin, open by default). Until dragged, they sit along the top of the 2D view:

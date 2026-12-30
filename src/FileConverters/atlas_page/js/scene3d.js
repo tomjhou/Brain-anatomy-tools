@@ -290,8 +290,9 @@ window.addEventListener('editstate', e => {
   placeAnchorArrows();
   drawSliderTicks();                             // (the section slider's orange ticks)
   updateSectionBar();                            // (its thumb: orange on an anchor)
-  applyVisibility();                             // (the selected section's outline: thicker on an anchor)
+  applyVisibility();                             // (the selected section's outline: amber and thicker on an anchor, else blue)
   drawCut();                                     // (the 2D bar's mode badge: an anchor carries its neighbours)
+  if (state.selected !== null) refreshCut();     // (the brain's outline there, where the server draws it)
 });
 
 // sections sent (the server's "add") while loadScene waits for scene.json and the brain: newer than its list, so added
@@ -393,8 +394,9 @@ export function applyVisibility() {
     s.over.visible = isSel && !sag || isHov;
     s.over.material.opacity = isSel ? SELECTED_SHOW : HOVER_SHOW;
     s.edge.visible = isSel || isHov;
-    s.edge.material.color.setHex(isSel ? 0xffd166 : 0xb8964a);     // (hovered: a dim amber, apart from the brain's white)
-    for (const l of s.edge.userData.thick) l.visible = isSel && anchorIds.has(String(id));   // (an anchor: twice as thick)
+    const anchor = anchorIds.has(String(id));         // (an anchor amber, any other section blue; hovered: dimmer)
+    s.edge.material.color.setHex(anchor ? (isSel ? 0xffd166 : 0xb8964a) : isSel ? 0x5b9bff : 0x4a72b8);
+    for (const l of s.edge.userData.thick) l.visible = isSel && anchor;   // (an anchor: twice as thick)
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);

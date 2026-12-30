@@ -84,7 +84,7 @@ export function refreshCut() {   // (at most every 60 ms, even while edits keep 
     if ($('level').value === 'off') { forgetServerCut(); applyVisibility(); drawCut(); return; }   // (no overlay to ask for)
     cutBusy = true;
     const id = state.selected, mode = aligned() ? 'atlas' : 'jpx', op = overlayOpacity();
-    const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` + (outlineDark() ? '&tone=dark' : '') +
+    const url = `cut/${id}.png?level=${$('level').value}&fill=${$('fill').checked ? 1 : 0}` + (outlineDark() ? '&tone=dark' : '') + (isAnchorId(id) ? '&anchor=1' : '') +
                 (mode === 'atlas' ? '&frame=atlas' : '') +
                 (op.boost > 0 ? `&scale=${op.scale.toFixed(3)}&boost=${op.boost.toFixed(3)}` : '') + `&_=${Date.now()}`;
     let placed = null;

@@ -72,7 +72,9 @@ const CUT_FRAGMENT = `
     // (dark: for brightfield sections on a light background; tone.js. The same colours as atlas_slice.py's)
     if (fill == 1 && tissue) col = dark == 1 ? vec4(70.0 / 255.0, 85.0 / 255.0, 120.0 / 255.0, ${SHADE_ALPHA}) : vec4(0.86, 0.89, 0.96, ${SHADE_ALPHA});
     if (edge) col = dark == 1 ? vec4(20.0 / 255.0, 20.0 / 255.0, 20.0 / 255.0, 230.0 / 255.0) : vec4(1.0, 1.0, 1.0, 230.0 / 255.0);
-    if (rim) col = dark == 1 ? vec4(190.0 / 255.0, 90.0 / 255.0, 0.0, 1.0) : vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0);
+    // (the brain's outline: orange on an anchor, as anchors are everywhere, else blue; user, 2026-12-30)
+    if (rim) col = thick == 1 ? (dark == 1 ? vec4(190.0 / 255.0, 90.0 / 255.0, 0.0, 1.0) : vec4(1.0, 214.0 / 255.0, 102.0 / 255.0, 1.0))
+                              : (dark == 1 ? vec4(30.0 / 255.0, 95.0 / 255.0, 210.0 / 255.0, 1.0) : vec4(91.0 / 255.0, 155.0 / 255.0, 1.0, 1.0));
     if (col.a > 0.0) col.a = mix(col.a * opacity, 1.0, boost);   // (state.js overlayOpacity)
     if (col.a <= 0.003) discard;
     fragColor = vec4(col.rgb * col.a, col.a);                  // (premultiplied)

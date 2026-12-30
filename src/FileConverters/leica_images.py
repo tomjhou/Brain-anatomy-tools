@@ -194,6 +194,15 @@ def good_level(entry, size):
     return None
 
 
+def saved_levels(xlif):
+    """Each channel's (black, white, largest value, light) as the image's .xlif has them now (the XLEF viewer's sliders as saved; light: see
+    xlef_viewer.channel_light, None if not known). Read anew each time, unlike image(): the viewer may have saved others since."""
+    e = _xv().load_entry(xlif)
+    if not isinstance(e, _xv().ImageEntry):
+        raise ValueError(f"{os.path.basename(xlif)} is not a Leica image")
+    return [(float(c.black), float(c.white), float(c.max_value), c.light) for c in e.channels]
+
+
 def damage_note(paths):
     """What to tell of those of these images (.xlif paths) that have a damaged pyramid ("" if none)."""
     names = [DAMAGED[k] for k in dict.fromkeys(os.path.normcase(os.path.abspath(p)) for p in paths) if k in DAMAGED]

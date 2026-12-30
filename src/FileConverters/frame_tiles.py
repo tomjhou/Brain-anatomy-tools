@@ -132,8 +132,7 @@ class FrameTiles:
                 self.pngs[key] = png
         if png is not None:
             return png, "image/png", 200
-        colorize = self.sia.colorize
-        if colorize is None:
+        if self.sia.colorize is None:
             return b"", "text/plain", 404
         skip = 0 if L < QUARTER_SKIP else QUARTER_SKIP
         with self.lock:
@@ -156,7 +155,7 @@ class FrameTiles:
             w, h = max(1, -(-(x1 - x0) // f)), max(1, -(-(y1 - y0) // f))
             crop = np.dstack([cv2.resize(np.ascontiguousarray(crop[..., c]), (w, h), interpolation=cv2.INTER_AREA)
                               for c in range(crop.shape[2])])
-        rgb = np.clip(colorize(crop) * 255, 0, 255).astype(np.uint8)
+        rgb = np.clip(self.sia.colorize_of(int(sid))(crop) * 255, 0, 255).astype(np.uint8)
         alpha = np.where(crop.max(axis=2) > 0, 255, 0).astype(np.uint8)   # (outside the tissue: the frame's zeros)
         ok, enc = cv2.imencode(".png", cv2.cvtColor(np.dstack([rgb, alpha]), cv2.COLOR_RGBA2BGRA),
                                [cv2.IMWRITE_PNG_COMPRESSION, 1])

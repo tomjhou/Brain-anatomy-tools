@@ -941,6 +941,11 @@ class StackInAtlas:
         U = unit_to_stack_matrix(sec, self.stack, is_frame, img.shape, kx, ky, off)
         return section_matrix(self.reg, n, U, self.reg.section_z(n))
 
+    def colorize_of(self, frame):
+        """The colorize for one section's picture (channel_levels: its levels made up for its exposure), else the one for all."""
+        cl = getattr(self, "channel_levels", None)
+        return cl.colorize_of(frame) if cl is not None else self.colorize
+
     def section_item(self, sec):
         """The page's entry for one section (its picture made here: slow), or None if it has no picture or transform."""
         parts = self._parts(sec)
@@ -948,7 +953,7 @@ class StackInAtlas:
             return None
         img, kx, ky, is_frame, off, n = parts
         small, skx, sky = shrink(img, kx, ky, TEXTURE_MAX_PX)     # (colour and mask only what is shown)
-        rgb = self.colorize(small)
+        rgb = self.colorize_of(sec.frame)(small)
         if len(sec.case_points):
             mask = outline_mask(sec, self.stack, is_frame, small.shape, skx, sky, off)
         else:                       # (no outline, e.g. a JPX opened read-only: what is not black)
@@ -1058,7 +1063,7 @@ class StackInAtlas:
             if len(sec.case_points):
                 mask = outline_mask(sec, self.stack, is_frame, img.shape, kx, ky, off)
             elif self.colorize is not None:
-                mask = self.colorize(img).max(axis=2) > NO_OUTLINE_THRESHOLD
+                mask = self.colorize_of(sec.frame)(img).max(axis=2) > NO_OUTLINE_THRESHOLD
             else:
                 mask = img.max(axis=2) > 0
             F = ed.view_frame(n)                                            # (the 2D view's frame for it: its own plane)

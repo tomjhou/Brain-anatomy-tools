@@ -243,7 +243,8 @@
   <div id="cutHost"><div id="chanWin" hidden><div id="chanHead"><span>Channels</span><button id="chanClose" title="Close">✕</button></div>
     <div id="chanOff" class="astatus dim" hidden>C shows its own view of one channel: close C to set these.</div>
     <div id="chanRows"></div>
-    <div class="chanBtns"><button id="chanAuto" title="Black and white levels from the section in view (every section uses them)">Auto</button><button id="chanReset" title="Back to the levels and colours Step 6 started with">Reset</button><span id="chanNote" class="bad"></span></div></div><div id="atlasWin" hidden><div id="atlasHead"><span>Atlas</span><button id="atlasClose" title="Close">✕</button></div>
+    <div class="chanBtns"><button id="chanAuto" title="Black and white levels from the section in view (every section uses them)">Auto</button><button id="chanReset" title="Back to the levels and colours Step 6 started with">Reset</button><span id="chanNote" class="bad"></span></div>
+    <div class="check" id="chanMatchRow" hidden title="Sections scanned with different exposures are shown equally bright, by the black and white levels each was given in the XLEF viewer (&quot;Equalize net exposure across all sections&quot;). Off: the same levels for every section. Only how they are shown: cell detection uses the pictures' own values either way"><input id="chanMatch" type="checkbox"><label for="chanMatch">Match sections' exposures</label></div></div><div id="atlasWin" hidden><div id="atlasHead"><span>Atlas</span><button id="atlasClose" title="Close">✕</button></div>
     <div class="posGrid">
       <label for="level" title="The atlas overlay: off, or the regions' borders at one level.">Regions</label>
       <select id="level" aria-label="Atlas regions" title="The atlas overlay: off, or the regions' borders at one level."><option value="off">Off</option><option value="division" selected>Divisions</option>

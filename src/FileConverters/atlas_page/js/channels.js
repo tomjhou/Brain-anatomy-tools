@@ -84,6 +84,8 @@ function setHandle(v) {
   drawRows(); send(false);
 }
 function drawRows() {
+  $('chanMatchRow').hidden = !info || info.match == null;   // (null: the sections' levels don't differ)
+  if (info) $('chanMatch').checked = !!info.match;
   if (!info) return;
   [...rows.querySelectorAll('.chanRow')].forEach((row, c) => {
     const [shown, lo, hi] = info.levels[c], color = info.channels[c].color;
@@ -190,6 +192,7 @@ async function setOpen(open) {
 $('chanBtn').addEventListener('click', () => setOpen(win.hidden));
 $('chanClose').addEventListener('click', () => setOpen(false));
 $('chanAuto').addEventListener('click', () => post({ op: 'auto', id: state.selected }));
+$('chanMatch').addEventListener('change', () => post({ op: 'match', on: $('chanMatch').checked, id: state.selected }).then(loadHist));
 $('chanReset').addEventListener('click', () => post({ op: 'reset', id: state.selected }));
 {
   const head = $('chanHead');
@@ -220,7 +223,7 @@ setInterval(() => { if (!win.hidden && state.selected !== histFor) loadHist(); }
 export function onLevels(msg) {
   setFramesGen(msg.gen);
   if (info && !dragging && !picking) {
-    info.levels = msg.levels; info.gen = msg.gen;
+    info.levels = msg.levels; info.gen = msg.gen; info.match = msg.match;
     if (msg.colors) msg.colors.forEach((k, c) => { if (info.channels[c]) info.channels[c].color = k; });
     fixScales(); drawRows();
   }

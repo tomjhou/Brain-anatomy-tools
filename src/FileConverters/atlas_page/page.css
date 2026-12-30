@@ -401,4 +401,4 @@ body:not(.split) #chanWin, body:not(.split) #posWin, body:not(.split) #atlasWin 
                   touch-action: none; }
 .chanRow.hiddenChan canvas { opacity: 0.35; }
 .chanBtns { display: flex; align-items: center; gap: 6px; }
-#chanWin.off #chanRows, #chanWin.off .chanBtns { opacity: 0.35; pointer-events: none; }
+#chanWin.off #chanRows, #chanWin.off .chanBtns, #chanWin.off #chanMatchRow { opacity: 0.35; pointer-events: none; }

@@ -206,7 +206,7 @@ function paintCut() {
     ctx.imageSmoothingEnabled = true;
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)
-  const prevId = $('showPrev').checked && $('alignBox').open ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
+  const prevId = $('showPrev').checked ? neighbour(state.selected, -1) : null, prev = prevId !== null ? sections.get(prevId) : null;
   if (prev && prev.image) {                       // (the previous section half see-through on top, in grey to tell it apart,
     ctx.save(); ctx.globalAlpha = 0.5; ctx.filter = 'grayscale(1)';   //  placed by its own transform)
     ctx.transform(...displayTransform(prev, prevId));
@@ -399,7 +399,6 @@ $('level').addEventListener('change', () => { restyleBorders(); refreshCut(); dr
 $('fill').addEventListener('change', () => { restyleBorders(); refreshCut(); draw(); });
 window.addEventListener('outlinetone', () => { restyleBorders(); refreshCut(); draw(); });   // (the Atlas window's Outlines: tone.js)
 $('showPrev').addEventListener('change', drawCut);
-$('alignBox').addEventListener('toggle', () => { if ($('showPrev').checked) drawCut(); });   // (Previous section: in B, and shown only while B is open)
 // (two radio buttons: Images aligned to atlas (#aligned) / Atlas aligned to images (#alignAtlas))
 for (const id of ['aligned', 'alignAtlas']) $(id).addEventListener('change', () => { cutImage = null; drawCut(); refreshCut(); });
 $('cutOp').addEventListener('input', () => {   // (the server's cut: asked for again above the knee, where it makes the opacity itself)

@@ -43,6 +43,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   Zooming in also compares what is read with the preview, and tells you if either is damaged (full resolution: from about 50% zoom).
 - **Equalize exposures**: tick "Equalize net exposure across all sections" to show a project's sections equally bright though they were scanned with
   different light, exposure time or gain (e.g. after merging two projects). While ticked, moving one section's sliders moves all the others' along.
+  A note appears if a section would need a white level over the maximum (it then stays too bright), with the level that fits them all.
 - **Z-stacks**: step through the planes, or see them merged: their max projection, or their extended focus (EFI: each pixel from
   the plane where it is sharpest). For an Olympus `.vsi` scanned with EFI, the extended-focus image cellSens saved can be shown too.
 - **Take out bleed-through**: right-click a section > Subtract channels (also in the File menu) adds a channel made of one channel less a part

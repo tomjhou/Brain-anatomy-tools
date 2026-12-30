@@ -5830,6 +5830,10 @@ class XlefViewer:
                                      "is ticked, moving a slider of any section moves the others' along. Channels are matched by name; one whose "
                                      "exposure isn't known, or taken with another light or objective, is left as it is. Undoable (Ctrl+Z), and "
                                      "written by Save. Unticking it leaves the levels as they are.")
+        self.ceiling_note = tk.Label(side, text="", justify=tk.LEFT, anchor=tk.W, wraplength=300, background="#ffd9a0", foreground="#5a2d00",
+                                     padx=6, pady=4)             # (shown when equalizing would need a white level over the maximum: _show_ceiling)
+        self.ceiling_note.keep_colors = True
+        self.ceiling_note.bind("<Configure>", lambda e: self.ceiling_note.configure(wraplength=max(e.width - 14, 120)))
         self.hist = HistogramView(side, command=self._hist_dragged, popout=self.toggle_hist_window, help=HIST_TIP)
         self.hist.pack(fill=tk.X, pady=(4, 0))
         self.hist_key, self.hist_cache, self.hist_window, self.hist_float = None, collections.OrderedDict(), None, None
@@ -10182,6 +10186,7 @@ class XlefViewer:
     def _contrast_settled(self, changed):
         """After contrast of these images changed (and the slider rests): the list's "unsaved" marks, Save, their thumbnails."""
         self.contrast_job = None
+        self._show_ceiling()
         items = [i for i, e in self.entries.items() if e in changed]       # (not one closed meanwhile)
         for i in items:
             self._label_item(i)
@@ -10276,6 +10281,54 @@ class XlefViewer:
         on = self.img is not None and self._is_equalized(self._project_of(self._item_of(self.img.entry)))
         self.equalize_on.set(on)
         self.contrast_all_button.config(state=tk.DISABLED if on else tk.NORMAL)
+        self._show_ceiling()
+
+    def _ceilings(self, pid):
+        """Channels of this project whose sections can't be equalized because a white level stops at its maximum: [(channel name, the
+        images that stay too bright, how many times too bright the worst is, the highest white level of the image on show that all of
+        them can follow (None if it can't be compared with them))]. From the levels as they are: a section is cut short if its white is at
+        the maximum, yet lower for its light than another's."""
+        rows = collections.defaultdict(list)
+        for e in self._entries_of(pid).values():
+            if is_overview(e):
+                continue
+            seen = collections.Counter()
+            for i, c in enumerate(e.channels):
+                light = self._light_of(e, i)
+                if light is not None:
+                    rows[c.name, seen[c.name], light[1]].append((e, c, light[0]))
+                seen[c.name] += 1
+        out = []
+        for (name, _, _), group in rows.items():
+            wanted = max(c.white / light for _, c, light in group)
+            short = [(e, wanted * light / c.white) for e, c, light in group if c.white >= c.max_value and wanted * light > c.white * 1.01]
+            if short:
+                fits = min(c.max_value / light for _, c, light in group)
+                mine = next(((c, light) for e, c, light in group if self.img is not None and e is self.img.entry), None)
+                out.append((name, [e for e, _ in short], max(r for _, r in short),
+                            None if mine is None else min(int(fits * mine[1]), mine[0].white - 1)))
+        return out
+
+    def _show_ceiling(self):
+        """The note under "Equalize net exposure", while it is ticked and some sections stay too bright (see _ceilings)."""
+        pid = self._project_of(self._item_of(self.img.entry)) if self.img is not None else None
+        found = self._ceilings(pid) if pid is not None and self._is_equalized(pid) else []
+        text = []
+        for name, short, ratio, fits in found:
+            here = self.img.entry in short
+            text.append(f"{name}: white is at its maximum in " + ("this section" + (f" and {len(short) - 1} more" if len(short) > 1 else "") if here
+                                                                  else f"{len(short)} section{'s' * (len(short) != 1)}")
+                        + f", up to {100 * (ratio - 1):.0f}% too bright beside the others."
+                        + (f" Set this section's white to {fits:,} or lower to match them all." if fits is not None else ""))
+        text = "⚠ Not fully equalized\n" + "\n".join(text) if text else ""
+        if self.ceiling_note.cget("text") != text:
+            self.ceiling_note.config(text=text)
+        if bool(text) != bool(self.ceiling_note.winfo_manager()):
+            if text:                # (wrapped to the column as it is: it must not make it wider)
+                self.ceiling_note.config(wraplength=max(self.equalize_check.winfo_width() - 14, 120))
+                self.ceiling_note.pack(fill=tk.X, pady=(4, 0), after=self.equalize_check)
+            else:
+                self.ceiling_note.pack_forget()
 
     def toggle_equalize(self):
         """ "Equalize net exposure across all sections" was ticked: the other sections of the project get the shown one's levels, made up for

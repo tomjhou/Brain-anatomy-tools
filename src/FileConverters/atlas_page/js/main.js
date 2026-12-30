@@ -88,7 +88,7 @@ window.addEventListener('keydown', e => {
   if ((e.key === 'Delete' || e.key === 'Backspace') && cellsMode()) { deleteSelectedCells(); e.preventDefault(); return; }
   if (e.target.closest && e.target.closest('#alignBox')) return;     // (arrow keys on its sliders move the slider only)
   // Page Up / Down: the previous / next section. The arrows nudge the selected section, 5 um (Shift: 50 um), as in step 4
-  // (jpx_aligner.py's NUDGE_UM); where there is nothing to nudge (not aligned or not editable, or C / D open) they step instead.
+  // (jpx_aligner.py's NUDGE_UM); where there is nothing to nudge (not editable, or C / D open) they step instead.
   if (e.key === 'PageUp') { step(-1); e.preventDefault(); return; }
   if (e.key === 'PageDown') { step(1); e.preventDefault(); return; }
   const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];

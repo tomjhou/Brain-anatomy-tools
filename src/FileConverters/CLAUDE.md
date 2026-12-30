@@ -482,7 +482,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (deg += turn about the shown centre pivot+(du,dv); du/dv += pan) instead of the section: /edit op level_tweak stores it
   (no editor change, no version bump), the page's Undo interleaves tweaks with section edits by state.undo_count. Undo per gesture; autosave in the picture
   cache (atlas_edits_<key>.json), offered back on the next opening. Page: drag = move, Shift-drag = turn, Ctrl/right = pan
-  (atlas-aligned 2D view only); state requests are merged so stepping fast does not queue them.
+  (in both 2D views; Atlas aligned to images: the picture is still and the atlas follows the pointer, the section going the
+  opposite way in the atlas: view2d.sectionMotion; Level's estimate is adjusted in the atlas-aligned one only); state requests are merged so stepping fast does not queue them.
 - Load transforms… (page, beside Save): POST /transforms/load -> `sia.on_load_transforms` (set by both hosts) ->
   `atlas_step5.load_other_transforms` on the Tk thread: find folders (worker), `choose_transform_folder`
   (comes to the front), read (worker), `StackInAtlas.use_registration(reg, folder)`: new reg + frame, fresh editor (a dirty

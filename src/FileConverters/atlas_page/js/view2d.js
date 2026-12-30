@@ -25,7 +25,8 @@ import { drawSagittal, setSagittal } from './sagittal.js';
 import { previewTransform } from './level.js';
 import { outlineDark } from './tone.js';
 
-export const aligned = () => $('aligned').checked && !!(state.planeFrame && state.planeFrame.box);
+export const inFrame = () => !!(state.planeFrame && state.planeFrame.box);         // (the sections are placed in the atlas)
+export const aligned = () => $('aligned').checked && inFrame();
 const views = { atlas: { k: 1, ox: 0, oy: 0, fitted: false }, jpx: { k: 1, ox: 0, oy: 0, fitted: false } };
 export const viewNow = () => views[aligned() ? 'atlas' : 'jpx'];
 export function unfitViews() { views.atlas.fitted = views.jpx.fitted = false; }
@@ -51,7 +52,9 @@ export function sectionFrame(s) {
 export function pictureTransform(s) {
   // [a, b, c, d, e, f]: texture (s, t) -> the 2D view's coordinates (x = a s + c t + e, y = b s + d t + f): frame um when
   // aligned (the section's own frame's rows times its matrix), or the section's square with its true shape in the JPX
-  if (!aligned()) return [1, 0, 0, s.aspect, 0, 0];
+  return aligned() ? frameTransform(s) : [1, 0, 0, s.aspect, 0, 0];
+}
+function frameTransform(s) {                      // (texture -> frame um, whichever view is shown)
   const M = rowMajor(s.mesh.matrix), P = sectionFrame(s);
   const A = (r, c) => P[r * 4] * M[0][c] + P[r * 4 + 1] * M[1][c] + P[r * 4 + 2] * M[2][c] + P[r * 4 + 3] * M[3][c];
   return [A(0, 0), A(1, 0), A(0, 1), A(1, 1), A(0, 3), A(1, 3)];
@@ -242,8 +245,8 @@ window.addEventListener('editstate', e => {
 function showMode() {
   hint2d();
   const b = $('modeBadge');
-  const editing = state.editOK !== false && aligned() && state.selected !== null && !cellsMode();
-  if (editing && levelling()) {
+  const editing = state.editOK !== false && inFrame() && state.selected !== null && !cellsMode();
+  if (editing && levelOpen()) {
     b.textContent = 'Level: this section only'; b.className = 'alone'; b.hidden = false;
     b.title = 'Leveling is open: a drag turns or moves only this section, anchors too (nothing is carried along).';
   } else if (editing && isAnchorId(state.selected) && movesAlone()) {
@@ -267,8 +270,8 @@ function hint2d() {
   else if (cellsMode())
     t = 'Click/drag cell(s) to select and move (alt-click to prevent drag when selecting) ' +
         ' · Delete removes · right-drag pans · wheel zooms';
-  else if (aligned() && state.editOK !== false)
-    t = (levelling() ? 'Drag section to move only it' : 'Drag the section to move it') +
+  else if (inFrame() && state.editOK !== false)
+    t = (!aligned() ? 'Drag on the section to move the atlas over it' : levelling() ? 'Drag section to move only it' : 'Drag the section to move it') +
         ' · drag outside it (or Shift-drag) to rotate · right-drag or Ctrl-drag pans · wheel zooms · arrows nudge · PgUp/PgDn: section';
   else t = 'Drag to pan · wheel zooms · PgUp/PgDn: section';
   if (el.textContent !== t) { el.textContent = t; el.title = t; }
@@ -309,6 +312,15 @@ export function overSection(e) {
     if ((yi > t) !== (yj > t) && u < (xj - xi) * (t - yi) / (yj - yi) + xi) inside = !inside;
   }
   return inside;
+}
+// A move of the pointer in the 2D view, from p to q (view coordinates), as [from, to] in the section's frame (um) for the section
+// to make. Images aligned to atlas: the same. Atlas aligned to images: the picture is still and the atlas follows the pointer, so
+// the section goes the opposite way in the atlas.
+export function sectionMotion(p, q) {
+  const s = sections.get(state.selected);
+  if (aligned() || !s) return [p, q];
+  const [a, b, c, d, e, f] = frameTransform(s), at = ([x, y]) => [a * x + c * y / s.aspect + e, b * x + d * y / s.aspect + f];
+  return [at(q), at(p)];
 }
 function viewToTexture(s, x, y) {                 // view coordinates -> texture (s, t), through the picture's transform
   const [a, b, c, d, e, f] = pictureTransform(s), det = a * d - b * c;

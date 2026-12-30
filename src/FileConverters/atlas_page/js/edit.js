@@ -6,7 +6,7 @@
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state, movesAlone, cellsMode } from './state.js';
-import { aligned, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
+import { aligned, inFrame, sectionMotion, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
 import { select, sections, setHoverSection, setStaleSections } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, nextLevelTweak, levelTweaked } from './level.js';
 
@@ -666,10 +666,10 @@ $('secRot').addEventListener('change', () => sendEdit({ op: 'set_section', id: s
 $('secX').addEventListener('change', () => sendEdit({ op: 'set_section', id: state.selected, shift_x: +$('secX').value }));
 $('secY').addEventListener('change', () => sendEdit({ op: 'set_section', id: state.selected, shift_y: +$('secY').value }));
 
-// the mouse in the atlas-aligned 2D view (view2d.js passes its pointer events here first)
+// the mouse in the 2D view, whichever is held still, atlas or picture (view2d.js passes its pointer events here first)
 let editDrag = null;
 export function startEditDrag(e) {              // true: this press edits the section (else view2d.js pans)
-  if (!aligned() || !state.editOK || state.selected === null || e.ctrlKey || e.button !== 0 || cellsMode()) return false;
+  if (!inFrame() || !state.editOK || state.selected === null || e.ctrlKey || e.button !== 0 || cellsMode()) return false;
   // (Level's preview showing this section: the drag adjusts the estimate's correction for it instead: level.js)
   const row = levelRowToEdit(state.selected);
   if (row) beginLevelTweak(row);
@@ -679,12 +679,16 @@ export function startEditDrag(e) {              // true: this press edits the se
   return true;
 }
 export const editDragging = () => editDrag !== null;
-// The arrow keys: the selected section nudged by du, dv (view units: um when aligned; v is down the screen), as a drag would move
-// it (Level's preview showing it: its correction). A key held down is one Undo step. False: nothing to nudge (not aligned, not
+// The arrow keys: the selected section nudged by du, dv (um on the screen; v is down), as a drag would move it (Atlas aligned to
+// images: the atlas goes the arrow's way) (Level's preview showing it: its correction). A key held down is one Undo step. False: nothing to nudge (not
 // editable, no section, or C / D open).
 let nudgeGesture = null;
 export function nudgeSection(du, dv, repeat) {
-  if (!aligned() || !state.editOK || state.selected === null || cellsMode()) return false;
+  if (!inFrame() || !state.editOK || state.selected === null || cellsMode()) return false;
+  if (!aligned()) {                              // (the same distance, in um, the way that arrow points on the picture)
+    const [p, q] = sectionMotion([0, 0], [du, dv]), f = Math.hypot(du, dv) / (Math.hypot(q[0] - p[0], q[1] - p[1]) || 1);
+    du = (q[0] - p[0]) * f; dv = (q[1] - p[1]) * f;
+  }
   const row = levelRowToEdit(state.selected);
   if (row) {
     if (!repeat) beginLevelTweak(row);
@@ -700,16 +704,17 @@ export function endEditDrag() { editDrag = null; }
 export function moveEditDrag(e) {
   const p = viewPoint(e), d = editDrag;
   if (d.id !== state.selected) return;           // (Page Up / Down during the drag: it does not go on with the new section)
+  const [m0, m1] = sectionMotion(d.last, p);
   if (d.rotate) {
-    const a0 = Math.atan2(d.last[1] - d.pivot[1], d.last[0] - d.pivot[0]), a1 = Math.atan2(p[1] - d.pivot[1], p[0] - d.pivot[0]);
+    const a0 = Math.atan2(m0[1] - d.pivot[1], m0[0] - d.pivot[0]), a1 = Math.atan2(m1[1] - d.pivot[1], m1[0] - d.pivot[0]);
     let deg = (a1 - a0) * 180 / Math.PI; if (deg > 180) deg -= 360; if (deg < -180) deg += 360;
     if (d.row) tweakLevel(d.row, deg, 0, 0);
     else sendEdit({ op: 'rotate', id: state.selected, deg, gesture: d.gesture },
              (last, op) => last.op === 'rotate' && last.gesture === op.gesture ? (last.deg += op.deg, true) : false);
   } else if (d.row) {
-    tweakLevel(d.row, 0, p[0] - d.last[0], p[1] - d.last[1]);
+    tweakLevel(d.row, 0, m1[0] - m0[0], m1[1] - m0[1]);
   } else {
-    sendEdit({ op: 'move', id: state.selected, du: p[0] - d.last[0], dv: p[1] - d.last[1], gesture: d.gesture },
+    sendEdit({ op: 'move', id: state.selected, du: m1[0] - m0[0], dv: m1[1] - m0[1], gesture: d.gesture },
              (last, op) => last.op === 'move' && last.gesture === op.gesture ? (last.du += op.du, last.dv += op.dv, true) : false);
   }
   d.last = p;
@@ -724,6 +729,6 @@ const TURN_CURSOR = 'url("data:image/svg+xml;utf8,' + encodeURIComponent(
 export function updateCutCursor(e, panning = false) {
   if (editDrag) { cut.style.cursor = editDrag.rotate ? TURN_CURSOR : 'move'; return; }     // (what the drag under way does)
   if (cellsMode()) { cut.style.cursor = panning ? 'grabbing' : 'crosshair'; return; }       // (a rectangle; over a cell: view2d.js)
-  cut.style.cursor = panning ? 'grabbing' : !aligned() || !state.editOK || state.selected === null ? 'grab' : e.ctrlKey ? 'grab'
+  cut.style.cursor = panning ? 'grabbing' : !inFrame() || !state.editOK || state.selected === null ? 'grab' : e.ctrlKey ? 'grab'
     : e.shiftKey || !overSection(e) ? TURN_CURSOR : 'move';
 }

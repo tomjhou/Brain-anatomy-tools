@@ -295,8 +295,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   scaleMode / showScaleMode; no per-anchor boxes): the Scale sliders are blue = the global setting (no anchors, or "Same
   scale for all anchors" checked); orange = the selected anchor's own scale (unchecked; sends anchor_scale absolute,
   Shift-drag adds all); grey, read-only = a section between anchors, showing its interpolated scale (section_state
-  "scale"; pointer-events off so the row's tooltip shows). The box shows unchecked whenever a factor is not 1; checking it
-  asks, and op anchors_same_scale makes the global the anchors' average and every factor 1. "Move all anchors along AP"
+  "scale"; pointer-events off so the row's tooltip shows). The box (editor.same_scale, same_angle likewise: in the state
+  and the undo snapshots; not saved) is unchecked by itself whenever a factor is not 1; checking it then asks, and op
+  anchors_same_scale {on} makes the global the anchors' average and every factor 1. "Move all anchors along AP"
   (op anchors_ap_shift) was removed.
   The "µm apart each" between anchors (anchor_gaps -> section_thickness) is the section thickness, measured square to the
   (parallel) sections, as the cryostat was set: not the AP gap between centres (= thickness x cos of the cutting angle,
@@ -446,7 +447,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Undo/Redo show what they change (2026-12-29): edit.js runSteps selects the section the step is on if another is on show, waits
   LOOK_MS with #stepNote ("Undoing: move of section 3..."; any click or key ends the wait), then does it. Each snapshot's LAST item
   is the step (section number or None = all sections, words: atlas_edit._step_of; carried between undo and redo), state
-  next_undo / next_redo ({number, id, what}; id null = no jump). Same for Level (level.js nextLevelTweak) and cells (detect_session
+  next_undo / next_redo ({number, id, what, how}; id null = no jump; how = by how much, atlas_edit._amount: the
+  buttons' tips say both, edit.js stepTips). Same for Level (level.js nextLevelTweak) and cells (detect_session
   cell_next). A new kind of edit needs its words in STEP_WORDS / STEP_WORDS_ALL.
   Redo of a Level Apply removes the estimate again (_level["unapplied"]). Keys: Ctrl+Y, Ctrl+Shift+Z.
   Unsaved scratch work: transform_chooser shows a "From scratch (unsaved edits)" row (unsaved_edits key ending

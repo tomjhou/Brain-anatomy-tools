@@ -574,7 +574,7 @@ class DetectionSession:
             return None
         e = steps[-1]
         n = len(e["idx"])
-        return {"id": e["sid"], "what": f"{'point placed' if e['kind'] == 'add' and n == 1 else 'points placed' if e['kind'] == 'add' else 'move of' if e['kind'] == 'move' else 'delete of'}"
+        return {"id": e["sid"], "on": True, "what": f"{'point placed' if e['kind'] == 'add' and n == 1 else 'points placed' if e['kind'] == 'add' else 'move of' if e['kind'] == 'move' else 'delete of'}"
                                         + ("" if e["kind"] == "add" else f" {n} cell{'s' * (n != 1)}")}
 
     def _add_points(self, mid, sid, data):

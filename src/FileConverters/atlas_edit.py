@@ -210,9 +210,10 @@ def _rot_z(theta):
 
 STEP_WORDS = {"move": "move", "rotate": "turn", "set_section": "rotation or shift", "reset_section": "reset", "anchor_ap": "place along AP",
               "anchor_scale": "scale", "anchor_angle": "cutting angle"}
-STEP_WORDS_ALL = {"reset_all": "reset of every section", "anchors_hold": "the anchors' hold on or off", "level": "leveling of the sections",
-                  "auto_anchors": "automatic anchors", "clear_anchors": "clearing of the anchors", "anchors_same_scale": "same scale for all anchors",
-                  "anchors_same_angle": "same cutting angle for all anchors"}
+STEP_WORDS_ALL = {"reset_all": "reset of every section", "level": "leveling of the sections",
+                  "auto_anchors": "automatic anchors", "clear_anchors": "clearing of the anchors"}
+CHECKBOX_WORDS = {"anchors_hold": "Anchors hold position", "anchors_same_scale": "Same scale for all anchors",
+                  "anchors_same_angle": "Same cutting angle for all anchors"}         # (B's checkboxes: op {on})
 GLOBAL_WORDS = {"altitude": "cutting angle, up-down", "azimuth": "cutting angle, left-right", "scale_x": "scale left-right",
                 "scale_y": "scale dorsal-ventral", "ap_shift": "move of all along AP", "spacing": "section spacing"}
 
@@ -251,6 +252,8 @@ class RegistrationEditor:
         self.angle_global = (self._section_angles(self.middle) - self._angle_offset(self.middle) if mid is not None
                              else np.zeros(2))       # (the cutting angle setting: the middle's, less its offset)
         self.original_anchors, self.original_hold = list(self.anchors), self.anchors_hold
+        self.same_scale = not self._differ(self.anchor_scale, 1.0)     # (B's checkboxes: one scale, one cutting angle for all anchors)
+        self.same_angle = not self._differ(self.anchor_angle, 0.0)
         self.undo, self.gesture = [], None
         self.redo = []                 # (what Undo took back, newest last: Redo puts it back; any new edit forgets it)
         self.undo_count = 0            # (undo steps taken minus undone, never trimmed: the page orders its own Undo by it)
@@ -276,6 +279,11 @@ class RegistrationEditor:
                     break
             except (OSError, ValueError):
                 pass
+
+    @staticmethod
+    def _differ(pairs, same):
+        """Whether any anchor's own scale factor (same = 1) or cutting angle offset (same = 0) differs from the setting."""
+        return any(np.any(np.abs(np.asarray(v, float) - same) > 1e-8) for v in pairs.values())
 
     # ---- reading the numbers -------------------------------------------------------------------------------------
     def globals(self):
@@ -305,14 +313,15 @@ class RegistrationEditor:
     def state(self, n=None):
         with self.lock:
             return {"globals": self.globals(), "section": self.section_state(n) if n is not None else None,
-                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold, "from_scratch": self.from_scratch,
+                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold,
+                    "same_scale": self.same_scale, "same_angle": self.same_angle, "from_scratch": self.from_scratch,
                     "anchor_ap": {str(a): self.ap_position(a) for a in self.anchors},
                     "anchor_scale": {str(a): [100 * float(v) for v in self.anchor_scale.get(a, (1.0, 1.0))] for a in self.anchors},
                     "anchor_angle": {str(a): [float(v) for v in self.anchor_angle.get(a, (0.0, 0.0))] for a in self.anchors},
                     "crossing": self.crossing(),
                     "anchor_gaps": self.anchor_gaps(),
                     "dirty": self.dirty, "can_undo": bool(self.undo), "can_redo": bool(self.redo), "undo_count": self.undo_count, "saved_to": self.saved_to,
-                    "next_undo": self._next_step(self.undo, n), "next_redo": self._next_step(self.redo, n),
+                    "next_undo": self._next_step(self.undo, n), "next_redo": self._next_step(self.redo, n, redo=True),
                     "pending_restore": self.pending_restore, "pending_kept": self.pending_kept,
                     "auto_restored": self.auto_restored, "auto_restored_undo": self.auto_restored_undo,
                     "save_name": self.default_save_name(), "save_suffix": SUFFIX, "save_dir": str(Path(self.jpx_path).parent)}
@@ -435,10 +444,11 @@ class RegistrationEditor:
                 elif kind == "anchors_same_angle":
                     # (every anchor at one cutting angle again: the average of theirs, which becomes the setting; each section
                     # turned about its centre)
-                    if self.anchors:
+                    self.same_angle = bool(op.get("on", True))
+                    if self.same_angle and self._differ(self.anchor_angle, 0.0):
                         self.angle_global = np.mean([self.angle_global + self._angle_offset(a) for a in self.anchors], axis=0)
-                    self.anchor_angle = {a: np.zeros(2) for a in self.anchors}
-                    self._set_angles()
+                        self.anchor_angle = {a: np.zeros(2) for a in self.anchors}
+                        self._set_angles()
                 elif kind == "auto_anchors":                    # (replacing any there are: they go first, nothing moving)
                     new = default_anchors(self.reg.sections)
                     factors = {a: self._scale_factor(a) for a in new}      # (each takes the size and angle it has there)
@@ -451,11 +461,12 @@ class RegistrationEditor:
                 elif kind == "anchors_same_scale":
                     # (every anchor at one scale again: the average of theirs, which becomes the Scale setting; each section
                     # resized about its centre)
-                    if self.anchors:
+                    self.same_scale = bool(op.get("on", True))
+                    if self.same_scale and self._differ(self.anchor_scale, 1.0):
                         self.scale_global = np.mean([self.scale_global * self._scale_factor(a) for a in self.anchors], axis=0)
-                    self.anchor_scale = {a: np.ones(2) for a in self.anchors}
-                    self._set_scales()
-                    self._set_depths()
+                        self.anchor_scale = {a: np.ones(2) for a in self.anchors}
+                        self._set_scales()
+                        self._set_depths()
                 elif kind == "level":
                     self._level(op.get("corrections") or [])
                 elif n in self.reg.sections:
@@ -933,10 +944,16 @@ class RegistrationEditor:
 
     def _step_of(self, op, n):
         """What an edit is, for Undo and Redo to say and show: (the number of the section it was made on, or None for one of all the
-        sections, what it is in words)."""
+        sections, what it is in words, (its op, the op's key, the section or anchor it names), for _amount)."""
+        a, what = self._step_words(op, n)
+        return a, what, (op.get("op"), op.get("key"), a)
+
+    def _step_words(self, op, n):
         kind = op.get("op")
         if kind == "global":
             return None, GLOBAL_WORDS.get(op.get("key"), "a setting of every section")
+        if kind in CHECKBOX_WORDS:
+            return None, f'"{CHECKBOX_WORDS[kind]}" {"checked" if op.get("on", True) else "unchecked"}'
         if kind in STEP_WORDS_ALL:
             return None, STEP_WORDS_ALL[kind]
         a = int(op.get("number", n if n is not None else -1)) if kind.startswith("anchor") else n
@@ -947,12 +964,13 @@ class RegistrationEditor:
             return a, f"section {a} {'made an anchor' if op.get('on', a not in self.anchors) else 'no longer an anchor'}"
         return a, f"{STEP_WORDS[kind]} of {name}" + (" and every other anchor" if op.get("all") else "")
 
-    def _next_step(self, steps, n):
+    def _next_step(self, steps, n, redo=False):
         """What Undo (or Redo) would do now: {"number": the section to show it on, or None: any, or the one on show (n) does, "what": in
-        words}; None if there is nothing. One of all the sections is shown on n, if it changes n, else on the nearest that it changes."""
+        words, "how": by how much, or ""}; None if there is nothing. One of all the sections is shown on n, if it changes n, else on the nearest that it changes."""
         if not steps:
             return None
-        at, what = steps[-1][-1]
+        at, what, *op = steps[-1][-1]
+        how = self._amount(op[0], steps[-1], redo) if op else ""
         if at is None and n in self.reg.sections:
             then = steps[-1][0]
             for m in sorted(then, key=lambda m: (abs(m - n), m)):
@@ -960,18 +978,66 @@ class RegistrationEditor:
                 if not (np.array_equal(a.versor, b.versor) and np.array_equal(a.shift, b.shift) and np.array_equal(a.scale, b.scale)):
                     at = m if m != n else None
                     break
-        return {"number": at, "what": what}
+        return {"number": at, "what": what, "how": how}
+
+    def _amount(self, op, snap, redo):
+        """By how much a step changed (or, redone, will change) what it is about, in words, "" where the step's own words say it all.
+        snap: the snapshot Undo (Redo) would put back."""
+        kind, key, a = op
+        now = (self.reg.sections, self.ap_shift, self.spacing, self.anchors, self.anchors_hold, self.anchor_depth, self.tz0,
+               self.anchor_scale, self.scale_global, self.anchor_angle, self.angle_global)          # (as _snapshot)
+        old, new = (now, snap) if redo else (snap, now)
+        i = 1 if key in ("scale_y", "azimuth") else 0
+        side = {"scale_x": "left-right ", "scale_y": "dorsal-ventral ", "altitude": "up-down ", "azimuth": "left-right "}.get(key, "")
+        if kind == "global" and key in ("scale_x", "scale_y"):
+            return f"{100 * old[8][i]:.1f}% → {100 * new[8][i]:.1f}%"
+        if kind == "global" and key in ("altitude", "azimuth"):
+            return f"{round(old[10][i], 2) + 0.0:.2f}° → {round(new[10][i], 2) + 0.0:.2f}°"
+        if kind == "global" and key in ("ap_shift", "spacing"):
+            j, d = (1, 0) if key == "ap_shift" else (2, 1)
+            return f"{old[j]:,.{d}f} → {new[j]:,.{d}f} µm"
+        if kind in ("anchors_same_scale", "anchors_same_angle"):              # (checked while they differed: the average for all)
+            f, unit, j, same = (100, "%", 7, 1.0) if kind == "anchors_same_scale" else (1, "°", 9, 0.0)
+            if not self._differ(old[j], same) or self._differ(new[j], same):
+                return ""
+            v = [round(f * float(x), 2) + 0.0 for x in new[j + 1]]
+            words = ("left-right", "dorsal-ventral") if j == 7 else ("up-down", "left-right")
+            return "every section at " + " and ".join(f"{x:.{1 if j == 7 else 2}f}{unit} {w}" for x, w in zip(v, words))
+        if a not in old[0] or a not in new[0]:
+            return ""
+        if kind == "anchor_scale":
+            was, then = (100 * st[8][i] * np.asarray(st[7].get(a, (1.0, 1.0)))[i] for st in (old, new))
+            return f"{side}{was:.1f}% → {then:.1f}%"
+        if kind == "anchor_angle":
+            was, then = (st[10][i] + np.asarray(st[9].get(a, (0.0, 0.0)))[i] for st in (old, new))
+            return f"{side}{round(was, 2) + 0.0:.2f}° → {round(then, 2) + 0.0:.2f}°"
+        s0, s1 = old[0][a], new[0][a]
+        p = np.append(self._pivot(a), 1.0)
+        p0, p1 = (s0.matrix() @ p)[:3], (s1.matrix() @ p)[:3]                # (its centre in the atlas, before and after)
+        if kind == "anchor_ap":
+            return f"{p0[2]:,.0f} → {p1[2]:,.0f} µm"
+        if kind not in ("move", "rotate", "set_section", "reset_section"):
+            return ""
+        F = self.view_frame(a)[:3, :3]                                       # (as the 2D view shows it: u right, v down)
+        du, dv = (F @ (p1 - p0))[:2]
+        parts = [f"{abs(d):,.0f} µm {words[int(d > 0)]}" for d, words in ((du, ("left", "right")), (dv, ("up", "down"))) if abs(d) >= 0.5]
+        J = F[:2] @ s1.flip @ s1.tilt_matrix @ np.diag(s1.scale)[:, :2]      # (which way it shows a turn: as _rotate)
+        turn = ((s1.in_plane_deg - s0.in_plane_deg + 180) % 360 - 180) * (1 if np.linalg.det(J) > 0 else -1)
+        if abs(turn) >= 0.005:
+            parts.append(f"{abs(turn):.2f}° {'clockwise' if turn > 0 else 'counterclockwise'}")
+        return ", ".join(parts)
 
     def _snapshot(self, step=(None, "the last change")):
         """Everything an edit can change, and last what the edit was (see _step_of)."""
         return ({n: _copy(s) for n, s in self.reg.sections.items()}, self.ap_shift, self.spacing, list(self.anchors),
                 self.anchors_hold, dict(self.anchor_depth), dict(self.tz0),
                 {a: np.array(v, float) for a, v in self.anchor_scale.items()}, np.array(self.scale_global, float),
-                {a: np.array(v, float) for a, v in self.anchor_angle.items()}, np.array(self.angle_global, float), step)
+                {a: np.array(v, float) for a, v in self.anchor_angle.items()}, np.array(self.angle_global, float),
+                self.same_scale, self.same_angle, step)
 
     def _restore_snapshot(self, snap):
         (sections, self.ap_shift, self.spacing, anchors, self.anchors_hold, depth, tz0, scales, scale_global,
-         angles, angle_global, _step) = snap
+         angles, angle_global, self.same_scale, self.same_angle, _step) = snap
         self.anchors, self.anchor_depth, self.tz0 = list(anchors), dict(depth), dict(tz0)
         self.anchor_scale = {a: np.array(v, float) for a, v in scales.items()}
         self.scale_global = np.array(scale_global, float)
@@ -982,6 +1048,8 @@ class RegistrationEditor:
 
     def _changed(self):
         self.version += 1
+        self.same_scale = self.same_scale and not self._differ(self.anchor_scale, 1.0)      # (unchecked by itself once they differ)
+        self.same_angle = self.same_angle and not self._differ(self.anchor_angle, 0.0)
         self.dirty = (any(not self._same_all(n) for n in self.reg.sections) or self.ap_shift != 0 or self.spacing != self.spacing0
                       or self.anchors != self.original_anchors or self.anchors_hold != self.original_hold)
         self._schedule_autosave()

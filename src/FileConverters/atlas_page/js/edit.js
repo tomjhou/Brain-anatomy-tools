@@ -174,6 +174,7 @@ export const askState = () => sendEdit({ op: 'state', id: state.selected },     
 let redoKinds = [];
 export function forgetRedo() { redoKinds = []; updateRedo(); }
 function updateRedo() {
+  stepTips();
   if (cellsMode()) { showUndo(); return; }
   const top = redoKinds[redoKinds.length - 1];
   $('redoBtn').disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
@@ -191,6 +192,21 @@ function nextStep(which) {
   const top = redoKinds[redoKinds.length - 1];
   return top === 'tweak' ? nextLevelTweak('redo') || {} : top && editState && editState.can_redo ? editState.next_redo : null;
 }
+// The two buttons' tips: exactly what a click would take back or put back now, by how much, and on which section if it isn't on show
+function stepTips() {
+  for (const [which, button, word, keys] of [['undo', 'undoBtn', 'Undo', 'Ctrl+Z'], ['redo', 'redoBtn', 'Redo', 'Ctrl+Y, or Ctrl+Shift+Z']]) {
+    const next = nextStep(which);
+    let t = `Nothing to ${which}` + (cellsMode() ? ' for the cells' : '');
+    if (next) {
+      const id = next.id === undefined || next.id === null ? null : String(next.id), s = sections.get(id);
+      t = `${word}: ${next.what || 'the last change'}` + (next.on && s ? ` on section ${s.label}` : '') + (next.how ? ` (${next.how})` : '');
+      if (s && id !== String(state.selected)) t += `\nGoes to section ${s.label} first, to show it`;
+    }
+    $(button).title = `${t}\n${keys}`;
+  }
+}
+for (const type of ['sectionselected', 'celledits']) window.addEventListener(type, stepTips);
+$('undoGroup').addEventListener('pointerenter', stepTips);      // (whatever changed since)
 async function runSteps(which) {
   steps.push(which);
   if (lookOver) lookOver();
@@ -293,16 +309,13 @@ function showEditState(st, forId) {
 // C or D opened or folded (state.js cellsMode): the section's Rotation, Shift and anchor tools hidden or shown again, and
 // Undo / Redo switched between the cells' edits (detect.js: state.cellEdits) and the alignment's
 export function showUndo() {
+  stepTips();
   const u = $('undoBtn'), r = $('redoBtn');
   if (cellsMode()) {
     const [nu, nr] = state.cellEdits ? state.cellEdits.counts() : [0, 0];
     u.disabled = !nu; r.disabled = !nr;
-    u.title = 'Undo the last change to the cells: a move or a delete (Ctrl+Z). On another section, it is shown first';
-    r.title = 'Redo what Undo took back from the cells (Ctrl+Y, or Ctrl+Shift+Z)';
     return;
   }
-  u.title = 'Undo the last change to the atlas alignment (Ctrl+Z). On another section, it is shown first';
-  r.title = 'Redo what Undo took back (Ctrl+Y, or Ctrl+Shift+Z)';
   u.disabled = !(editState && editState.can_undo) && !levelTweaked();
   const top = redoKinds[redoKinds.length - 1];
   r.disabled = !top || (top === 'edit' && !(editState && editState.can_redo));
@@ -434,16 +447,13 @@ function showAnchors(st) {
   }
   markAnchorHere();
   $('anchClear').disabled = !list.length;
-  // Same scale for all anchors: it shows unchecked by itself whenever an anchor's size differs from the Scale setting (e.g. a
-  // stack saved with sizes, or an Undo); the Scale sliders follow it (showScaleMode)
-  const sizes = st.anchor_scale || {};
-  const differ = list.some(([n]) => (sizes[String(n)] || [100, 100]).some(v => Math.abs(v - 100) > 1e-6));
-  if (differ) $('sameScale').checked = false;
+  // Same scale for all anchors: kept in the Section Assembler, so that Undo and Redo put it back too (unchecked by itself whenever
+  // an anchor's size differs from the Scale setting); the Scale sliders follow it (showScaleMode)
+  $('sameScale').checked = st.same_scale !== false;
   $('sameScaleRow').hidden = !list.length;
   showScaleMode(st);
-  // Same cutting angle for all anchors: likewise, unchecked by itself whenever an anchor's angle differs from the setting
-  const tilts = st.anchor_angle || {};
-  if (list.some(([n]) => (tilts[String(n)] || [0, 0]).some(v => Math.abs(v) > 1e-6))) $('sameAngle').checked = false;
+  // Same cutting angle for all anchors: likewise
+  $('sameAngle').checked = st.same_angle !== false;
   $('sameAngleRow').hidden = !list.length;
   showAngleMode(st);
   // along AP the anchors decide once there are any (Move all along AP gives way to their own places; the spacing, to
@@ -476,8 +486,8 @@ $('sameScale').addEventListener('change', () => {
     if (!confirm(`One scale for every section again: the average of the anchors', ${avg(0).toFixed(1)}% left-right and ` +
                  `${avg(1).toFixed(1)}% dorsal-ventral?\n\nThe sections are resized about their own centres (Undo brings the ` +
                  'anchors\' own scales back).')) { box.checked = false; return; }
-    sendEdit({ op: 'anchors_same_scale', id: state.selected });
   }
+  sendEdit({ op: 'anchors_same_scale', on: box.checked, id: state.selected });
   showScaleMode(editState);
 });
 $('sameAngle').addEventListener('change', () => {
@@ -490,8 +500,8 @@ $('sameAngle').addEventListener('change', () => {
     if (!confirm(`One cutting angle for every section again: the average of the anchors', ${avg(0).toFixed(2)}° up-down and ` +
                  `${avg(1).toFixed(2)}° left-right?\n\nThe sections are turned about their own centres (Undo brings the ` +
                  'anchors\' own angles back).')) { box.checked = false; return; }
-    sendEdit({ op: 'anchors_same_angle', id: state.selected });
   }
+  sendEdit({ op: 'anchors_same_angle', on: box.checked, id: state.selected });
   showAngleMode(editState);
 });
 $('secAnchor').addEventListener('click', () => {

@@ -24,7 +24,7 @@ and q = t + (I - Rz)(p - c), where its pivot p goes, which a turn about the pivo
 Every section is its baseline plus its own offset, which is never stored: it is what the files say minus the baseline.
   - Moving or turning an anchor moves the baseline, so the sections up to the next anchors on either side follow it, fading to
     nothing at those anchors; each keeps its own offset. Editing any other section changes only its offset.
-  - "Anchors hold" (on by default): after a change of the cutting angle or the scale (which turn and stretch the stack about its
+  - After a change of the scale, and with "Anchors hold" on (the default) of the cutting angle (which turn and stretch the stack about its
     centre, so sections far from it move most), each anchor is put back where it was in the 2D view's plane frame and along
     AP, and the sections between follow as above.
   - Along AP (the page's stage B owns it once there are anchors): each anchor has its own place (its AP position, um from the
@@ -110,7 +110,8 @@ def is_ours(folder):
     return folder.name.lower().endswith("_edited" + SUFFIX) or os.path.normcase(os.path.abspath(folder)) in saved_folders()
 AUTOSAVE_DELAY_S = 1.0
 GLOBAL_KEYS = ("altitude", "azimuth", "scale_x", "scale_y", "ap_shift", "spacing")
-HOLD_KEYS = ("altitude", "azimuth", "scale_x", "scale_y")      # (what "anchors hold" undoes at the anchors)
+ANGLE_KEYS = ("altitude", "azimuth")          # (the anchors keep their places through these with "anchors hold" on)
+SCALE_KEYS = ("scale_x", "scale_y")           # (and through these always; user, 2026-12-30)
 ANCHOR_FILE = "step6_anchors.json"
 ATLAS_AP_UM = 13200.0          # (the CCF's length front to back: Move all along AP's range covers it)
 ANGLE_OFFSET_MAX = 20.0         # (an anchor's cutting angle: at most this many degrees from the setting)
@@ -496,7 +497,7 @@ class RegistrationEditor:
         if key not in GLOBAL_KEYS:
             raise ValueError(f"unknown setting {key!r}")
         held = None
-        if key in HOLD_KEYS and self.anchors_hold and self.anchors:      # (where each anchor's centre is now: 2D view and AP)
+        if self.anchors and (key in SCALE_KEYS or (key in ANGLE_KEYS and self.anchors_hold)):      # (where each anchor's centre is now: 2D view and AP)
             held = {a: (self._frame_point(a, self._pivot(a))[:2], self.ap_position(a)) for a in self.anchors}
         self._set_global_values(key, value)
         if held:
@@ -649,7 +650,7 @@ class RegistrationEditor:
     def _set_scales(self, keep_centres=True):
         """Every section's scale x, y: the scale setting times its factor (_scale_factor). keep_centres: a section whose
         scale changes is resized about its own centre (it stays where it is in the 2D view); else about the transform's
-        centre, as the scale setting does (and "anchors hold" puts the anchors back)."""
+        centre, as the scale setting does (and _set_global puts the anchors back)."""
         held = {n: self._frame_point(n, self._pivot(n))[:2] for n in self.reg.sections} if keep_centres else {}
         changed = []
         for n, s in self.reg.sections.items():

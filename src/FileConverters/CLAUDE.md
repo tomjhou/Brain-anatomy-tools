@@ -273,10 +273,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   `atlas_saved_folders` (`atlas_edit.is_ours`: may be replaced, shown as "Step 6 (your edits)" in the chooser); others refused. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
   AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
   rotation about its outline centre, shift solved from a move in the 2D frame. Anchors (stage 1 of the anchor mode): sections
-  marked ★ Anchor (2D bar, or stage B; "Anchors hold" there too; "Interpolate between anchors" was removed: it
+  marked ★ Anchor (2D bar, or stage B; "Anchors hold position when changing cutting angle" there too (a scale change always holds them); "Interpolate between anchors" was removed: it
   erased leveling and hand adjustments) set a straight-line baseline of each
   section's (rotation, pivot shift q); moving an anchor carries the sections up to the next anchors along (offsets kept,
-  never stored: file minus baseline); "anchors hold" re-places the anchors in the 2D frame after an angle or scale change;
+  never stored: file minus baseline); the anchors are re-placed in the 2D frame after a scale change, and with "anchors hold" an angle change;
   saved as `step6_anchors.json` beside the ITK files (NeuroInfo ignores it), read back by read_anchor_file. Per-anchor AP
   (stage B's anchor table, um from the atlas front; op anchor_ap {number, value}): `_depth` gives each section's t_z offset from
   places along the stack (section z + t_z): anchors' own, a straight line between (even spacing), the end pair's spacing on

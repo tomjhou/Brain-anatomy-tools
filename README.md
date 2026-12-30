@@ -38,6 +38,8 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   It uses LAS X's downsampled images (pyramids) when they exist, and can make them if they don't, for faster loading later.
 - **Thumbnail or list** two ways to quickly overview all images.
 - **View channels and Z-stacks** Unlike LASX, each channel's brightness and contrast controls are simultaneously visible and usable. 
+- **Equalize exposures**: tick "Equalize net exposure across all sections" to show a project's sections equally bright though they were scanned with
+  different light, exposure time or gain (e.g. after merging two projects). While ticked, moving one section's sliders moves all the others' along.
 - **Z-stacks**: step through the planes, or see them merged: their max projection, or their extended focus (EFI: each pixel from
   the plane where it is sharpest). For an Olympus `.vsi` scanned with EFI, the extended-focus image cellSens saved can be shown too.
 - **Take out bleed-through**: right-click a section > Subtract channels (also in the File menu) adds a channel made of one channel less a part

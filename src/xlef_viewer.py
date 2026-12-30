@@ -620,6 +620,7 @@ class Channel:
         self.saved_black, self.saved_white = black, white    # (as in the file)
         self.dye = None          # its fluorochrome, from LAS X's dye list, when that differs from its name (e.g. "Cy5" for "Foxp1")
         self.setting = None      # which of LAS X's settings it was taken with (0: the first), when the file says (see channel_settings)
+        self.light = None        # (light x exposure time x gain it was taken with, what else must be the same to compare that): see channel_light
         self.derived = None      # for a channel made in this viewer (see derived_channels), after LAS X's own: {"base", "adjust" (channel
                                  # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}
 
@@ -1060,6 +1061,7 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
                 pass
         ch = Channel(nm, lut, top, black, white, named)
         ch.setting = settings[i] if settings else None
+        ch.light = channel_light(element, infos[k], top) if k < len(infos) and infos[k] is not None else None
         dye = dyes.get(nm) if named else None      # (only when it says more than the name does: not "EGFP" for "EGFP")
         if dye and dye.lower() != nm.lower():
             ch.dye = dye
@@ -4442,6 +4444,26 @@ def las_x_settings(element):
     return out, warning
 
 
+def channel_light(element, info, top):
+    """How bright a setting (WideFieldChannelInfo) makes the same tissue: (its LED's intensity x exposure time x camera gain, (the LED's
+    wavelength, objective, binning, the largest pixel value)); only channels alike in the latter can be compared. None if the file doesn't
+    say, or more than one LED was on. A MICA has a camera for each LED, in the same order, and lists the settings of all four. Gain is a
+    factor, not in dB: the MICA's largest is 5.0117, which is 14 dB, and all are multiples of 1/256."""
+    try:
+        on = [k for k in range(int(info.get("ILLEDMaxWavelengths") or info.get("ILLEDMaxUsedChannels") or 0))
+              if info.get(f"ILLEDActiveState{k}") == "1" and float(info.get(f"ILLEDIntensity{k}") or 0) > 0]
+        cams = list(info.iter("IndividualCameraInfo"))
+        if len(on) != 1 or not cams or len(cams) > 1 and on[0] >= len(cams):
+            return None
+        cam = cams[on[0]] if len(cams) > 1 else cams[0]
+        light = float(info.get(f"ILLEDIntensity{on[0]}")) * float(cam.get("ExposureTime")) * float(cam.get("Gain"))
+    except (TypeError, ValueError):
+        return None
+    objective = next((c.get("ObjectiveName") for c in element.iter("ATLCameraSettingDefinition") if c.get("ObjectiveName")), None)
+    binning = next((c.get("Binning") for c in element.iter("CameraFormat") if c.get("Binning")), None)
+    return (light, (info.get(f"ILLEDWavelength{on[0]}"), objective, binning, top)) if 0 < light < float("inf") else None
+
+
 def channel_settings(descs):
     """Which of LAS X's settings each channel (ChannelDescription) was taken with: its SequentialSettingIndex (0 for the first
     setting). Setting k's name, dye, light and exposure are the k-th (WideFieldChannelInfo Channel 2000 + k, the k-th dye in the dye
@@ -5404,6 +5426,7 @@ class XlefViewer:
         self.regions = []            # full-resolution views read before, oldest first (see _stash_region): in the memory for previews
         self.kept_bytes = 0          # (their size, kept up to date here, for the background loader's thread to read)
         self.full_res_ok = None      # (see show_entry)
+        self.equalized = set()       # (normcase paths of the projects whose sections' levels follow the shown one's: see toggle_equalize)
         self.contrast_step, self.contrast_job = None, None     # (the slider drag being made: one Undo step; see _set_lo_hi)
         self.redone = []             # changes undone, for Redo, the last one undone at the end: as in history, but ("ann", (entry, its
                                      # annotations before Undo)). Any new change empties it (see _did)
@@ -5781,6 +5804,15 @@ class XlefViewer:
         Tooltip(self.contrast_all_button, "Give every other section of this project with the same channels this section's black and white "
                                           "levels, channel by channel (e.g. after white-balancing one section). Undoable (Ctrl+Z, all "
                                           "at once), and written by Save.")
+        self.equalize_on = tk.BooleanVar(value=False)
+        self.equalize_check = ttk.Checkbutton(side, text="Equalize net exposure across all sections", variable=self.equalize_on,
+                                              command=self.toggle_equalize)
+        self.equalize_check.pack(fill=tk.X, pady=(4, 0))
+        Tooltip(self.equalize_check, "Show every section of this project as bright as this one, whatever it was exposed with: their black and white "
+                                     "levels become this section's, scaled by their light x exposure time x gain (from LAS X's metadata). While it "
+                                     "is ticked, moving a slider of any section moves the others' along. Channels are matched by name; one whose "
+                                     "exposure isn't known, or taken with another light or objective, is left as it is. Undoable (Ctrl+Z), and "
+                                     "written by Save. Unticking it leaves the levels as they are.")
         self.hist = HistogramView(side, command=self._hist_dragged, popout=self.toggle_hist_window, help=HIST_TIP)
         self.hist.pack(fill=tk.X, pady=(4, 0))
         self.hist_key, self.hist_cache, self.hist_window, self.hist_float = None, collections.OrderedDict(), None, None
@@ -8476,6 +8508,7 @@ class XlefViewer:
             return
         changed = self._unsaved_names(pid)
         linked = self._linked_projects([pid]) - {pid}
+        here = os.path.normcase(self.projects[pid]["path"])
         if ask and (changed or linked):
             name = self.projects[pid]["name"]
             names = ("These have unsaved changes:\n\n" + "\n".join(self._unsaved_summary([pid])) if changed
@@ -8491,6 +8524,7 @@ class XlefViewer:
             if answer == "discard":     # (the linked projects read again: a dragged image can't stay half-moved)
                 paths = [self.projects[p]["path"] for p in self.projects if p in linked]
                 for p in [pid, *linked]:
+                    self.equalized.discard(os.path.normcase(self.projects[p]["path"]))      # (their levels are as in the files again)
                     self.close_project(p, ask=False)
                 for path in paths:
                     self.open_xlef(path, offer_pyramids=False)
@@ -8499,7 +8533,10 @@ class XlefViewer:
             if pid in self.projects and (self._unsaved_names(pid) or self._linked_projects([pid]) - {pid}):
                 return                  # (not all saved: its confirmation cancelled, or a file could not be written)
             if pid not in self.projects:
+                self.equalized.discard(here)
                 return                  # (closed already: its files changed, and it was not read again)
+        if ask:
+            self.equalized.discard(here)
         items = self._project_items(pid)
         closing = {self.entries[i] for i in items if i in self.entries}
         if self.img is not None and self.img.entry in closing:
@@ -9588,6 +9625,7 @@ class XlefViewer:
 
     def _build_channel_controls(self):
         self.analysis.call("channels_changed", all=True)
+        self._show_equalized()
         for w in self.ch_frame.winfo_children():
             w.destroy()
         self.ch_widgets = []
@@ -9781,32 +9819,40 @@ class XlefViewer:
 
     def _contrast_change(self, changes, new_step=True):
         """Set the shown image's contrast: changes = [(channel, black, white)], kept in its channels (so it stays when coming back to
-        the image) and remembered for Undo as one step (new_step False: part of the step before, as a slider drag)."""
+        the image) and remembered for Undo as one step (new_step False: part of the step before, as a slider drag). The project's other
+        sections follow if they are equalized (see toggle_equalize)."""
         e = self.img.entry
         changes = [(i, lo, hi) for i, lo, hi in changes if (e.channels[i].black, e.channels[i].white) != (lo, hi)]
         if not changes:
             return
-        if new_step or not self.history or self.history[-1][0] != "range":
-            self._did("range", [(e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes])
-        else:                           # (the same drag: the step keeps the values from before it)
-            have = {i for _, i, _, _ in self.history[-1][1]}
-            self.history[-1][1].extend((e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes if i not in have)
+        before = [(e, i, e.channels[i].black, e.channels[i].white) for i, _, _ in changes]
         for i, lo, hi in changes:
             e.channels[i].black, e.channels[i].white = lo, hi
+        pid = self._project_of(self._item_of(e))
+        if self._is_equalized(pid):
+            before += self._equalize(e, self._entries_of(pid).values(), {i for i, _, _ in changes})[0]
+        if new_step or not self.history or self.history[-1][0] != "range":
+            self._did("range", before)
+        else:                           # (the same drag: the step keeps the values from before it)
+            have = {(x, i) for x, i, _, _ in self.history[-1][1]}
+            self.history[-1][1].extend(b for b in before if b[:2] not in have)
+        for i, lo, hi in changes:
             self.ch_widgets[i][1].set(lo, hi)
             self.ch_settings[i]["lo"], self.ch_settings[i]["hi"] = lo, hi
         self.schedule_redraw()
+        changed = {x for x, _, _, _ in self.history[-1][1]}     # (by the whole drag)
         if self.contrast_job is not None:
             self.root.after_cancel(self.contrast_job)
-        self.contrast_job = self.root.after(400, lambda: self._contrast_settled({e}))    # (not on every step of a drag)
+        self.contrast_job = self.root.after(400, lambda: self._contrast_settled(changed))    # (not on every step of a drag)
 
     def _contrast_settled(self, changed):
         """After contrast of these images changed (and the slider rests): the list's "unsaved" marks, Save, their thumbnails."""
         self.contrast_job = None
-        for e in changed:
-            self._label_item(self._item_of(e))
+        items = [i for i, e in self.entries.items() if e in changed]       # (not one closed meanwhile)
+        for i in items:
+            self._label_item(i)
         self._update_annotations_check()
-        self._refresh_thumbnails([self._item_of(e) for e in changed])
+        self._refresh_thumbnails(items)
 
     def toggle_channel(self, i):
         if self.img and i < len(self.ch_settings) and not isinstance(self.root.focus_get(), tk.Entry):
@@ -9842,6 +9888,129 @@ class XlefViewer:
         """Back to the contrast in the image's LAS X file (as last saved)."""
         if self.img:
             self._contrast_change([(i, ch.saved_black, ch.saved_white) for i, ch in enumerate(self.img.entry.channels)])
+
+    # ---- levels that make up for different exposures
+
+    @staticmethod
+    def _light_of(e, i):
+        """What channel i of the image was taken with (see channel_light). One made in this viewer: as the channel it was made from."""
+        c = e.channels[i]
+        if c.derived is not None:
+            c = next((o for o in e.own_channels if c.derived["base"] in (o.name, o.saved_name)), c)
+        return c.light
+
+    def _equalize(self, src, entries, channels=None):
+        """Give these images the levels that show them as bright as `src` is: its own, times how much more light each got. Channels are
+        matched by name (the first of a name with the first, ...); channels: only these of src's. Returns ([(entry, channel, old black,
+        old white)] of what changed, the images with a channel that can't be compared, those whose white level would be over the maximum, those
+        with a channel that was compared). Not from or for a scan of the whole slide."""
+        def numbered(e):
+            seen = collections.Counter()
+            out = {}
+            for i, c in enumerate(e.channels):
+                out[c.name, seen[c.name]] = i
+                seen[c.name] += 1
+            return out
+        mine = {k: i for k, i in numbered(src).items() if channels is None or i in channels}
+        before, unlike, over, alike = [], set(), set(), set()
+        for e in entries:
+            if e is src or is_overview(e) or is_overview(src):
+                continue
+            theirs = numbered(e)
+            for key, i in mine.items():
+                a, b = self._light_of(src, i), self._light_of(e, theirs[key]) if key in theirs else None
+                if a is None or b is None or a[1] != b[1]:
+                    unlike.add(e)
+                    continue
+                alike.add(e)
+                c, ratio = e.channels[theirs[key]], b[0] / a[0]
+                lo, hi = (round(v * ratio) for v in (src.channels[i].black, src.channels[i].white))
+                if hi > c.max_value:
+                    over.add(e)
+                hi = max(1, min(hi, c.max_value))
+                lo = max(0, min(lo, hi - 1))
+                if (c.black, c.white) != (lo, hi):
+                    before.append((e, theirs[key], c.black, c.white))
+                    c.black, c.white = lo, hi
+        return before, unlike, over, alike
+
+    def _is_equalized(self, pid):
+        return pid in self.projects and os.path.normcase(self.projects[pid]["path"]) in self.equalized
+
+    def _show_equalized(self):
+        """The checkbox as it is for the project of the image on show ("Use these levels ..." would undo what it does)."""
+        on = self.img is not None and self._is_equalized(self._project_of(self._item_of(self.img.entry)))
+        self.equalize_on.set(on)
+        self.contrast_all_button.config(state=tk.DISABLED if on else tk.NORMAL)
+
+    def toggle_equalize(self):
+        """ "Equalize net exposure across all sections" was ticked: the other sections of the project get the shown one's levels, made up for
+        their exposures, now and whenever a level of one is changed (_contrast_change), until it is unticked."""
+        pid = self._project_of(self._item_of(self.img.entry)) if self.img is not None else None
+        if pid is None:
+            self._show_equalized()
+            return
+        path = os.path.normcase(self.projects[pid]["path"])
+        if not self.equalize_on.get():
+            self.equalized.discard(path)
+            self._show_equalized()
+            self.status.config(text="Sections are no longer equalized: their levels stay as they are now")
+            return
+        src = self.img.entry
+        if is_overview(src):
+            self._show_equalized()
+            messagebox.showinfo("Equalize net exposure", "Open one of the sections first: the others are matched to the one on show.", parent=self.root)
+            return
+        if not any(self._light_of(src, i) for i in range(len(src.channels))):
+            self._show_equalized()
+            messagebox.showinfo("Equalize net exposure", f"The file of {src.name} doesn't say what light, exposure time and gain it was taken with, so the "
+                                "other sections can't be matched to it.", parent=self.root)
+            return
+        before, unlike, over, alike = self._equalize(src, self._entries_of(pid).values())
+        if not alike:
+            self._show_equalized()
+            messagebox.showinfo("Equalize net exposure", "No other section of this project can be matched to this one: their exposures aren't known, or "
+                                "they have other channels, or were taken with another light or objective.", parent=self.root)
+            return
+        self.equalized.add(path)
+        self._show_equalized()
+        if before:
+            self._did("range", before)
+            self.contrast_step = None
+            self._contrast_settled({e for e, _, _, _ in before})
+        self.status.config(text=self._equalized_text(len({e for e, _, _, _ in before}), unlike, over))
+
+    @staticmethod
+    def _equalized_text(n, unlike, over):
+        def count(k):
+            return f"{k} section{'s' * (k != 1)}"
+        return (f"Equalized: levels of {count(n)} changed to match this one" + (" (not saved yet)" if n else "")
+                + (f"; {count(len(unlike))} with a channel that can't be compared, left as it is" if unlike else "")
+                + (f"; {count(len(over))} still too bright: white is at its maximum" if over else ""))
+
+    def _equalize_new(self, pid, items):
+        """Sections were dragged into a project whose sections are equalized: they are, too, as part of the same step of Undo."""
+        if not self._is_equalized(pid):
+            return
+        new = [self.entries[i] for i in items if i in self.entries]
+        there = [e for i, e in self._entries_of(pid).items() if e not in new and not is_overview(e)]
+        if self.img is not None and self.img.entry in there:
+            there.insert(0, self.img.entry)
+        if there and new:
+            before = self._equalize(there[0], new)[0]
+            if before:
+                self._did("range", before)
+                self._levels_shown(before)
+                self._contrast_settled({e for e, _, _, _ in before})
+
+    def _levels_shown(self, changes):
+        """The sliders of the image on show, after its levels were changed by something else."""
+        for e, i, _, _ in changes:
+            if self.img is not None and self.img.entry is e and i < len(self.ch_widgets):
+                c = e.channels[i]
+                self.ch_widgets[i][1].set(c.black, c.white)
+                self.ch_settings[i]["lo"], self.ch_settings[i]["hi"] = c.black, c.white
+        self.schedule_redraw()
 
     def contrast_to_all(self):
         """ "Use these levels in all sections": the shown section's black and white levels for every other section of its project that has
@@ -13117,7 +13286,8 @@ class XlefViewer:
                 if here:                        # (deleted, and back again: selected as they were)
                     self.tree.selection_set(*here)
                 what = "deleting" if "delete" in kinds else "dragging" if "move" in kinds else "the change to"
-                self.status.config(text=f"{done}: {what} {len(back)} section{'s' * (len(back) != 1)}")
+                n = sum(k != "range" for k, _ in back)          # (levels: equalized as they were dragged in)
+                self.status.config(text=f"{done}: {what} {n} section{'s' * (n != 1)}")
                 return
             if kind == "copied":                                 # (a copy not saved yet: put in the list, or deleted from it)
                 item, e, parent, index = data
@@ -14428,6 +14598,7 @@ class XlefViewer:
             if answer is None:
                 return
         copied = moved = 0
+        came = []
         with self._one_step():
             for item in items:
                 rest = [k for k in self.tree.get_children(parent) if k != item]
@@ -14435,9 +14606,13 @@ class XlefViewer:
                 if item in new and answer == "copy":
                     last = self._insert_copy(item, parent, at, self._free_name(self.entries[item], parent))
                     copied += 1
+                    came.append(last)
                 elif self._move_one(item, parent, at):
                     last = item
                     moved += 1
+                    if item in new:
+                        came.append(item)
+            self._equalize_new(target, came)
         if not copied + moved:
             return
         self.tree.see(last)

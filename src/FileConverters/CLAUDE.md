@@ -489,6 +489,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   one's edits autosaved first; the page confirms), matrices sent, then {"kind": "transforms", folder, frame} (page: planeFrame,
   cut, state). Pictures are not re-read. `registration_listeners`: DetectionSession re-places its cells (its `reg` is a
   property of sia's). GET /transforms -> {available, folder, path}.
+- Cells when sections move (2026-12-29): in Step 6 they follow: the page places the 3D dots by each section's own matrix
+  (detect.js placesOf, cellsFollow on 'matrices'), and exports work out atlas places afresh from one copy of the
+  registration (_export_groups(reg)); results' own "atlas" may be old, don't export it. saved_places / moved_since_saved:
+  the exported file is out of date (told on the page, and asked about on closing). A change in Step 4 redraws the
+  frames, so cells do not fit: export_dialog asks (atlas_step5.cells_outdated_by_export).
 - `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
   smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
   rims of dark holes into "cells"); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least

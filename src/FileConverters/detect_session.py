@@ -51,6 +51,7 @@ for if lower still; a threshold or size change then takes milliseconds (cells_at
 again. The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
 the slowest step rather than their sum (FINDERS sections are searched at once: that step is the slowest).
 """
+import copy
 import csv
 import io
 import math
@@ -110,6 +111,34 @@ class DetectionSession:
                 u, v = cells["u"] + 0.5, cells["v"] + 0.5
                 cells["atlas"] = reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
 
+    def reg_now(self):
+        """A copy of the registration as it is now: Step 6's edits change it in place, from another thread. (Not to be called
+        with self.lock held: an edit holds sia's lock and may then ask for this one.)"""
+        with self.sia._lock:
+            return copy.deepcopy(self.reg)
+
+    def _places(self):
+        """(lock held) {section number: its matrix} of every section with kept cells: where the registration puts them now."""
+        return {self.sections[sid][1]: self.reg.matrix(self.sections[sid][1]).copy()
+                for res in self.results.values() for sid, r in res.items() if len(r["u"])}
+
+    def moved_since_saved(self):
+        """(lock held) Numbers of the sections with cells that Step 6 moved since the cells were exported (or loaded): that
+        file's atlas positions and regions are the old ones. Empty when the cells themselves are not saved."""
+        if not self.saved_to or self.saved_places is None:
+            return []
+        return sorted(n for n, M in self._places().items()
+                      if n not in self.saved_places or not np.allclose(M, self.saved_places[n], rtol=0, atol=1e-6))
+
+    def sections_moved(self):
+        """(sia.edit, after an edit) The page is told when the saved file starts or stops being out of date by it."""
+        with self.lock:
+            moved = self.moved_since_saved()
+            if moved == self._moved_told:
+                return
+            self._moved_told = moved
+        self._tell()
+
     def __init__(self, sia, frame_boxes):
         self.sia = sia
         self.stack = sia.stack
@@ -160,6 +189,8 @@ class DetectionSession:
         self.saved_loaded = False
         # (cells found or changed here since the last export to .csv/.xml, or the last load of a file: closing would lose them.
         # A .csv loaded leaves it as it was, its cells being in that file)
+        self.saved_places = None        # (where the sections were when saved_to was written or loaded: moved_since_saved)
+        self._moved_told = []
         self.unexported = False
         self.change_gen = 0              # (counts the changes: an export under way checks it)
         self.export_folder = Path(self.jpx).parent         # (where the Save dialog starts: the JPX's, then the last one chosen)
@@ -273,6 +304,7 @@ class DetectionSession:
                              and self.result_params[self.active].get(pv["id"]) == pv["cells_p"]),  # (the preview's are kept)
                 "cached_sections": [k[0] for k in self.frames if k[1] == pv["skip"]],
                 "saved_to": self.saved_to,
+                "saved_moved": self.moved_since_saved(),    # (sections moved since: their atlas places in that file are old)
                 "saved_loaded": self.saved_loaded,          # (saved_to is the file they were loaded from, not an export)
                 "folder_cells": self.folder_cells(),
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
@@ -428,6 +460,9 @@ class DetectionSession:
                 self._folder_cells_handled()
                 _, points = self._folder_points()
                 self.saved_to, self.saved_loaded = str(points or ""), True
+                # (the folder's own places, not those of edits put back since it was read)
+                own = getattr(getattr(self.sia, "editor", None), "original", None)
+                self.saved_places = {n: s.matrix() for n, s in own.items()} if own else self._places()
         return ""
 
     def unexported_cells(self):
@@ -1302,9 +1337,9 @@ class DetectionSession:
         self._tell()
 
     # ---- export: NeuroInfo's _points.csv -------------------------------------------------------------------------------
-    def _export_groups(self, skip=()):
+    def _export_groups(self, reg, skip=()):
         """[(marker, [(section id, cells), ...])] for every marker with kept cells (but those in skip: hidden on the page),
-        in the markers' order."""
+        in the markers' order. Their atlas places are those of `reg`: the sections may have been moved since the cells were found."""
         skip = set(skip)
         with self.lock:
             groups = [(dict(m), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
@@ -1313,17 +1348,23 @@ class DetectionSession:
             # the change count then: export_done)
             groups = [(m, [(sid, {k: (a.copy() if isinstance(a, np.ndarray) else a) for k, a in r.items()}) for sid, r in items])
                       for m, items in groups]
+            for _m, items in groups:
+                for sid, r in items:
+                    uv = np.column_stack([np.asarray(r["u"]) + 0.5, np.asarray(r["v"]) + 0.5])
+                    r["atlas"] = reg.frame_to_atlas(self.sections[sid][1], uv) if len(uv) else np.zeros((0, 3))
             gen = self.change_gen
         groups = [g for g in groups if g[1]]
         if not groups:
             raise ValueError("no cells to export: no shown marker has kept cells")
         return groups, gen
 
-    def _export_done(self, path, gen):
+    def _export_done(self, path, gen, reg):
         """(after the files are written) Saved; the cells count as exported only if none changed while it wrote (else
         closing still asks about them)."""
         with self.lock:
             self.saved_to, self.saved_loaded = str(path), False
+            self.saved_places = {n: reg.matrix(n).copy() for n in reg.sections}
+            self._moved_told = self.moved_since_saved()
             if self.change_gen == gen:
                 self.unexported = False
 
@@ -1341,12 +1382,13 @@ class DetectionSession:
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
         _check_not_open([p for p in (path, sum_path) if p is not None])
-        groups, gen = self._export_groups(skip)
-        text = points_csv(groups, self.sections, self.reg, self.stack)
+        reg = self.reg_now()                 # (one state of the sections for the whole export)
+        groups, gen = self._export_groups(reg, skip)
+        text = points_csv(groups, self.sections, reg, self.stack)
         if sum_path is not None:
-            _write_replacing(sum_path, summary_csv(groups, self.sections, self.reg, self.stack))
+            _write_replacing(sum_path, summary_csv(groups, self.sections, reg, self.stack))
         _write_replacing(path, text)
-        self._export_done(path, gen)
+        self._export_done(path, gen, reg)
 
     def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
@@ -1376,8 +1418,8 @@ class DetectionSession:
         jpx = Path(self.jpx)
         # (nothing is written while one of them is open in another program: NeuroInfo has its data file open)
         _check_not_open([p for p in (xml_path, csv_path, sum_path) if p is not None] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
-        groups, gen = self._export_groups(skip)
-        reg = self.reg
+        reg = self.reg_now()                 # (one state of the sections for all the files)
+        groups, gen = self._export_groups(reg, skip)
         xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
         csv_text = points_csv(groups, self.sections, reg, self.stack)
         sum_text = summary_csv(groups, self.sections, reg, self.stack) if sum_path is not None else None
@@ -1396,7 +1438,7 @@ class DetectionSession:
         for path, text in ((sum_path, sum_text), (csv_path, csv_text), (xml_path, xml)):   # (the XML last: NeuroInfo opens it)
             if path is not None:
                 _write_replacing(path, text)
-        self._export_done(xml_path, gen)
+        self._export_done(xml_path, gen, reg)
         return xml_path
 
 

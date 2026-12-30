@@ -1190,6 +1190,54 @@ def detection_running(sia):
     return (int(run.get("done", 0)), int(run.get("total", 0))) if run.get("running") else None
 
 
+def cells_outdated_by_export(app, out):
+    """(Tk thread) A question for the export of `out` over a JPX whose sections Step 4 changed: their pictures are drawn again, so
+    cells found on the old ones no longer lie on them. "" when there are no such sections, or no cells found: neither in Step 6
+    (open) nor in a _points.csv beside the JPX (only the names are looked at)."""
+    st = app.stack
+    if not st.jpx_path or os.path.normcase(os.path.abspath(out)) != os.path.normcase(os.path.abspath(st.jpx_path)):
+        return ""
+    numbers = [s.index + 1 for s in st.sections if s.dirty]
+    if not numbers and not st.reordered:
+        return ""
+    found = []
+    sia = (getattr(app, "atlas", None) or {}).get("sia")
+    det = getattr(sia, "detector", None)
+    if det is not None:
+        with det.lock:
+            there = {det.sections[sid][1] for res in det.results.values() for sid, r in res.items() if len(r["u"])}
+        there = sorted(there if st.reordered else there & set(numbers))
+        if there:
+            found.append(f"Step 6 has cells in section{'s' * (len(there) > 1)} {_some(there)}")
+    try:
+        files = sorted(e.name for e in os.scandir(os.path.dirname(os.path.abspath(out))) if e.name.lower().endswith("_points.csv"))
+    except OSError:
+        files = []
+    found += files[:6] + ([f"... and {len(files) - 6} more"] if len(files) > 6 else [])
+    if not found:
+        return ""
+    what = ("Sections were reordered or deleted" if st.reordered else
+            f"Section{'s' * (len(numbers) > 1)} {_some(numbers)} {'were' if len(numbers) > 1 else 'was'} turned, moved or changed")
+    which = "all sections" if st.reordered else "those sections" if len(numbers) > 1 else "that section"
+    return (f"{what} here in Step 4, so {'the images are' if len(numbers) != 1 else 'its image is'} written differently this time. "
+            f"Cells detected before will not line up with the new images in {which}.\n\nCells found before this export:\n- " +
+            "\n- ".join(found) + f"\n\nAfter exporting, detect the cells of {which} again in Step 6. (Turning a section in Step 6 instead "
+            "keeps its cells: they move with it.)\n\nExport anyway?")
+
+
+def _some(numbers, most=12):
+    return ", ".join(map(str, numbers[:most])) + (" and more" if len(numbers) > most else "")
+
+
+def outdated_export(sia):
+    """The name of the file this session's cells were exported to, if Step 6 moved their sections since; else ""."""
+    det = getattr(sia, "detector", None) if sia is not None else None
+    if det is None or getattr(det, "closed", False) or not hasattr(det, "moved_since_saved"):
+        return ""
+    with det.lock:
+        return os.path.basename(det.saved_to) if not det.saved_loaded and det.moved_since_saved() else ""
+
+
 def unexported_cells(sia):
     """How many of this view's kept cells are not in a .csv/.xml export (or the file they were loaded from); 0: none."""
     det = getattr(sia, "detector", None) if sia is not None else None
@@ -1206,7 +1254,8 @@ def ok_to_stop_detection(root, sia):
     over the browser), as closing stops the run and the cells are only in memory. True: close."""
     run = detection_running(sia)
     lost = 0 if run is not None else unexported_cells(sia)
-    if run is None and not lost:
+    outdated = "" if run is not None or lost else outdated_export(sia)
+    if run is None and not lost and not outdated:
         return True
     try:
         if root.state() == "iconic":
@@ -1217,6 +1266,12 @@ def ok_to_stop_detection(root, sia):
         root.focus_force()
     except Exception:
         pass
+    if outdated:
+        return messagebox.askyesno(
+            "Sections moved since the cells were exported",
+            f"Sections were moved in Step 6 after their cells were exported to {outdated}. The cells are still right, but their "
+            "atlas positions and regions in that file are the old ones. Export the cells again to update it.\n\nClose anyway?",
+            icon="warning", default=messagebox.NO, parent=root)
     if run is None:
         return messagebox.askyesno(
             "Cells not exported",

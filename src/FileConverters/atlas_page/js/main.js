@@ -20,7 +20,7 @@ import { sections, borders, addSections, firstViewOnce, applyVisibility, setMatr
 import { gpu, loadGpu } from './gpucut.js';
 import { aligned, drawCut, refreshCut, unfitViews, forgetServerCut, cutAlpha } from './view2d.js';
 import { askState, undo, redo, startTransforms, onTransforms, nudgeSection } from './edit.js';
-import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, stopPreview, deleteSelectedCells, forgetCellSelection,
+import { startDetect, onDetectEvent, cancelGauge, reloadRunCells, cellsFollow, stopPreview, deleteSelectedCells, forgetCellSelection,
          folderCells, stopAdding } from './detect.js';
 import { startTabs, onPaused } from './tabs.js';
 import { startFrameTiles, onFrameReady } from './tiles.js';
@@ -148,6 +148,7 @@ events.onmessage = e => {
   else if (msg.kind === 'matrices') {
     for (const [id, m] of Object.entries(msg.m)) { const s = sections.get(id); if (s) setMatrix(s.mesh, m); }
     placeAnchorArrows();                         // (the anchors' arrows go with their sections)
+    cellsFollow(Object.keys(msg.m));             // (and the cells' 3D dots)
     if (state.selected !== null && msg.m[state.selected]) {
       if (gpu.ready) setMatrix(borders, msg.m[state.selected]);        // (drawn here: always where the section is)
       else if (!aligned()) setMatrix(borders, msg.m[state.selected]);  // (the old borders move with it until the new cut arrives)

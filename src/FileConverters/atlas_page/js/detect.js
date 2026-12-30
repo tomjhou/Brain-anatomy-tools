@@ -456,7 +456,7 @@ function show(st) {
   $('dStale').hidden = !stale.all && !sn.length;
   $('dStale').textContent = stale.all ? 'Sections were reordered or deleted in Step 4 since the export: export again (Step 5) to find cells.' :
     sn.length ? `Step 4 changed section${sn.length > 1 ? 's' : ''} ${sn.slice(0, 12).join(', ')}${sn.length > 12 ? ' and more' : ''} ` +
-                `since the export: export again (Step 5) to find ${sn.length > 1 ? 'their' : 'its'} cells (cells already found stay).` : '';
+                `since the export: export again (Step 5) to find ${sn.length > 1 ? 'their' : 'its'} cells. Cells already found there will not line up with the new image: find them again after exporting.` : '';
   const sel = $('dChannel');
   if (sel.options.length !== st.channels.length) {
     sel.innerHTML = st.channels.map((c, i) => `<option value="${i}">${c.name}</option>`).join('');
@@ -557,7 +557,13 @@ function show(st) {
     `Note: ${m.name}\u2019s ${m.sections} kept sections were found with ${m.by_params.length} different settings.`).join(' ');
   window.dispatchEvent(new Event('celledits'));        // (edit.js: the cells' Undo / Redo, while C or D is open)
   if (st.saved_to && !saving) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
-                     $('dSaveStatus').className = 'astatus'; }
+                     $('dSaveStatus').className = 'astatus';
+    const mv = st.saved_moved || [];                   // (the cells went along; the file did not)
+    if (mv.length) {
+      $('dSaveStatus').textContent += `. ${mv.length} section${mv.length > 1 ? 's' : ''} with cells moved since: the cells moved too, ` +
+        'but export again to update their atlas positions and regions in the file.';
+      $('dSaveStatus').className = 'astatus bad';
+    } }
 }
 
 // D: how many cells the selected section has kept
@@ -1502,10 +1508,39 @@ function setPositions(points, lists) {
   points.geometry.dispose(); points.geometry = new THREE.BufferGeometry();
   points.geometry.setAttribute('position', new THREE.BufferAttribute(a, 3));
 }
+// a section's cells in the atlas: where its picture is now (its matrix takes s, t there), so that they stay on it whatever
+// moved it since they were found; without a picture, where the Section Assembler said
+function placesOf(id, c) {
+  const s = sections.get(String(id));
+  if (!s) return c.atlas;
+  const m = s.mesh.matrix.elements;                   // (by columns)
+  return c.st.map(([a, b]) => [m[0] * a + m[4] * b + m[12], m[1] * a + m[5] * b + m[13], m[2] * a + m[6] * b + m[14]]);
+}
+const placedCells = cells => [...cells].map(([id, c]) => placesOf(id, c));
 function rebuildPoints() {                            // (and showPoints: each marker shown or hidden)
-  for (const m of markerList()) setPositions(pointsOf(m.id), [...keptOf(m.id).values()].map(c => c.atlas));
-  setPositions(pvPoints, [...pvCells.values()].map(c => c.atlas));
+  for (const m of markerList()) setPositions(pointsOf(m.id), placedCells(keptOf(m.id)));
+  setPositions(pvPoints, placedCells(pvCells));
   showPoints();
+}
+// sections moved (main.js, 'matrices'): their cells' dots go with them, a few times a second while they are dragged; how
+// densely the dots lie (their brightness) is measured again once it is over
+const FOLLOW_MS = 120, FOLLOW_SETTLE_MS = 500;
+const toFollow = new Set();
+let followTimer = 0, followSettle = 0;
+export function cellsFollow(ids) {
+  for (const id of ids) toFollow.add(String(id));
+  if (!followTimer) followTimer = setTimeout(() => {
+    followTimer = 0;
+    const has = cells => [...toFollow].some(id => cells.get(id)?.st.length);
+    let any = false;
+    for (const m of markerList()) if (has(keptOf(m.id))) { setPositions(pointsOf(m.id), placedCells(keptOf(m.id))); any = true; }
+    if (has(pvCells)) { setPositions(pvPoints, placedCells(pvCells)); any = true; }
+    toFollow.clear();
+    if (!any) return;
+    draw();
+    clearTimeout(followSettle);
+    followSettle = setTimeout(() => { measureProjection(); draw(); }, FOLLOW_SETTLE_MS);
+  }, FOLLOW_MS);
 }
 const loaded = [];                    // {name, marker, points, swatch}
 const PALETTE = [0xff6b6b, 0x4dabf7, 0xffa94d, 0xda77f2, 0x69db7c, 0xf783ac, 0x66d9e8, 0xffd43b];

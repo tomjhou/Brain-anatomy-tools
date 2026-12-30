@@ -3972,6 +3972,10 @@ class Aligner:
             tidy()          # (canceled, or put elsewhere: the folder made for the dialog goes again if it is still empty)
         if not out:
             return
+        cells = atlas_step5.cells_outdated_by_export(self, out)
+        if cells and not messagebox.askyesno("Detected cells will not fit", cells, icon="warning", default=messagebox.NO,
+                                             parent=self.root):
+            return
         try:                    # (the distance the JPX had: Step 6's work made on it is moved to fit if the export changes it)
             self.export_old_spacing = ns.read_xmp_spacing(out) if os.path.isfile(out) else 0.0
         except Exception:

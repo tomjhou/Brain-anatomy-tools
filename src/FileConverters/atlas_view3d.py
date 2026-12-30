@@ -1289,6 +1289,9 @@ class StackInAtlas:
             if state.get(key):
                 state[key]["id"] = ids.get(state[key]["number"])
         state["anchor_ids"] = [[a, ids[a]] for a in state.get("anchors", []) if a in ids]
+        det = getattr(self, "detector", None)
+        if det is not None:                             # (a file its cells were exported to may be out of date now)
+            det.sections_moved()
         return state
 
     def refresh(self):

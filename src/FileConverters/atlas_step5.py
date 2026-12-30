@@ -1076,9 +1076,9 @@ def flush_edits(sia):
 
 
 def ask_unsaved_on_close(root, editor):
-    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "keep" (close; they are kept
-    on this computer and come back by themselves next time), "discard" (close; they are thrown away), or None (stay). Keep and
-    Discard are carried out here (editor.keep_for_later / discard_edits), before the close's own flush_edits."""
+    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "discard" (close; they are
+    thrown away), or None (stay). Discard is carried out here (editor.discard_edits), before the close's own flush_edits. (There was
+    a Keep for later too: dropped, one more thing to decide later, perhaps by somebody else; user, 2026-12-30.)"""
     import tkinter as tk
     from tkinter import ttk
     dlg = tk.Toplevel(root)
@@ -1088,14 +1088,12 @@ def ask_unsaved_on_close(root, editor):
     dlg.resizable(False, False)
     f = ttk.Frame(dlg, padding=16)
     f.pack(fill=tk.BOTH)
-    base = Path(editor.base_folder).name
     ttk.Label(f, wraplength=440, justify="left", font=("Segoe UI", 10, "bold"),
               text="Your atlas edits are not saved.").pack(anchor="w")
     ttk.Label(f, wraplength=440, justify="left",
               text="No transform files have been written for them yet. Save transforms as... writes them into a new folder "
-                   "beside the JPX (for NeuroInfo), as the page's button does.\n\nKeep for later closes and keeps them on this "
-                   f"computer: they come back by themselves the next time you open this stack with {base}.\n\n"
-                   "Discard edits closes and throws them away: next time starts from the saved transforms.").pack(anchor="w", pady=(6, 0))
+                   "beside the JPX (for NeuroInfo), as the page's button does.\n\n"
+                   "Discard edits closes and throws them away for good.").pack(anchor="w", pady=(6, 0))
     answer = {"choice": None}
 
     def done(choice):
@@ -1105,7 +1103,6 @@ def ask_unsaved_on_close(root, editor):
     row.pack(fill=tk.X, pady=(14, 0))
     ttk.Button(row, text="Cancel", command=lambda: done(None)).pack(side=tk.RIGHT)
     ttk.Button(row, text="Discard edits", command=lambda: done("discard")).pack(side=tk.RIGHT, padx=(0, 6))
-    ttk.Button(row, text="Keep for later", command=lambda: done("keep")).pack(side=tk.RIGHT, padx=(0, 6))
     save = ttk.Button(row, text="Save transforms as...", command=lambda: done("save"), default="active")
     save.pack(side=tk.RIGHT, padx=(0, 6))
     dlg.bind("<Return>", lambda e: done("save"))
@@ -1122,51 +1119,154 @@ def ask_unsaved_on_close(root, editor):
     save.focus_set()
     dlg.grab_set()
     dlg.wait_window()
-    if answer["choice"] == "keep":
-        editor.keep_for_later()
-    elif answer["choice"] == "discard":
+    if answer["choice"] == "discard":
         editor.discard_edits()
     return answer["choice"]
 
 
-def save_as_from_window(root, editor):
-    """(Tk thread) Save transforms as..., asked in this window (the page may be closed already): the folder's name beside the
-    JPX, checked as the page checks it. True once saved; False if cancelled."""
-    import atlas_edit
-    name = editor.default_save_name()
-    where = Path(editor.jpx_path).parent
-    while True:
-        name = simpledialog.askstring(
-            "Step 6: save transforms as",
-            f"Folder name (beside the JPX, in {where}; \"{atlas_edit.SUFFIX}\" is added to it):",
-            initialvalue=name, parent=root)
-        if name is None:
-            return False
+def _check_save_name(answers, n, editor, name):
+    """(a thread: the folder may be on a network drive) editor.save_check(name), put in the queue `answers` as (n, check)."""
+    try:
         check = editor.save_check(name)
-        if check["error"]:
-            messagebox.showerror("Step 6: save transforms as", check["error"], parent=root)
-            continue
-        overwrite = False
-        if check["exists"]:
-            if not messagebox.askyesno("Step 6: save transforms as",
-                                       f"{Path(check['folder']).name} holds transforms saved from Step 6 before.\n\n"
-                                       "Write over them?", icon="warning", default="no", parent=root):
-                continue
-            overwrite = True
+    except Exception as e:
+        check = {"folder": "", "exists": False, "ours": False, "error": f"Couldn't look for the folder: {e}"}
+    answers.put((n, check))
+
+
+SAVE_CHECK_MS = 200             # (the name is checked this long after the last key, as on the page)
+
+
+def save_as_from_window(root, editor):
+    """(Tk thread) Save transforms as..., asked in this window (the page may be closed already): the page's own dialog (#saveDlg,
+    edit.js checkSaveName), as close as Tk gets, so that both ask the same way: the name is checked as it is typed, and the
+    button says Replace for a folder saved before (user, 2026-12-30). True once saved; False if cancelled."""
+    import queue
+    import tkinter as tk
+    from tkinter import ttk
+    import atlas_edit
+    dlg = tk.Toplevel(root)
+    dlg.withdraw()
+    dlg.title("Step 6: save transforms as")
+    dlg.transient(root)
+    dlg.resizable(False, False)
+    f = ttk.Frame(dlg, padding=16)
+    f.pack(fill=tk.BOTH)
+    ttk.Label(f, text="Save transforms as", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    ttk.Label(f, text="Folder name").pack(anchor="w", pady=(8, 2))
+    line = ttk.Frame(f)
+    line.pack(fill=tk.X)
+    var = tk.StringVar(master=dlg, value=editor.default_save_name())
+    entry = ttk.Entry(line, textvariable=var, width=52)
+    entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    ttk.Label(line, text=atlas_edit.SUFFIX).pack(side=tk.LEFT, padx=(4, 0))
+    ttk.Label(f, text=f"In {Path(editor.jpx_path).parent}", foreground="gray40", wraplength=440, justify="left").pack(anchor="w", pady=(4, 0))
+    msg = ttk.Label(f, text="", wraplength=440, justify="left")
+    msg.pack(anchor="w", pady=(8, 0))
+    row = ttk.Frame(f)
+    row.pack(fill=tk.X, pady=(12, 0))
+    answers = queue.Queue()
+    st = {"n": 0, "timer": None, "poll": None, "check": None, "enter": False, "folder": None}
+
+    def say(text, color="#b00020"):
+        msg.config(text=text, foreground=color)
+
+    def ask():
+        st["timer"] = None
+        threading.Thread(target=_check_save_name, args=(answers, st["n"], editor, var.get()), daemon=True).start()
+
+    def typed(*_):
+        st["n"] += 1
+        st["check"], st["enter"] = None, False
+        ok.config(state="disabled")
+        if st["timer"] is not None:
+            dlg.after_cancel(st["timer"])
+        st["timer"] = dlg.after(SAVE_CHECK_MS, ask)
+
+    def poll():
         try:
-            root.config(cursor="watch")
-            root.update_idletasks()
-            folder = editor.save(name, overwrite=overwrite)
+            while True:
+                n, check = answers.get_nowait()
+                if n == st["n"]:                          # (not of a name typed over since)
+                    show(check)
+        except queue.Empty:
+            pass
+        if st["folder"] is None:
+            st["poll"] = dlg.after(50, poll)
+
+    def show(check):
+        st["check"] = check
+        there = check["exists"] and not check["error"]
+        say(check["error"] or ("This folder exists (saved here before): saving replaces its transform files." if there else ""),
+            "#b00020" if check["error"] else "#8a5a00")
+        ok.config(text="Replace" if there else "Save", state="disabled" if check["error"] else "normal")
+        if st["enter"]:                                   # (Enter pressed before the check was in: goes on, but never replaces unasked)
+            st["enter"] = False
+            if not there and not check["error"]:
+                save()
+
+    def save(*_):
+        check = st["check"]
+        if check is None:
+            st["enter"] = True
+            return
+        if check["error"]:
+            return
+        say("Saving the transforms (one file per section)...", "gray30")
+        ok.config(state="disabled")
+        try:
+            dlg.config(cursor="watch")
+            dlg.update_idletasks()
+            st["folder"] = editor.save(var.get(), overwrite=check["exists"])
         except (OSError, ValueError) as e:
-            messagebox.showerror("Step 6: save transforms as", f"Couldn't save the transforms:\n\n{e}", parent=root)
-            continue
+            say(f"Couldn't save the transforms: {e}")
+            ok.config(state="normal")
+            return
         finally:
-            try:
-                root.config(cursor="")
-            except Exception:
-                pass
-        messagebox.showinfo("Step 6: saved", f"The transforms are saved in\n{folder}", parent=root)
+            dlg.config(cursor="")
+        close()
+
+    def close(*_):
+        for key in ("timer", "poll"):
+            if st[key] is not None:
+                dlg.after_cancel(st[key])
+        dlg.destroy()
+
+    ttk.Button(row, text="Cancel", command=close).pack(side=tk.RIGHT)
+    ok = ttk.Button(row, text="Save", width=10, command=save, default="active")
+    ok.pack(side=tk.RIGHT, padx=(0, 6))
+    dlg.bind("<Return>", save)
+    dlg.bind("<Escape>", close)
+    dlg.protocol("WM_DELETE_WINDOW", close)
+    var.trace_add("write", typed)
+    typed()
+    try:
+        from open_file_dialog import place_on_parent_monitor
+        place_on_parent_monitor(dlg, root)
+    except Exception:
+        pass
+    dlg.deiconify()
+    dlg.lift()
+    dlg.focus_force()
+    entry.focus_set()
+    entry.select_range(0, tk.END)
+    entry.icursor(tk.END)
+    dlg.grab_set()
+    poll()
+    dlg.wait_window()
+    if st["folder"] is None:
+        return False
+    messagebox.showinfo("Step 6: saved", f"The transforms are saved in\n{st['folder']}", parent=root)
+    return True
+
+
+def ok_to_leave_edits(root, sia):
+    """(Tk thread) Step 6 is to be closed: with atlas edits not saved, asks first (Save transforms as..., Discard edits or Cancel).
+    True: close it; the edits are saved or thrown away. The last question before the close: Discard can't be taken back."""
+    editor = getattr(sia, "editor", None) if sia is not None else None
+    if editor is None or not editor.dirty:
         return True
+    choice = ask_unsaved_on_close(root, editor)
+    return choice == "discard" or (choice == "save" and save_as_from_window(root, editor))
 
 
 def close_atlas_view(app):
@@ -1305,8 +1405,7 @@ def _close_from_page(app, sia):
             root.focus_force()
         except Exception:
             pass
-        choice = ask_unsaved_on_close(root, editor)
-        if choice is None or (choice == "save" and not save_as_from_window(root, editor)):
+        if not ok_to_leave_edits(root, sia):
             return
     close_atlas_view(app)
     app.var_status.set("Step 6: the 3D view is closed.")
@@ -1766,15 +1865,13 @@ class StandaloneAtlasView:
         assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def ask_close(self):
-        """The Close button and the window's X: with cells being found, or atlas edits not saved yet, asks first (the edits
-        are kept either way)."""
+        """The Close button and the window's X: with cells being found, or atlas edits not saved yet, asks first."""
         if not ok_to_stop_detection(self.root, self.sia):
             return
         editor = getattr(self.sia, "editor", None) if self.sia is not None else None
         if editor is not None and editor.dirty:
             self.root.deiconify()               # (the window is minimized once the page is open: the question comes up with it)
-            choice = ask_unsaved_on_close(self.root, editor)
-            if choice is None or (choice == "save" and not save_as_from_window(self.root, editor)):
+            if not ok_to_leave_edits(self.root, self.sia):
                 return
         self.close()
 

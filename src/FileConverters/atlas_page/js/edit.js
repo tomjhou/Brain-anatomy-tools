@@ -288,7 +288,7 @@ function showEditState(st, forId) {
   $('restoredNote').textContent = restoredNow ? `Your unsaved edits from ${st.auto_restored} are back (Undo takes them out).` : '';
   $('restoreBar').hidden = !st.pending_restore;
   $('restoreWhen').textContent = st.pending_restore || '';
-  $('restoreWhy').textContent = st.pending_restore && !st.pending_kept ? ' (left when Step 6 did not close normally)' : '';
+  $('restoreWhy').textContent = st.pending_restore && !st.pending_kept ? ' (not saved when Step 6 last closed)' : '';
   const s = st.section;
   $('secEdit').hidden = $('anchorGroup').hidden = !s || cellsMode();
   if (s) {
@@ -577,6 +577,7 @@ export function onTransforms(msg) {            // (the sections' new places came
   askState();
 }
 // ---- Save transforms as…: a folder beside the JPX, its name chosen here (the Section Assembler checks it as it is typed) ----
+let saveReplaces = null;                          // (the name for which the button says Replace)
 let saveCheck = null, saveCheckN = 0, saveTimer = 0;
 async function checkSaveName() {
   const n = ++saveCheckN, name = $('saveName').value;
@@ -594,6 +595,7 @@ async function checkSaveName() {
   else { msg.textContent = ''; msg.className = ''; }
   $('saveOk').textContent = c && c.exists && !c.error ? 'Replace' : 'Save';
   $('saveOk').disabled = !c || !!c.error;
+  saveReplaces = c && c.exists && !c.error ? name : null;
   return c;
 }
 $('saveBtn').addEventListener('click', () => {
@@ -611,8 +613,8 @@ $('saveCancel').addEventListener('click', () => $('saveDlg').close());
 $('saveForm').addEventListener('submit', async e => {
   e.preventDefault();
   clearTimeout(saveTimer);
-  const c = await checkSaveName();
-  if (!c || c.error) return;
+  const told = saveReplaces === $('saveName').value, c = await checkSaveName();
+  if (!c || c.error || (c.exists && !told)) return;   // (Enter before the button said Replace: it says so now, and waits)
   $('saveDlg').close();
   $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
   sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });

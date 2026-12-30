@@ -58,10 +58,10 @@ are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
-transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ask_unsaved_on_close): Keep for
-later marks the file "kept" (keep_for_later), and then they come back by themselves the next time; Discard edits removes it
-(discard_edits). A file not marked kept was left by a crash (or a program ended some other way): it is only offered back, on the
-page (Restore them / Discard), never put back by itself (user, 2026-12-08). Edits offered back but not restored (yet) are moved aside to
+transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ok_to_leave_edits): save
+them or discard them (discard_edits removes the file). So a file is left only by a crash (or a program ended some other way), or
+when Step 6 is closed by an export or a changed project: it is offered back, on the page (Restore them / Discard), never put back
+by itself (user, 2026-12-08), except one marked "kept" by Keep for later, a choice at the close until 2026-12-30. Edits offered back but not restored (yet) are moved aside to
 atlas_edits_<key>_earlier.json before this session's own are kept, so working on without restoring never writes over
 them; unsaved_edits() lists them all, for the transforms chooser to point at (the page doesn't: only the loaded transforms' edits)."""
 import hashlib
@@ -266,8 +266,8 @@ class RegistrationEditor:
         self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
         self._autosave_timer = None
         self.pending_restore = ""      # (the time of the edits offered back, while they are; their file: restore_path)
-        self.pending_kept = False      # (and whether they were kept on purpose, by Keep for later: else left by a crash)
-        self.final = None              # ("kept" or "discarded": how this session closed; no autosave after that)
+        self.pending_kept = False      # (and whether they were kept on purpose: by Keep for later, a choice until 2026-12-30)
+        self.final = None              # ("discarded": the session closed so; no autosave after that)
         self.auto_restored, self.auto_restored_undo = "", -1     # (restored by themselves at the start: when, and the undo count then)
         self.restore_path = None
         for p in (self.autosave_path, self.earlier_path):
@@ -1078,14 +1078,6 @@ class RegistrationEditor:
             except OSError:
                 pass
 
-    def keep_for_later(self):
-        """Closing without saving, Keep for later: the edits written now, marked kept (they come back by themselves the next
-        time this stack is opened with these transforms); nothing is written after this."""
-        if self._autosave_timer is not None:
-            self._autosave_timer.cancel()
-        self._autosave(kept=True)
-        self.final = "kept"
-
     def discard_edits(self):
         """Closing without saving, Discard edits: this session's autosave removed (edits offered back and not restored are other
         edits: set aside, they stay offered); nothing is written after this."""
@@ -1096,15 +1088,15 @@ class RegistrationEditor:
             self._set_aside()
             self._remove_autosave()
 
-    def _autosave(self, kept=False):
+    def _autosave(self):
         with self.lock:
-            if self.final is not None:         # (closed: Keep for later wrote them, or Discard removed them)
+            if self.final is not None:         # (closed: Discard removed them)
                 return
             self._set_aside()
             if not self.dirty:
                 self._remove_autosave()
                 return
-            doc = {"jpx": self.jpx_path, "base": self.base_folder, "time": time.strftime("%Y-%m-%d %H:%M"), "kept": kept,
+            doc = {"jpx": self.jpx_path, "base": self.base_folder, "time": time.strftime("%Y-%m-%d %H:%M"),
                    "ap_shift": self.ap_shift, "spacing": self.spacing,
                    "anchors": list(self.anchors), "anchors_hold": self.anchors_hold,
                    "tz0": {str(n): v for n, v in self.tz0.items()},

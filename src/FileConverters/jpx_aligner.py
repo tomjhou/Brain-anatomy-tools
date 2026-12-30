@@ -996,6 +996,7 @@ class Aligner:
         # drag a section to a new place in the order
         self.list_drag = None
         self.listbox.bind("<ButtonPress-1>", self.list_press, add="+")
+        self.list_line = None                   # (where a dragged section would go: see show_list_line)
         self.listbox.bind("<B1-Motion>", self.list_motion)          # (replaces the default, which would select what the pointer passes)
         self.listbox.bind("<ButtonRelease-1>", self.list_release, add="+")
         self.enable_file_drop(self.listbox)
@@ -2816,7 +2817,7 @@ class Aligner:
             return
         i = self.listbox.nearest(event.y)
         if self.stack and not self.busy and 0 <= i < len(self.stack.sections):
-            self.list_drag = {"from": i, "y0": event.y, "moved": False, "target": i}
+            self.list_drag = {"from": i, "y0": event.y, "moved": False, "slot": None}
         else:
             self.list_drag = None
 
@@ -2839,22 +2840,45 @@ class Aligner:
             self.listbox.yview_scroll(-1, "units")
         elif event.y > h:
             self.listbox.yview_scroll(1, "units")
-        t = max(0, min(self.listbox.nearest(event.y), len(self.stack.sections) - 1))
-        if t != d["target"]:
-            self.listbox.itemconfig(d["target"], background="")
-            d["target"] = t
-        if t != d["from"]:
-            self.listbox.itemconfig(t, background="#cfe3ff")   # (where the section would go)
+        d["slot"] = self.list_slot(event.y, d["from"])
+        self.show_list_line(d["slot"])
         return "break"
+
+    def list_slot(self, y, i):
+        """Where section i goes if dropped at height y of the list: 0 .. the number of sections, before that row (the upper half of a row:
+        before it; the lower half: after it); None if that is where it is already."""
+        k = max(0, min(self.listbox.nearest(y), len(self.stack.sections) - 1))
+        box = self.listbox.bbox(k)
+        if not box:
+            return None
+        slot = k + (y > box[1] + box[3] / 2)
+        return None if slot in (i, i + 1) else slot
+
+    def show_list_line(self, slot):
+        """A line between the rows of the list where a dragged section would go (None: no line)."""
+        n = len(self.stack.sections) if self.stack else 0
+        box, below = None, False
+        if slot is not None and n:
+            box = self.listbox.bbox(slot) if slot < n else None
+            if not box and slot > 0:                        # (after the last row, or the last one in view: at that row's bottom)
+                box, below = self.listbox.bbox(slot - 1), True
+        if self.list_line is None:
+            self.list_line = tk.Frame(self.listbox, height=3, background="#1f5fa8")
+        if not box:
+            self.list_line.place_forget()
+            return
+        y = box[1] + (box[3] if below else 0) - 1
+        self.list_line.place(x=0, y=max(0, min(y, self.listbox.winfo_height() - 4)), relwidth=1)
 
     def list_release(self, event):
         d, self.list_drag = self.list_drag, None
         if d is None or not d["moved"]:
             return
         self.listbox.config(cursor="")
-        self.listbox.itemconfig(d["target"], background="")
-        if d["target"] != d["from"] and self.stack and not self.busy:
-            self.move_to(d["from"], d["target"])
+        self.show_list_line(None)
+        i, slot = d["from"], d["slot"]
+        if slot is not None and self.stack and not self.busy and slot <= len(self.stack.sections):
+            self.move_to(i, slot - (slot > i))              # (the sections after it move up as it is taken out)
 
     def order_dialog(self):
         """A window with a picture of every section, to put them in order by dragging, delete sections from the order and insert placeholders

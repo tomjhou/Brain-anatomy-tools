@@ -7404,7 +7404,7 @@ class XlefViewer:
         text = f"{well}. Damaged:\n\n" + "\n".join("• " + s for s in lines[:16]) + (f"\n• ... and {len(lines) - 16} more" if len(lines) > 16 else "") + left
         print("\n".join(["Damaged files:"] + lines), flush=True)
         if any(f.image for f in job.found):
-            text += ("\n\nThe damaged full-resolution images are not changed here. If there is another copy of them (the original project, a backup, the "
+            text += ("\n\nThis viewer can't repair full-resolution images: those are left as they are. If there is another copy of them (the original project, a backup, the "
                      "microscope's computer), compare it.")
         self._show_undamaged({f.entry for f in job.found if f.bad})
         if not can or pid not in self.projects:
@@ -7563,14 +7563,14 @@ class XlefViewer:
             return
         name = e.channels[c].name + (f", plane {z + 1}" if e.nz > 1 else "")
         print(f"{e.name}: damaged full-resolution file: {e.files.get((z, c))}", flush=True)
-        self.status.config(text=f"{e.name}: part of its full-resolution image ({name}) is damaged")
+        self.status.config(text=f"{e.name}: part of its full-resolution image ({name}) is damaged (this viewer can't repair it)")
         pid = self._project_of(item)
         if (pid, "images") in self.damage_asked or self.check_job is not None or self.save_job is not None or self._hands_busy() \
                 or item not in self._checkable(pid):
             return
         self.damage_asked.add((pid, "images"))
         if ask_choice(self.root, "Damaged image", f"Part of the full-resolution image of {e.name} ({name}) is damaged: rows of it are out of place, and don't "
-                      "show what its reduced copies show. The file is not changed here. If there is another copy of it (the original project, a backup, "
+                      "show what its reduced copies show. This viewer can't repair full-resolution images, and leaves the file as it is. If there is another copy of it (the original project, a backup, "
                       "the microscope's computer), compare it.\n\nOther sections may be damaged too. Check the whole project now, full resolution "
                       "included? (For other sections of this project, only the status bar tells from now on.)",
                       [("Check the project", "check"), ("Not now", None)]) == "check":

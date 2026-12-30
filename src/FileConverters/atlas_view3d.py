@@ -1213,7 +1213,7 @@ class StackInAtlas:
             if self.editor is not None and self.editor._autosave_timer is not None:
                 self.editor._autosave_timer.cancel()
                 if self.editor.dirty:
-                    self.editor._autosave()          # (the edits left behind: offered again when those transforms are loaded)
+                    self.editor._autosave()          # (asked about by the host already; one made at the last instant is offered again)
             self.start_editing(folder, self._on_saved, restore=restore)
             self._refresh()
         for listener in list(self.registration_listeners):

@@ -461,7 +461,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   close_atlas_view; the aligner stays) and by StandaloneAtlasView -> close_from_page on the Tk thread = ask_close (the X's own unsaved-edits question),
   the window raised to ask and iconified again on Cancel. The page's banner then says "Closed" (state.closingOnPurpose).
   Every close asks through atlas_step5.ok_to_leave_edits (save / discard / cancel; no Keep for later: dropped 2026-12-30), the aligner's
-  and the loader's quit too, as the LAST question. Its save dialog (save_as_from_window) copies the page's #saveDlg: change both.
+  and the loader's quit too, as the LAST question; Load transforms (load_other_transforms) as well, once the new ones are read. Its save dialog (save_as_from_window) copies the page's #saveDlg: change both.
   Opening leveling with no estimate: POST /level/blank makes rows of zeros (blank: True, own_* None) so sections can be levelled
   by hand and applied without estimating (also again after an Apply while it is open). Estimate {"keep": true} keeps the
   tweaked rows as they are; a stopped/failed estimate puts back what there was. Page lost (SSE error > 1.5 s): main.js

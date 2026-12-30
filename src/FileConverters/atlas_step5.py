@@ -116,7 +116,8 @@ def read_in_background(folder, stack, report, done):
 def load_other_transforms(root, call, status, sia, stack):
     """(Tk thread) The Step 6 page's "Load transforms...": find the stack's transform folders (worker), ask which (the list
     even for one; "Another folder..." browses), read it (worker), then put the sections where it says (sia.use_registration),
-    keeping their pictures. call(fn) runs fn on the Tk thread; status(text, busy) shows how it goes."""
+    keeping their pictures. Atlas edits not saved: saved or thrown away first, asked once the new transforms are read (nothing is
+    set aside for later; user, 2026-12-30). call(fn) runs fn on the Tk thread; status(text, busy) shows how it goes."""
     if getattr(sia, "_loading_transforms", False):
         return
     sia._loading_transforms = True
@@ -175,6 +176,20 @@ def load_other_transforms(root, call, status, sia, stack):
         if reg is None:
             reg = scratch_registration(stack, px, z0, dz)
         reg.pixel_um, reg.z0_um, reg.z_spacing_um = px, z0, dz
+        editor = sia.editor
+        if editor is not None and editor.dirty:
+            status("Your atlas edits are not saved: save or discard them (in the Section Assembler's window)...", False)
+            _bring_forward(root)                            # (reading may have taken a while: back in the browser by now)
+            name = "a start from scratch" if is_scratch(folder) else Path(folder).name
+            if not ok_to_leave_edits(root, sia, f"throws them away for good, and loads {name}."):
+                finish("")
+                return
+            same = lambda p: os.path.normcase(os.path.abspath(p))
+            if editor.final is None and editor.saved_to and same(editor.saved_to) == same(folder):
+                # (just saved into the very folder to load: what was read of it is what it held before)
+                read_in_background(folder, stack, lambda i, n: None,
+                                   lambda reg, geometry, error: call(lambda: use(folder, reg, geometry, error, restore)))
+                return
         _remember_folder(stack, folder)
         sia.use_registration(reg, folder, restore=restore)
         finish("Started from scratch" if is_scratch(folder) else f"Atlas transforms from {folder.name}", ok=True)
@@ -1075,9 +1090,22 @@ def flush_edits(sia):
         editor._autosave()
 
 
-def ask_unsaved_on_close(root, editor):
-    """(Tk thread) Closing with atlas edits not saved: "save" (Save transforms as..., then close), "discard" (close; they are
-    thrown away), or None (stay). Discard is carried out here (editor.discard_edits), before the close's own flush_edits. (There was
+def _bring_forward(root):
+    """The window up in front to ask something: over the browser, which has the focus."""
+    try:
+        if root.state() == "iconic":
+            root.deiconify()
+        root.lift()
+        root.attributes("-topmost", True)
+        root.after(300, lambda: root.attributes("-topmost", False))
+        root.focus_force()
+    except Exception:
+        pass
+
+
+def ask_unsaved_on_close(root, editor, discard="closes and throws them away for good."):
+    """(Tk thread) Closing (or loading other transforms: `discard` says what Discard edits does) with atlas edits
+    not saved: "save" (Save transforms as..., then go on), "discard" (go on; they are thrown away), or None (stay). Discard is carried out here (editor.discard_edits), before the close's own flush_edits. (There was
     a Keep for later too: dropped, one more thing to decide later, perhaps by somebody else; user, 2026-12-30.)"""
     import tkinter as tk
     from tkinter import ttk
@@ -1093,7 +1121,7 @@ def ask_unsaved_on_close(root, editor):
     ttk.Label(f, wraplength=440, justify="left",
               text="No transform files have been written for them yet. Save transforms as... writes them into a new folder "
                    "beside the JPX (for NeuroInfo), as the page's button does.\n\n"
-                   "Discard edits closes and throws them away for good.").pack(anchor="w", pady=(6, 0))
+                   f"Discard edits {discard}").pack(anchor="w", pady=(6, 0))
     answer = {"choice": None}
 
     def done(choice):
@@ -1259,14 +1287,16 @@ def save_as_from_window(root, editor):
     return True
 
 
-def ok_to_leave_edits(root, sia):
-    """(Tk thread) Step 6 is to be closed: with atlas edits not saved, asks first (Save transforms as..., Discard edits or Cancel).
-    True: close it; the edits are saved or thrown away. The last question before the close: Discard can't be taken back."""
+def ok_to_leave_edits(root, sia, discard="closes and throws them away for good."):
+    """(Tk thread) Step 6 is to be closed, or to load other transforms: with atlas edits not saved, asks first (Save transforms as..., Discard edits or Cancel).
+    True: go on; the edits are saved or thrown away. The last question before the close: Discard can't be taken back."""
     editor = getattr(sia, "editor", None) if sia is not None else None
     if editor is None or not editor.dirty:
         return True
-    choice = ask_unsaved_on_close(root, editor)
-    return choice == "discard" or (choice == "save" and save_as_from_window(root, editor))
+    choice = ask_unsaved_on_close(root, editor, discard)
+    if choice == "save" and save_as_from_window(root, editor):
+        return ok_to_leave_edits(root, sia, discard)        # (an edit made on the page since the save: asked about too)
+    return choice == "discard"
 
 
 def close_atlas_view(app):
@@ -1396,15 +1426,7 @@ def _close_from_page(app, sia):
     editor = getattr(sia, "editor", None)
     if editor is not None and editor.dirty:
         root = app.root
-        try:
-            if root.state() == "iconic":
-                root.deiconify()
-            root.lift()
-            root.attributes("-topmost", True)               # (over the browser, which has the focus)
-            root.after(300, lambda: root.attributes("-topmost", False))
-            root.focus_force()
-        except Exception:
-            pass
+        _bring_forward(root)
         if not ok_to_leave_edits(root, sia):
             return
     close_atlas_view(app)

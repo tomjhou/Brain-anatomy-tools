@@ -58,7 +58,7 @@ are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
-transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ok_to_leave_edits): save
+transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ok_to_leave_edits), and so does loading other transforms: save
 them or discard them (discard_edits removes the file). So a file is left only by a crash (or a program ended some other way), or
 when Step 6 is closed by an export or a changed project: it is offered back, on the page (Restore them / Discard), never put back
 by itself (user, 2026-12-08), except one marked "kept" by Keep for later, a choice at the close until 2026-12-30. Edits offered back but not restored (yet) are moved aside to

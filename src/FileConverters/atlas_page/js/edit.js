@@ -549,9 +549,7 @@ export async function startTransforms() {
     showPiecesNote(r.pieces);
   } catch (e) {}
 }
-$('loadTfBtn').addEventListener('click', async () => {
-  if (editState && editState.dirty && !confirm('Your atlas edits are not saved. Load other transforms anyway?\n\n' +
-      '(The edits are kept aside: when these transforms are loaded again, you are offered them back.)')) return;
+$('loadTfBtn').addEventListener('click', async () => {        // (edits not saved: that window asks to save or discard them, before loading)
   $('loadTfBtn').disabled = true;
   $('alignStatus').textContent = "Choose the transforms in the Section Assembler's window…"; $('alignStatus').className = 'astatus';
   try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; }

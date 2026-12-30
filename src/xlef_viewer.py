@@ -88,6 +88,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Fil
 from open_file_dialog import ask_open_file
 import leica_luts           # (LAS X's colour maps, sampled: see lut_table)
 import app_update          # (the Update menu)
+import pyramid_check        # (damaged pyramid files found, and repaired: see XlefViewer.check_pyramids)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
 import czi_reader           # (Zeiss .czi files, read with czifile)
@@ -4596,9 +4597,17 @@ def measure_pyramid_gamma(img, side=768):
     return {"gamma": got[0], "error": got[1], "blocks": got[2], "channel": c}
 
 
+DAMAGED_LEVELS = set()   # (normcase) pyramid files found to be damaged (see pyramid_check): pyramid_level leaves their levels out
+
+
+def pyramid_damaged(level):
+    return bool(DAMAGED_LEVELS) and any(os.path.normcase(f) in DAMAGED_LEVELS for f in level.files.values() if f)
+
+
 def pyramid_level(entry, size):
     """The smallest level of LAS X's pyramid (reduced 8-bit copies, _pmd_0 = 1/2 size, _pmd_1 = 1/4, ...) that is still at least `size`
-    on its longest side, as an ImageEntry, or None if there is no pyramid. Reads only the levels' small .xlif files."""
+    on its longest side, as an ImageEntry, or None if there is no pyramid. Reads only the levels' small .xlif files. Not one with a file
+    known to be damaged: then the next larger (or, if there is none, the next smaller)."""
     best, path = None, entry.pyramid
     for k in range(16):
         if not path:
@@ -4608,7 +4617,7 @@ def pyramid_level(entry, size):
             break
         if best is not None and max(level.width, level.height) < size:
             break
-        best, path = level, level.pyramid
+        best, path = best if pyramid_damaged(level) else level, level.pyramid
     return best
 
 
@@ -5491,6 +5500,9 @@ class XlefViewer:
         self.subtract_amount = 0.0   # and the amount
         self.subtract_job = self.subtract_thread = None     # a channel being made, if any (see subtract_channels)
         self.jpx_job = self.jpx_thread = None               # a .jpx being written with a new channel, if any (see _make_jpx)
+        self.check_job = None           # (pyramid_check.Check running, or True while damaged files are being repaired: see check_pyramids)
+        self.looked_at = set()          # (normcase .xlif paths of the images whose pyramid was looked at when they opened: _look_for_damage)
+        self.damage_asked = set()       # (projects whose damaged pyramids were asked about this session)
         self.save_job = None            # (project_copy.Job of a save that is copying files in the background: see _copy_behind; xlef_job too)
         self.after_read = {}            # path -> what a project read again by a save gets back once read (see _put_later)
         self.xlef_job = self.xlef_thread = None             # a .lif being saved as an .xlef, if any (see save_as_xlef)
@@ -5548,6 +5560,8 @@ class XlefViewer:
         fm.add_command(label="Subtract channels (new channel)...", command=self.subtract_channels)
         fm.add_command(label=PYRAMID_MENU, command=self.make_pyramids_command)
         self.pyramid_menu_index = fm.index("end")
+        fm.add_command(label=CHECK_MENU, command=lambda: self.check_pyramids(self._pyramid_project()))
+        self.check_menu_index = fm.index("end")
         fm.add_command(label=SAVE_XLEF_MENU, command=self.save_as_xlef_command)
         self.xlef_menu_index = fm.index("end")
         fm.add_command(label="Test drive speed...", command=self.test_drive_speed)
@@ -6548,6 +6562,8 @@ class XlefViewer:
         never ended by an update), or pyramids being made. The update is then in place, and runs the next time the viewer starts."""
         if getattr(self, "pyramid_job", None) is not None:
             return "pyramids are being made"
+        if getattr(self, "check_job", None) is not None:
+            return "pyramids are being checked"
         if self.analysis.jobs():
             return f"it is busy {self.analysis.jobs()[0][0]}"
         if self.projects:
@@ -6682,6 +6698,10 @@ class XlefViewer:
         if jobs and not asked and not messagebox.askyesno("Quit", f"The viewer is busy {jobs[0]}. Stop that and quit?", parent=self.root):
             return
         self.analysis.call("close", all=True)
+        if self.check_job is not None:                 # (a file being repaired is finished: it is moved in place once whole)
+            if self.check_job is not True:
+                self.check_job.cancel.set()
+            self.check_thread.join(30)
         if self.pyramid_job is not None:               # (stopped, and what it had written taken back, before the window goes)
             self.pyramid_job.cancel.set()
             self.pyramid_thread.join(10)
@@ -6938,6 +6958,9 @@ class XlefViewer:
         else:
             label, usable = f"Make pyramids for \"{name}\"...", True
         menu_entry(self.file_menu, self.pyramid_menu_index, usable, self.make_pyramids_command, label=label)
+        menu_entry(self.file_menu, self.check_menu_index, name is not None and self.check_job is None and bool(self._checkable(pid)),
+                   lambda: self.check_pyramids(self._pyramid_project()),
+                   label=CHECK_MENU if name is None else f"Check pyramids of \"{name}\"..." + (" (being done)" if self.check_job else ""))
         if pid is not None and self._is_xlef_project(pid):
             label, usable = f"Save \"{name}\" as...", self.xlef_job is None
         elif pid is None or self._xlef_source(pid) is None:
@@ -7258,6 +7281,250 @@ class XlefViewer:
                               [("Close the original and open it" if old else "Open it", "open"), ("Not now", None)]) == "open":
                     self._open_pyramid_project(pid, state["result"])
         poll()
+
+    # --- damaged pyramids: found, and repaired (see pyramid_check)
+
+    def _checkable(self, pid):
+        """{item: image} of a project's images whose pyramid can be checked, and repaired: those with one, whose files are the project's own (not of
+        a section dragged in and not saved yet: they are the other project's)."""
+        return {i: e for i, e in (self._entries_of(pid) if pid in self.projects else {}).items() if e.pyramid and not e.problem and not e.vsi
+                and not e.read_only and e.lif_block is None and not e.copy_of and self.home.get(i) == pid}
+
+    @staticmethod
+    def _levels_to_check(entry):
+        return [level for _, level in pyramid_levels(entry)]
+
+    def check_pyramids(self, pid, items=None):
+        """Check every pixel of the pyramids of a project (or of these of its sections) in the background, say what is damaged, and offer to
+        repair it."""
+        title = "Check pyramids"
+        if pid not in self.projects or self.check_job is not None or self._save_running(title):
+            return
+        entries = [e for i, e in self._checkable(pid).items() if items is None or i in items]
+        if not entries:
+            messagebox.showinfo(title, "There are no pyramids here to check (sections dragged in can be checked once they are saved).", parent=self.root)
+            return
+        one = len(entries) == 1
+        whose = entries[0].name if one else f"{len(entries)} images in \"{self.projects[pid]['name']}\""
+        pick = ask_choice(self.root, title + "?", f"Check the pyramid{'s' * (not one)} of {whose} for damaged files: the reduced copies that are shown when "
+                          "zoomed out. Each is compared, pixel by pixel, with the next. Nothing is changed: if something is damaged, you are asked "
+                          "whether to repair it.\n\nThe full-resolution image" + ("" if one else "s") + " can be looked at too, in a line for every half megabyte "
+                          "(slower: some seconds a section). Damage there is only reported.\n\nThe viewer can be used meanwhile.",
+                          [("Check pyramid" + "s" * (not one), "levels"), ("Full resolution too", "images"), ("Cancel", None)])
+        if pick is None or self.check_job is not None or pid not in self.projects:
+            return
+        job = pyramid_check.Check(entries, self._levels_to_check, is_online_only, images=pick == "images")
+
+        def finished(error):
+            if isinstance(error, pyramid_check.Cancelled):
+                self.status.config(text="Checking pyramids stopped")
+            elif error is not None:
+                messagebox.showerror(title, f"The pyramids could not be checked:\n\n{error}", parent=self.root)
+            else:
+                self._checked(pid, job)
+        self._run_check(job, job.run, title, "Pyramids checked", lambda: (job.done, job.total, job.name), job.cancel.set, finished)
+
+    def _run_check(self, job, work, title, what, progress, stop, finished):
+        """Do work() in a thread, its progress in a small window (stop: what its Cancel does; None: it has none), then finished(error or None)."""
+        state = {}
+
+        def run():
+            try:
+                work()
+            except BaseException as e:
+                state["error"] = e
+            state["finished"] = True
+        self.check_job, self.check_thread = job, threading.Thread(target=run, daemon=True)
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        label = ttk.Label(body, text="Starting ...", width=62)
+        label.pack(anchor=tk.W)
+        bar = ttk.Progressbar(body, length=440)
+        bar.pack(fill=tk.X, pady=(8, 0))
+        if stop is not None:
+            ttk.Button(body, text="Cancel", command=stop).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", stop or (lambda: None))
+        dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
+        self.check_thread.start()
+
+        def poll():
+            done, total, name = progress()
+            bar.config(maximum=max(1, total), value=done)
+            label.config(text=f"{what}: {done} of {total}" + (f"   ({name})" if name else ""))
+            if not state.get("finished"):
+                self.root.after(200, poll)
+                return
+            dlg.destroy()
+            self.check_job = self.check_thread = None
+            finished(state.get("error"))
+        poll()
+
+    @staticmethod
+    def _damage_lines(found):
+        """What is damaged, a line for each file, for the report."""
+        def part(x):
+            return "can't be read" if x is None else "less than 1% damaged" if x < .01 else f"{100 * x:.0f}% damaged"
+        lines = []
+        for f in found:
+            channel = f.entry.channels[f.key[1]].name + (f", plane {f.key[0] + 1}" if f.entry.nz > 1 else "")
+            for k, x in sorted(f.bad.items()):
+                lines.append(f"{f.entry.name}: {channel}, 1/{2 << k} size: {part(x)}" + ("" if k in f.can else " (can't be repaired)"))
+            if f.image:
+                lines.append(f"{f.entry.name}: {channel}, FULL RESOLUTION: {part(f.image)}")
+        return lines
+
+    def _checked(self, pid, job):
+        """The check is done: say what was found, and offer to repair it."""
+        title = "Pyramids checked"
+        left = "".join(f"\n\nNot checked, {why}: {len(names)} image{'s' * (len(names) != 1)}." for why, names in job.skipped.items())
+        well = f"{job.checked} image{'s' * (job.checked != 1)} checked"
+        seen = {os.path.normcase(f.files[k]) for f in job.found for k in f.bad}
+        for e in job.entries:                       # (what is known of these images' files now)
+            for level in self._levels_to_check(e):
+                DAMAGED_LEVELS.difference_update(os.path.normcase(f) for f in level.files.values() if f)
+        DAMAGED_LEVELS.update(seen)
+        if not job.found:
+            self.status.config(text=f"{well}: no damage found")
+            messagebox.showinfo(title, f"{well}: no damage found." + left, parent=self.root)
+            return
+        lines = self._damage_lines(job.found)
+        can = [f for f in job.found if f.can]
+        n = sum(len(f.can) for f in can)
+        text = f"{well}. Damaged:\n\n" + "\n".join("• " + s for s in lines[:16]) + (f"\n• ... and {len(lines) - 16} more" if len(lines) > 16 else "") + left
+        print("\n".join(["Damaged files:"] + lines), flush=True)
+        if any(f.image for f in job.found):
+            text += ("\n\nThe damaged full-resolution images are not changed here. If there is another copy of them (the original project, a backup, the "
+                     "microscope's computer), compare it.")
+        self._show_undamaged({f.entry for f in job.found if f.bad})
+        if not can or pid not in self.projects:
+            messagebox.showwarning(title, text, parent=self.root)
+            return
+        self.damage_asked.add(pid)
+        files = f"{n} file{'s' * (n != 1)}"
+        them = "it" if n == 1 else "them"
+        text += (f"\n\n{files} of the pyramids can be repaired, from what is in {them} and the good copies beside {them}. Nothing is written "
+                 "before you have seen the pictures, as they are and as they would be, and said yes. "
+                 f"The damaged {'one is' if n == 1 else 'ones are'} kept beside the new ({'its name' if n == 1 else 'their names'} ending in "
+                 f"{pyramid_check.KEPT}). Until then, good copies are shown instead.")
+        if ask_choice(self.root, title, text, [("Show the pictures...", "show"), ("Not now", None)]) == "show":
+            picked = ask_repairs(self.root, [f for f in job.found if f.bad], lambda f: pyramid_check.comparison(
+                f, self._levels_to_check(f.entry), is_online_only), self._keep_on_screen)
+            if picked:
+                self.repair_pyramids(pid, picked)
+
+    def repair_pyramids(self, pid, picked):
+        """Write the repairs of these damaged planes: {pyramid_check.Found: the numbers of the levels to repair}."""
+        title = "Repair pyramids"
+        if self.check_job is not None or self._save_running(title):
+            return
+        jobs = self._busy_file_jobs()
+        if jobs:                                    # (Windows can't replace a file that is being read)
+            messagebox.showinfo(title, "Files can't be replaced while they are being read by:\n\n" + "\n".join(f"• {w[0].upper()}{w[1:]}" for w, _ in jobs)
+                                + "\n\nCheck again when that is done.", parent=self.root)
+            return
+        mine = set(self._checkable(pid).values())
+        found = [f for f in picked if f.entry in mine]
+        if not found:
+            return
+        shown = self.img.entry if self.img is not None else None
+        if shown is not None:                       # (its files are open)
+            self._close_image()
+        self.forget_kept_images()
+        done, failed = [], []
+
+        def work():
+            for f in found:
+                try:
+                    wrote = pyramid_check.repair(f, self._levels_to_check(f.entry), is_online_only, picked[f])
+                    if len(wrote) < len(picked[f]):
+                        failed.append(f"{f.entry.name}: not all of it could be repaired")
+                except Exception as e:
+                    wrote = []
+                    failed.append(f"{f.entry.name}: {e}")
+                done.append((f, wrote))
+
+        def finished(error):
+            files = [w for _, wrote in done for w in wrote]
+            DAMAGED_LEVELS.difference_update(os.path.normcase(path) for path, _ in files)
+            self._show_undamaged({f.entry for f in found}, shown)
+            for path, kept in files:
+                print(f"Repaired {path} (the damaged file: {os.path.basename(kept)})", flush=True)
+            self.status.config(text=f"{len(files)} damaged pyramid file{'s' * (len(files) != 1)} repaired")
+            if error is not None or failed:
+                messagebox.showerror(title, f"{len(files)} repaired. These were not (their files are as they were):\n\n"
+                                     + "\n".join(failed[:12] + ([str(error)] if error else [])), parent=self.root)
+        self._run_check(True, work, title, "Repaired", lambda: (len(done), len(found), ""), None, finished)
+
+    def _show_undamaged(self, entries, shown=None):
+        """After it became known which files of these images are damaged, or they were repaired: their thumbnails and the picture on show, anew.
+        shown: the image to show, closed for the repair."""
+        items = [i for i, e in self.entries.items() if e in entries]
+        for i in items:
+            for size in {THUMB_SIZE, getattr(self.thumb_grid, "size", THUMB_SIZE)}:
+                try:
+                    os.remove(_thumb_cache_path(self.entries[i], size))
+                except OSError:
+                    pass
+        again = shown
+        if again is None and self.img is not None and self.img.entry in entries:
+            again = self.img.entry
+            self._close_image()
+        for e in entries:
+            kept = self.kept_images.pop(e, None)
+            if kept is not None:
+                kept.close()
+        self._kept_changed()
+        if again is not None and self.img is None and again in self.entries.values():
+            self.show_entry(again)
+        self._refresh_thumbnails(items)
+
+    def _look_for_damage(self):
+        """The image just opened: a quick look at its pyramid in the background, once (see pyramid_check.quick_look), if all of it is on this
+        computer or a network drive (nothing is downloaded for it)."""
+        e = self.img.entry
+        key = os.path.normcase(e.xlif_path)
+        if key in self.looked_at or not e.pyramid or e.problem or e.vsi or e.lif_block is not None:
+            return
+        self.looked_at.add(key)
+
+        def look():
+            try:
+                levels = self._levels_to_check(e)
+                files = [f for level in levels for f in level.files.values() if f]
+                if any(is_online_only(f) for f in files):
+                    return
+                bad = pyramid_check.quick_look(e, levels)
+            except Exception as err:
+                print(f"{e.name}: its pyramid could not be looked at: {err}", flush=True)
+                return
+            if bad:
+                self.results.put(("pyramid_damaged", None, (e, bad)))
+        threading.Thread(target=look, daemon=True).start()
+
+    def _damage_seen(self, e, files):
+        """The quick look found damaged pyramid files: good ones are shown instead from now on, and (once a session for each project) a check of the
+        whole project is offered."""
+        item = self._item_of(e)
+        new = {os.path.normcase(f) for f in files} - DAMAGED_LEVELS
+        if item is None or not new:
+            return
+        DAMAGED_LEVELS.update(new)
+        print(f"{e.name}: damaged pyramid files: " + ", ".join(sorted(files)), flush=True)
+        self._show_undamaged({e})
+        self.status.config(text=f"{e.name}: part of its pyramid is damaged (a good copy is shown instead). Right-click it to check and repair it")
+        pid = self._project_of(item)
+        if pid in self.damage_asked or self.check_job is not None or self.save_job is not None or self._hands_busy() or item not in self._checkable(pid):
+            return
+        self.damage_asked.add(pid)
+        if ask_choice(self.root, "Damaged pyramid", f"Part of the pyramid of {e.name} is damaged ({len(files)} file{'s' * (len(files) != 1)}): the reduced copies "
+                      "that are shown when zoomed out. The viewer shows a good copy instead, so the picture may be a little less sharp, or slower, when "
+                      "zoomed out.\n\nOther sections may be damaged too. Check the whole project now? Damaged pyramids can then be repaired.",
+                      [("Check the project...", "check"), ("Not now", None)]) == "check":
+            self.check_pyramids(pid)
 
     # --- a channel made by subtracting one from another (bleed-through taken out): see channel_subtract
 
@@ -13457,6 +13724,8 @@ class XlefViewer:
             jobs.append(("an export (what it has written is deleted)", self.export_job.set))
         if self.pyramid_job is not None:
             jobs.append(("making pyramids (what it has written is taken back)", self.pyramid_job.cancel.set))
+        if self.check_job not in (None, True):
+            jobs.append(("checking pyramids", self.check_job.cancel.set))
         if self.subtract_job is not None:
             jobs.append(("adding a channel (the sections finished so far keep it)", self.subtract_job.cancel.set))
         return jobs + [(what, stop) for what, stop, reads in self.analysis.jobs() if reads]
@@ -14104,6 +14373,8 @@ class XlefViewer:
             if "root" in self.projects[pid] and self.pyramid_job is None and self._pyramid_candidates(pid)[0]:
                 menu.add_command(label=f"Make pyramids for {self.projects[pid]['name']}...",
                                  command=lambda: self.make_pyramids(pid))
+            if self.check_job is None and self._checkable(pid):
+                menu.add_command(label=f"Check pyramids of {self.projects[pid]['name']}...", command=lambda: self.check_pyramids(pid))
             if self._is_xlef_project(pid) and self.xlef_job is None:
                 menu.add_command(label=f"Save project {self.projects[pid]['name']} as...", command=lambda: self.save_project_as(pid))
             if self._xlef_source(pid) and self.xlef_job is None:
@@ -14134,6 +14405,8 @@ class XlefViewer:
             pyramid = self._section_pyramid_label(self.entries[item])
             if pyramid is not None:
                 add_menu_entry(menu, pyramid[0], lambda: self.make_section_pyramid(item), pyramid[1])
+            if self.check_job is None and item in self._checkable(self._project_of(item)):
+                menu.add_command(label="Check this section's pyramid...", command=lambda: self.check_pyramids(self._project_of(item), [item]))
             entry = self.entries[item]
             reason = "a channel is being added" if self.subtract_job is not None else "a .jpx is being written" if self.jpx_job is not None else channel_subtract.why_not(entry)
             add_menu_entry(menu, "Subtract channels (new channel)" + (f" ({reason})" if reason else "..."),
@@ -14951,6 +15224,8 @@ class XlefViewer:
                     self.redraw(preview_only=True)
                 elif kind == "open_progress" and gen == self.generation:
                     self._set_open_progress(data)
+                elif kind == "pyramid_damaged":
+                    self._damage_seen(*data)
                 elif kind == "gamma_checked":
                     self._gamma_checked(*data)
                 elif kind == "loaded" and gen == self.generation:
@@ -14960,6 +15235,7 @@ class XlefViewer:
                     self._update_cursor()
                     self._start_overview_prefetch()
                     self._check_pyramid_gamma()
+                    self._look_for_damage()
                     if self._smooth_zoom():
                         self._backdrop()        # (for the first zoom out: made in the background)
                 elif kind == "detail_band" and gen == self.generation and not self.drag:
@@ -15867,6 +16143,7 @@ class LutChooser:
 
 
 PYRAMID_MENU = "Make pyramids for the selected experiment..."
+CHECK_MENU = "Check pyramids of the selected experiment..."
 SAVE_XLEF_MENU = "Save as .xlef..."
 SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef (to add channels)...", ".jpx": "Save as .xlef..."}
 XLEF_COPY_RATE = 100e6      # bytes/s copying a .lif to an .xlef beside it, for the estimate (measured 2026-11: ~110 MB/s on one hard disk)
@@ -16109,6 +16386,162 @@ def ask_choice(parent, title, message, choices, check=None):
     parent.wait_window(dlg)
     value = result[0] if result else None
     return (value, ticked.get()) if check else value
+
+
+def damage_pictures(now, repaired, beside, side):
+    """Pictures of a damaged pyramid level for ask_repairs: ([whole ones], [close-ups of where it is worst]), each [as it is, repaired, the good level
+    beside it] as `side` x `side` PIL images or None; the whole ones with a frame around the close-up's place."""
+    base = repaired if repaired is not None else beside if beside is not None else now
+    if base is None:
+        return [None] * 3, [None] * 3
+    h, w = (now if now is not None else base).shape
+    lo, hi = np.percentile(base[::4, ::4], (1, 99.7))
+    table = (np.clip((np.arange(256) - lo) / max(1.0, hi - lo), 0, 1) ** .7 * 255).astype(np.uint8)
+    y, x, part = h // 2, w // 2, min(side, h, w)
+    good = repaired
+    if good is None and beside is not None:
+        good = np.asarray(Image.fromarray(beside).resize((w, h), Image.BILINEAR))
+    if now is not None and good is not None and good.shape == now.shape and h >= 32 and w >= 32:      # (the worst 32 x 32 pixels)
+        d = np.abs(now.astype(np.int16) - good)[:h // 32 * 32, :w // 32 * 32].reshape(h // 32, 32, w // 32, 32).sum((1, 3))
+        y, x = (int(v) * 32 + 16 for v in np.unravel_index(int(d.argmax()), d.shape))
+    y, x = min(max(0, y - part // 2), h - part), min(max(0, x - part // 2), w - part)
+    whole, close = [], []
+    for a in (now, repaired, beside):
+        if a is None:
+            whole.append(None)
+            close.append(None)
+            continue
+        s = a.shape[1] / w                      # (the level beside it is half or twice the size)
+        im = Image.fromarray(table[a])
+        box = [int(v * s) for v in (x, y, x + part, y + part)]
+        close.append(im.crop((box[0], box[1], max(box[2], box[0] + 1), max(box[3], box[1] + 1))).resize((side, side), Image.NEAREST))
+        k = side / max(im.size)
+        im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.BOX if k < 1 else Image.NEAREST).convert("RGB")
+        f = k * s
+        ImageDraw.Draw(im).rectangle([x * f, y * f, min(im.width - 1, (x + part) * f), min(im.height - 1, (y + part) * f)], outline=(255, 210, 0))
+        whole.append(im)
+    return whole, close
+
+
+def ask_repairs(parent, found, compare, keep_on_screen, side=280):
+    """Shows damaged pyramid files, one at a time: as they are, as they would be when repaired, and a good level beside them. found:
+    [pyramid_check.Found]; compare(one of them): pyramid_check.comparison's answer (called in a thread). The files ticked when Repair is pressed:
+    {Found: {level numbers}}, or None."""
+    rows = [(f, k) for f in found for k in sorted(f.bad)]
+    ticked = {i for i, (f, k) in enumerate(rows) if k in f.can}
+    dlg = tk.Toplevel(parent)
+    dlg.title("Repair pyramids")
+    dlg.transient(parent)
+    dlg.resizable(False, False)
+    body = ttk.Frame(dlg, padding=14)
+    body.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(body, text="Check that the file is broken, and that the repair is right, before it is written. Click a file to see it; click its box to "
+                         "leave it out. The damaged files are kept.", wraplength=3 * side, justify=tk.LEFT).pack(anchor=tk.W)
+    box = ttk.Frame(body)
+    box.pack(fill=tk.X, pady=(10, 0))
+    tree = ttk.Treeview(box, show="tree", selectmode="browse", height=min(6, max(2, len(rows))))
+    scroll = ttk.Scrollbar(box, command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    scroll.pack(side=tk.RIGHT, fill=tk.Y)
+    tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    grid = ttk.Frame(body)
+    grid.pack(pady=(10, 0))
+    heads = [ttk.Label(grid, text=t) for t in ("As it is now", "Repaired", "Good copy beside it")]
+    blank = ImageTk.PhotoImage(Image.new("RGB", (side, side), (40, 40, 40)), master=dlg)
+    cells = [[ttk.Label(grid, image=blank, compound=tk.CENTER, foreground="white", anchor=tk.CENTER) for _ in range(3)] for _ in range(2)]
+    for c in range(3):
+        heads[c].grid(row=0, column=c, sticky=tk.W, padx=3)
+        for r in range(2):
+            cells[r][c].grid(row=r + 1, column=c, padx=3, pady=3)
+    ttk.Label(body, text="Above: the whole picture. Below: the part in the yellow frame, where the damage is worst.", style="Muted.TLabel").pack(anchor=tk.W)
+    bar = ttk.Frame(body)
+    bar.pack(fill=tk.X, pady=(12, 0))
+    ttk.Button(bar, text="Cancel", command=lambda: dlg.destroy()).pack(side=tk.RIGHT, padx=(6, 0))
+    go = ttk.Button(bar)
+    go.pack(side=tk.RIGHT)
+    result, answers, asked, seen = [], {}, set(), {}      # (answers: of compare, or its error, for each Found; seen: the pictures shown)
+
+    def name(i):
+        f, k = rows[i]
+        mark = "      " if k not in f.can else "\u2611  " if i in ticked else "\u2610  "
+        x = f.bad[k]
+        return (f"{mark}{f.entry.name}: {f.entry.channels[f.key[1]].name}" + (f", plane {f.key[0] + 1}" if f.entry.nz > 1 else "") + f", 1/{2 << k} size: "
+                + ("can't be read" if x is None else "less than 1% damaged" if x < .01 else f"{100 * x:.0f}% damaged")
+                + ("" if k in f.can else " (can't be repaired)"))
+
+    def refresh():
+        for i in range(len(rows)):
+            tree.item(str(i), text=name(i))
+        go.config(text=f"Repair {len(ticked)} file{'s' * (len(ticked) != 1)}", state=tk.NORMAL if ticked else tk.DISABLED)
+
+    def toggle(i):
+        if rows[i][1] in rows[i][0].can:
+            ticked.symmetric_difference_update({i})
+            refresh()
+
+    def clicked(event):
+        i = tree.identify_row(event.y)
+        if i and tree.bbox(i) and event.x < tree.bbox(i)[0] + 40:
+            toggle(int(i))
+
+    def show(*_):
+        chosen = tree.selection()
+        if not chosen:
+            return
+        i = int(chosen[0])
+        f, k = rows[i]
+        for r in cells:
+            for c in r:
+                c.config(image=blank, text="Reading ...")
+        answer = answers.get(id(f))
+        if answer is None:
+            if id(f) not in asked:
+                asked.add(id(f))
+
+                def work():
+                    try:
+                        answers[id(f)] = compare(f)
+                    except Exception as e:
+                        answers[id(f)] = e
+                threading.Thread(target=work, daemon=True).start()
+            dlg.after(100, lambda: tree.selection() == chosen and show())
+            return
+        if isinstance(answer, Exception) or k not in answer:
+            why = f"Can't be shown:\n{answer}" if isinstance(answer, Exception) else "Not damaged any more"
+            for r in cells:
+                for c in r:
+                    c.config(text=why)
+            return
+        now, repaired, beside, n = answer[k]
+        heads[2].config(text=f"Good copy, 1/{2 << n} size" if n is not None else "No good copy beside it")
+        if i not in seen:
+            seen[i] = [[p and ImageTk.PhotoImage(p, master=dlg) for p in line] for line in damage_pictures(now, repaired, beside, side)]
+        for r, line in enumerate(seen[i]):
+            for c, p in enumerate(line):
+                cells[r][c].config(image=p or blank, text="" if p else ("Can't be read", "Can't be repaired", "")[c])
+
+    def done():
+        out = {}
+        for i in ticked:
+            out.setdefault(rows[i][0], set()).add(rows[i][1])
+        result.append(out)
+        dlg.destroy()
+    go.config(command=done)
+    for i in range(len(rows)):
+        tree.insert("", tk.END, iid=str(i))
+    refresh()
+    tree.bind("<Button-1>", clicked, add="+")
+    tree.bind("<space>", lambda e: [toggle(int(i)) for i in tree.selection()] and None)
+    tree.bind("<<TreeviewSelect>>", show)
+    tree.selection_set("0")
+    tree.focus_set()
+    tree.focus("0")
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    dlg.geometry(f"+{parent.winfo_rootx() + 140}+{parent.winfo_rooty() + 60}")
+    keep_on_screen(dlg)
+    dlg.grab_set()
+    parent.wait_window(dlg)
+    return result[0] if result else None
 
 
 NO_ASK_TIP = ("Don't ask again about downloading this section: zooming in on it then stops at the sharpest copy on this computer. "

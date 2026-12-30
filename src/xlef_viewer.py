@@ -25,6 +25,7 @@ import copy
 import json
 import time
 import collections
+import types
 import weakref
 import functools
 import shutil
@@ -1973,6 +1974,21 @@ def _move(a, b, wait=IN_USE_WAIT):
     while True:
         try:
             os.rename(a, b)
+            return
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.2)
+
+
+def _delete(path, wait=IN_USE_WAIT):
+    """Delete a file, waiting for one still open in another reader, as _move does."""
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.remove(path)
+            return
+        except FileNotFoundError:
             return
         except PermissionError:
             if time.monotonic() >= end:
@@ -5452,6 +5468,8 @@ class XlefViewer:
         self.subtract_amount = 0.0   # and the amount
         self.subtract_job = self.subtract_thread = None     # a channel being made, if any (see subtract_channels)
         self.jpx_job = self.jpx_thread = None               # a .jpx being written with a new channel, if any (see _make_jpx)
+        self.save_job = None            # (project_copy.Job of a save that is copying files in the background: see _copy_behind; xlef_job too)
+        self.after_read = {}            # path -> what a project read again by a save gets back once read (see _put_later)
         self.xlef_job = self.xlef_thread = None             # a .lif being saved as an .xlef, if any (see save_as_xlef)
         self.canvas_message = ""
         self.thumbs_go = threading.Event()      # cleared while a chosen image loads: the thumbnail thread waits, so the image comes first
@@ -5551,7 +5569,7 @@ class XlefViewer:
         self.list_bar = ttk.Frame(left)
         self.list_bar.pack(fill=tk.X, padx=4, pady=(4, 0))
         ttk.Button(self.list_bar, text="Open...", command=self.ask_open).pack(side=tk.LEFT)
-        self.save_button = ttk.Button(self.list_bar, text="Save all", command=self.save_annotations, state=tk.DISABLED)
+        self.save_button = ttk.Button(self.list_bar, text="Save all", command=lambda: self.save_annotations(behind=True), state=tk.DISABLED)
         self.save_button.pack(side=tk.LEFT, padx=(4, 0))
         Tooltip(self.save_button, "Write all unsaved changes in every open project ("
                                   "marked with a red * in the list) into LAS X's files, "
@@ -6810,7 +6828,17 @@ class XlefViewer:
         self.status.config(text=f"{self.projects[pid]['name']}: {len(mine)} image{'s' * (len(mine) != 1)}"
                                 + (f", {n_cloud} online-only" if n_cloud else "") + ". Click one to view it.")
         self._projects_changed()
-        first = next(iter(mine), None)
+        first, back = next(iter(mine), None), self.after_read.pop(os.path.normcase(path), None)
+        if back is not None:                        # (read again by a save: what was changed while it ran, and what was on show, as they were)
+            keys = {self._entry_key(e): i for i, e in mine.items()}
+            for key, (now, was) in back.later.items():
+                if key in keys and len(mine[keys[key]].channels) == len(now.channels):
+                    self._set_edits(mine[keys[key]], now, since=was)
+                    self._label_item(keys[key])
+            self._update_annotations_check()
+            first = keys.get(back.shown[0]) if back.shown and self.img is None else None
+            if first:
+                mine[first].view = back.shown[1]
         if first and not self._files_to_ask(mine[first]):
             self.tree.selection_set(first)          # (it opens, and the thumbnails wait for it: see thumbs_go)
             self.tree.see(first)
@@ -6845,7 +6873,7 @@ class XlefViewer:
             asking = QUESTIONS["open"] or self.root.tk.call("grab", "current", self.root._w)
         except tk.TclError:
             asking = False
-        if asking:                              # (another question is up, e.g. this one for an experiment opened together with it: after that)
+        if asking or self.save_job is not None:     # (another question is up, e.g. this one for an experiment opened together with it: after that)
             self.root.after(500, lambda: self._offer_pyramids(pid))
             return
         path = self.projects[pid]["path"]
@@ -6906,6 +6934,8 @@ class XlefViewer:
         """Ask, then make the pyramids of experiment `pid` in a new project beside it (see xlef_pyramids), in the background, with a
         window to show how far it has got. offered: the question comes from opening the experiment (it can be answered "Don't ask
         again"), not from the menu."""
+        if self._save_running("Make pyramids"):
+            return
         if self.pyramid_job is not None:
             messagebox.showinfo("Make pyramids", "Pyramids are being made already.", parent=self.root)
             return
@@ -7007,7 +7037,7 @@ class XlefViewer:
         section's pyramid is added to it and used at once. From the original: added to its copy if one was made earlier (to be opened
         to use it), else a new copy is made with this section's pyramid only."""
         entry, pid = self.entries.get(item), self._project_of(item)
-        if entry is None or pid not in self.projects:
+        if entry is None or pid not in self.projects or self._save_running("Make pyramid"):
             return
         if self.pyramid_job is not None:
             messagebox.showinfo("Make pyramid", "Pyramids are being made already.", parent=self.root)
@@ -7239,6 +7269,8 @@ class XlefViewer:
         entry = entry or (self.img.entry if self.img is not None else None)
         if entry is None:
             messagebox.showinfo(title, "Open a section first.", parent=self.root)
+            return
+        if self._save_running(title):
             return
         for busy, what in ((self.subtract_job, "A channel is being added already."), (self.jpx_job, "A .jpx is being written already."), (self.pyramid_job, "Pyramids are being made: wait until "
                                                                                        "they are done.")):
@@ -7548,7 +7580,7 @@ class XlefViewer:
     def remove_channel(self, entry, ch):
         """Take a channel made in this viewer away again: off the section's .xlif, its files to the Recycle Bin."""
         title = "Remove channel"
-        if ch not in entry.channels:
+        if ch not in entry.channels or self._save_running(title):
             return
         i = entry.channels.index(ch)
         try:
@@ -7874,28 +7906,31 @@ class XlefViewer:
                        if o is not None and entry in o.children), home)
         self._place(item, folder, self._container(folder).children.index(entry) if entry in self._container(folder).children else 0)
 
-    def _copy_dragged(self, away, failed):
-        """Save, for the images copied from another project (see _insert_copy): their files copied, and the images pointed at the copies,
-        so that what else Save writes of them goes there. The images copied; None if stopped (nothing is changed). One that can't be copied
-        (said in `failed`) is taken out of the list."""
+    def _plan_copies(self, to_copy, moving, failed):
+        """Save, for the images copied from another project (`to_copy`: see _insert_copy), and those moved to one on another drive (`moving`: a
+        move there is a copy, then the originals deleted): (jobs, the files to copy), for _run_copy or _copy_behind, then _use_copies; None if
+        there is no room, or the download they need was declined (nothing is changed). A copy that can't be planned (said in `failed`) is taken
+        out of the list; an image to move is left to _save_structure, which says why."""
         jobs, copies, taken = [], [], set()
-        for item in away:
-            entry, pid = self.entries[item], self._project_of(item)
+        for item in to_copy + moving:
+            entry, pid, move = self.entries[item], self._project_of(item), item in moving
             ids = self._taken_uuid(item)
+            source = self.projects[self.home[item]]["path"] if move else entry.copy_of[0]
             try:
-                plan, moved = plan_move_image(entry, os.path.dirname(entry.copy_of[0]), self._container(
+                plan, moved = plan_move_image(entry, os.path.dirname(source), self._container(
                     self.tree.parent(item)).path, os.path.dirname(self.projects[pid]["path"]), taken, ids)
                 texts = {os.path.normcase(a): (text, _read_text(a)[1]) for kind, a, text in plan if kind == "text"}
             except (OSError, ValueError) as err:
-                failed.append(f"copying {entry.name}: {err} (it was taken out of the list again)")
-                self._remove_copy(item)
+                if not move:
+                    failed.append(f"copying {entry.name}: {err} (it was taken out of the list again)")
+                    self._remove_copy(item)
                 continue
-            mine = [(a, b, texts.get(os.path.normcase(a))) for kind, a, b in plan if kind == "move" and not a.lower().endswith(".bak")]
+            mine = [(a, b, texts.get(os.path.normcase(a))) for kind, a, b in plan if kind == "move" and (move or not a.lower().endswith(".bak"))]
             taken |= {os.path.normcase(b) for _, b, _ in mine}
-            jobs.append((item, entry, moved, ids))
+            jobs.append(types.SimpleNamespace(item=item, entry=entry, moved=moved, ids=ids, move=move, files=[a for a, _, _ in mine]))
             copies += mine
         if not copies:
-            return []
+            return jobs, copies
         need, online = sum(os.path.getsize(a) for a, _, _ in copies), sum(os.path.getsize(a) for a, _, _ in copies if is_online_only(a))
         room = {}
         for _, b, _ in copies:
@@ -7909,19 +7944,175 @@ class XlefViewer:
                 self.root, "Download from OneDrive?", f"{size_text(online)} of the sections to copy is online-only: copying them downloads it "
                 "from OneDrive first.", [("Download and copy", "go"), ("Cancel (save nothing)", None)]) != "go":
             return None
-        if not self._run_copy(copies, "Copying sections", f"Copying {len(jobs)} section{'s' * (len(jobs) != 1)} into the project"):
-            return None
-        for item, entry, moved, ids in jobs:
-            point_at(entry, lambda p: moved.get(os.path.normcase(p), moved.get(os.path.normcase(_real_case(p)), p)))      # noqa: B023
-            if ids:
-                entry.ref_uuid = ids[1]
-            entry.copy_of = None
-        done = [entry for _, entry, _, _ in jobs]           # (they are there now: Undo can't take that back)
+        return jobs, copies
+
+    def _use_copies(self, jobs):
+        """The files of these images are copied (see _plan_copies): the images are pointed at the copies, so that what else Save writes of them
+        goes there. Returns (the images copied, {item: (the project it left, its .xlif there, its files there)} of those moved)."""
+        apart = {}
+        for j in jobs:
+            entry = j.entry
+            if j.move:
+                apart[j.item] = (self.home[j.item], entry.xlif_path, j.files)
+            point_at(entry, lambda p: j.moved.get(os.path.normcase(p), j.moved.get(os.path.normcase(_real_case(p)), p)))      # noqa: B023
+            if j.ids:
+                entry.ref_uuid = j.ids[1]
+            if not j.move:
+                entry.copy_of = None
+        done = [j.entry for j in jobs if not j.move]        # (they are there now: Undo can't take that back)
+
         def kept(steps):
             steps = [(k, kept(d)) if k == "several" else (k, d) for k, d in steps if k != "copied" or d[1] not in done]
             return [s for s in steps if s[0] != "several" or s[1]]
         self.history, self.redone = kept(self.history), kept(self.redone)
-        return done
+        return done, apart
+
+    # ---- copying while the viewer is used
+
+    STRUCTURAL = ("move", "several", "copied", "delete")        # (steps of Undo that can't be taken while a save is copying files)
+
+    def _save_running(self, title=None):
+        """True while a save is copying files in the background: said so (title: in a box; else in the status line). The list must stay as it
+        was when the save began, and no other files of the projects may be written."""
+        if self.save_job is None:
+            return False
+        text = "Sections are still being copied (a save is running). This can be done when that is finished, or stopped."
+        if title:
+            messagebox.showinfo(title, text, parent=self.root)
+        else:
+            self.status.config(text=text)
+        return True
+
+    @staticmethod
+    def _edits(e, apart=False):
+        """What can be changed of an image while a save runs, as it is now (apart: a copy of its own of what is edited in place)."""
+        return types.SimpleNamespace(channels=[(c.name, c.lut, c.black, c.white) for c in e.channels], flip=(e.flipped, e.rotated),
+                                     annotations=copy.deepcopy(e.annotations) if apart else e.annotations, annotated=e.annotations_changed,
+                                     cells=e.cells, marked=e.cells_changed)
+
+    @staticmethod
+    def _set_edits(e, s, since=None):
+        """Put them (back). since: those that were saved meanwhile: only what is different from them is unsaved."""
+        for c, (name, lut, black, white) in zip(e.channels, s.channels):
+            c.name, c.lut, c.black, c.white = name, lut, black, white
+        e.flipped, e.rotated = s.flip
+        if since is None or not XlefViewer._same_annotations(s, since):
+            e.annotations, e.annotations_changed = s.annotations, s.annotated if since is None else True
+        if since is None or s.cells is not since.cells:
+            e.cells, e.cells_changed = s.cells, s.marked if since is None else True
+
+    @staticmethod
+    def _same_annotations(a, b):
+        return [vars(x) for x in a.annotations] == [vars(x) for x in b.annotations]
+
+    @staticmethod
+    def _same_edits(a, b):
+        return a.channels == b.channels and a.flip == b.flip and a.cells is b.cells and XlefViewer._same_annotations(a, b)
+
+    def _copy_behind(self, copies, todo, n):
+        """Copy the files a save needs in a thread, with the progress under the picture, while the viewer goes on being used; then the rest of
+        the save (_finish_save), which writes the projects as they were when it began: what is changed meanwhile stays unsaved."""
+        try:
+            job = project_copy.Job(copies)
+        except OSError as e:
+            messagebox.showerror("Save changes", f"Nothing was saved:\n\n{e}", parent=self.root)
+            return
+        state = {}
+
+        def work():
+            try:
+                job.run()
+            except BaseException as e:
+                state["error"] = e
+            state["finished"] = True
+        job.state = state
+        job.only = {p for p in todo.only if self._unsaved_names(p) or self._linked_projects([p]) - {p}}       # (what is saved: not to be closed meanwhile)
+        job.before = {e: self._edits(e, apart=True) for i, e in self.entries.items() if self._project_of(i) in todo.only}
+        row = self.save_row = ttk.Frame(self.status.master)
+        label = ttk.Label(row, text="")
+        ttk.Button(row, text="Stop saving", command=job.cancel.set).pack(side=tk.RIGHT, padx=(6, 0))
+        bar = ttk.Progressbar(row, length=220, maximum=1000)
+        bar.pack(side=tk.RIGHT, padx=(6, 0))
+        label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        row.pack(fill=tk.X, pady=(2, 2), after=self.status)
+        self.save_job = self.xlef_job = job
+        self.xlef_thread = threading.Thread(target=work, daemon=True)
+        started = time.monotonic()
+        self.xlef_thread.start()
+        self._update_annotations_check()
+        what = f"Saving: copying {n} section{'s' * (n != 1)}"
+
+        def poll():
+            if self.save_job is not job:
+                return                              # (stopped already, by closing the viewer)
+            if state.get("finished"):
+                if "error" not in state and not job.cancel.is_set() and self._hands_busy():
+                    label.config(text="Saving: copied; the rest follows once this is finished")
+                    self.root.after(300, poll)
+                    return
+                self._copied_behind(todo)
+                return
+            seconds = time.monotonic() - started
+            bar["value"] = 1000 * job.done / job.total if job.total else 0
+            left = f", about {duration_text(seconds * (job.total - job.done) / job.done)} left" if job.done and seconds > 5 else ""
+            label.config(text="Stopping ..." if job.cancel.is_set() else f"{what}: {size_text(job.done)} of {size_text(job.total)}{left}")
+            self.root.after(200, poll)
+        poll()
+
+    def _hands_busy(self):
+        """In the middle of something that the end of a save would cut short: a question or dialog, a drag, a name being typed."""
+        if QUESTIONS["open"] or self.drag_item is not None or self.thumb_grid.press is not None or self.rename_box is not None or self.ann_drag is not None:
+            return True
+        try:
+            return bool(self.root.tk.call("grab", "current", self.root._w))
+        except tk.TclError:
+            return False
+
+    def _save_copying_over(self):
+        """The background copying is over: its progress goes, and the list can be changed again."""
+        job, self.save_job = self.save_job, None
+        self.xlef_job = self.xlef_thread = None
+        self.save_row.destroy()
+        self._update_annotations_check()
+        return job
+
+    def _stop_saving(self):
+        """Stop the copying, and wait until what it wrote is taken back. Nothing has been saved then; everything is as unsaved as before."""
+        job, thread = self.save_job, self.xlef_thread
+        job.cancel.set()
+        thread.join(30)
+        if "error" not in job.state:                # (it was just done)
+            job.take_back()
+        self._save_copying_over()
+
+    def _copied_behind(self, todo):
+        job = self._save_copying_over()
+        error = job.state.get("error")
+        if error is None and (job.cancel.is_set() or not self._files_free_for_moving()):
+            job.take_back()
+            error = project_copy.Cancelled()
+        if error is not None:
+            if isinstance(error, project_copy.Cancelled):
+                self.status.config(text="Stopped: nothing was saved, and nothing of the copy was kept")
+            else:
+                messagebox.showerror("Save changes", f"Nothing was saved, as this could not be copied (what was written is taken back):\n\n{error}",
+                                     parent=self.root)
+            if todo.failed:
+                messagebox.showerror("Some changes not saved", "\n".join(todo.failed), parent=self.root)
+            return
+        later = {}                  # image -> (its changes made meanwhile, what is saved now)
+        for e, was in job.before.items():
+            now = self._edits(e)
+            if e in self.entries.values() and not self._same_edits(now, was):
+                later[e] = (now, was)
+                self._set_edits(e, was)
+        self.root.config(cursor="watch")
+        self.status.config(text="Saving ...")
+        self.root.update_idletasks()
+        try:
+            self._finish_save(todo, later)
+        finally:
+            self.root.config(cursor="")
 
     def _insert_copy(self, item, parent, index, names):
         """A section of one project copied into another: a second image in the list, as `item` is now (its changes not saved yet too), whose files
@@ -8281,7 +8472,7 @@ class XlefViewer:
         """Close one open project. With unsaved changes in it (or images dragged between it and another project), asking first: Save
         (that project, and any linked to it by a dragged image, see _linked_projects; closed if everything was saved), Don't save
         (closed as it is, the linked projects read again from their files), or Cancel."""
-        if pid not in self.projects:
+        if pid not in self.projects or (ask and self.save_job is not None and pid in self.save_job.only and self._save_running("Close project")):
             return
         changed = self._unsaved_names(pid)
         linked = self._linked_projects([pid]) - {pid}
@@ -11921,7 +12112,7 @@ class XlefViewer:
         changed = any(o.unsaved for o in self._all_objects())
         for item in set(getattr(self, "unsaved_marks", {})) | set(self.projects):
             self._place_unsaved_mark(item)          # (gone after Save or Undo; a project's own, after its rename)
-        self.save_button.configure(state=tk.NORMAL if changed else tk.DISABLED)
+        self.save_button.configure(state=tk.NORMAL if changed and self.save_job is None else tk.DISABLED)
         self.unsaved_label.configure(text="unsaved changes" if changed else "")
 
     def _text_anchor(self):
@@ -12863,6 +13054,9 @@ class XlefViewer:
         done = "Redone" if redo else "Undone"
         while steps:
             kind, data = steps.pop()
+            if kind in self.STRUCTURAL and self._save_running():
+                steps.append((kind, data))
+                return
             if kind == "ann":
                 if redo:
                     e, annotations = data
@@ -13149,14 +13343,17 @@ class XlefViewer:
             self.status.config(text="Not saved: files are in use")
         return result == "done"
 
-    def save_annotations(self, pids=None, closing=(), confirmed=False):
+    def save_annotations(self, pids=None, closing=(), confirmed=False, behind=False):
         """The Save all button (or, with `pids`, "Save project" in a project's right-click menu, or closing a project: just those
         projects, and any linked to them, see _linked_projects): write every change not saved yet into LAS X's files (only ever when it
         is clicked): edited annotations, color
         maps, contrast and flips (into each image's .xlif) and renames (the Name in the .xlif / .xlcf; with "Also rename the files and folders on disk" in Settings,
         the files and folders too, see plan_disk_rename), the list's order (dragged, deleted: see _save_structure). Each changed file is
         backed up first (BACKUP_SUFFIX). Projects whose files changed are read again, except those in `closing` (just closed).
-        confirmed: what is written need not be confirmed (Save as did), but for images moved to another project."""
+        confirmed: what is written need not be confirmed but for images moved to another project.
+        behind: files to copy are copied while the viewer goes on being used (see _copy_behind); else this returns when all is done."""
+        if self._save_running("Save changes"):
+            return
         only = self._linked_projects(self.projects if pids is None else pids)
         items = [(i, o) for i, o in list(self.entries.items()) + list(self.folders.items())
                  + [(pid, p.get("root")) for pid, p in self.projects.items()]
@@ -13230,19 +13427,42 @@ class XlefViewer:
             self.save_warned = True
         if (structure or (renames and on_disk)) and not self._files_free_for_moving():
             return                      # (nothing written yet: the jobs that hold files open weren't stopped)
-        failed, copied = [], []
-        if to_copy:                     # (first, so that all that is written below of these images goes into the copies)
-            copied = self._copy_dragged(to_copy, failed)
-            if copied is None:
+        # Images to copy, or to move to another drive (a copy too): their files first, so that all that is written below of them goes there
+        todo = types.SimpleNamespace(only=only, closing=closing, names=names, notes=notes, maps=maps, ranges=ranges, flips=flips, renames=renames,
+                                     items_all=items_all, items_lasx=items_lasx, everything=everything, side=side, away=away, to_copy=to_copy, came=came,
+                                     structure=structure, was_at={e: e.xlif_path for e in away}, failed=[], jobs=[])
+        moving = [i for i in dragged if not _same_drive(self.entries[i].xlif_path, self.projects[self._project_of(i)]["path"])]
+        if to_copy or moving:
+            planned = self._plan_copies(to_copy, moving, todo.failed)
+            if planned is None:
                 return
-            out = [i for i in to_copy if i not in self.entries]         # (could not be copied: nothing of them is written)
-            names, notes, maps, ranges, flips, renames, items_all, everything = (
-                [x for x in part if x[0] not in out] for part in (names, notes, maps, ranges, flips, renames, items_all, everything))
-        was_at = {e: e.xlif_path for e in away}
+            todo.jobs, copies = planned
+            if copies:
+                n = len(todo.jobs)
+                if behind:
+                    self._copy_behind(copies, todo, n)
+                    return
+                if not self._run_copy(copies, "Copying sections", f"Copying {n} section{'s' * (n != 1)} into the project"):
+                    return
+        self._finish_save(todo)
+
+    def _finish_save(self, todo, later=None):
+        """The rest of save_annotations, once the files to copy are copied: write the changes, move and delete files, and read again the
+        projects whose files changed. later: {image: (changes made to it while the files were copied, what is saved now)}: they are put
+        back after it, unsaved."""
+        only, closing, side, away, came, was_at, failed, items_lasx, structure = (
+            todo.only, todo.closing, todo.side, todo.away, todo.came, todo.was_at, todo.failed, todo.items_lasx, todo.structure)
+        shown = self.img.entry if self.img is not None else None
+        copied, apart = self._use_copies(todo.jobs)
+        out = [i for i in todo.to_copy if i not in self.entries]            # (could not be copied: nothing of them is written)
+        names, notes, maps, ranges, flips, renames, items_all, everything = (
+            [x for x in part if x[0] not in out] for part in (todo.names, todo.notes, todo.maps, todo.ranges, todo.flips, todo.renames,
+                                                              todo.items_all, todo.everything))
         on_disk = bool(renames) and self.settings.get("rename_files", False)
         # (first, as moving files ends with reading the projects again; and only now, as a search stopped just above gives its cells)
         if not self._save_cells(only) and (structure or (renames and on_disk)):
             self._update_annotations_check()
+            self._put_later(later, shown, {})
             return
         by_vsi = {}
         for item, e in side:
@@ -13316,7 +13536,7 @@ class XlefViewer:
             self.slide_gen += 1
             time.sleep(0.3)
         if structure:
-            touched, binned, aside = self._save_structure(failed, only)
+            touched, binned, aside = self._save_structure(failed, only, apart)
             for e in away + copied:
                 if e not in copied and e.xlif_path == was_at[e]:
                     continue                    # (it did not go)
@@ -13377,11 +13597,43 @@ class XlefViewer:
             gone = {id(e) for i, e in self.entries.items() if self._project_of(i) in reread}
             self.history, self.redone = ([h for h in steps if h[0] in ("ann", "lut", "range", "chname")
                                           or (h[0] == "analysis" and id(h[1][0]) not in gone)] for steps in (self.history, self.redone))
+        after = {}                      # (project read again -> its images' places in the list go, their ids stay)
+        for i, e in self.entries.items():
+            pid = self._project_of(i)
+            if pid in reread and pid not in closing:
+                after[e] = (self.projects[pid]["path"], self._entry_key(e))
+        self._put_later(later, shown, after)
         for pid in [p for p in self.projects if p in reread]:      # (paths or contents changed: read those experiments again)
             path = self.projects[pid]["path"]
             self.close_project(pid, ask=False)
             if pid not in closing:
                 self.open_xlef(path, offer_pyramids=False)
+
+    @staticmethod
+    def _entry_key(e):
+        return (getattr(e, "ref_uuid", "") or e.xlif_path).lower()
+
+    def _put_later(self, later, shown, after):
+        """The end of a save: the changes made while it copied files are put back on their images, unsaved, and the image that was on show comes back.
+        after: {image: (path of its project, its key)} for those whose project is read again: done once it is (see _experiment_read)."""
+        for e, (now, was) in (later or {}).items():
+            if e in after:
+                self._after_read(after[e][0]).later[after[e][1]] = (now, was)
+            elif e in self.entries.values():
+                self._set_edits(e, now, since=was)
+                self._label_item(self._item_of(e))
+        for path in {p for p, _ in after.values()}:
+            self._after_read(path)
+        if shown in after:
+            self._after_read(after[shown][0]).shown = (after[shown][1], shown.view)
+        elif shown is not None and self.img is None and shown in self.entries.values():
+            item = self._item_of(shown)
+            self.tree.selection_set(item)
+            self.on_select()
+        self._update_annotations_check()
+
+    def _after_read(self, path):
+        return self.after_read.setdefault(os.path.normcase(path), types.SimpleNamespace(later={}, shown=None))
 
     def _write_slide_of(self, e, failed):
         """Which overview image `e` is on, into its file (it, or its overview, was dragged into another project)."""
@@ -13686,7 +13938,7 @@ class XlefViewer:
                 menu.add_command(label=f"Save project {self.projects[pid]['name']} as...", command=lambda: self.save_project_as(pid))
             if self._xlef_source(pid) and self.xlef_job is None:
                 menu.add_command(label=SAVE_XLEF_LABELS[self._xlef_source(pid)], command=lambda: self.save_as_xlef(pid))
-            add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid]),
+            add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid], behind=True),
                            bool(self._unsaved_names(pid)))
             menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
 
@@ -13880,6 +14132,8 @@ class XlefViewer:
         """An edit box over the item's name: Enter or clicking elsewhere keeps the new name (shown at once, written by Save), Escape
         keeps the old one."""
         self.rename_job = None
+        if self._save_running():
+            return
         obj = self.entries.get(item) or self.folders.get(item)
         if obj is not None and obj.read_only and getattr(obj, "sidecar", None) is None:
             self.status.config(text=f"{obj.name} is in a .lif file, which this viewer only reads: it can't be renamed here "
@@ -13984,6 +14238,8 @@ class XlefViewer:
 
     def delete_sections(self, items):
         """Right-click > Delete section(s), for all those selected: one step of Undo (see delete_section)."""
+        if self._save_running("Delete"):
+            return
         items = [i for i in items if i in self.entries]
 
         def can(item):
@@ -14157,6 +14413,8 @@ class XlefViewer:
         """Move images (or a folder, within its project) to `parent`, one after another, at `index` among the others there: shown at once,
         written by Save. Into another project: asked whether to copy or move them (once, or each time: see drag_answer), and given a name
         of their own if one there has theirs; Save copies or moves their files. One step of Undo."""
+        if self._save_running("Move sections"):
+            return
         others = [k for k in self.tree.get_children(parent) if k not in items]
         if others[:index] + list(items) + others[index:] == list(self.tree.get_children(parent)):          # (they are there already)
             return
@@ -14243,15 +14501,21 @@ class XlefViewer:
             self.drag_answer = answer
         return answer
 
-    def _save_structure(self, failed, only=None):
+    def _save_structure(self, failed, only=None, apart=None):
         """Save, for the list's order: images dragged into another project move there, files and all (see plan_move_image); each
         folder and project whose contents or their order changed gets its list of references rewritten (see children_text); deleted
         images go to the Recycle Bin (on a drive that has none, a network drive, into a "Deleted by XLEF viewer" folder of their
         experiment instead). Only in the projects `only` (None: all; it must include both ends of any image dragged between projects,
-        see _linked_projects). Returns the projects to read again, and how many images were deleted where (bin, folder)."""
+        see _linked_projects). apart: images moved to another drive, copied there already (see _use_copies): their originals are deleted, once
+        both lists are written. Returns the projects to read again, and how many images were deleted where (bin, folder)."""
         only = set(self.projects) if only is None else only
         touched, binned, kept_aside = set(), 0, 0
         old_path = {}           # ImageEntry -> its .xlif's path before it moved (how the list it left still refers to it)
+        for item, (home, old, _) in (apart or {}).items():
+            pid = self._project_of(item)
+            touched |= {pid, home}
+            old_path[self.entries[item]] = old
+            self.home[item] = pid
         # 1. images into another project: their files first (a container then refers only to what is really there)
         for item, entry in list(self.entries.items()):
             pid, home = self._project_of(item), self.home.get(item)
@@ -14294,6 +14558,18 @@ class XlefViewer:
                     c.parent_file = obj.path
             except Exception as err:
                 failed.append(f"the list of {obj.name}: {err}")
+        for item, (home, _, files) in (apart or {}).items():
+            entry, target = self.entries[item], self._container(self.tree.parent(item))
+            left = [o for k, o in [(home, self._container(home))] + list(self.folders.items()) if o is not None and (k == home or self._project_of(k) == home)]
+            if entry not in target.children or any(entry in o.children for o in left):
+                failed.append(f"moving {entry.name}: a list was not written, so its files are now in both projects")
+                continue
+            for f in files:
+                try:
+                    _delete(f)
+                except OSError as err:
+                    failed.append(f"moving {entry.name}: it was copied, but {os.path.basename(f)} could not be deleted from where it was ({err.strerror or err})")
+                    break
         # 3. deleted images, once nothing refers to them
         for item, entry in [(i, e) for i, e in self.deleted.items() if self.home.get(i) in only]:
             parent = next((k for k, o in [(p, self._container(p)) for p in self.projects] + list(self.folders.items())
@@ -14346,6 +14622,12 @@ class XlefViewer:
         """Before closing the viewer: True if there are no unsaved changes (renames, annotations, ...), or the user chose Save (and
         everything was saved: see save_annotations) or Don't save. False for Cancel, or if Save left something unsaved (its own
         confirmation cancelled, or a file that could not be written: the viewer stays open to show what)."""
+        if self.save_job is not None:
+            if ask_choice(self.root, "Saving", "Sections are still being copied into a project (a save is running).\n\nStopping that now saves nothing, "
+                          "and what was copied so far is taken back.", [("Keep saving", None), ("Stop saving", "stop")]) != "stop":
+                return False
+            if self.save_job is not None:           # (else it ended while this was asked)
+                self._stop_saving()
         changed = self._all_unsaved_names()
         if not changed:
             return True

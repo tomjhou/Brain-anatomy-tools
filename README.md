@@ -40,6 +40,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
 - **View channels and Z-stacks** Unlike LASX, each channel's brightness and contrast controls are simultaneously visible and usable. 
 - **Check pyramids** (File menu, or right-click a project or section): finds damaged files among the reduced copies LAS X makes, and repairs them
   (the damaged file is kept, ending in .bak). It can look at the full-resolution images too; damage there is only reported.
+  Zooming in also compares what is read with the preview, and tells you if either is damaged (full resolution: from about 50% zoom).
 - **Equalize exposures**: tick "Equalize net exposure across all sections" to show a project's sections equally bright though they were scanned with
   different light, exposure time or gain (e.g. after merging two projects). While ticked, moving one section's sliders moves all the others' along.
 - **Z-stacks**: step through the planes, or see them merged: their max projection, or their extended focus (EFI: each pixel from

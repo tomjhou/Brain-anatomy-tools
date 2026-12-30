@@ -5502,6 +5502,9 @@ class XlefViewer:
         self.jpx_job = self.jpx_thread = None               # a .jpx being written with a new channel, if any (see _make_jpx)
         self.check_job = None           # (pyramid_check.Check running, or True while damaged files are being repaired: see check_pyramids)
         self.looked_at = set()          # (normcase .xlif paths of the images whose pyramid was looked at when they opened: _look_for_damage)
+        self.compare_next = self.compare_thread = None      # (what was just read, compared with the preview in the background: _compare_read)
+        self.compared = set()           # ((normcase .xlif path, z, channel, 256 rows) looked into already, and found well)
+        self.images_damaged = set()     # ((normcase .xlif path, z, channel) of the full-resolution files found damaged this session)
         self.damage_asked = set()       # (projects whose damaged pyramids were asked about this session)
         self.save_job = None            # (project_copy.Job of a save that is copying files in the background: see _copy_behind; xlef_job too)
         self.after_read = {}            # path -> what a project read again by a save gets back once read (see _put_later)
@@ -7294,9 +7297,9 @@ class XlefViewer:
     def _levels_to_check(entry):
         return [level for _, level in pyramid_levels(entry)]
 
-    def check_pyramids(self, pid, items=None):
+    def check_pyramids(self, pid, items=None, pick=None):
         """Check every pixel of the pyramids of a project (or of these of its sections) in the background, say what is damaged, and offer to
-        repair it."""
+        repair it. pick: "levels" or "images" (full resolution too), if that was asked already."""
         title = "Check pyramids"
         if pid not in self.projects or self.check_job is not None or self._save_running(title):
             return
@@ -7306,7 +7309,7 @@ class XlefViewer:
             return
         one = len(entries) == 1
         whose = entries[0].name if one else f"{len(entries)} images in \"{self.projects[pid]['name']}\""
-        pick = ask_choice(self.root, title + "?", f"Check the pyramid{'s' * (not one)} of {whose} for damaged files: the reduced copies that are shown when "
+        pick = pick or ask_choice(self.root, title + "?", f"Check the pyramid{'s' * (not one)} of {whose} for damaged files: the reduced copies that are shown when "
                           "zoomed out. Each is compared, pixel by pixel, with the next. Nothing is changed: if something is damaged, you are asked "
                           "whether to repair it.\n\nThe full-resolution image" + ("" if one else "s") + " can be looked at too, in a line for every half megabyte "
                           "(slower: some seconds a section). Damage there is only reported.\n\nThe viewer can be used meanwhile.",
@@ -7462,6 +7465,8 @@ class XlefViewer:
     def _show_undamaged(self, entries, shown=None):
         """After it became known which files of these images are damaged, or they were repaired: their thumbnails and the picture on show, anew.
         shown: the image to show, closed for the repair."""
+        paths = {os.path.normcase(e.xlif_path) for e in entries}
+        self.compared = {k for k in self.compared if k[0] not in paths}
         items = [i for i, e in self.entries.items() if e in entries]
         for i in items:
             for size in {THUMB_SIZE, getattr(self.thumb_grid, "size", THUMB_SIZE)}:
@@ -7504,6 +7509,68 @@ class XlefViewer:
             if bad:
                 self.results.put(("pyramid_damaged", None, (e, bad)))
         threading.Thread(target=look, daemon=True).start()
+
+    def _compare_read(self, z, i0, j0, step, arrays, previews, coarser):
+        """Sharper pixels were just read (every step-th, from column i0, row j0, a list with one array per channel): do they show what the preview
+        (every coarser-th pixel) shows? Compared in the background, the latest view only if several come; nothing is read for it, but some rows of the
+        files where they differ (pyramid_check.confirm), to see which is damaged."""
+        e = self.img.entry
+        if not e.pyramid or e.problem or e.vsi or e.lif_block is not None or z >= e.nz or step >= coarser:
+            return
+        pairs = [(c, a, previews.get((z, c))) for c, a in enumerate(arrays) if a is not None and previews.get((z, c)) is not None]
+        if not pairs:
+            return
+        self.compare_next = (e, z, i0, j0, step, pairs, coarser)
+        if self.compare_thread is None or not self.compare_thread.is_alive():
+            self.compare_thread = threading.Thread(target=self._compare_work, daemon=True)
+            self.compare_thread.start()
+
+    def _compare_work(self):
+        """_compare_read's thread."""
+        while self.compare_next is not None:
+            (e, z, i0, j0, step, pairs, s), self.compare_next = self.compare_next, None
+            path = os.path.normcase(e.xlif_path)
+            for c, fine, coarse in pairs:
+                try:
+                    if fine.ndim != 2 or coarse.ndim != 2 or (path, z, c) in self.images_damaged:
+                        continue
+                    itemsize = 2 if e.channels[c].max_value > 255 else 1
+                    rows = pyramid_check.suspicious_rows(fine, step, i0, j0, coarse, s, e.channels[c].max_value,
+                                                         {pyramid_check.SECTOR // itemsize // s, pyramid_check.SECTOR * step // s, pyramid_check.SECTOR})
+                    rows = [y * s + s // 2 for y in rows if (path, z, c, y * s >> 8) not in self.compared]
+                    if not rows:
+                        continue
+                    files, image = pyramid_check.confirm(e, self._levels_to_check(e), (z, c), rows, is_online_only)
+                    files = {f for f in files if os.path.normcase(f) not in DAMAGED_LEVELS}
+                    if files:
+                        self.results.put(("pyramid_damaged", None, (e, files)))
+                    if image:
+                        self.images_damaged.add((path, z, c))
+                        self.results.put(("image_damaged", None, (e, z, c)))
+                    if not files and not image:
+                        self.compared.update((path, z, c, y >> 8) for y in rows)
+                except Exception as err:
+                    print(f"{e.name}: what was read could not be compared with the preview: {err}", flush=True)
+
+    def _image_damage_seen(self, e, z, c):
+        """Zooming in read a part of a full-resolution file that is damaged: said in the status bar, and in a box once a session for each project."""
+        item = self._item_of(e)
+        if item is None:
+            return
+        name = e.channels[c].name + (f", plane {z + 1}" if e.nz > 1 else "")
+        print(f"{e.name}: damaged full-resolution file: {e.files.get((z, c))}", flush=True)
+        self.status.config(text=f"{e.name}: part of its full-resolution image ({name}) is damaged")
+        pid = self._project_of(item)
+        if (pid, "images") in self.damage_asked or self.check_job is not None or self.save_job is not None or self._hands_busy() \
+                or item not in self._checkable(pid):
+            return
+        self.damage_asked.add((pid, "images"))
+        if ask_choice(self.root, "Damaged image", f"Part of the full-resolution image of {e.name} ({name}) is damaged: rows of it are out of place, and don't "
+                      "show what its reduced copies show. The file is not changed here. If there is another copy of it (the original project, a backup, "
+                      "the microscope's computer), compare it.\n\nOther sections may be damaged too. Check the whole project now, full resolution "
+                      "included? (For other sections of this project, only the status bar tells from now on.)",
+                      [("Check the project", "check"), ("Not now", None)]) == "check":
+            self.check_pyramids(pid, pick="images")
 
     def _damage_seen(self, e, files):
         """The quick look found damaged pyramid files: good ones are shown instead from now on, and (once a session for each project) a check of the
@@ -15218,14 +15285,18 @@ class XlefViewer:
                         self.img.overviews[(z, c)] = a
                     else:
                         z, arrays, step = data
+                        before, coarser = self.img.overviews, self.img.ov_step
                         self.img.use_step(step)
                         self.img.overviews.update({(z, c): a for c, a in enumerate(arrays)})
+                        self._compare_read(z, 0, 0, step, arrays, before, coarser)
                     self.shrunk.clear()
                     self.redraw(preview_only=True)
                 elif kind == "open_progress" and gen == self.generation:
                     self._set_open_progress(data)
                 elif kind == "pyramid_damaged":
                     self._damage_seen(*data)
+                elif kind == "image_damaged":
+                    self._image_damage_seen(*data)
                 elif kind == "gamma_checked":
                     self._gamma_checked(*data)
                 elif kind == "loaded" and gen == self.generation:
@@ -15267,6 +15338,7 @@ class XlefViewer:
                         self._stash_region(self.detail_cache)      # (the sharp view before: kept, for coming back to it)
                     luts = make_luts(self.img.entry.channels, self.ch_settings)
                     rgb = self._mix([a if lut is not None else None for a, lut in zip(arrays, luts)], luts)
+                    self._compare_read(key[1], key[2], key[3], key[6], arrays, self.img.overviews, self.img.ov_step)
                     self.detail_cache = {"key": key, "arrays": arrays, "rgb": rgb,          # (mixed once: reused while zooming)
                                          "sig": self._mix_sig()}
                     if self._prefetch_sig() != getattr(self, "read_sig", None):

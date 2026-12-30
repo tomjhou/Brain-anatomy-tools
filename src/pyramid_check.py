@@ -394,6 +394,79 @@ def look_at_image(entry, key, first, stop=None):
     return None if part > .5 else part
 
 
+# --- what the viewer has in memory anyway: nothing is read to find a suspicion, a few rows to confirm it
+
+def suspicious_rows(fine, t, i0, j0, coarse, s, top, shifts):
+    """The rows of `coarse` where it and `fine` seem to show different things. Both are of one plane, in the image's own values (0 to top): coarse all of
+    it at every s-th pixel, fine a part of it at every t-th (t < s), from its column i0 and row j0. shifts: by how many of coarse's pixels a damaged
+    block of the one or the other would be moved. Only a suspicion: noise differs between them, so it is looked into (confirm) before anything is said."""
+    def bins(first, n, limit):
+        at = (first + np.arange(n)) * t // s            # (which of coarse's rows or columns each of fine's falls in; those cut at the edges left out)
+        starts = np.flatnonzero(np.r_[True, at[1:] != at[:-1]])
+        keep = [k for k in range(1, len(starts) - 1) if at[starts[k]] < limit]
+        return (starts[keep], at[starts[keep]], starts[keep[-1] + 1]) if keep else (None, None, 0)
+    r, rows, r_end = bins(j0, fine.shape[0], coarse.shape[0])
+    c, cols, c_end = bins(i0, fine.shape[1], coarse.shape[1])
+    if r is None or c is None or len(rows) < 3 or len(cols) < 24:
+        return []
+    f = np.add.reduceat(fine[:r_end, :c_end].astype(np.float32), c, axis=1)
+    f = np.add.reduceat(f, r, axis=0)
+    f /= np.diff(np.r_[r, r_end])[:, None] * np.diff(np.r_[c, c_end])[None]
+    power = 1 / xlef_pyramids.gamma_for(top)
+    a, b = (255 * (np.clip(v, 0, top) / top) ** power for v in (f, coarse[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1].astype(np.float32)))
+    apart = np.abs(a - b).mean(1)
+    odd = (apart > np.maximum(3, 2.5 * np.median(apart))) | (apart > 12)
+    for k in shifts:
+        if 2 <= k < a.shape[1] - 16:
+            for x, y in ((a, b), (b, a)):
+                here, moved = np.abs(x[:, :-k] - y[:, :-k]).mean(1), np.abs(x[:, :-k] - y[:, k:]).mean(1)
+                odd |= (here > .5) & (moved < .75 * here)
+    return [int(y) for y in rows[odd]]
+
+
+def confirm(entry, levels, key, rows, online, most=12):
+    """Which files of plane `key` are damaged at these rows of the image (some of them are read, in each file, and two rows elsewhere, to see that the
+    levels are made as thought): (the pyramid files, whether the image's own is). Files that are online-only are not read."""
+    files = dict(files_of(entry, levels) or []).get(key)
+    if not files or not rows:
+        return set(), False
+    maps = []
+    for f in [entry.files.get(key)] + files:
+        try:
+            maps.append(_map(f) if f and not online(f) else None)
+        except Exception:                               # (compressed, or unreadable: the look at a section as it opens finds that)
+            maps.append(None)
+    top = entry.channels[key[1]].max_value
+    power = 1 / xlef_pyramids.gamma_for(top)
+
+    def agree(k, y):
+        """Does map k agree with map k + 1 at the image's row y? None if it can't be told."""
+        a, b = maps[k], maps[k + 1]
+        if a is None or b is None or b.dtype != np.uint8 or a.dtype.kind != "u":
+            return None
+        y >>= k + 1
+        if y >= b.shape[0] or 2 * y + 2 > a.shape[0]:
+            return None
+        two, one = np.asarray(a[2 * y:2 * y + 2]), np.asarray(b[y:y + 1])
+        if k:
+            return not wrong_rows(two, one).any()
+        w = min(two.shape[1] // 2, one.shape[1])
+        two, one = two[:, :2 * w].astype(np.uint32), one[0, :w].astype(np.float64)
+        total = two[0, ::2] + two[1, ::2] + two[0, 1::2] + two[1, 1::2]
+        low, high = (255 * (np.minimum(v, top) / top) ** power for v in (total >> 2, (total + 3) >> 2))
+        return float(((one < low - 2) | (one > high + 2)).mean()) <= .05
+    picked = [rows[int(i)] for i in np.linspace(0, len(rows) - 1, min(most, len(rows)))]
+    near = set(rows)
+    height = entry.height
+    others = [y for y in (int(height * p) for p in (.13, .37, .59, .83)) if all(abs(y - x) > height // 50 for x in near)][:3]
+    pairs = range(len(maps) - 1)
+    trusted = [any(agree(k, y) for y in others) for k in pairs]       # (a pair that agrees nowhere is made in some other way)
+    bad = set()
+    for y in picked:
+        bad |= judge([agree(k, y) if trusted[k] else None for k in pairs])
+    return {files[k - 1] for k in bad if k}, 0 in bad and len([k for k in pairs if trusted[k]]) > 1 and 1 not in bad
+
+
 # --- all of a project
 
 class Check:

@@ -123,7 +123,13 @@ def show_tip_window(window):
         except Exception:
             window.wm_overrideredirect(True)
     fit_tip(window)
+    focus = str(window.tk.call("focus")) if sys.platform == "win32" else ""      # (empty: the focus is in another program)
     window.deiconify()
+    if focus:                       # Tk gives a window it shows the focus, whatever its style says: keys went to the tip while it was up
+        window.tk.call("focus", "-force", focus)
+        hwnd = getattr(window, "_frame_removed", None)
+        if hwnd is not None:        # (that brings the focus's window to the front, over the tip: the tip above it again)
+            ctypes.windll.user32.SetWindowPos(hwnd, wintypes.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)     # TOPMOST; NOSIZE | NOMOVE | NOACTIVATE
 
 
 def fit_tip(window):

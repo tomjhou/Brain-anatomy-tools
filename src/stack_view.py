@@ -28,6 +28,7 @@ window of it follows.
 The window is given what it needs from the viewer (how to read a plane, its colour maps), so that it does not import the viewer.
 The stack is read once, whole, into memory (STACK_BUDGET bytes at most: a bigger one is shrunk in x and y as it is read)."""
 
+import collections
 import json
 import math
 import os
@@ -1175,7 +1176,7 @@ def _experiment(source):
 
 
 SHARED = {}                # per .project3d file: its SharedSettings, while any z-stack window of its experiment is open
-SETTINGS_OFFSET = [None]   # where a settings window last was from its z-stack window's top-right corner: for an experiment's first
+SETTINGS_OFFSET = [None]   # where the user last put a settings window, from its z-stack window's top-right corner: for an experiment's first
 
 
 def _work_area(x, y):
@@ -1365,27 +1366,50 @@ class SettingsWindow:
         win = self.win = tk.Toplevel(opener.win._root())
         win.title(f"Settings: {shared.name}")
         win.protocol("WM_DELETE_WINDOW", self.close)
-        # (as far from the z-stack window's top-right corner as it was last, for this experiment or else any, if that is on a
-        # monitor; else just inside that corner)
+        self.places = collections.deque(maxlen=200)     # (where it was put from here: anywhere else, the user moved it)
+        self.bold = tkfont.nametofont("TkDefaultFont").copy()
+        self.bold.configure(weight="bold")
+        self.body = None
+        win.withdraw()                                  # (made first: where it goes depends on how wide it is)
+        self.rebuild()
+        self._place_first(opener)
+        win.bind("<Configure>", self._moved)
+        win.deiconify()
+
+    def _place_first(self, opener):
+        """As far from the z-stack window's top-right corner as the user last put it, for this experiment or else any, if that is on
+        a monitor; else just to the right of that window, their tops level. ("window_offset" in older files is not used: it was kept
+        without the user moving it, from when the window opened inside that corner.) With too little room on the right: as far right
+        as the monitor goes, the z-stack window moved left to clear it where it can be (only as it opens: see make_room)."""
+        self.win.update_idletasks()
         opener.win.update_idletasks()
         cx, cy = opener.corner_now()
-        at = None
-        for off in (shared.values.get("window_offset"), SETTINGS_OFFSET[0]):
+        for off in (self.shared.values.get("window_place"), SETTINGS_OFFSET[0]):
             try:
                 at = _on_screen((cx + int(off[0]), cy + int(off[1])))
             except (TypeError, ValueError, IndexError):
                 at = None
             if at is not None:
-                break
-        if at is None:
-            at = (cx - min(400, opener.win.winfo_width()), cy + 90)
-        win.geometry(f"+{at[0]}+{at[1]}")
-        SETTINGS_OFFSET[0] = [at[0] - cx, at[1] - cy]
-        win.bind("<Configure>", self._moved)
-        self.bold = tkfont.nametofont("TkDefaultFont").copy()
-        self.bold.configure(weight="bold")
-        self.body = None
-        self.rebuild()
+                self.want = at
+                self._put(*at)
+                return
+        w = self.win.winfo_reqwidth() + 16              # (its frame's sides)
+        area = _work_area(cx - 1, cy + 1)
+        if area is not None and cx + w > area[2]:
+            cx -= opener.make_room(cx + w - area[2], area[0])
+        self.want = (cx, opener.win.winfo_y())
+        self._put(*self._inside(*self.want, area, w))
+
+    def _inside(self, x, y, area, w):
+        if area is None:
+            return x, y
+        left, top, right, bottom = area
+        return max(min(x, right - w), left), min(max(y, top), bottom - 40)
+
+    def _put(self, x, y):
+        self.places.append(self.place_now())
+        self.places.append((x, y))
+        self.win.geometry(f"+{x}+{y}")
 
     def place_now(self):
         """Where it is: (x, y) of its frame on the screen, or None."""
@@ -1396,34 +1420,25 @@ class SettingsWindow:
         return (int(m.group(1)), int(m.group(2))) if m else None
 
     def _moved(self, e):
-        """Moved (or made): how far it is from the top-right corner of the z-stack window last clicked in, kept for when it opens
+        """Moved by the user: how far it is from the top-right corner of the z-stack window last clicked in, kept for when it opens
         again (saved with the experiment's settings)."""
         if e.widget is not self.win or self.closed or self.shared.active is None:
             return
         at = self.place_now()
-        if at is None:
+        if at is None or at in self.places:
             return
+        self.want = at
         cx, cy = self.shared.active.corner_now()
         off = [at[0] - cx, at[1] - cy]
         SETTINGS_OFFSET[0] = off
-        if self.shared.values.get("window_offset") != off:
-            self.shared.values["window_offset"] = off
+        self.shared.values["window_place"] = off
 
     def shift(self, dx, dy, anchor):
         """Moved by (dx, dy) with z-stack window `anchor`; kept inside the work area of the monitor that window's top-right corner
-        is on (it may have been dragged to another, or maximised)."""
-        at = self.place_now()
-        if at is None:
-            return
-        x, y = at[0] + dx, at[1] + dy
+        is on (it may have been dragged to another, or maximised), and back beside it once there is room again (want)."""
+        x, y = self.want = (self.want[0] + dx, self.want[1] + dy)
         cx, cy = anchor.corner_now()
-        area = _work_area(cx - 1, cy + 1)
-        if area is not None:
-            left, top, right, bottom = area
-            w = max(1, self.win.winfo_width())
-            x = min(max(x, left), right - w)
-            y = min(max(y, top), bottom - 40)
-        self.win.geometry(f"+{x}+{y}")
+        self._put(*self._inside(x, y, _work_area(cx - 1, cy + 1), max(1, self.win.winfo_width()) + 16))
 
     def close(self, by_user=True):
         """Closed (by_user: its close box or the top bar's button: kept closed for next time)."""
@@ -1623,6 +1638,7 @@ class StackWindow:
         self.win = tk.Toplevel(parent)
         self.source = source
         self.closed = False
+        self.opening = False                # (its settings window being opened with it: see make_room)
         # (its number among the open windows of the same section: 1 for the first (not shown), 2, ... for more; kept while open)
         OPEN_WINDOWS[:] = [w for w in OPEN_WINDOWS if not w.closed and _exists(w.win)]     # (any gone without close())
         same =[w.number for w in OPEN_WINDOWS if w._section_key() == self._section_key()]
@@ -2168,6 +2184,19 @@ class StackWindow:
         """Its top-right corner on the screen (x, y)."""
         return self.win.winfo_rootx() + self.win.winfo_width(), self.win.winfo_rooty()
 
+    def make_room(self, dx, left):
+        """Moved left by dx for the settings window beside it, or as far as `left` (its monitor's); returns by how much. Only as this
+        window opens, by itself: later it is where the user has it."""
+        if not self.opening or self.win.state() != "normal":
+            return 0
+        x, y = self.win.winfo_x(), self.win.winfo_y()
+        dx = min(dx, max(0, x - left))
+        if dx > 0:
+            cx, cy = self.corner_now()
+            self.corner = (cx - dx, cy)                 # (not a move for the settings window to follow)
+            self.win.geometry(f"+{x - dx}+{y}")
+        return dx
+
     def _win_moved(self, e):
         """Moved, resized or maximised: the settings window moved as its top-right corner did (SharedSettings.follow). Not while
         minimised (its place then is no place on the screen): put back, it is where it was."""
@@ -2193,7 +2222,9 @@ class StackWindow:
     def _open_settings_default(self):
         """A moment after the window opens (placed on its monitor by then): the settings window, unless it was closed last time."""
         if not self.closed and self.shared.wants_open() and not self.shared.is_open():
+            self.opening = True
             self.shared.open_window(self)
+            self.opening = False
 
     def _show_shared(self):
         """The panel's readout of the shared settings as they are in this section: each channel's level (in x noise, what it is in

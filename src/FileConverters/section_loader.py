@@ -366,12 +366,17 @@ class SectionLoader:
             self.ov[path] = res[:2]
             if res[2] is not None:
                 self.ovc[path] = res[2]
+            if sp.is_leica(path):
+                import leica_images
+                note = leica_images.damage_note([path])
+                if note and self.waiting_for != path:
+                    self.var_status.set(note)
         else:
             self.ovc[path] = res
         if self.stage == 1 and self.project.slides and self.slide().path == path:
             if kind == "gray" and self.waiting_for == path:
                 self.waiting_for = None
-                self.var_status.set("")
+                self.var_status.set(note if sp.is_leica(path) else "")
                 self.slide_ready()
             elif kind == "color" and self.var_color.get() and self.base_rgb is not None:
                 self.var_status.set("")

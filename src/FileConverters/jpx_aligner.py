@@ -136,6 +136,8 @@ def _cache_path(src):
         return tiff_images.reduced_file(src)
     st = os.stat(src)
     key = f"{os.path.abspath(src).lower()}|{st.st_size}|{st.st_mtime_ns}|{PREVIEW_MAX_PX}"
+    if src.lower().endswith(ns.LEICA_EXTENSIONS):     # (2: those made before damaged pyramid levels were left out are not used)
+        key = f"leica2|{key}"
     return os.path.join(CACHE_DIR, hashlib.sha1(key.encode()).hexdigest() + ".npz")
 
 
@@ -2053,7 +2055,12 @@ class Aligner:
                   f"after that" + (f"; locating the sections on the slide scans {locate_seconds[0]:.1f} s" if locate_seconds[0] else "")
                   + "; [" + ", ".join(f"{k} {v:.1f} s" for k, v in marks.items()) + "]"
                   + f"; {total / n:.2f} s per section, not counting dialogs you answered)", flush=True)
-            self.msgs.put(("loaded", (stack, f"Ready. {len(posted)} of {len(todo)} sections loaded.")))
+            damaged = ""
+            leica = [s.source_path for s in todo if (s.source_path or "").lower().endswith(ns.LEICA_EXTENSIONS)]
+            if leica:
+                import leica_images
+                damaged = leica_images.damage_note(leica)
+            self.msgs.put(("loaded", (stack, f"Ready. {len(posted)} of {len(todo)} sections loaded." + (f" {damaged}" if damaged else ""))))
 
         threading.Thread(target=work, daemon=True).start()
 

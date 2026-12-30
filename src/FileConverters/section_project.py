@@ -538,6 +538,8 @@ def picture_overview(img, max_px, colors=None):
 def _overview_cache_file(path, max_px):
     st = os.stat(path)
     key = f"overview1|{os.path.abspath(path).lower()}|{st.st_size}|{st.st_mtime_ns}|{max_px}"
+    if is_leica(path):               # (2: those made before damaged pyramid levels were left out are not used)
+        key = f"leica2|{key}"
     if is_tiff(path):                # (all its files, if there is one per channel)
         key = f"overviewtiff1|{tiff_images.stamp(path)}|{max_px}"
     return os.path.join(CACHE_DIR, "ov_" + hashlib.sha1(key.encode()).hexdigest() + ".npz")

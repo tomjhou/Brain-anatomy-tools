@@ -36,6 +36,7 @@ LEVEL_SLACK = 0.75        # a pyramid level down to this fraction of the size as
                           # one up is 4x the download (SVGF-59f: level 2 is 2000 px, Step 2 asks 2400, level 1 is 30 MB a section)
 
 _lock = threading.Lock()
+DAMAGED = {}                             # normcase(.xlif path) -> the image's name: part of its pyramid is damaged (a good level was used instead)
 _entries = {}                            # normcase(.xlif path) -> ImageEntry
 
 
@@ -165,12 +166,49 @@ def is_brightfield(entry):
     return luts == ["red", "green", "blue"] and len(set(entry.files.values())) == 1
 
 
+def good_level(entry, size):
+    """xlef_viewer's pyramid_level, but not a damaged one: the level is held against the next two smaller ones (a few rows of each: see
+    pyramid_check), if they need no download."""
+    xv = _xv()
+    level = xv.pyramid_level(entry, size)
+    while level is not None:
+        try:
+            import pyramid_check
+            levels = [lv for _, lv in xv.pyramid_levels(entry)]
+            k = next(k for k, lv in enumerate(levels) if lv.xlif_path == level.xlif_path)
+            near = levels[k:k + 3]
+            if len(near) < 2 or any(xv.is_online_only(f) for lv in near for f in lv.files.values() if f):
+                return level
+            bad = pyramid_check.quick_look(entry, near)
+        except Exception:
+            return level
+        if not bad:
+            return level
+        xv.DAMAGED_LEVELS.update(os.path.normcase(f) for f in bad)
+        DAMAGED[os.path.normcase(os.path.abspath(entry.xlif_path))] = entry.name
+        print(f"{entry.name}: damaged pyramid files, not used: {', '.join(sorted(os.path.basename(f) for f in bad))}", flush=True)
+        again = xv.pyramid_level(entry, size)
+        if again is None or again is level:
+            return again
+        level = again
+    return None
+
+
+def damage_note(paths):
+    """What to tell of those of these images (.xlif paths) that have a damaged pyramid ("" if none)."""
+    names = [DAMAGED[k] for k in dict.fromkeys(os.path.normcase(os.path.abspath(p)) for p in paths) if k in DAMAGED]
+    if not names:
+        return ""
+    some = ", ".join(names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+    return f"Damaged pyramid: {some} (a good copy is used instead). To repair: Check pyramids, in the XLEF viewer's File menu."
+
+
 def level_channels(entry, size):
     """Each channel of the smallest pyramid level at least LEVEL_SLACK x `size` on its longest side (the image itself if there is
     no pyramid), whole, in the image's own values (LAS X's levels are 8-bit with a gamma: turned back). So it may be a little
     smaller than `size`: callers shrink to fit and never enlarge."""
     xv = _xv()
-    level = xv.pyramid_level(entry, max(1, int(size * LEVEL_SLACK)))
+    level = good_level(entry, max(1, int(size * LEVEL_SLACK)))
     source = level if level is not None else entry
     chans = []
     for c in range(len(entry.channels)):

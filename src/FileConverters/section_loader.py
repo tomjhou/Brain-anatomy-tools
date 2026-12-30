@@ -252,6 +252,9 @@ class SectionLoader:
                                                            "Your work is saved in the project file.",
                                                            parent=self.root):
             return
+        ok = getattr(self, "ok_to_leave_edits", None)       # (Step 6's atlas edits not saved: last, as Discard can't be taken back)
+        if ok is not None and not ok():
+            return
         try:
             self.sync_project()          # (the outlines worked on, and the settings, are written to the project file before the window goes)
         except Exception as e:

@@ -5407,9 +5407,12 @@ class Aligner:
             if not messagebox.askyesno("Export in progress", "An export is running. Cancel it and quit?",
                                        parent=self.root):
                 return
-            self.stop_event.set()
         elif not self.confirm_discard():
             return
+        if not atlas_step5.ok_to_leave_edits(self.root, sia):       # (Step 6's atlas edits not saved: last, as Discard can't be taken back)
+            return
+        if self.busy:
+            self.stop_event.set()
         atlas_step5.close_atlas_view(self)
         for after_id in self.timer_ids.values():
             try:

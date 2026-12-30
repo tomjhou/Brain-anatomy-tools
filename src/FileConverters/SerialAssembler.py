@@ -237,6 +237,8 @@ def detect_and_align(add=None):
         if aligner is not None:                  # (quitting here closes Step 6 too: cells being found or not exported asked about)
             loader.ok_to_quit = (lambda a=aligner, lo=loader: __import__("atlas_step5").ok_to_stop_detection(
                 lo.root, (getattr(a, "atlas", None) or {}).get("sia")))
+            loader.ok_to_leave_edits = (lambda a=aligner, lo=loader: __import__("atlas_step5").ok_to_leave_edits(
+                lo.root, (getattr(a, "atlas", None) or {}).get("sia")))
         if resume:
             loader.resume(resume, 2)
         elif add:

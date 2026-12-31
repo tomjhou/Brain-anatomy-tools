@@ -1,7 +1,7 @@
 """A reusable "open a saved file" dialog for Tk programs: a toggle at the top picks one of two panels, and Open acts on the panel that is showing.
 
   Recent <things>       a list of the recently used files (with optional extra columns, filled in by a background thread), double-click opens, a heading sorts,
-                        a right-click offers Open folder (the file's folder in Explorer / Finder, the file selected)
+                        a right-click offers Open folder (the file's folder in Explorer / Finder, the file selected) and, if the caller can, Rename
   Browse for a <thing>  a "Choose file" button (a file accepted in its system dialog is returned at once), a box for a typed or pasted path,
                         and an area a file can be dragged onto from Explorer
 
@@ -97,9 +97,65 @@ def share_width(total, needs, bases, stretch, least=40):
     return widths
 
 
+def ask_new_name(parent, path, ending, rename, noun="file"):
+    """Ask for another name for the file at `path` (its `ending` is shown after the box, and stays) and call rename(path, stem);
+    a ValueError or OSError it raises is shown, to try another. Returns the new path, or None if cancelled."""
+    name = os.path.basename(path)
+    old = name[:len(name) - len(ending)] if ending else name
+    result = []
+    dlg = tk.Toplevel(parent)
+    dlg.withdraw()
+    dlg.title(f"Rename {noun}")
+    dlg.transient(parent)
+    f = ttk.Frame(dlg, padding=12)
+    f.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(f, text="New name:").pack(anchor="w")
+    row = ttk.Frame(f)
+    row.pack(fill=tk.X, pady=(2, 0))
+    var = tk.StringVar(dlg, old)
+    entry = ttk.Entry(row, textvariable=var, width=52)
+    entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+    ttk.Label(row, text=ending).pack(side=tk.LEFT)
+    msg = ttk.Label(f, foreground="#b00020", wraplength=480, justify=tk.LEFT)
+    msg.pack(anchor="w", pady=(6, 0))
+    var.trace_add("write", lambda *_: msg.configure(text=""))
+
+    def ok(event=None):
+        stem = var.get().strip()
+        if ending and stem.lower().endswith(ending.lower()):       # (typed or pasted with its ending)
+            stem = stem[:-len(ending)].rstrip()
+        if stem != old:
+            try:
+                if not stem:
+                    raise ValueError("Type a name.")
+                if re.search(r'[\\/:*?"<>|\x00-\x1f]', stem):
+                    raise ValueError('A name can\'t have \\ / : * ? " < > | in it.')
+                result.append(rename(path, stem))
+            except (ValueError, OSError) as e:
+                msg.configure(text=str(e))
+                return "break"
+        dlg.destroy()
+        return "break"
+    buttons = ttk.Frame(f)
+    buttons.pack(fill=tk.X, pady=(10, 0))
+    ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
+    ttk.Button(buttons, text="Rename", command=ok, default="active").pack(side=tk.RIGHT, padx=(0, 6))
+    entry.bind("<Return>", ok)
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    place_on_parent_monitor(dlg, parent)
+    dlg.deiconify()
+    dlg.lift()
+    entry.focus_set()
+    entry.select_range(0, tk.END)
+    entry.icursor(tk.END)
+    dlg.grab_set()
+    dlg.wait_window()
+    return result[0] if result else None
+
+
 def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All files", "*.*"),), columns=DEFAULT_COLUMNS, details=None,
                   on_remove=None, allow_delete=False, delete_note="", drop=True, initial_dir=None, heading_tips=None,
-                  multiple=False):
+                  multiple=False, on_rename=None, rename_ending=None):
     """Show the dialog over `parent` and wait for it. Returns (path, from_list) for the file chosen (from_list: it was picked in the list, not
     typed, browsed for or dropped), or None if the dialog was cancelled.
 
@@ -120,7 +176,10 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     initial_dir   where the Browse dialog starts (default: the folder of the newest recent file)
     heading_tips  {column key: text}: a note shown when the pointer rests on that column's heading (what the column means)
     multiple      several files can be selected in the list (Ctrl- or Shift-click, Ctrl+A): the result is then a list of (path, from_list), in the
-                  list's order (or None). Remove from list takes all that are selected"""
+                  list's order (or None). Remove from list takes all that are selected
+    on_rename     on_rename(path, stem) -> the new path: the caller renames that file (and whatever goes by its name); when given, the right-click
+                  menu has Rename. A ValueError or OSError it raises is shown in the rename dialog, to try another name
+    rename_ending rename_ending(path): the end of its name that stays (default: its extension), or None if that file can't be renamed here"""
     paths = list(recent)
     a_noun = ("an " if noun[:1].lower() in "aeiou" else "a ") + noun          # ("an experiment", "a project")
     dlg = tk.Toplevel(parent)
@@ -254,18 +313,18 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         top, bottom = tree.yview()
         in_view[0] = [int(i) for i in rows[int(top * len(rows)):int(bottom * len(rows)) + 1]]
 
-    def read_details():
-        left = dict.fromkeys(range(len(paths)))
+    def read_details(rows=None):
+        left = dict.fromkeys(range(len(paths)) if rows is None else rows)
         while left and not closed.is_set():
             i = next((i for i in in_view[0] if i in left), next(iter(left)))
             del left[i]
             p = paths[i]
             try:
-                found.put((i, details(p) if details else {}))
+                found.put((i, p, details(p) if details else {}))
             except OSError:
-                found.put((i, {k: "" for k in detail_keys} | ({detail_keys[-1]: "(missing)"} if detail_keys else {})))
+                found.put((i, p, {k: "" for k in detail_keys} | ({detail_keys[-1]: "(missing)"} if detail_keys else {})))
             except Exception:
-                found.put((i, {k: "" for k in detail_keys}))
+                found.put((i, p, {k: "" for k in detail_keys}))
 
     if detail_keys:
         threading.Thread(target=read_details, daemon=True).start()
@@ -275,7 +334,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
             try:
                 note_view()
                 while True:
-                    i, values = found.get_nowait()
+                    i, p, values = found.get_nowait()
+                    if p != paths[i]:
+                        continue                         # (read under the name it had before a rename here: read again since)
                     moved = values.get("moved_to")
                     if moved and tree.exists(str(i)):
                         paths[i] = moved
@@ -305,8 +366,9 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     holder.configure(width=tree.winfo_reqwidth() + (scroll.winfo_reqwidth() if scroll.winfo_manager() else 0), height=tree.winfo_reqheight())
     holder.pack_propagate(False)
     holder.pack(fill=tk.BOTH, expand=True)
-    ttk.Label(recent_panel, text=(f"Double-click {a_noun}, or select one or more (Ctrl-click or Shift-click) and click Open. Right-click one to open its folder. Click a "
-                                       "heading to sort by it (again: the other way; a third time: the recent order).") if multiple else f"Double-click {a_noun}, or select it and click Open. Right-click it to open its folder. Click a heading to sort by "
+    right_click = "open its folder" if on_rename is None else "rename it or open its folder"
+    ttk.Label(recent_panel, text=(f"Double-click {a_noun}, or select one or more (Ctrl-click or Shift-click) and click Open. Right-click one to {right_click}. Click a "
+                                       "heading to sort by it (again: the other way; a third time: the recent order).") if multiple else f"Double-click {a_noun}, or select it and click Open. Right-click it to {right_click}. Click a heading to sort by "
                                     "it (again: the other way; a third time: the recent order).", foreground=hint, wraplength=760, justify=tk.LEFT).pack(anchor="w", pady=(4, 0))
     if paths:
         tree.selection_set("0")
@@ -333,13 +395,42 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     # the button below)
     menu = tk.Menu(dlg, tearoff=False)
 
-    def open_folder():
+    def clicked_row():
         sel = tree.selection()
-        row = tree.focus() if tree.focus() in sel else sel[0] if sel else None         # (the one right-clicked)
+        return tree.focus() if tree.focus() in sel else sel[0] if sel else None         # (the one right-clicked)
+
+    def ending_of(path):
+        return rename_ending(path) if rename_ending else os.path.splitext(path)[1]
+
+    def rename():
+        row = clicked_row()
+        if not row:
+            return
+        i = int(row)
+        ending = ending_of(paths[i])
+        if ending is None:
+            return
+        new = ask_new_name(dlg, paths[i], ending, on_rename, noun)
+        if not new:
+            return
+        paths[i] = new
+        for k, text in zip(keys, row_values(new, "...")):
+            tree.set(row, k, text)
+        if detail_keys:
+            threading.Thread(target=read_details, args=([i],), daemon=True).start()
+        if order["key"]:
+            resort()
+        fit_columns()
+        tree.focus_set()
+
+    def open_folder():
+        row = clicked_row()
         if row and not open_enclosing_folder(paths[int(row)]):
             messagebox.showerror("Can't open folder", f"This folder no longer exists:\n{os.path.dirname(paths[int(row)])}",
                                  parent=dlg)
     menu.add_command(label="Open folder", command=open_folder)
+    if on_rename:
+        menu.add_command(label="Rename...", command=rename)
     if on_remove:
         menu.add_command(label="Remove from list", command=lambda: forget())
 
@@ -350,6 +441,8 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
         if row not in tree.selection():         # (one of several selected: they stay so)
             tree.selection_set(row)
         tree.focus(row)
+        if on_rename:
+            menu.entryconfigure("Rename...", state="normal" if ending_of(paths[int(row)]) is not None else "disabled")
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:

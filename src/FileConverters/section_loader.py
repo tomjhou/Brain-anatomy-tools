@@ -152,6 +152,7 @@ class SectionLoader:
         except Exception:
             self.root.geometry("1450x900")
         self.project = project or sp.Project()
+        sp.open_windows.add(self)       # (told when a project is renamed: project_renamed)
         self.infos = {}                 # slide path -> sp.SlideInfo
         self.ov = {}                    # slide path -> (overview gray image, (x0, y0, k)), once loaded
         self.ovc = {}                   # slide path -> the same picture in color (RGB)
@@ -1012,7 +1013,8 @@ class SectionLoader:
             filetypes=[("Section projects", "*" + sp.PROJECT_SUFFIX + " *" + sp.OLD_PROJECT_SUFFIX), ("All files", "*.*")],
             columns=[("name", "Project", 280, "w", True), ("sections", "Sections", 110, "e", False), ("folder", "Folder", 400, "w", True),
                      ("when", "Last saved", 190, "w", False)],
-            details=details, on_remove=sp.remove_recent_project, allow_delete=True, delete_note="raw files remain intact",
+            details=details, on_rename=sp.rename_project, rename_ending=sp.project_ending,
+            on_remove=sp.remove_recent_project, allow_delete=True, delete_note="raw files remain intact",
             drop=getattr(self, "can_drop", False))
         if result:
             path, from_list = result
@@ -1334,6 +1336,12 @@ class SectionLoader:
     def to_slide(self, poly, path=None):
         x0, y0, k = self.ov[path or self.slide().path][1]
         return poly * k + np.array([x0, y0])
+
+    def project_renamed(self, old, new):
+        """A project file was renamed (section_project.rename_project): if it is the one open here, it is saved under the new name."""
+        if self.project.path and os.path.normcase(os.path.abspath(self.project.path)) == os.path.normcase(old):
+            self.project.path = new
+            self.update_title()
 
     def update_title(self):
         """The window's title: what this step is for, and the project's file name (or that it is new, not saved yet)."""

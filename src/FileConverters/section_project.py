@@ -7,6 +7,7 @@ import math
 import os
 import re
 import struct
+import weakref
 from dataclasses import dataclass, field
 
 import cv2
@@ -244,6 +245,39 @@ def rename_recent(old, new):
             ids[_norm(new)] = ids.pop(_norm(old))
         _write_settings(data)
     remember_identity(new)
+
+
+# The windows that may have a project open in this program (Steps 1-3, Step 4, also while hidden): told of a rename, so that
+# their next save goes to the new name and does not bring the old file back. Each has project_renamed(old, new).
+open_windows = weakref.WeakSet()
+
+
+def project_ending(path):
+    """The end of a project file's name, which a rename keeps (projects are told from other .json files by it); None for
+    another file (a JPX: NeuroInfo's files and the transforms go by its name, so it is not renamed here)."""
+    return next((os.path.basename(path)[-len(s):] for s in (PROJECT_SUFFIX, OLD_PROJECT_SUFFIX) if path.lower().endswith(s)), None)
+
+
+def rename_project(path, stem):
+    """Rename a project file in its folder to `stem` + its ending; the recent lists and the windows that have it open follow.
+    Returns the new path. ValueError / OSError say why not (nothing is changed then)."""
+    path = os.path.abspath(path)
+    new = os.path.join(os.path.dirname(path), stem + project_ending(path))
+    if not os.path.isfile(path):
+        raise ValueError("This project file is no longer there, or its drive can't be reached.")
+    if os.path.exists(new) and not os.path.samefile(path, new):          # (the same file: only the letter case changes)
+        raise ValueError(f"There is already a file named {os.path.basename(new)} in this folder.")
+    try:
+        os.rename(path, new)
+    except PermissionError:
+        raise ValueError("The file couldn't be renamed: another program is using it, or you don't have permission to change it.") from None
+    for window in list(open_windows):
+        try:
+            window.project_renamed(path, new)
+        except Exception as e:             # (a window closed since: its title can't be changed; the path is, first)
+            print(f"Renamed {os.path.basename(path)}, but an open window couldn't show it: {e}", flush=True)
+    rename_recent(path, new)
+    return new
 
 
 def resolve_recent_project(path):
@@ -992,7 +1026,7 @@ def tiff_home(paths):
 
 def projects_for_jpx(jpx_path):
     """The project files beside a JPX that are about it, most recently saved first. A project is named after its first image, so they are
-    <name>_project.json, <name>_2_project.json ... for <name>.jpx (only those are read: a folder may hold many big project files)."""
+    <name>_project.json, <name>_2_project.json ... for <name>.jpx (only those, and the recently used ones, are read: a folder may hold many big project files)."""
     folder = os.path.dirname(os.path.abspath(jpx_path))
     stem = os.path.splitext(os.path.basename(jpx_path))[0]
     found = []
@@ -1001,11 +1035,12 @@ def projects_for_jpx(jpx_path):
     except OSError:
         return []
     same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+    recent = {_norm(p) for p in recent_projects()}         # (these are read whatever their name: one may have been renamed)
     for name in names:
         if not name.endswith(PROJECT_SUFFIX):
             continue
         rest = name[:-len(PROJECT_SUFFIX)]
-        if rest != stem and not (rest.startswith(stem + "_") and rest[len(stem) + 1:].isdigit()):
+        if _norm(os.path.join(folder, name)) not in recent and rest != stem and not (rest.startswith(stem + "_") and rest[len(stem) + 1:].isdigit()):
             continue
         path = os.path.join(folder, name)
         try:

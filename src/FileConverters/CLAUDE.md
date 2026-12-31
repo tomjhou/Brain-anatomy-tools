@@ -238,7 +238,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   started ran short; counting only finished ones jumped up by up to ~2 min at each bunch of completions (several run at
   once and finish together). Replayed on the sox-98D log: within ~2 s, no jumps.
   A project renamed before its identity was recorded cannot be found: Browse for it once. open_file_dialog's recent list (every program's open dialog): a right-click
-  on a row offers Open folder (open_enclosing_folder: Explorer with the file selected, Finder on macOS). poll() reports an error in a "call"
+  on a row offers Open folder (open_enclosing_folder: Explorer with the file selected, Finder on macOS)
+  and, where the caller passes on_rename (steps 1 and 4), Rename: section_project.rename_project renames the project file (its _project.json ending stays; not
+  JPX stacks, whose companion files go by their name), changes the recent lists, and tells every window in sp.open_windows (project_renamed), so that the autosave
+  of an open or hidden window does not bring the old file back. Another running copy of the program is not told. poll() reports an error in a "call"
   (status line + traceback to the crash log) instead of swallowing it, and calls queued from an except block bind their
   text first: `lambda: self.fail(f"...{e}")` ran after Python had deleted `e` (NameError, swallowed: a window stuck for good).
   Which transforms (both entry points): `find_transform_folders` lists every `*_transforms` folder beside the JPX (and one

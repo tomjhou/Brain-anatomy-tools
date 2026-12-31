@@ -857,6 +857,7 @@ class Aligner:
         self.check_incomplete = False     # the check ended with some positions still unchecked (it could not run): export asks instead of waiting
         self.reuse_info = None            # what section_project.reuse_order needs to tell whether this window can stand for the project again
         self.timer_ids = {}         # the repeating timers (poll, autosave), to cancel when the window closes
+        sp.open_windows.add(self)   # (told when a project is renamed: project_renamed)
         self.project_path = ""      # the section project the stack came from (its edits are saved into it as you work), if it did
         self.project_obj = None
         self.saved_sig = None       # what stack_signature() was when the project was last written
@@ -1475,6 +1476,15 @@ class Aligner:
                     pass
             return False
 
+    def project_renamed(self, old, new):
+        """A project file was renamed (section_project.rename_project): if it is the one open here (also while this window is
+        hidden, step 3 showing), it is saved under the new name."""
+        if self.project_path and os.path.normcase(self.project_path) == os.path.normcase(old):
+            self.project_path = new
+            if self.project_obj is not None:
+                self.project_obj.path = new
+            self.root.title(self.root.title().replace(os.path.basename(old), os.path.basename(new)))
+
     def autosave_tick(self):
         if not self.busy and not self.opening and not self.hidden:
             self.save_project_state()
@@ -1585,7 +1595,8 @@ class Aligner:
                            ("All files", "*.*")],
                 columns=[("name", "Stack or project", 280, "w", True), ("kind", "Kind", 120, "w", False),
                          ("folder", "Folder", 380, "w", True), ("when", "Modified", 150, "w", False)],
-                details=details, on_remove=forget, drop=getattr(self, "can_drop", False),
+                details=details, on_rename=sp.rename_project, rename_ending=sp.project_ending,
+                on_remove=forget, drop=getattr(self, "can_drop", False),
                 initial_dir=self.stack.folder if self.stack else None)
             if not result:
                 return None

@@ -9,8 +9,8 @@ from the source (ns.place_pieces), so nothing is resampled twice.
 The Pieces box (right of the picture): "Edit pieces" on, the image's mouse works on pieces instead of the section:
   Split outline     two things in one outline: cut in two, the smaller part a piece. At the outline's narrowest point, or, with two
                     lines of the outline selected, through those (Edit pieces off: click the outline, click a line, Shift-click the
-                    other; or drag a box over the neck) (outline_split.py). With Edit pieces off it makes no piece and the picture is
-                    left alone: click one of the parts, and Remove part (or Delete) takes it out of the outline (user, 2026-12-30).
+                    other; or drag a box over the neck) (outline_split.py). With Edit pieces off the parts are pieces too, and
+                    the picture is left alone: click one, and Remove part (or Delete) takes it out of the outline (user, 2026-12-30).
                     Again: the part (or, Edit pieces on, the piece) selected is split, not the whole outline
   Pick a piece      then click the tissue: the separate blob under the pointer (what is brighter than the background, or
                     darker on a brightfield scan) becomes a piece
@@ -128,6 +128,9 @@ def blob_outline(lum, x, y, max_vertices=600):
     return poly if len(poly) >= 3 else None
 
 
+REST = "rest"                # (PiecesTool.parts: the outline outside the pieces)
+
+
 class PiecesTool:
     """The Pieces box and the image's mouse and keys while "Edit pieces" is on. `app` is the jpx_aligner.Aligner."""
 
@@ -136,7 +139,8 @@ class PiecesTool:
         self.var_on = tk.BooleanVar(app.root, False)
         self.var_info = tk.StringVar(app.root, "")
         self.tool = "move"           # move | blob | polygon
-        self.split = None            # the outline split with Edit pieces off: see parts
+        self.part = None             # the part selected with Edit pieces off (index in the pieces, or REST): see parts
+        self.covered = None          # (cover's last answer)
         self.sel = None              # the selected piece (index in the current section's pieces)
         self.poly = []               # the outline being drawn: source um of the current section
         self.drag = None
@@ -166,7 +170,7 @@ class PiecesTool:
         self.b_split.pack(fill=tk.X, pady=(4, 0))
         Tooltip(self.b_split, "Two different things in one outline (debris, a detached hemisphere or cortex): cut it in two at its "
                               "narrowest point.\n\nEdit pieces off: click either part; Remove part (or the Delete key) takes it out "
-                              "of the outline, and clicking its red outline lets you edit its points. Turn Edit pieces on to move them. The image is not changed (but the export of a .czi or brightfield section is, as always, "
+                              "of the outline, and clicking its red outline lets you edit its points. The parts stay apart (Undo or Unsplit joins them); turn Edit pieces on to move them. The image is not changed (but the export of a .czi or brightfield section is, as always, "
                               "blank outside its outline).\n\nEdit pieces on: the smaller part becomes a piece, whose tissue "
                               "you can move or delete.\n\nTo choose the place, first select two lines of the outline (Edit pieces off): "
                               "click the outline, click one line, Shift-click the other (or drag a box over the neck). Two parts joined by what looks "
@@ -183,27 +187,35 @@ class PiecesTool:
         Tooltip(self.b_reset, "Put the selected piece back where the section has it (shown, unmoved), keeping its outline.")
         self.b_remove = ttk.Button(row2, text="Unsplit", width=8, command=self.unsplit_pressed)
         self.b_remove.pack(side=tk.LEFT, padx=1)
-        Tooltip(self.b_remove, "No longer a piece: its tissue goes back with the section, as it was.")
+        Tooltip(self.b_remove, "No longer a piece: its tissue goes back with the section, as it was. With Edit pieces off: joins the parts "
+                                "of a split outline again.", wraplength=320)
         ttk.Label(f, textvariable=self.var_info, foreground="gray30", justify=tk.LEFT,
                   wraplength=round(250 * self.app.root.winfo_fpixels("1i") / 96)).pack(anchor="w", pady=(4, 0))
         self.update_box()
 
     def toggled(self):
         self.tool, self.poly, self.drag = "move", [], None
-        if not self.var_on.get():
-            self.sel = None
-        elif not self.parts_to_pieces():
-            return
+        s = self.section()
+        if self.var_on.get():                             # (the part selected stays so, as the piece it is, and the other way)
+            self.sel = self.part if isinstance(self.part, int) and s is not None and self.part < len(s.pieces) else None
+            self.end_part_edit()
+        else:
+            self.part, self.sel = self.sel, None
         self.app.canvas.focus_set()
         self.app.refresh_canvas_cursor()
         self.update_box()
         self.app.redraw()
 
+    def end_part_edit(self):
+        """Edit pieces turned on: points selected of a part are no longer. (Of a whole outline they stay: two lines, for Split outline.)"""
+        s = self.section()
+        if s is not None and s.pieces:
+            self.app.sel_outline, self.app.sel_vertices, self.app.hover = False, set(), None
+
     def set_tool(self, tool):
         if not self.var_on.get():
             self.var_on.set(True)
-            if not self.parts_to_pieces():
-                return
+            self.end_part_edit()
         s = self.section()
         if s is None:
             return
@@ -235,8 +247,8 @@ class PiecesTool:
         if s is None:
             info = ""
         elif self.parts() is not None:
-            info = (f"Outline split in {len(self.parts()['polys'])}. " + (
-                "Click a part to select it." if self.parts()["sel"] is None else "The red part is selected; click another to select it instead."))
+            info = (f"Outline in {len(self.parts()['keys'])} parts. " + (
+                "Click one to select it." if self.parts()["sel"] is None else "The red one is selected; click another to select it instead."))
         elif not on:
             n = len(s.pieces)
             info = f"This section: {n} piece{'s' if n != 1 else ''}." if n else ""
@@ -260,7 +272,7 @@ class PiecesTool:
             return None
         s = app.stack.sections[app.cur]
         if s.frame != self.frame:                     # (another section: nothing selected or being drawn there)
-            self.frame, self.sel, self.poly, self.drag = s.frame, None, [], None
+            self.frame, self.sel, self.part, self.poly, self.drag = s.frame, None, None, [], None
             if self.tool != "move":
                 self.tool = "move"
         return s
@@ -318,18 +330,21 @@ class PiecesTool:
 
     def push_undo(self, sec):
         app = self.app
-        app.undo.append(("pieces", sec.frame, [p.copy() for p in sec.pieces]))
+        app.undo.append(("pieces", sec.frame, [p.copy() for p in sec.pieces], sec.case_points.copy()))
         if len(app.undo) > 500:
             app.undo.pop(0)
 
     def undo_step(self, step):
-        """Undo of a pieces change: the section's pieces as they were, and that section shown."""
-        _tag, frame, pieces = step
+        """Undo (or Redo) of a pieces change: the section's pieces, and its outline, as they were, and that section shown."""
+        frame, pieces = step[1:3]
         app = self.app
         sec = app.by_frame(frame)
         if sec is None:
             return
         sec.pieces = pieces
+        if len(step) > 3:
+            sec.case_points = step[3]
+        app.sel_outline, app.sel_vertices, app.odrag, app.hover = False, set(), None, None
         if sec.index != app.cur:
             app.select(sec.index)
         self.sel = None if self.sel is None or self.sel >= len(pieces) else self.sel
@@ -566,132 +581,164 @@ class PiecesTool:
         return None
 
     # ---- making and changing pieces ------------------------------------------------------------------------------------
-    # ---- the outline split with Edit pieces off: parts to choose from, to take out of it or split again -------------------------
-    # Nothing is changed (or saved) until a part is removed or its points edited (the aligner's own outline editing, on the part
-    # selected: Aligner.edited_points). The split is only shown, and is over when another section is shown (Edit pieces turned
-    # on makes the parts pieces: parts_to_pieces): the section has one outline all along, the parts joined (outline_split.join).
+    # ---- the parts of a split outline, with Edit pieces off --------------------------------------------------------------
+    # A split is lasting: its parts are pieces (saved with the project, one Undo step), unmoved until they are moved, which changes
+    # nothing in the picture. Edit pieces only says what the mouse does: on, it moves and turns them; off, it moves the section, and
+    # each part is drawn where it is, selected with a click, its points edited (Aligner.edited_points), split again, or taken out of
+    # the outline. (It was a view only at first, dropped by one thing or another: the parts "rejoined"; user, 2026-12-30.)
+    # case_points stays the section's one outline: its parts, joined (outline_split.join).
+    def cover(self, sec):
+        """{"inside": for each piece, whether it is part of the outline; "rest": the outline without those, (0, 2) if they are all of it}."""
+        key = (sec.case_points.tobytes(), tuple(p.points.tobytes() for p in sec.pieces))
+        if self.covered is None or self.covered[0] is not sec or self.covered[1] != key:
+            size = lambda q: abs(outline_split.area(q)) if len(q) >= 3 else 0.0
+            inside = [size(ns.outline_overlap(sec.case_points, p.points)) > 0.5 * size(p.points) for p in sec.pieces]
+            gone = [p.points for p, i in zip(sec.pieces, inside) if i]
+            rest = ns.outline_minus(sec.case_points, gone) if gone and len(sec.case_points) >= 3 else sec.case_points
+            if size(rest) < 0.003 * size(sec.case_points):
+                rest = np.zeros((0, 2))
+            self.covered = (sec, key, {"inside": inside, "rest": rest})
+        return self.covered[2]
+
     def parts(self):
-        """The outline's parts while it is split so: {"sec", "points" (the outline cut), "polys", "sel" (or None), "back" (what was
-        shown before this split, for Undo), "at" (the last Undo step then), "away" (what pieces moved or hidden cover of the outline: not in
-        the parts, but in it), "pieces" (their key)}, else None."""
-        d, app = self.split, self.app
-        if d is not None and (self.var_on.get() or not app.stack or not app.stack.sections
-                              or app.stack.sections[app.cur] is not d["sec"] or d["sec"].case_points is not d["points"]
-                              or ns.pieces_key(d["sec"].pieces) != d["pieces"]):
-            d = self.split = None
-        return d
+        """{"sec", "keys": the parts (each the index of its piece, or REST for the outline outside the pieces), "sel": the one selected or
+        None} for the section shown, if its outline is in parts and Edit pieces is off; else None."""
+        if self.var_on.get():
+            return None
+        sec = self.section()
+        if sec is None or not sec.pieces:
+            return None
+        c = self.cover(sec)
+        keys = [i for i, p in enumerate(sec.pieces) if not p.hidden and len(p.points) >= 3 and (c["inside"][i] or p.placed)]
+        if not keys:
+            return None
+        if len(c["rest"]):
+            keys.insert(0, REST)
+        if self.part not in keys:
+            self.part = None
+        return {"sec": sec, "keys": keys, "sel": self.part}
+
+    def part_points(self, sec, key):
+        return self.cover(sec)["rest"] if key == REST else sec.pieces[key].points
+
+    def part_base(self, sec, key):
+        """(R, t) of a part, source um -> stack um: where the section, and its own move, put it."""
+        return self.base(sec) if key is None or key == REST else sec.piece_effective(sec.pieces[key], self.base(sec))
+
+    def part_view(self, sec, key):
+        R, t = self.part_base(sec, key)
+        return self.to_view((R @ np.asarray(self.part_points(sec, key), float).reshape(-1, 2).T).T + t)
+
+    def edit_base(self, sec):
+        """part_base of the part selected (of the section itself, if its outline is not in parts)."""
+        d = self.parts()
+        return self.part_base(sec, d["sel"] if d is not None and d["sec"] is sec else None)
 
     def selected_part(self, sec):
-        """The points of the part selected, while this section's outline is split (none, (0, 2), if no part is), else None."""
+        """The points of the part selected, if this section's outline is in parts (none, (0, 2), if no part is), else None."""
         d = self.parts()
         if d is None or d["sec"] is not sec:
             return None
-        return np.zeros((0, 2)) if d["sel"] is None else d["polys"][d["sel"]]
+        return np.zeros((0, 2)) if d["sel"] is None else self.part_points(sec, d["sel"])
+
+    def joined(self, sec, c):
+        """The section's one outline of its parts."""
+        polys = [p.points for p, i in zip(sec.pieces, c["inside"]) if i and len(p.points) >= 3]
+        polys += [c["rest"]] if len(c["rest"]) >= 3 else []
+        return outline_split.join(polys) if polys else np.zeros((0, 2))
 
     def set_selected_part(self, sec, pts):
         """The part selected edited: its points now `pts`, and the section's outline all the parts, joined."""
-        d = self.parts()
-        polys = list(d["polys"])
-        polys[d["sel"]] = np.asarray(pts, float)
-        sec.case_points = outline_split.join([q for q in polys if len(q) >= 3] + d["away"])
-        self.split = dict(d, polys=polys, points=sec.case_points)      # (not changed in place: the Undo step has the one before)
+        k, c = self.parts()["sel"], dict(self.cover(sec))
+        if k == REST:
+            c["rest"] = np.asarray(pts, float)
+        else:
+            p = sec.pieces[k]
+            p.points, p.changed_at = np.asarray(pts, float), time.time()
+        if k == REST or c["inside"][k]:
+            sec.case_points = self.joined(sec, c)
+        sec.pieces_changed_at = time.time()
+        # (kept, not found again: a drag comes here with every motion)
+        self.covered = (sec, (sec.case_points.tobytes(), tuple(p.points.tobytes() for p in sec.pieces)), c)
+        if k != REST and sec.pieces[k].placed:
+            self.app.request_redraw()                    # (its tissue is drawn by its outline)
 
-    def show_split(self, split, points):
-        """Undo of an outline edit: the split that was shown when it was made (None: none), of the outline put back."""
-        self.split = None if split is None else dict(split, points=points)
-        self.update_box()
-
-    def end_split(self, text="Split ended: the section has one outline."):
-        self.split = None
-        self.app.sel_outline, self.app.sel_vertices, self.app.hover = False, set(), None
-        self.app.var_status.set(text)
-        self.update_box()
-        self.app.draw_overlay()
-
-    def undo_split(self):
-        """Undo while the outline is split: the last split taken back. False if something was done since (a part removed or edited, the
-        section moved): that is what Undo undoes then."""
+    def part_clicked(self, x, y):
+        """A click on the picture while the outline is in parts: the part there selected; off them all, none."""
         d, app = self.parts(), self.app
-        if d is None or (app.undo[-1] if app.undo else None) is not d["at"]:
-            return False
-        if d["back"] is None:
-            self.end_split()
-            return True
-        self.split = dict(d["back"], points=d["points"])
+        if d is None:
+            return
+        off = [cv2.pointPolygonTest(self.part_view(d["sec"], k).astype(np.float32).reshape(-1, 1, 2), (float(x), float(y)), True)
+               for k in d["keys"]]
+        n = int(np.argmax(off))
+        self.part = d["keys"][n] if off[n] >= -app.HIT_PX else None
         app.sel_outline, app.sel_vertices, app.hover = False, set(), None
         self.update_box()
         app.draw_overlay()
-        app.var_status.set("Undid the last split.")
-        return True
 
-    def part_clicked(self, x, y, end=True):
-        """A click on the picture while the outline is split: the part there selected; off them all, the split is over (unless `end` is
-        off: a click that only ends the editing of a part)."""
+    def in_parts(self, x, y):
+        """Whether canvas pixel (x, y) is in a part, where it is now (None: the outline is not in parts)."""
         d = self.parts()
-        if d is None:
-            return
-        off = [cv2.pointPolygonTest(self.src_to_view(d["sec"], q).astype(np.float32).reshape(-1, 1, 2), (float(x), float(y)), True)
-               for q in d["polys"]]
-        k = int(np.argmax(off))
-        if off[k] < -self.app.HIT_PX:
-            if end:
-                self.end_split()
-            return
-        d["sel"] = k
+        return None if d is None else any(
+            cv2.pointPolygonTest(self.part_view(d["sec"], k).astype(np.float32).reshape(-1, 1, 2), (float(x), float(y)), False) >= 0
+            for k in d["keys"])
+
+    def deselect_part(self):
+        self.part = None
         self.update_box()
         self.app.draw_overlay()
 
+    def parts_changed(self, sec, text):
+        app = self.app
+        app.sel_outline, app.sel_vertices, app.odrag, app.hover = False, set(), None, None
+        app.canvas.focus_set()
+        self.changed(sec)
+        app.var_status.set(text)
+
     def remove_part(self):
-        """The selected part taken out of the outline (one Undo step); the picture, and any pieces, stay as they are."""
+        """The selected part taken out of the outline (one Undo step); the picture stays as it is."""
         d, app = self.parts(), self.app
         if d is None:
             return
-        if d["sel"] is None:
+        k, sec = d["sel"], d["sec"]
+        if k is None:
             app.var_status.set("Click the part to remove first.")
             return
-        sec, others = d["sec"], [q for k, q in enumerate(d["polys"]) if k != d["sel"]]
-        # (the parts are of what is left of the outline without its pieces moved or hidden: theirs stay in it, for when they are put back)
-        away = d["away"]
-        gone, size = d["polys"][d["sel"]], lambda q: abs(outline_split.area(q))
-        kept = ns.outline_minus(d["points"], [gone]) if away else None
-        if kept is None or abs(size(kept) + size(gone) - size(d["points"])) > 0.01 * size(d["points"]):    # (left in parts by it: joined)
-            kept = outline_split.join(others + away)
-        app.push_outline_undo(sec)
-        sec.case_points = np.array(kept, float)
-        self.split = None if len(others) < 2 else dict(d, points=sec.case_points, polys=others, sel=None)
-        app.sel_outline, app.sel_vertices, app.odrag, app.hover = False, set(), None, None
-        app.refresh_list_item(sec.index)
-        self.update_box()
-        app.draw_overlay()
-        app.var_status.set("Removed that part from the outline. The image is not changed. Undo brings it back."
-                           + (" Click another part to edit, remove or split it; Esc when done." if self.split else ""))
-
-    def parts_to_pieces(self):
-        """Edit pieces turned on: the parts of an outline that is split become pieces, to be moved, turned or deleted, the part that was
-        selected still so (one Undo step). They used to be joined again (user, 2026-12-30). False if they can't be pieces (yet): Edit
-        pieces is off again then, and the split still shown."""
-        self.var_on.set(False)
-        d, app = self.parts(), self.app                  # (looked for with it off: it is of that state)
-        if d is not None and not self.usable(d["sec"]):
-            app.var_status.set(self.why_not(d["sec"]))
-            self.update_box()
-            return False
-        self.var_on.set(True)
-        if d is None:
-            return True
-        sec, now = d["sec"], time.time()
-        size = lambda q: abs(outline_split.area(q)) if len(q) >= 3 else 0.0
-        polys = [ns.simple_polygon(q) for q in d["polys"]]
-        # (pieces that were never moved and are one of these parts, or several: replaced by them)
-        old = [p for p in sec.pieces if p.placed or not any(size(ns.outline_overlap(p.points, q)) > 0.9 * size(q) for q in polys)]
+        if len(d["keys"]) < 2:
+            app.var_status.set("Not removed: it is the only part of the outline.")
+            return
+        if k != REST and sec.pieces[k].placed:
+            app.var_status.set("Not removed: this part was moved. To delete it with its tissue, turn on Edit pieces, then Delete tissue; "
+                               "to put it back where it was, Reset there.")
+            return
+        c = self.cover(sec)
+        c = {"inside": list(c["inside"]), "rest": c["rest"]}
         self.push_undo(sec)
-        sec.pieces = [ns.Piece(q, changed_at=now) for q in polys] + old
-        self.section()                                   # (first: it clears the selection if the section shown is new to it)
-        self.split, self.sel = None, d["sel"]
-        app.sel_outline, app.sel_vertices, app.odrag, app.hover = False, set(), None, None
-        self.changed(sec)
-        app.var_status.set(f"The {len(polys)} parts are pieces now: drag one to move it, Shift-drag to turn it, or Delete tissue.")
-        return True
+        if k == REST:
+            c["rest"] = np.zeros((0, 2))
+        else:
+            del sec.pieces[k], c["inside"][k]
+        sec.case_points = self.joined(sec, c)
+        inside = [i for i, on in enumerate(c["inside"]) if on]
+        if len(inside) == 1 and not len(c["rest"]) and not sec.pieces[inside[0]].placed:
+            del sec.pieces[inside[0]]                    # (one part left, not moved: it is the outline)
+        self.part = None
+        self.parts_changed(sec, "Removed that part from the outline. The image is not changed. Undo brings it back.")
+
+    def join_parts(self):
+        """Unsplit with Edit pieces off: the parts that were not moved are one again."""
+        d, app = self.parts(), self.app
+        if d is None:
+            return
+        sec = d["sec"]
+        c = self.cover(sec)
+        keep = [p for p, i in zip(sec.pieces, c["inside"]) if p.placed or not i]
+        if len(keep) == len(sec.pieces):
+            app.var_status.set("Not joined: the parts were moved. Turn on Edit pieces, click a part, and Reset puts it back first.")
+            return
+        self.push_undo(sec)
+        sec.pieces, self.part = keep, None
+        self.parts_changed(sec, "Joined the parts again" + (" (but not those that were moved)." if any(p.placed for p in keep) else "."))
 
     def delete_pressed(self):
         if self.parts() is not None:
@@ -701,127 +748,88 @@ class PiecesTool:
 
     def unsplit_pressed(self):
         if self.parts() is not None:
-            self.end_split()
+            self.join_parts()
         else:
             self.remove_piece()
 
     def draw_parts(self, sec, color):
-        """The outline drawn as its parts, the selected one red (instead of the whole one: Aligner.draw_outline); while its points are
-        edited it has the outline's own color (what is selected of it is red), and the others are dashed."""
+        """The outline drawn as its parts, each where it is, the selected one red (instead of the whole one: Aligner.draw_outline); while
+        its points are edited it has the outline's own color (what is selected of it is red), and the others are dashed."""
         d, editing = self.parts(), self.app.sel_outline
-        for k in sorted(range(len(d["polys"])), key=lambda k: k == d["sel"]):               # (the selected one on top, along the cut)
-            V = self.src_to_view(sec, d["polys"][k])
-            self.app.canvas.create_line(*np.vstack([V, V[:1]]).ravel().tolist(), tags="overlay",
-                                        fill="red" if k == d["sel"] and not editing else color, width=3 if k == d["sel"] and not editing else 2,
-                                        dash=(5, 3) if editing and k != d["sel"] else None)
+        for k in sorted(d["keys"], key=lambda k: k == d["sel"]):               # (the selected one on top, along the cut)
+            V, on = self.part_view(sec, k), k == d["sel"]
+            if len(V) >= 2:
+                self.app.canvas.create_line(*np.vstack([V, V[:1]]).ravel().tolist(), tags="overlay",
+                                            fill="red" if on and not editing else color, width=3 if on and not editing else 2,
+                                            dash=(5, 3) if editing and not on else None)
 
     def split_outline(self):
-        """The Split outline button. What is selected is split: a part of an outline split already, or a piece; with neither, the outline.
-        It is cut in two, through the two lines of it selected or else at its narrowest point; the
-        smaller part becomes a piece, selected. The parts that are pieces already are not cut again. With Edit pieces off no piece is
-        made: the two parts are shown, for one to be taken out of the outline (remove_part)."""
+        """The Split outline button. What is selected is split: a part, or (Edit pieces on) a piece; with neither, the outline (what of it
+        is not a piece). It is cut in two, through the two lines of it selected or else at its narrowest point, the smaller part selected.
+        Edit pieces off: both are pieces then (parts). On: the smaller one is, the other stays the section's."""
         app, sec = self.app, self.section()
         if sec is None or len(sec.case_points) < 4:
             return
-        on = self.var_on.get()
-        if on and not self.usable(sec):
+        on, d, lines = self.var_on.get(), self.parts(), app.cut_lines()
+        if app.stack.read_only or on and not self.usable(sec):
             app.var_status.set(self.why_not(sec))
             return
-        if self.parts() is not None:
-            self.split_part()
+        key = REST
+        if d is not None:
+            key = d["sel"] if d["sel"] is not None else d["keys"][0] if len(d["keys"]) == 1 else None
+            if key is None:
+                app.var_status.set("Click the part to split first.")
+                return
+        elif on and lines is None and self.piece() is not None:
+            key = self.sel
+        c = self.cover(sec)
+        had = [p.points for p, i in zip(sec.pieces, c["inside"]) if i]
+        whole = lines is not None and d is None           # (the lines are of the whole outline)
+        P = sec.case_points if whole else self.part_points(sec, key)
+        if len(P) < 4:
+            app.var_status.set("Not split: all of the outline is pieces already. Click the piece to split first.")
             return
-        lines = app.cut_lines()
-        if on and lines is None and self.piece() is not None:
-            self.split_piece(sec, self.piece())
+        two = outline_split.through(P, *lines) if lines is not None else outline_split.narrowest(P)
+        if two is None:
+            app.var_status.set(
+                "Not split: a straight cut between those two lines would leave the outline. Select two lines that face each other."
+                if lines is not None else
+                "Not split: the selected piece has no narrow point. To split the rest of the outline, click off the pieces first."
+                if on and key != REST else
+                "Not split: the selected part has no narrow point. Click another part to split that one, or select two lines of this one "
+                "to cut through." if d is not None else
+                "Not split: the outline has no narrow point. To choose where: click the outline, click one line of it, Shift-click "
+                "another, then Split outline.")
             return
-        had = [p.points for p in sec.pieces if len(p.points) >= 3 and (on or p.placed)]
-        if lines is not None:
-            parts = outline_split.through(sec.case_points, *lines)
-            if parts is None:
-                app.var_status.set("Not split: a straight cut between those two lines would leave the outline. Select two lines that face "
-                                   "each other.")
-                return
-            parts = [ns.outline_minus(q, had) if had else q for q in parts]
-        else:
-            rest = ns.outline_minus(sec.case_points, had) if had else sec.case_points
-            parts = outline_split.narrowest(rest) if len(rest) >= 4 else None
-            if parts is None and had and (len(rest) < 4 or abs(outline_split.area(rest)) < 0.01 * abs(outline_split.area(sec.case_points))):
-                app.var_status.set("Not split: all of the outline is pieces already. Click the piece to split first.")
-                return
-            if parts is None:
-                app.var_status.set("Not split: the outline has no narrow point. To choose where: click the outline, click one line of "
-                                   "it, Shift-click another, then Split outline.")
-                return
-        size = [abs(outline_split.area(q)) for q in parts]
-        if min(size) < 1e-4 * abs(outline_split.area(sec.case_points)):
+        size = lambda q: abs(outline_split.area(q)) if len(q) >= 3 else 0.0
+        if whole and had:
+            two = [ns.outline_minus(q, had) for q in two]
+        two = sorted((ns.simple_polygon(q) for q in two), key=size, reverse=True)
+        if size(two[1]) < 1e-4 * size(sec.case_points):
             app.var_status.set("Not split: that part is a piece already.")
             return
-        app.sel_outline, app.sel_vertices, app.odrag = False, set(), None
-        if not on:
-            app.hover = None
-            self.split = {"sec": sec, "points": sec.case_points, "polys": list(parts), "sel": int(np.argmin(size)), "back": None,
-                          "at": app.undo[-1] if app.undo else None, "pieces": ns.pieces_key(sec.pieces),
-                          "away": [q for q in (ns.outline_overlap(sec.case_points, p) for p in had) if len(q)]}
-            app.canvas.focus_set()
-            self.update_box()
-            app.draw_overlay()
-            app.var_status.set(("Split through the two lines" if lines is not None else "Split at the narrowest point")
-                               + ": Delete takes the red part out of the outline (the image is not changed). Click the red outline to edit its "
-                               "points, or the other part to select it instead; Split outline again splits the selected one; Esc cancels.")
-            return
-        self.add_piece(sec, parts[int(np.argmin(size))])
-        app.var_status.set(("Split through the two lines" if lines is not None else "Split at the narrowest point")
-                           + ": drag the smaller part to move it, or Delete tissue to take it out."
-                           + ("" if lines is not None else " Wrong place? Undo, select two lines of the outline, and split again."))
-
-    def split_part(self):
-        """Split outline with the outline split already: the part selected cut in two, through the two lines of it selected or else at its
-        narrowest point."""
-        d, app = self.parts(), self.app
-        if d["sel"] is None:
-            app.var_status.set("Click the part to split first.")
-            return
-        lines, part = app.cut_lines(), d["polys"][d["sel"]]
-        two = outline_split.through(part, *lines) if lines is not None else outline_split.narrowest(part)
-        if two is None and lines is not None:
-            app.var_status.set("Not split: a straight cut between those two lines would leave the outline. Select two lines that face "
-                               "each other.")
-            return
-        if two is None:
-            app.var_status.set("Not split: the selected part has no narrow point. Click another part to split that one instead.")
-            return
-        two = sorted(two, key=lambda q: abs(outline_split.area(q)))
-        k = d["sel"]
-        self.split = dict(d, polys=d["polys"][:k] + two + d["polys"][k + 1:], back=d,
-                          at=app.undo[-1] if app.undo else None)
-        app.sel_outline, app.sel_vertices, app.odrag, app.hover = False, set(), None, None
-        self.update_box()                                # (the smaller one is selected: it has the place of the one split)
-        app.draw_overlay()
-        app.var_status.set(f"Split the selected part {'through the two lines' if lines is not None else 'at its narrowest point'} ({len(self.split['polys'])} parts now): Delete takes the red one "
-                           "out of the outline. Undo takes back this split; Esc cancels them all.")
-
-    def split_piece(self, sec, p):
-        """Split outline with a piece selected (Edit pieces on): it becomes two, both where it was; the smaller one selected."""
-        app = self.app
-        two = outline_split.narrowest(p.points)
-        if two is None:
-            app.var_status.set("Not split: the selected piece has no narrow point. To split the rest of the outline, click off the pieces "
-                               "first.")
-            return
-        two = sorted(two, key=lambda q: -abs(outline_split.area(q)))
-        R, _t = sec.effective()
-        E, now, new = ns.rot(p.rotation_deg), time.time(), []
-        for q in two:
-            c = ns.Piece(q, p.rotation_deg, p.dx_um, p.dy_um, p.hidden, changed_at=now)
-            dx, dy = (np.eye(2) - E) @ R @ (p.pivot_src - c.pivot_src)      # (each turns about its own centre from now on)
-            c.dx_um, c.dy_um = c.dx_um + float(dx), c.dy_um + float(dy)
-            new.append(c)
+        now = time.time()
         self.push_undo(sec)
-        i = self.sel
-        sec.pieces[i:i + 1] = new
-        self.sel = i + 1
-        self.changed(sec)
-        app.var_status.set("Split the selected piece in two at its narrowest point: the smaller one is selected.")
+        if key != REST:
+            p, i = sec.pieces[key], key
+            R, _t = self.base(sec)
+            new = []
+            for q in two:                                 # (both where it was, each turning about its own centre from now on)
+                n = ns.Piece(q, p.rotation_deg, p.dx_um, p.dy_um, p.hidden, changed_at=now)
+                dx, dy = (np.eye(2) - ns.rot(p.rotation_deg)) @ R @ (p.pivot_src - n.pivot_src)
+                n.dx_um, n.dy_um = n.dx_um + float(dx), n.dy_um + float(dy)
+                new.append(n)
+            sec.pieces[i:i + 1] = new
+            chosen = i + 1
+        else:
+            sec.pieces = sec.pieces + [ns.Piece(q, changed_at=now) for q in (two[1:] if on else two)]
+            chosen = len(sec.pieces) - 1
+        self.sel, self.part = (chosen, None) if on else (None, chosen)
+        self.tool, self.poly = "move", []
+        self.parts_changed(sec, ("Split through the two lines" if lines is not None else "Split at the narrowest point") + (
+            ": drag the selected piece to move it, or Delete tissue to take it out." if on else
+            ": the smaller part is selected (red). Click its outline to edit its points; Delete takes it out of the outline; turn on "
+            "Edit pieces to move it. Click another part to select that one."))
 
     def add_piece(self, sec, points_src):
         P = ns.simple_polygon(np.asarray(points_src, float).reshape(-1, 2))

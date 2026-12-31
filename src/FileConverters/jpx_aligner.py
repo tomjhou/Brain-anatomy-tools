@@ -22,7 +22,7 @@ Keys:
   [  ]                rotate +0.1 / -0.1 deg (Shift: 1 deg)
   F                   flip left-right
   Page Up / Page Down previous / next section
-  Ctrl+Z              undo;  Home: fit view;  Ctrl+S: export
+  Ctrl+Z, Ctrl+Y      undo, redo;  Home: fit view;  Ctrl+S: export
 
 Brightness controls only change the display; exported pixel values always
 come from the original section images.
@@ -410,6 +410,7 @@ def install_crash_log():
 UNDO_TIP = ("Undoes the last change: an alignment edit (rotation, shift, flip, leveling), a change to a section's outline (drawing, "
             "moving or deleting vertices) or a change of the order (Move up / down, a drag in the list, Thumbnails...), the most "
             "recent first. Delete is not undone. Shortcut: Ctrl+Z. (The Undo buttons under the list and in Current section are the same.)")
+REDO_TIP = "Does again what Undo took back last, step by step, as long as nothing else was changed since. Shortcut: Ctrl+Y."
 
 
 def left_button_down():
@@ -804,7 +805,9 @@ class Aligner:
         self.thumb_job = None
         self.frame_previews = set()  # indices of sections whose preview is the JPX's own frame (not rendered from a source image)
         self.cur = 0
-        self.undo = []              # steps, newest last: an alignment edit is a list of (section frame, Edit before the change); an outline edit is ("outline", section frame, its outline before the change, the split of it shown then or None)
+        self.undo = []              # steps, newest last: an alignment edit is a list of (section frame, Edit before the change); an outline edit is ("outline", section frame, its outline before the change); pieces: ("pieces", frame, its pieces, its outline)
+        self.redo = []              # steps that Undo took back, newest last (as Undo's, the other way), while redo_mark is Undo's newest step
+        self.redo_mark = None
         self.drag = None
         self.view = None            # (scale view px per canvas px, ox, oy)
         self.fitted = True          # the view is the fit-to-window one (not panned or zoomed by hand since)
@@ -914,6 +917,7 @@ class Aligner:
         menu.add_cascade(label="File", menu=fm)
         em = tk.Menu(menu, tearoff=0)
         em.add_command(label="Undo", command=self.do_undo, accelerator="Ctrl+Z")
+        em.add_command(label="Redo", command=self.do_redo, accelerator="Ctrl+Y")
         em.add_command(label="Reset this section", command=self.reset_section)
         em.add_command(label="Reset all sections", command=self.reset_all)
         em.add_separator()
@@ -982,7 +986,7 @@ class Aligner:
                  "move it to centre it on the canvas's middle line, and how to even out up-down between neighbours, as Step 6's "
                  "\"Level the sections\" does. A window shows the estimate as charts; the sections are shown as it would place "
                  "them, and Apply places them so (one Undo step)."),
-                (order2, "Undo", self.do_undo, UNDO_TIP)):
+                (order2, "Undo", self.do_undo, UNDO_TIP), (order2, "Redo", self.do_redo, REDO_TIP)):
             button = ttk.Button(row, text=text, command=command)
             button.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=1)
             Tooltip(button, tip)
@@ -1057,7 +1061,7 @@ class Aligner:
         self.status_label.pack(side=tk.TOP, fill=tk.X)
 
         for seq, fn in (("<Control-o>", self.open_dialog), ("<Control-s>", self.export_dialog),
-                        ("<Control-z>", self.do_undo)):
+                        ("<Control-z>", self.do_undo), ("<Control-y>", self.do_redo)):
             root.bind(seq, lambda e, f=fn: f())
         root.bind("<Key>", self.key)
         for key in ("Shift_L", "Shift_R", "Control_L", "Control_R"):
@@ -1117,6 +1121,9 @@ class Aligner:
         undo = ttk.Button(ab, text="Undo", command=self.do_undo)
         undo.pack(fill=tk.BOTH, expand=True)
         Tooltip(undo, UNDO_TIP)
+        redo = ttk.Button(ab, text="Redo", command=self.do_redo)
+        redo.pack(fill=tk.BOTH, expand=True)
+        Tooltip(redo, REDO_TIP)
         bf = ttk.Frame(f)
         bf.grid(row=5, column=0, columnspan=4, pady=(6, 0))
         for text, deg in (("-1°", -1), ("-0.1°", -0.1), ("+0.1°", 0.1), ("+1°", 1)):   # (+ is clockwise)
@@ -1340,7 +1347,8 @@ class Aligner:
         if self.pieces.active():
             return self.pieces.hint()
         if self.pieces.parts() is not None and not (self.mod_shift or self.mod_ctrl or self.sel_outline or self.hover is not None):
-            return "Outline split: click the red outline to edit its points  ·  DEL takes the red part out of the outline  ·  Click another part to select it  ·  Split outline: splits the red part  ·  Esc: end"
+            return ("Click a part of the outline to select it  ·  Drag: moves the whole section" if self.pieces.parts()["sel"] is None else
+                    "Click the red outline to edit its points  ·  DEL takes the red part out of the outline  ·  Edit pieces: to move it  ·  Esc: deselect")
         if self.mod_shift:
             text = ("Click without dragging to add this to the selection (two lines: Split outline cuts through them); drag to rotate the section"
                     if self.sel_outline and self.hover is not None else "Drag to rotate the section")
@@ -1785,7 +1793,7 @@ class Aligner:
         self.thumbs = {}
         self.thumb_photos = {}
         self.draw_thumbnail()
-        self.undo = []
+        self.undo, self.redo = [], []
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         self.cur = 0
         self.view = None
@@ -2786,13 +2794,47 @@ class Aligner:
                             "Export to write them there.")
 
     def do_undo(self):
-        if self.stack and not self.busy and self.pieces.undo_split():      # (the split shown is what was done last)
-            return
         if not self.stack or self.busy or not self.undo:
             return
+        if not self.can_redo():                              # (something was done since the last Undo: what that took back is past)
+            self.redo = []
         step = self.undo.pop()
+        self.redo.append(self.opposite(step))
+        self.redo_mark = self.undo[-1] if self.undo else None
+        self.apply_step(step)
+
+    def can_redo(self):
+        return bool(self.redo) and (self.undo[-1] if self.undo else None) is self.redo_mark
+
+    def do_redo(self):
+        """Redo (Ctrl+Y): what Undo took back last, done again. Nothing once something else was done since."""
+        if not self.stack or self.busy:
+            return
+        if not self.can_redo():
+            self.redo = []
+            self.var_status.set("Nothing to redo.")
+            return
+        step = self.redo.pop()
+        self.undo.append(self.opposite(step))
+        self.redo_mark = self.undo[-1]
+        self.apply_step(step, redo=True)
+
+    def opposite(self, step):
+        """The step that takes back applying `step`: the same things as they are now."""
+        if isinstance(step, list):
+            return [(s.frame, copy.copy(s.edit)) for s in (self.by_frame(f) for f, _e in step) if s is not None]
+        if step[0] == "order":
+            st = self.stack
+            return ("order", list(st.sections), st.sections[self.cur].frame if st.sections else None, st.deleted)
+        s = self.by_frame(step[1])
+        if step[0] == "pieces":
+            return ("pieces", step[1], [p.copy() for p in s.pieces] if s else [], s.case_points.copy() if s else np.zeros((0, 2)))
+        return ("outline", step[1], s.case_points.copy() if s else np.zeros((0, 2)))
+
+    def apply_step(self, step, redo=False):
+        """What an Undo (or Redo) step holds, put back."""
         if isinstance(step, tuple) and step[0] == "order":   # a change of the order: the sections as they were
-            self.undo_order_step(step)
+            self.undo_order_step(step, redo)
             return
         if isinstance(step, tuple) and step[0] == "pieces":  # pieces moved, made or removed: the section's pieces as they were
             self.pieces.undo_step(step)
@@ -2822,17 +2864,19 @@ class Aligner:
         if len(self.undo) > 500:
             self.undo.pop(0)
 
-    def undo_order_step(self, step):
+    def undo_order_step(self, step, redo=False):
         """Undo of an order change: the sections back in the order they had (sections Thumbnails... took out come back,
         placeholders it inserted go; sections deleted with Delete since stay deleted: Delete takes them out of these steps)."""
-        _tag, secs, cur, _deleted = step
+        _tag, secs, cur, deleted = step
         st = self.stack
         now = {id(s) for s in st.sections}
         back = sum(1 for s in secs if id(s) not in now and not s.placeholder)
         was = {id(s) for s in secs}
         lost = [s for s in st.sections if id(s) not in was and not s.placeholder]   # (never expected: kept, at the end)
+        if redo:                                             # (the change done again: what it took out goes again)
+            lost, back = [], 0
         st.sections[:] = list(secs) + lost
-        st.deleted = max(0, st.deleted - back)
+        st.deleted = deleted if redo else max(0, st.deleted - back)
         for sec in st.sections:
             if sec.placeholder and sec.frame not in self.previews:
                 self.previews[sec.frame] = blank_frame_preview(st)
@@ -2842,7 +2886,7 @@ class Aligner:
         self.cur = keep.index if keep is not None else min(self.cur, len(st.sections) - 1)
         self.refresh_list()
         self.select(self.cur)
-        self.var_status.set("Undid the change of order" + (f" ({back} section{'s' if back > 1 else ''} back)" if back else "")
+        self.var_status.set(("Redid" if redo else "Undid") + " the change of order" + (f" ({back} section{'s' if back > 1 else ''} back)" if back else "")
                             + ". Export to save it.")
 
     def move_section(self, delta):
@@ -2970,7 +3014,7 @@ class Aligner:
                 step = [(f, e) for f, e in step if f != s.frame]
                 if step:
                     kept.append(step)
-        self.undo = kept
+        self.undo, self.redo = kept, []
         self.renumber()
         self.update_sections_title()
         self.cur = min(i, len(secs) - 1)
@@ -3060,7 +3104,7 @@ class Aligner:
         if d and d.get("add") is not None:
             self.toggle_selected(d["add"])
         if d and d.get("part") is not None:
-            self.pieces.part_clicked(*d["part"])
+            self.pieces.part_clicked(*d["part"])                    # (no drag: a part of the outline selected)
         if d and "edit" in d:
             s = self.stack.sections[self.cur]
             if s.edit.same_as(d["edit"]):
@@ -3097,7 +3141,7 @@ class Aligner:
                 self.sel_outline, self.sel_vertices = False, set()      # (first out of editing the part)
                 self.draw_overlay()
             else:
-                self.pieces.end_split()
+                self.pieces.deselect_part()
             return "break"
         if event.widget is self.canvas and self.sel_outline:   # (with an outline selected on the image)
             if k == "Delete":
@@ -3554,7 +3598,7 @@ class Aligner:
     HIT_PX = 8   # how close (screen pixels) a click must be to a vertex or an edge of the outline
 
     def edited_points(self, sec):
-        """The points the mouse and keys edit: the section's outline, or, while it is split (Split outline), the part selected."""
+        """The points the mouse and keys edit: the section's outline, or, while it is in parts (Split outline), the part selected."""
         part = self.pieces.selected_part(sec)
         return sec.case_points if part is None else part
 
@@ -3568,7 +3612,7 @@ class Aligner:
         """The outline's vertices (edited_points) in canvas pixels, an (n, 2) array."""
         part = self.pieces.selected_part(sec)
         if part is not None:
-            return self.pieces.src_to_view(sec, part) if len(part) and self.view else np.zeros((0, 2))
+            return self.pieces.part_view(sec, self.pieces.part) if len(part) and self.view else np.zeros((0, 2))
         P = sec.stack_points
         if not len(P) or not self.view:
             return np.zeros((0, 2))
@@ -3577,15 +3621,15 @@ class Aligner:
         return np.column_stack([ox + P[:, 0] / px * s, oy - P[:, 1] / px * s])
 
     def view_to_source(self, sec, x, y):
-        """A canvas pixel as a point in the section's source coordinates (um)."""
+        """A canvas pixel as a point in the section's source coordinates (um), of the part of its outline being edited."""
         s, ox, oy = self.view
         px = self.stack.pixel_um
         stack_pt = np.array([(x - ox) / s * px, -(y - oy) / s * px])
-        R, t = sec.effective()
+        R, t = self.pieces.edit_base(sec)
         return np.linalg.solve(R, stack_pt - t)
 
     def stack_delta_to_source(self, sec, dx_um, dy_um):
-        R, _ = sec.effective()
+        R, _ = self.pieces.edit_base(sec)
         return np.linalg.solve(R, np.array([dx_um, dy_um]))
 
     def hit_test(self, x, y):
@@ -3614,13 +3658,16 @@ class Aligner:
 
     def push_outline_undo(self, sec):
         """Remember the section's outline as it is, before a change to it, as a step of the one Undo history (with the alignment edits)."""
-        self.undo.append(("outline", sec.frame, sec.case_points.copy(), self.pieces.parts()))
+        if self.pieces.selected_part(sec) is not None:           # (a part of it, which is a piece)
+            self.pieces.push_undo(sec)
+            return
+        self.undo.append(("outline", sec.frame, sec.case_points.copy()))
         if len(self.undo) > 500:
             self.undo.pop(0)
 
     def undo_outline_step(self, step):
         """Undo of an outline edit: put the section's outline back as it was, and show that section."""
-        _tag, frame, points, split = step
+        _tag, frame, points = step
         sec = self.by_frame(frame)
         if sec is None:
             return
@@ -3629,7 +3676,6 @@ class Aligner:
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         if i != self.cur:
             self.select(i)
-        self.pieces.show_split(split, points)                 # (made on a part of a split outline: its parts as they were)
         self.refresh_list_item(i)
         self.draw_overlay()
 
@@ -3717,7 +3763,8 @@ class Aligner:
         if sec is None:
             info, sel_text = "", ""
         elif not n:
-            info, sel_text = "This section has no outline.", ""
+            d = self.pieces.parts()
+            info, sel_text = f"Outline in {len(d['keys'])} parts" if d is not None else "This section has no outline.", ""
         elif not self.sel_outline:
             info, sel_text = f"Outline: {n} vertices", ""
         else:
@@ -3772,6 +3819,9 @@ class Aligner:
         sec = self.stack.sections[self.cur] if self.stack else None
         if sec is None or len(sec.case_points) < 3 or not self.view:
             return False
+        inside = self.pieces.in_parts(x, y)
+        if inside is not None:
+            return not inside
         V = self.rest_view_points(sec).astype(np.float32)
         return len(V) >= 3 and cv2.pointPolygonTest(V.reshape(-1, 1, 2), (float(x), float(y)), False) < 0
 
@@ -3897,7 +3947,7 @@ class Aligner:
                 self.sel_vertices = set(self.prov_sel)   # the outline stays selected
             else:
                 self.sel_outline, self.sel_vertices = False, set()   # a click on empty image: back to moving the section
-                self.pieces.part_clicked(d["x0"], d["y0"], end=False)     # (split: on another part, that one selected)
+                self.pieces.part_clicked(d["x0"], d["y0"])   # (in parts: on another part, that one selected)
         self.prov_sel = set()
         self.draw_overlay()
 
@@ -3999,6 +4049,12 @@ class Aligner:
         for p in np.vstack([pts, pts[:1]]):
             coords.extend(self.um_to_view(p))
         self.canvas.create_line(*coords, fill=color, width=2, dash=dash, tags="overlay")
+        if sec.index != self.cur:                           # (its pieces that were moved, where they are now)
+            for p in sec.pieces:
+                if p.placed and not p.hidden and len(p.points) >= 3:
+                    Q = sec.piece_points(p)
+                    self.canvas.create_line(*[v for q in np.vstack([Q, Q[:1]]) for v in self.um_to_view(q)], fill=color, width=2,
+                                            dash=dash, tags="overlay")
 
     # ---------------------------------------------------------------- export
 
@@ -4343,7 +4399,7 @@ class Aligner:
         self.stack = stack
         self.previews, self.frame_previews, self.view, self.cur = keep_previews, keep_frames, keep_view, cur
         self.__dict__.pop("display_cache", None)
-        self.undo = []
+        self.undo, self.redo = [], []
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         self.root.title(f"JPX aligner - {os.path.basename(out)}")
         self.update_spacing_entry()
@@ -5526,6 +5582,7 @@ class Aligner:
         self.stack.deleted += sum(1 for s in self.stack.sections if id(s) not in named and not ns.is_new_placeholder(s))   # (deleted in step 3)
         self.stack.sections[:] = list(sections)
         # (the order is step 3's now: an Undo of an order made here before would undo step 3's work too)
+        self.redo = []
         self.undo = [u for u in self.undo if not (isinstance(u, tuple) and u[0] == "order")]
         self.renumber()
         if spacing > 0:

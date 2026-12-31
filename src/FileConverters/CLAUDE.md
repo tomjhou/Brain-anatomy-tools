@@ -347,12 +347,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   leveled with and sent to Step 6 is Section.rest_points (without pieces moved or hidden). Delete tissue = Piece.hidden,
   Unsplit = the piece removed; the Delete key hides (it used to remove the piece).
   A merge's bridge is two edges on each other (76 in G5): a click selects both (outline_split.same_line).
-  With Edit pieces off (user: remove part of the outline without touching pixels) no piece is made: PiecesTool.split holds the two
-  parts, only shown (parts() drops it once anything else is done; Undo / Esc / Unsplit cancel it), and remove_part sets case_points to
-  the others joined (outline_split.join: along the cuts they share, else by a bridge of no width; an "outline" undo step), as an edit of
-  its points would. The selected part's points are edited by the aligner's own code (edited_points / set_edited_points; case_points = the
-  parts joined after each change; "outline" undo steps carry the split shown). Edit pieces turned on makes the
-  parts pieces (parts_to_pieces). Split outline again splits what is selected: that part (split_part) or, Edit pieces on, that piece (split_piece).
+  With Edit pieces off (user: remove part of the outline without touching pixels) the parts are pieces too (PiecesTool.parts: each piece in
+  the outline, and REST, what is in none), drawn where they are, each selected, edited (Aligner.edited_points / set_edited_points; case_points
+  = the parts joined, outline_split.join: along shared cuts, else by a bridge of no width), split again or taken out (remove_part). A split
+  is never only a view: that lost it whenever something else was done (user, three times on 2026-12-30). "pieces" undo steps hold case_points too.
+  Redo: do_undo keeps the opposite of each step it applies (Aligner.opposite); valid while undo's newest step is redo_mark.
   Autosave (2026-12-30): the project file is made on the Tk thread but written by a thread (section_project.FileWrite, one write, in order);
   every other save, load, rename waits for it. Written by json.dump on the Tk thread (~130 small writes), 1 MB froze Step 4 for most of a
   minute while the server was busy. Never write to a project's folder from a timer on the Tk thread.

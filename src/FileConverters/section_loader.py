@@ -34,6 +34,7 @@ from open_file_dialog import ask_open_file
 from section_order import OrderGrid, THUMB_W, THUMB_H, CELL_PAD
 from order_editor import OrderEditor, placeholder_image
 from tooltip import Tooltip
+import tk_windows
 
 STAGES = ("Load slides", "Detect outlines", "Order sections", "Edit outlines and alignment")
 ACCENT = "#1f5fa8"
@@ -144,7 +145,10 @@ def jpx_crop(stack, path, frame, section, target_px=256):
 class SectionLoader:
     def __init__(self, on_done=None, slides=(), project=None):
         self.on_done = on_done
+        tk_windows.start()              # (the collector runs from poll, on this thread: see tk_windows)
+        self.gc_ticks = 0
         self.root = tk.Tk()
+        tk_windows.keep(self.root)
         self.root.title("Load/detect/order sections")
         try:        # (on the monitor the assembler's windows were last on, and remembered as that when moved)
             import screen_area
@@ -392,6 +396,7 @@ class SectionLoader:
             self.schedule_grid()
 
     def poll(self):
+        self.gc_ticks = tk_windows.tick(self.gc_ticks, 40)       # (every two seconds)
         try:
             while True:
                 kind, payload = self.msgs.get_nowait()

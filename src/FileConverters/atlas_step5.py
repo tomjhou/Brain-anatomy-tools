@@ -1525,8 +1525,10 @@ class StandaloneAtlasView:
         # (_RETIRED) so that a thread still finishing cannot be the one that frees them.
         import jpx_aligner as ja
         ja.install_crash_log()
-        gc.collect()
+        import tk_windows
+        tk_windows.start()
         self.root = tk.Tk()
+        tk_windows.keep(self.root)
         self.root.title("Step 6: sections in the atlas")
         self.root.resizable(False, False)
         self.msgs = queue.Queue()

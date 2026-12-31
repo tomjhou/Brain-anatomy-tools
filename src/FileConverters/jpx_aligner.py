@@ -33,7 +33,6 @@ automatically if missing).
 
 import copy
 import faulthandler
-import gc
 import hashlib
 import json
 import math
@@ -66,6 +65,7 @@ import imagecodecs  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image, ImageTk  # noqa: E402
 from modal import hold_input  # noqa: E402
+import tk_windows  # noqa: E402
 
 # Brightness histograms of the section pictures (for the Auto buttons of the display levels): the pixel values 1..65535 in LEVEL_BINS bins
 # equal in ratio (about 0.5 % wide each), so that the dim end, where the black point lies, is as finely resolved as the bright end.
@@ -781,10 +781,11 @@ class Aligner:
     def __init__(self, path=None):
         install_crash_log()
         self.root = tk.Tk()
+        tk_windows.keep(self.root)
         # Tk variables and images must be freed on the Tk thread: a worker thread that happens to trigger the cyclic garbage collector
         # frees the leftovers of a closed window (its variables) there, which fails ("main thread is not in main loop"). So the
         # collector is run from the poll below, on the Tk thread, and not by itself.
-        gc.disable()
+        tk_windows.start()
         self.gc_ticks = 0
         self.root.title("JPX aligner")
         try:        # (on the monitor the assembler's windows were last on, and remembered as that when moved)
@@ -2124,9 +2125,7 @@ class Aligner:
         threading.Thread(target=work, daemon=True).start()
 
     def poll(self):
-        self.gc_ticks += 1
-        if self.gc_ticks % 20 == 0:          # (every two seconds)
-            gc.collect()
+        self.gc_ticks = tk_windows.tick(self.gc_ticks, 20)       # (every two seconds)
         try:
             while True:
                 kind, payload = self.msgs.get_nowait()

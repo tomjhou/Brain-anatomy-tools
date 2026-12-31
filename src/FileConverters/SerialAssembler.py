@@ -32,6 +32,7 @@ ns.ensure_packages({"PIL": "pillow"})
 
 from assembler_settings import settings_dialog, updater as _updater      # (Settings: shared with the tools' windows)
 from modal import input_holder
+import tk_windows
 
 UPDATES = {"started": False, "done": False, "changes": None, "auto_tried": False, "error": None}    # (the check at launch: once per run, not per start window)
 
@@ -206,6 +207,7 @@ def choose():
         screen_area.remember_monitor(root, MONITOR_NAME)
     except Exception:
         pass
+    tk_windows.keep(root)         # (closed, it is not freed by a thread of the next window's)
     root.mainloop()
     return choice[0] if choice else None
 
@@ -232,6 +234,7 @@ def detect_and_align(add=None):
     import jpx_aligner
     import section_loader
     import section_project as sp
+    jpx_aligner.install_crash_log()      # (steps 1-3 too: a crash there left no trace)
     aligner, resume = None, None
     while True:
         loader = section_loader.SectionLoader()
@@ -277,6 +280,7 @@ def warn_if_h5py_missing():
         return True
     from tkinter import messagebox
     root = tk.Tk()
+    tk_windows.keep(root)
     root.withdraw()
     try:
         return messagebox.askyesno(
@@ -290,6 +294,7 @@ def warn_if_h5py_missing():
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    tk_windows.start()            # (before any thread: a closed window must be freed on this one)
     try:        # (the monitor its windows were last on, if it is still there as it was: they open there)
         import screen_area
         screen_area.restore_monitor(MONITOR_NAME)

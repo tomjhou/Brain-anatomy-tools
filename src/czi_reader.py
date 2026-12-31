@@ -16,6 +16,8 @@ vsi_reader passes its describe() and read() on to those here for a .czi, so that
     lie 0.2 to 0.5 of their pixels off its middle, as corner pixels do). So where there is no level for a step, the corner pixels are taken
     here too, and the viewer places them so (ImageEntry.whole_blocks is False: see XlefViewer._origin).
   - Color pictures (brightfield) become three channels, Red, Green and Blue.
+  - A channel made by subtraction (see channel_subtract) is only a recipe, which the viewer keeps beside the .czi: its pixels are worked out
+    here as they are read, from the two channels it is made of (see set_made and CziSlide._read_made). Its number comes after the file's own.
   - Of a time series, or of several angles, phases, ...: only the first is shown, and the scene's name says so."""
 import collections
 import concurrent.futures
@@ -39,6 +41,7 @@ MISSING = ("Reading Zeiss .czi files needs the Python package czifile, which isn
 CACHE_BYTES = 256 << 20          # decoded tiles kept, per file
 WORKERS = max(2, min(8, os.cpu_count() or 2))
 BAND = 32 << 20                  # a part of more pixels than this is put together, and made smaller, in bands
+THREADED = 4 << 20               # a made channel's part of more pixels than this is worked out in several threads
 OTHERS = {"T": "time points", "H": "phases", "I": "illuminations", "V": "views", "B": "blocks", "R": "rotations"}
 NAMED = {"Red": (255, 0, 0), "Green": (0, 255, 0), "Blue": (0, 0, 255), "Cyan": (0, 255, 255), "Magenta": (255, 0, 255),
          "Yellow": (255, 255, 0), "Gray": (255, 255, 255)}
@@ -46,6 +49,7 @@ NAMED = {"Red": (255, 0, 0), "Green": (0, 255, 0), "Blue": (0, 0, 255), "Cyan": 
 _POOL = concurrent.futures.ThreadPoolExecutor(WORKERS, thread_name_prefix="czi")        # (decodes tiles; its jobs wait for nothing else)
 _FILES = {}                      # normcase path -> (its size and time, CziSlide)
 _FILES_LOCK = threading.Lock()
+_MADE = {}                       # (normcase path, scene) -> the recipes of the channels made in it: see set_made
 
 
 def available():
@@ -99,6 +103,24 @@ def count(path):
     """(how many scenes, how many of them have a pyramid)."""
     s = slide(path)
     return len(s.scenes), sum(1 for sc in s.scenes if len(sc.scales) > 1)
+
+
+def set_made(path, index, recipes):
+    """The channels made in scene `index`, numbered on from the file's own: each {"base", "adjust": a channel's number in the file, or the
+    recipe of a made one; "amount", "background", "shift": (x, y) full-resolution pixels, "top": its highest value}. (Kept when the file
+    is closed: see forget.)"""
+    _MADE[(os.path.normcase(os.path.abspath(path)), index)] = tuple(recipes)
+
+
+def good_recipe(r, n):
+    """`r` is a recipe for a file with n channels of its own (it comes from a file that anyone can edit)."""
+    def channel(c):
+        return 0 <= c < n if type(c) is int else good_recipe(c, n)
+    try:
+        return (all(map(channel, (r["base"], r["adjust"]))) and len(r["shift"]) == 2 and r["top"] >= 1
+                and all(math.isfinite(v) for v in (r["amount"], r["background"], r["top"], *r["shift"])))
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _color(text):
@@ -163,6 +185,7 @@ class CziSlide:
         self.reading, self.unwanted = 0, False                          # (reads under way; closed after the last: see let_go)
         self.others = {}                                                # "T": how many there are, ... (see OTHERS)
         self.first = {}
+        self.made = None                                                # ({scene: recipes}, instead of set_made's: see czi_to_xlef)
         try:
             self._read_directory()
         except Exception:
@@ -256,7 +279,7 @@ class CziSlide:
             out.append({"name": name + (f" ({note})" if note else ""), "index": k, "width": sc.width, "height": sc.height, "nz": self.nz,
                         "pixel_um": pixel_um, "z_um": z_um, "dtype": self.dtype, "efi": None, "luts": luts,
                         "channels": [(n, top, lo, max(hi, lo + 1)) for (n, top), (lo, hi) in zip(channels, limits)],
-                        "pyramid": len(sc.scales) > 1,
+                        "pyramid": len(sc.scales) > 1, "photo": self.samples > 1,
                         "bytes": round(whole * area[id(sc)] / max(sum(area.values()), 1))})        # (about: its share of the file)
         return out
 
@@ -345,6 +368,12 @@ class CziSlide:
                 self._close()
 
     def _read(self, index, c, z, rect, size):
+        own = self.nc * self.samples
+        if c >= own:
+            made = self.made.get(index, ()) if self.made is not None else _MADE.get((os.path.normcase(os.path.abspath(self.path)), index), ())
+            if c - own >= len(made):
+                raise ValueError(f"{os.path.basename(self.path)} has no channel {c + 1}")
+            return self._read_made(index, made[c - own], z, rect, size)
         sc = self.scenes[index]
         x, y, w, h = (int(v) for v in rect)
         sw, sh = (w, h) if not size or not size[0] else (int(size[0]), int(size[1]))
@@ -356,6 +385,27 @@ class CziSlide:
             return np.concatenate([self._part(sc, c, sample, z, scale, x, y + r * (h // sh), w, min(rows, sh - r) * (h // sh), sw,
                                               min(rows, sh - r)) for r in range(0, sh, rows)])
         return self._part(sc, c, sample, z, scale, x, y, w, h, sw, sh)
+
+    def _read_made(self, index, recipe, z, rect, size):
+        """_read, for a made channel. Of a reduced picture too, each pixel is what the full-resolution one in its place would be (the levels
+        hold single pixels, not means), but for the shift, which is then interpolated between pixels that lie `step` apart."""
+        import channel_subtract              # (here: it needs Tk, which not all that read a .czi do)
+        x, y, w, h = (int(v) for v in rect)
+        sw, sh = (w, h) if not size or not size[0] else (int(size[0]), int(size[1]))
+        step = max(1, min(w // sw, h // sh))
+        if (sw * step, sh * step) != (w, h):            # (not a whole step: made at the next finer one, then averaged)
+            cols, rows = -(-w // step), -(-h // step)
+            from PIL import Image
+            a = self._read_made(index, recipe, z, (x, y, cols * step, rows * step), (cols, rows))
+            return np.rint(np.asarray(Image.fromarray(a.astype(np.float32)).resize((sw, sh), Image.BOX))).astype(self.dtype)
+        shift = tuple(s / step for s in recipe["shift"])
+        px, py = (math.ceil(abs(s)) + 3 if any(shift) else 0 for s in shift)        # (the pixels around it that the shift brings in)
+        around = (x - px * step, y - py * step, w + 2 * px * step, h + 2 * py * step)
+        base, adjust = ((self._read if type(c) is int else self._read_made)(index, c, z, around, (sw + 2 * px, sh + 2 * py))
+                        for c in (recipe["base"], recipe["adjust"]))
+        out = channel_subtract.subtract_plane(base, adjust, recipe["amount"], recipe["background"], recipe["top"], shift,
+                                              threads=base.size > THREADED)
+        return out if not (px or py) else np.ascontiguousarray(out[py:py + sh, px:px + sw])
 
     def _part(self, sc, c, sample, z, scale, x, y, w, h, sw, sh):
         x0, y0 = x // scale, y // scale

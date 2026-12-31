@@ -624,7 +624,7 @@ class Channel:
         self.setting = None      # which of LAS X's settings it was taken with (0: the first), when the file says (see channel_settings)
         self.light = None        # (light x exposure time x gain it was taken with, what else must be the same to compare that): see channel_light
         self.derived = None      # for a channel made in this viewer (see derived_channels), after LAS X's own: {"base", "adjust" (channel
-                                 # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}
+                                 # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}; in a .czi, no files but "recipe" (see czi_reader.set_made) and "id"
 
     @property
     def color(self):
@@ -673,6 +673,7 @@ class ImageEntry:
         self.read_only = False   # from a .lif: shown, never written (changes made in the viewer are only for viewing)
         self.vsi = None          # (.vsi path, scene index) when it is a scanned region of an Olympus .vsi, or a scene of a Zeiss .czi (read only;
                                  # see load_vsi). What is said of a .vsi below goes for a .czi and a .jpx too, unless `czi` or `jpx` is asked
+        self.photo = False       # a .czi's: a color picture (brightfield), its channels red, green and blue
         self.tiff = None         # (path, 0) when it is a TIFF opened by itself, as ImageJ saves one (read only; see load_tiff)
         self.sidecar = None      # a .vsi's or TIFF's: the file next to it that its edits are saved in, as they can't go into it (see write_vsi_edits)
 
@@ -1767,7 +1768,8 @@ def derived_channels(attachment, base_dir):
 
 def attach_channel(entry, ch):
     """`ch`, a channel made in this viewer, as the last of the image's channels."""
-    entry.files.update({(z, len(entry.channels)): f for z, f in ch.derived["frames"].items()})
+    frames = ch.derived["frames"] if not entry.czi else dict.fromkeys(range(entry.nz), entry.vsi[0])       # (a .czi's: worked out from it)
+    entry.files.update({(z, len(entry.channels)): f for z, f in frames.items()})
     entry.channels.append(ch)
 
 
@@ -2254,6 +2256,15 @@ def _dec(v, digits=1):
     return f"{float(v):.{digits}f}"
 
 
+def _made_properties(entry):
+    """The channels made in this viewer, for image_properties: [(title, [lines])]."""
+    return [(f"Channel added in this viewer: {ch.name}", [f"{d['base']} minus {100 * d['amount']:g}% of {d['adjust']}"
+                                                          + (f" above its background ({d['background']:g})" if d["background"] else "")
+                                                          + (f", shifted by {d['shift'][0]:g}, {d['shift'][1]:g} px (x, y)" if any(d["shift"]) else ""),
+                                                          f"Made {d['date']}"])
+            for ch, d in ((c, c.derived) for c in entry.channels) if d is not None]
+
+
 def image_properties(entry, experiment_path):
     """What LAS X's Properties window shows for an image, read from its .xlif: {"header": [(label, value)], "sections": [(title,
     [lines])], "stamps": [(frame, relative s, clock, date)]}. Parts LAS X stores only as codes this viewer can't name are left out."""
@@ -2269,6 +2280,7 @@ def image_properties(entry, experiment_path):
         if entry.tiff and entry.annotations:
             named = [a.label for a in entry.annotations if a.label]
             sections.append(("Annotations", [f"{len(entry.annotations)} (ImageJ ROIs, or drawn here)"] + named[:40]))
+        sections += _made_properties(entry)
         return {"header": header, "sections": sections, "stamps": []}
     root = ET.parse(entry.xlif_path).getroot()
     el = root.find("Element")
@@ -2343,13 +2355,7 @@ def image_properties(entry, experiment_path):
             gains = [_dec(c.get("Gain", 0)) for c in cams]
             lines.append("Gain " + (gains[0] if len(set(gains)) == 1 else " / ".join(gains)))
         sections.append((f"Fluorescence Setting {k + 1} (WF)", lines))
-    for ch in entry.channels:
-        if ch.derived is not None:
-            d = ch.derived
-            sections.append((f"Channel added in this viewer: {ch.name}", [f"{d['base']} minus {100 * d['amount']:g}% of {d['adjust']}"
-                                                                           + (f" above its background ({d['background']:g})" if d["background"] else "")
-                                                                           + (f", shifted by {d['shift'][0]:g}, {d['shift'][1]:g} px (x, y)" if any(d["shift"]) else ""),
-                                                                           f"Made {d['date']}"]))
+    sections += _made_properties(entry)
     # Image detector
     if entry.width and entry.pixel_um:
         sections.append(("Image Detector", [f"Image: {entry.width}px x {entry.height}px",
@@ -2538,6 +2544,52 @@ def _vsi_state(entry):
             "annotations": [{"attrs": dict(a.attrs), "verts": [list(v) for v in a.verts]} for a in entry.annotations]}
 
 
+def _made_state(channels):
+    """What a .czi's sidecar keeps of the channels made in it by subtraction (see channel_subtract), as it was last saved or, for one just
+    made, as it is."""
+    keep = ("base", "adjust", "amount", "background", "by_hand", "date", "id", "recipe")
+    return [{"name": c.saved_name, "lut": c.saved_lut, "black": int(c.saved_black), "white": int(c.saved_white),
+             **{k: c.derived[k] for k in keep}, "shift": list(c.derived["shift"])} for c in channels if c.derived is not None]
+
+
+def _made_channels(entry, made):
+    """_made_state's list as Channel objects. What isn't one (it was changed by hand?) is left out."""
+    out, n = [], len(entry.own_channels)
+    for m in made if isinstance(made, list) else []:
+        try:
+            r = m["recipe"]
+            if not czi_reader.good_recipe(r, n):
+                raise ValueError("its recipe isn't one")
+            ch = Channel(str(m["name"]), str(m["lut"]), int(r["top"]), int(m["black"]), int(m["white"]))
+            ch.derived = {"base": str(m["base"]), "adjust": str(m["adjust"]), "amount": float(m["amount"]), "background": float(m["background"]),
+                          "by_hand": bool(m.get("by_hand")), "shift": tuple(map(float, m["shift"])), "date": str(m.get("date", "")),
+                          "id": str(m["id"]), "recipe": r, "frames": {}, "levels": {}}
+            out.append(ch)
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"Not used: a channel made in {entry.name}: {e!r}")
+    return out
+
+
+def _made_known(entry):
+    """Tell czi_reader what the channels made in a .czi's scene are now."""
+    czi_reader.set_made(*entry.vsi, [c.derived["recipe"] for c in entry.channels if c.derived is not None])
+
+
+def write_made_channels(entry, channels):
+    """Write the channels made in a .czi's scene (all of them) into its sidecar, at once and nothing else: what else was edited waits for Save."""
+    path, index = entry.vsi
+    data = read_vsi_edits(path) or {"scenes": []}
+    scene = next((sc for sc in data["scenes"] if isinstance(sc, dict) and sc.get("index") == index), None)
+    if scene is None or scene.get("scene") != entry.vsi_scene:
+        data["scenes"] = [sc for sc in data["scenes"] if sc is not scene]
+        scene = {"index": index, "scene": entry.vsi_scene}
+        data["scenes"].append(scene)
+    scene["made"] = _made_state(channels)
+    if not scene["made"]:
+        del scene["made"]
+    _write_edits_file(path, [sc for sc in data["scenes"] if sc is not scene or len(sc) > 2])
+
+
 def _vsi_changes(entry):
     """The section's state (see _vsi_state), only what differs from the .vsi itself (vsi_original): what its sidecar keeps."""
     now, orig = _vsi_state(entry), entry.vsi_original
@@ -2547,6 +2599,9 @@ def _vsi_changes(entry):
         out["channels"] = chans
     if now["annotations"] != orig["annotations"]:        # (a TIFF's may have come with some: an overlay saved in it)
         out["annotations"] = now["annotations"]
+    if any(c.derived is not None for c in entry.channels):
+        out["made"] = [{**m, "name": c["name"], "lut": c["lut"], "black": c["black"], "white": c["white"]}
+                       for m, c in zip(_made_state(entry.channels), now["channels"][len(entry.own_channels):])]
     return out
 
 
@@ -2583,6 +2638,9 @@ def apply_vsi_edits(entry, scene):
         if "black" in c or "white" in c:
             black, white = int(c.get("black", ch.black)), int(c.get("white", ch.white))
             ch.black, ch.white = ch.saved_black, ch.saved_white = max(0, black), min(ch.max_value, max(black + 1, white))
+    if entry.czi and "made" in scene:
+        for ch in _made_channels(entry, scene["made"]):
+            attach_channel(entry, ch)
     if "annotations" not in scene:
         return
     notes = [Annotation({str(k): str(v) for k, v in a["attrs"].items()}, [tuple(map(float, v)) for v in a["verts"]])
@@ -2595,7 +2653,6 @@ def write_vsi_edits(vsi, entries):
     itself untouched: for each, only what differs from the .vsi (see _vsi_changes), with its scene's index and name in the .vsi (a
     section whose scene isn't that one any more is left as it was). Sections the file has and these aren't are kept. Written to a
     temporary file first and checked to read back, then moved over the old one (whose copy is kept as .bak, as an .xlif's is)."""
-    path = vsi_edits_path(vsi)
     old = read_vsi_edits(vsi) or {"scenes": []}
     mine = {e.side_source[1]: e for e in entries}
     scenes = [sc for sc in old["scenes"] if isinstance(sc, dict) and sc.get("index") not in mine]
@@ -2603,10 +2660,16 @@ def write_vsi_edits(vsi, entries):
         changes = _vsi_changes(e)
         if changes:
             scenes.append({"index": index, "scene": e.vsi_scene, **changes})
+    return _write_edits_file(vsi, scenes)
+
+
+def _write_edits_file(vsi, scenes):
+    path = vsi_edits_path(vsi)
     scenes.sort(key=lambda sc: sc.get("index", 0))
     data = {"about": f"Edits made in the JhouLab XLEF viewer to {os.path.basename(vsi)}, which the viewer never changes. Each scene: its "
                      "index and name in the .vsi, and only what differs from the .vsi (names, flip, turn in quarter turns clockwise, "
-                     "channels' names, color maps and contrast, annotations: LAS X's attributes, vertices in metres from the centre).",
+                     "channels' names, color maps and contrast, annotations: LAS X's attributes, vertices in metres from the centre; made: the channels made by subtraction, whose recipe gives the "
+                     "channels by their numbers in the file, from 0).",
             "version": 1, "scenes": scenes}
     text = json.dumps(data, indent=1, ensure_ascii=False)
     if json.loads(text) != data:
@@ -2639,6 +2702,7 @@ def load_vsi(path):
         entry.vsi_dtype = sc["dtype"]
         entry.full_bytes = sc["bytes"]
         entry.vsi_pyramid = sc.get("pyramid", True)
+        entry.photo = sc.get("photo", False)
         if entry.czi:
             entry.z_um = sc["z_um"]
         for k, (name, top, black, white) in enumerate(sc["channels"]):
@@ -2664,6 +2728,9 @@ def load_vsi(path):
         else:
             print(f"Not used: {os.path.basename(vsi_edits_path(path))} has edits of scene {scene.get('index')} "
                   f"({scene.get('scene')!r}), which the .vsi doesn't have")
+    for e in project.children:
+        if e.czi:
+            _made_known(e)
     return project
 
 
@@ -4378,6 +4445,9 @@ def _thumb_cache_path(entry, size):
         h.update(f"|{entry.lif_block}".encode())
     if entry.vsi:                    # (and the scenes of a .vsi)
         h.update(f"|vsi{entry.vsi[1]}".encode())
+    made = [c.derived["recipe"] for c in entry.channels if c.derived is not None and "recipe" in c.derived]
+    if made:                         # (channels that no file is written for)
+        h.update(json.dumps(made, sort_keys=True).encode())
     return os.path.join(THUMB_CACHE, h.hexdigest() + ".npz")
 
 
@@ -6817,7 +6887,7 @@ class XlefViewer:
                 pick = ask_choice(self.root, "Open the .xlef copy?",
                                   (f"This {kind} was saved as an .xlef, which can be edited and opens more quickly:\n\n{copy_path}" if kind == ".lif"
                                    else f"This .jpx was saved as an .xlef, which zooms in more quickly:\n\n{copy_path}" if kind == ".jpx"
-                                   else f"This .czi was saved as an .xlef, which can have new channels made:\n\n{copy_path}"),
+                                   else f"This .czi was saved as an .xlef, LAS X's own format:\n\n{copy_path}"),
                                   [("Open the .xlef", "xlef"), (f"Open the {kind}" + (" (read only)" if kind == ".lif" else ""), "lif")])
                 if pick is None:
                     self.pending_rois.pop(os.path.normcase(path), None)
@@ -7617,6 +7687,8 @@ class XlefViewer:
 
     def _copy_beside(self, entry):
         """The copy with pyramids beside the section's experiment, which may use the same files, or None."""
+        if entry.czi:
+            return None
         path = self.projects[self._project_of(self._item_of(entry))]["path"]
         copied = xlef_pyramids.project_files(path)[0]
         in_copy = os.path.splitext(path)[0].lower().endswith(xlef_pyramids.SUFFIX.lower())
@@ -7805,7 +7877,7 @@ class XlefViewer:
             return
         me = sys.modules[__name__]
         try:
-            tasks = [channel_subtract.Task(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)))
+            tasks = [(channel_subtract.Recipe if e.czi else channel_subtract.Task)(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)))
                      for e in ready]
             old_files = {} if edit is None else {id(t): self._derived_files(t.entry, t.entry.channels[t.replace]) for t in tasks}
         except OSError as err:
@@ -7813,6 +7885,26 @@ class XlefViewer:
             return
         job = self.subtract_job = channel_subtract.Job(tasks, read_plane_whole)
         job.kept, job.look, job.old_files, job.left = [], (name, black, white), old_files, []
+        started = time.monotonic()
+
+        def finished():
+            seconds = int(time.monotonic() - started)
+            self.subtract_job = self.subtract_thread = None
+            n = len(job.kept)
+            self.status.config(text=(f"{'Added' if edit is None else 'Replaced'} \"{name}\" {'to' if edit is None else 'in'} {n} section{'s' * (n != 1)} in {seconds // 60}:{seconds % 60:02d}" if n else
+                                     "No channel added" if edit is None else "The channel was not replaced") + (" (stopped)" if job.cancel.is_set() else "")
+                                    + (f"; {had} skipped (already had a channel with this name)" if had else ""))
+            if job.failed:
+                messagebox.showerror(title, "The channel could not be added to these (what was written for them is deleted):\n\n"
+                                     + "\n".join(f"• {t.entry.name}: {err}" for t, err in job.failed[:12]), parent=self.root)
+            if job.left:
+                messagebox.showwarning(title, "The channel is replaced, but these files of its old version could not be deleted:\n\n"
+                                       + "\n".join(job.left[:12]), parent=self.root)
+        if all(not t.frames and t.background is not None for t in tasks):       # (a .czi's: nothing to work out, so no window)
+            job.run()
+            self._subtract_finished()
+            finished()
+            return
         self.subtract_thread = threading.Thread(target=job.run, daemon=True)
         dlg = tk.Toplevel(self.root)
         dlg.title("Adding a channel" if edit is None else "Replacing a channel")
@@ -7829,7 +7921,6 @@ class XlefViewer:
         ttk.Button(body, text="Cancel", command=job.cancel.set).pack(side=tk.RIGHT, pady=(10, 0))
         dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
         dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
-        started = time.monotonic()
         self.subtract_thread.start()
 
         def poll():
@@ -7845,18 +7936,20 @@ class XlefViewer:
                 self.root.after(60, poll)
                 return
             dlg.destroy()
-            self.subtract_job = self.subtract_thread = None
-            n = len(job.kept)
-            self.status.config(text=(f"{'Added' if edit is None else 'Replaced'} \"{name}\" {'to' if edit is None else 'in'} {n} section{'s' * (n != 1)} in {seconds // 60}:{seconds % 60:02d}" if n else
-                                     "No channel added" if edit is None else "The channel was not replaced") + (" (stopped)" if job.cancel.is_set() else "")
-                                    + (f"; {had} skipped (already had a channel with this name)" if had else ""))
-            if job.failed:
-                messagebox.showerror(title, "The channel could not be added to these (what was written for them is deleted):\n\n"
-                                     + "\n".join(f"• {t.entry.name}: {err}" for t, err in job.failed[:12]), parent=self.root)
-            if job.left:
-                messagebox.showwarning(title, "The channel is replaced, but these files of its old version could not be deleted:\n\n"
-                                       + "\n".join(job.left[:12]), parent=self.root)
+            finished()
         poll()
+
+    def _shown_as(self, entry):
+        """Every ImageEntry of the same image as `entry` (more than one: its project was closed and opened again meanwhile)."""
+        key = os.path.normcase(entry.xlif_path)
+        return list({id(e): e for e in [*self.entries.values(), entry] if os.path.normcase(e.xlif_path or "") == key
+                     and (e.vsi or (None, None))[1] == (entry.vsi or (None, None))[1]}.values())
+
+    @staticmethod
+    def _same_made(a, b):
+        """Two Channel objects are the same channel made in this viewer."""
+        return (a.derived is not None and b.derived is not None and a.derived.get("id") == b.derived.get("id")
+                and a.derived["frames"] == b.derived["frames"])
 
     def _subtract_finished(self):
         """The sections whose new channel is made: listed in each one's .xlif, and shown. (Here, not in the job's thread: Save writes the same
@@ -7875,16 +7968,17 @@ class XlefViewer:
             ch = Channel(name, base.lut, t.max_value, base.black if black is None else black, base.white if white is None else white)
             ch.derived = t.info()
             try:
-                add_derived_channel(t.entry.xlif_path, ch)
+                if t.entry.czi:
+                    write_made_channels(t.entry, t.entry.channels + [ch])
+                else:
+                    add_derived_channel(t.entry.xlif_path, ch)
             except Exception as err:
                 channel_subtract.take_back(t)
                 job.failed.append((t, err))
                 continue
             job.kept.append(t)
-            key = os.path.normcase(t.entry.xlif_path)
-            for e in {id(e): e for e in [*self.entries.values(), t.entry] if os.path.normcase(e.xlif_path or "") == key}.values():
-                # (more than one: the project was closed and opened again meanwhile)
-                if any(c.derived is not None and c.derived["frames"] == ch.derived["frames"] for c in e.channels):
+            for e in self._shown_as(t.entry):
+                if any(self._same_made(c, ch) for c in e.channels):
                     continue
                 old = tuple(c.name for c in e.channels)
                 on = list(self.channels_on.get(old, ())) or [True] * len(old)
@@ -7900,22 +7994,25 @@ class XlefViewer:
         ch = Channel(name, was.lut, t.max_value, was.black if black is None else black, was.white if white is None else white)
         ch.derived = t.info()
         try:
-            replace_derived_channel(t.entry.xlif_path, i - len(t.entry.own_channels), ch)
+            if t.entry.czi:
+                write_made_channels(t.entry, t.entry.channels[:i] + [ch] + t.entry.channels[i + 1:])
+            else:
+                replace_derived_channel(t.entry.xlif_path, i - len(t.entry.own_channels), ch)
         except Exception as err:
             channel_subtract.take_back(t)
             job.failed.append((t, err))
             return
         job.kept.append(t)
-        key = os.path.normcase(t.entry.xlif_path)
-        frames = was.derived["frames"]
-        for e in {id(e): e for e in [*self.entries.values(), t.entry] if os.path.normcase(e.xlif_path or "") == key}.values():
-            if i >= len(e.channels) or e.channels[i].derived is None or e.channels[i].derived["frames"] != frames:
+        for e in self._shown_as(t.entry):
+            if i >= len(e.channels) or not self._same_made(e.channels[i], was):
                 continue
             old = tuple(c.name for c in e.channels)
             mine = copy.copy(ch)
 
             def change():
                 e.channels[i] = mine
+                if e.czi:
+                    return
                 for z in range(e.nz):
                     e.files.pop((z, i), None)
                 e.files.update({(z, i): f for z, f in mine.derived["frames"].items()})
@@ -7937,8 +8034,11 @@ class XlefViewer:
             kept.close()
         self.regions = [r for r in self.regions if r["entry"] is not e]
         self.unkept_previews.pop(e, None)
-        e.full_bytes = None
+        if not e.czi:                       # (nothing was written for it)
+            e.full_bytes = None
         change()
+        if e.czi:
+            _made_known(e)
         self.thumb_mask = {k: v for k, v in self.channels_on.items() if not all(v)}
         self._kept_changed()
         if shown:
@@ -7980,7 +8080,10 @@ class XlefViewer:
                       [("Remove channel", "go"), ("Cancel", None)]) != "go":
             return
         try:
-            remove_derived_channel(entry.xlif_path, [c for c in entry.channels if c.derived is not None].index(ch))
+            if entry.czi:
+                write_made_channels(entry, [c for c in entry.channels if c is not ch])
+            else:
+                remove_derived_channel(entry.xlif_path, [c for c in entry.channels if c.derived is not None].index(ch))
         except Exception as err:
             messagebox.showerror(title, f"It could not be removed: {err}", parent=self.root)
             return
@@ -8574,7 +8677,8 @@ class XlefViewer:
                        f"{size_text(need)} of disk space (the {kind} is {size_text(os.path.getsize(path))}) and {time_text}.\n\n"
                        + ("These are the .jpx's pictures: turned to fit the stack, and compressed with a little loss. For exact measurements of "
                           "brightness, use the original scans.\n\n" if kind == ".jpx" else "") +
-                       f"The {kind} itself is not changed. In the copy, new channels can be made (File > Subtract channels). Names, colors, "
+                       f"The {kind} itself is not changed. " + ("In the copy, new channels can be made (File > Subtract channels). " if kind == ".jpx" else
+                                                         "Channels made by subtraction become channels like the others. ") + "Names, colors, "
                        "contrast, flips, annotations and marked cells go along; the microscope's settings do not."
                        + (f"\n\n{outlines} ImageJ outline{'s' * (outlines != 1)} can't go along: LAS X's files have no place for them."
                           if outlines else "")
@@ -16271,7 +16375,7 @@ class LutChooser:
 PYRAMID_MENU = "Make pyramids for the selected experiment..."
 CHECK_MENU = "Check pyramids of the selected experiment..."
 SAVE_XLEF_MENU = "Save as .xlef..."
-SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef (to add channels)...", ".jpx": "Save as .xlef..."}
+SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef...", ".jpx": "Save as .xlef..."}
 XLEF_COPY_RATE = 100e6      # bytes/s copying a .lif to an .xlef beside it, for the estimate (measured 2026-11: ~110 MB/s on one hard disk)
 PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offered pyramids again when opened. You can still make them later by "
                      "right-clicking the experiment in the list, or from the File > Make pyramids menu.")

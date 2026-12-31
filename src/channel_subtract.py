@@ -13,7 +13,9 @@ nothing; only for a part of a pixel is it interpolated (Lanczos-3: a sinc tapere
 The new channel's pixels go into TIFFs of their own: full resolution beside the section's (<section>--sub01--z00.tif, uncompressed), and,
 if the section has a pyramid, a reduced copy per level beside that level's files, encoded as the level's own channels are. LAS X's files are
 not touched but for the section's .xlif, where the channel is listed in this viewer's own attachment (see xlef_viewer.add_derived_channel):
-LAS X itself doesn't show it. (A .jpx's sections all get it, in a new .jpx: see jpx_add_channel, which this window hands over to.)
+LAS X itself doesn't show it. (In a Zeiss .czi, which this viewer never changes, no pixels are written: only what the channel is made of
+is kept, beside the file, and its pixels are worked out as they are read. See Recipe, czi_reader.set_made and
+xlef_viewer.write_made_channels. A .jpx's sections all get it, in a new .jpx: see jpx_add_channel, which this window hands over to.)
 
 The viewer runs as __main__, so it is not imported here (that would load it a second time): its functions are reached through the module
 that the viewer object's class is from (_viewer_module)."""
@@ -25,6 +27,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import uuid
 from tkinter import ttk
 
 import numpy as np
@@ -173,8 +176,9 @@ def in_rows(part, h, rows=CHUNK):
         list(pool.map(lambda r: part(r, min(rows, h - r)), range(0, h, rows)))
 
 
-def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0), cancelled=lambda: False, progress=None):
-    """subtract() for whole planes (hundreds of MB), a few chunks of rows at a time. progress: told now and then how much is done (0-1)."""
+def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0), cancelled=lambda: False, progress=None, threads=True):
+    """subtract() for whole planes (hundreds of MB), a few chunks of rows at a time. progress: told now and then how much is done (0-1).
+    threads=False: all in this thread (for a small part, that is quicker)."""
     if base.shape != adjust.shape:
         raise ValueError(f"the two channels differ in size ({base.shape[1]} x {base.shape[0]} and {adjust.shape[1]} x {adjust.shape[0]})")
     out = np.empty(base.shape, np.dtype(base.dtype).newbyteorder("="))
@@ -192,6 +196,10 @@ def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0)
             with lock:
                 rows_done[0] += n
                 progress(rows_done[0] / base.shape[0])
+    if not threads:
+        for r in range(0, base.shape[0], 128):
+            part(r, min(128, base.shape[0] - r))
+        return out
     in_rows(part, base.shape[0], 128)       # (few rows: from a slow drive, several pieces are read at once before the first is done)
     return out
 
@@ -201,7 +209,7 @@ def why_not(entry):
     if getattr(entry, "copy_of", None):
         return "it is a copy from another project that isn't saved yet (save first)"
     if entry.czi:
-        return "it is in a .czi: save that as an .xlef first (File > Save as .xlef)"
+        return "it is a color photo" if entry.photo else None if len(entry.channels) > 1 else "it has only one channel"
     if entry.jpx:
         return None if len(entry.channels) > 1 else "it has only one channel"
     if entry.vsi or entry.tiff:
@@ -231,6 +239,8 @@ def files_why_not(entry, channels, is_online_only):
 
 def extra_bytes(entry):
     """About how much disk space the new channel of `entry` takes."""
+    if entry.czi:
+        return 0
     pixels = entry.width * entry.height * entry.nz
     return int(pixels * (2 if max(c.max_value for c in entry.channels) > 255 else 1) + (pixels / 3 if entry.pyramid else 0))
 
@@ -275,6 +285,25 @@ class Task:
                 "levels": {k: dict(lv["files"]) for k, lv in enumerate(self.levels)}}
 
 
+class Recipe(Task):
+    """The same for a scene of a .czi: nothing is written but what the channel is made of (see the notes at the top)."""
+
+    def __init__(self, xv, entry, base, adjust, amount, background=0.0, by_hand=False, replace=None, shift=(0, 0)):
+        self.by_hand, self.replace, self.shift = by_hand, replace, shift
+        self.xv, self.background = xv, background
+        self.entry, self.base, self.adjust, self.amount = entry, base, adjust, amount
+        self.max_value = entry.channels[base].max_value
+        self.frames, self.levels, self.id = {}, [], uuid.uuid4().hex
+
+    def info(self):
+        def source(i):                      # (a made channel goes in as its own recipe: it can then be changed or removed without this one)
+            made = self.entry.channels[i].derived
+            return i if made is None else made["recipe"]
+        recipe = {"base": source(self.base), "adjust": source(self.adjust), "amount": float(self.amount),
+                  "background": float(self.background), "shift": [float(s) for s in self.shift], "top": int(self.max_value)}
+        return {**super().info(), "id": self.id, "recipe": recipe}
+
+
 class Job:
     """Makes the files of `tasks`, one plane at a time (a plane of each of the two channels in memory). The section's metadata is not written
     here but by the viewer, in its own thread: each finished task is put in `finished`. cancel stops it (the files of the section being
@@ -308,7 +337,7 @@ class Job:
                 if t.background is None:
                     self.step = "estimating the background"
                     t.background = measure_background(t.xv, t.entry, t.adjust)
-                for z in range(t.entry.nz):
+                for z in range(t.entry.nz if t.frames else 0):
                     self.at = (k, z, t.entry.nz)
                     self._make_plane(t, z, before + z)
                     self.done = before + z + 1
@@ -321,6 +350,7 @@ class Job:
                 self.failed.append((t, e))
                 self.done = before + t.entry.nz
                 continue
+            self.done = before + t.entry.nz
             self.finished.put(t)
 
     def _write(self, path, a, progress=lambda part: None):
@@ -486,6 +516,8 @@ class SubtractDialog:
             base, adjust = map(plain.index, last)
             if made is None:
                 amount = viewer.subtract_amount
+        if made is not None and all(type(c) is int for c in map(made.get("recipe", {}).get, ("base", "adjust"))):
+            base, adjust = made["recipe"]["base"], made["recipe"]["adjust"]      # (a .czi's: known by number, whatever they are named now)
         choices = [n for i, n in enumerate(names) if i != edit]
         self.base, self.adjust = tk.StringVar(win, names[base]), tk.StringVar(win, names[adjust])
         ttk.Label(top, text="Base channel").pack(side=tk.LEFT)
@@ -915,9 +947,14 @@ class SubtractDialog:
         had = len(self.entries) - n if self.everywhere.get() else 0
         skips = (f"{had} of the {len(self.entries)} sections already ha{'s' if had == 1 else 've'} a channel with this name and will be "
                  "skipped. ") if had else ""
-        self.size_note.configure(text=skips if not n else skips + f"Writes about {self.xv.size_text(extra)} of new files. The original channels are not changed. "
-                                      f"The new channel{' is' if n == 1 else 's are'} for this viewer: LAS X doesn't show "
-                                      f"{'it' if n == 1 else 'them'}." + (" The old version's files are deleted." if self.edit is not None else ""))
+        if self.home.czi:
+            text = ("The .czi is not changed: these settings are kept in a small file beside it, and the channel is worked out from them "
+                    "whenever it is shown. It is for this viewer only: ZEN and other programs don't show it.")
+        else:
+            text = (f"Writes about {self.xv.size_text(extra)} of new files. The original channels are not changed. "
+                    f"The new channel{' is' if n == 1 else 's are'} for this viewer: LAS X doesn't show {'it' if n == 1 else 'them'}."
+                    + (" The old version's files are deleted." if self.edit is not None else ""))
+        self.size_note.configure(text=skips + text if n else skips)
 
     # --- the section on show, and its pixels
 

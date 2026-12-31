@@ -50,7 +50,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   of another, e.g. Cy5 minus 12% of AF555. A slider sets how much, with a preview that follows it and can be zoomed. Only what is above the other channel's background is taken
   away (estimated from the section, or picked by clicking on unlabelled tissue), so that the result isn't darkened. The arrow keys shift the other channel by a quarter pixel
   (or a whole one, if you choose "1 px"), where the two don't quite line up. It can be added to one
-  section, or with the same settings to all of a project's (those that have a channel of that name are skipped), with pyramids where they have them. Right-click the added channel's color swatch, above the contrast sliders, to edit or remove it. The original channels are not changed; LAS X doesn't show the new one.
+  section, or with the same settings to all of a project's (those that have a channel of that name are skipped), with pyramids where they have them. Right-click the added channel's color swatch, above the contrast sliders, to edit or remove it. The original channels are not changed; LAS X doesn't show the new one. In a Zeiss `.czi`, no new image is written: the channel is worked out as you look at it, and only this viewer shows it.
 - **Export a picture** (the Export button) of the channels visible, as PNG, JPEG, TIFF, or SVG with a vector scale bar: the
   whole image or the view on screen, at the resolution you choose, with or without a scale bar.
 - **Annotate**: see the measuring lines, arrows, shapes and text added in LAS X, and add or edit your own.
@@ -74,7 +74,7 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   To combine two experiments: open the first and use File > Save as to copy it into a new folder, open the second, drag its sections into place (Ctrl- or Shift-click selects several)
   in the list, choose Copy, then save. A section whose name is taken gets a number after it ("Section 1-2").
   Drag the "Sample Overview" image across too: the overview above the list is then the one of the slide that the selected section is on.
-- **Save back into LAS X's own files**, (`.lif`, `.czi` and `.jpx` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too. For a `.jpx`, pick which sections to copy, with or without the blank borders around them. File > Subtract channels on a `.jpx` writes a new `.jpx` with the subtracted channel added, or in place of the original one, for NeuroInfo.)
+- **Save back into LAS X's own files**, (`.lif`, `.czi` and `.jpx` files are read only: File > Save as .xlef copies one into an `.xlef` experiment, in which new channels can be made too. What you change in a `.czi`, subtracted channels too, is kept in a small file beside it, named like it and ending in `.edits.json`: if you rename or move the `.czi`, do the same with that file. For a `.jpx`, pick which sections to copy, with or without the blank borders around them. File > Subtract channels on a `.jpx` writes a new `.jpx` with the subtracted channel added, or in place of the original one, for NeuroInfo.)
 
 To open an experiment, use File > Open, or drag its `.xlef` file onto the window.
 

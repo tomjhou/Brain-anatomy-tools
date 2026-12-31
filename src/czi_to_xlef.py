@@ -8,6 +8,8 @@ and with reduced copies, made as the pixels go by (they are read once), just as 
 The pixels are the .czi's own values, a tile's over the one before it where they overlap (as they are shown: see czi_reader). The metadata
 is new, and says only what is known: size, pixel size, z step, and each channel's name (as its dye), color map, bit depth and contrast.
 
+A channel made by subtraction (only a recipe, in a .czi: see czi_reader.set_made) is written out as a channel like the others.
+
 A .jpx (NeuroInfo's or the Section Assembler's: see jpx_reader) likewise, each section an image: all of its canvas, or, trimmed, only the
 part that isn't blank (picture's crop; Job.crops says what was taken, as what is marked on the image has to move along). Its values are
 those of the .jpx, less what its compression added past the camera's highest."""
@@ -39,6 +41,7 @@ def picture(entry, trim=False):
     keep = (np.floor(np.min([p.min(axis=0) for p in marked], axis=0)), np.ceil(np.max([p.max(axis=0) for p in marked], axis=0))) if marked else None
     return types.SimpleNamespace(trim=trim, keep=keep, at=(0, 0), index=entry.vsi[1], name=entry.name, width=entry.width, height=entry.height, nz=entry.nz,
                                  pixel_um=entry.pixel_um, z_um=entry.z_um, dtype=np.dtype(entry.vsi_dtype),
+                                 made=[c.derived["recipe"] for c in entry.channels if c.derived is not None],
                                  channels=[types.SimpleNamespace(name=c.name, lut=c.lut, max_value=c.max_value, black=c.black, white=c.white)
                                            for c in entry.channels])
 
@@ -120,6 +123,8 @@ class Job(lif_to_xlef.Job):
         self._make_dir(self.folder)
         # (its own opening of the file, and memory of tiles: the viewer's stays quick for what is on screen)
         self.source = jpx_reader.Stack(self.lif_path) if jpx_reader.is_jpx(self.lif_path) else czi_reader.CziSlide(self.lif_path)
+        if isinstance(self.source, czi_reader.CziSlide):
+            self.source.made = {p.index: p.made for p in self.pictures}         # (as they were when this began)
         if isinstance(self.source, jpx_reader.Stack):
             for p in self.pictures:
                 self.check_cancelled()

@@ -3217,7 +3217,7 @@ def open_sequencing_dataset(ds):
     if raw is None:
         folder, asked = sequencing.location(), False
         if folder is None:
-            folder, asked = sequencing.ask_location(ds, sequencing.suggest_location(local_drives())), True
+            folder, asked = sequencing.ask_location(ds, sequencing.suggest_location(list_local_drives())), True
             if folder is None:
                 return None
             sequencing.set_location(folder)

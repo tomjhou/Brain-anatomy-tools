@@ -88,7 +88,7 @@ def set_location(folder):
 
 
 def suggest_location(drives):
-    """ABC_sequencing at the root of the local drive with the most room (`drives`: (root, free bytes, size), see local_drives), unless one is there already."""
+    """ABC_sequencing at the root of the local drive with the most room (`drives`: (root, free bytes, size), see list_local_drives), unless one is there already."""
     for root, _free, _size in drives:
         if (Path(root) / FOLDER_NAME / "metadata").is_dir():
             return Path(root) / FOLDER_NAME

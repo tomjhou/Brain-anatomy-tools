@@ -15025,8 +15025,6 @@ class XlefViewer:
                 menu.add_command(label=f"Check pyramids of {self.projects[pid]['name']}...", command=lambda: self.check_pyramids(pid))
             if self._is_xlef_project(pid) and self.xlef_job is None:
                 menu.add_command(label=f"Save project {self.projects[pid]['name']} as...", command=lambda: self.save_project_as(pid))
-            if self._xlef_source(pid) and self.xlef_job is None:
-                menu.add_command(label=SAVE_XLEF_LABELS[self._xlef_source(pid)], command=lambda: self.save_as_xlef(pid))
             add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid], behind=True),
                            bool(self._unsaved_names(pid)))
             menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
@@ -15085,6 +15083,9 @@ class XlefViewer:
         if path:
             menu.add_command(label="Copy path", command=lambda: self.copy_path(path))
         menu.add_command(label="Properties", command=lambda: self.show_properties(item))
+        if pid in self.projects and self._xlef_source(pid) and self.xlef_job is None:       # (last: seldom needed, now that a .czi or .jpx can
+            menu.add_separator()                                                            # get new channels without it)
+            menu.add_command(label=SAVE_XLEF_LABELS[self._xlef_source(pid)], command=lambda: self.save_as_xlef(pid))
         try:
             menu.tk_popup(int(x_root), int(y_root))
         finally:

@@ -8108,6 +8108,7 @@ class XlefViewer:
             return
         me = sys.modules[__name__]
         try:
+            ready.sort(key=lambda e: self.img is None or self.img.entry is not e)       # (the section on show first: its new picture is waited for)
             tasks = [channel_subtract.Recipe(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2],
                                              shifts.get(id(e), (0, 0)), grows.get(id(e), (0, 0)) if e.czi else (0, 0)) for e in ready]
             lost = [t for t in tasks if None in t.sources]
@@ -8127,6 +8128,7 @@ class XlefViewer:
         def finished():
             seconds = int(time.monotonic() - started)
             self.subtract_job = self.subtract_thread = None
+            self._show_working("")
             n, new = len(job.kept), sum(t.replace is None for t in job.kept)
             did = " and ".join(f"{word} {k} section{'s' * (k != 1)}" for word, k in (("replaced in", n - new), ("added to", new)) if k)
             self.status.config(text=(f"\"{name}\" {did} in {seconds // 60}:{seconds % 60:02d}" if n else
@@ -8138,10 +8140,23 @@ class XlefViewer:
             if job.left:
                 messagebox.showwarning(title, "The channel is replaced, but these files of its old version could not be deleted:\n\n"
                                        + "\n".join(job.left[:12]), parent=self.root)
-        if all(t.background is not None for t in tasks):       # (nothing to work out, so no window)
-            job.run()
-            self._subtract_finished()
-            finished()
+        if all(t.background is not None for t in tasks):       # (nothing to work out, so no window; but the files take a while on a network drive)
+            self.subtract_thread = threading.Thread(target=job.run, daemon=True)
+            self.subtract_thread.start()
+            self.subtract_thread.join()
+
+            def next_section():
+                """One section's files at a time, so that the window answers in between (a .czi's are written all at once)."""
+                if self.subtract_job is not job:            # (the app is closing: it has done the rest)
+                    return
+                left = job.finished.qsize()
+                self._show_working("Working..." + (f" (section {len(tasks) - left + 1} of {len(tasks)})" if len(tasks) > 1 and not ready[0].czi else ""))
+                self._subtract_finished(one=True)
+                if job.finished.empty():
+                    finished()
+                else:
+                    self.root.after(10, next_section)
+            next_section()
             return
         self.subtract_thread = threading.Thread(target=job.run, daemon=True)
         dlg = tk.Toplevel(self.root)
@@ -8189,8 +8204,17 @@ class XlefViewer:
         return (a.derived is not None and b.derived is not None and a.derived.get("id") == b.derived.get("id")
                 and a.derived["frames"] == b.derived["frames"])
 
-    def _subtract_finished(self):
-        """The sections whose new channel is made: listed in each one's .xlif, and shown. (Here, not in the job's thread: Save writes the same
+    def _show_working(self, text):
+        """`text` over the image, on the screen at once, before something that the window can't answer during; "": taken away."""
+        def draw():
+            self.canvas.delete("working")
+            if text:
+                self._draw_words(text, "working")
+        self._each_canvas(draw)
+        self.root.update_idletasks()
+
+    def _subtract_finished(self, one=False):
+        """one: only the next section of them (a .czi's: all). The sections whose new channel is made: listed in each one's .xlif, and shown. (Here, not in the job's thread: Save writes the same
         files. Written at once, unlike edits.)"""
         job = self.subtract_job
         name, black, white = job.look
@@ -8201,6 +8225,8 @@ class XlefViewer:
             ch = Channel(name, base.lut, t.max_value, base.black if black is None else black, base.white if white is None else white)
             ch.derived = t.info()
             ready.append((t, ch))
+            if one and not t.entry.czi:
+                break
         in_czi = [(t, ch) for t, ch in ready if t.entry.czi]
         if in_czi:                          # (all in one file: written once)
             try:
@@ -8315,6 +8341,7 @@ class XlefViewer:
                       f"{ch.derived['adjust']}) from {entry.name}?\n\n{f'Its files {where}. ' if files else ''}The original channels stay as they are.{shared}",
                       [("Remove channel", "go"), ("Cancel", None)]) != "go":
             return
+        self._show_working("Working...")
         try:
             if entry.czi:
                 write_made_channels([(entry, [c for c in entry.channels if c is not ch])])
@@ -8322,6 +8349,7 @@ class XlefViewer:
                 made = [c for c in entry.channels if c.derived is not None]
                 remove_derived_channel(entry.xlif_path, made.index(ch), len(made))
         except Exception as err:
+            self._show_working("")
             messagebox.showerror(title, f"It could not be removed: {err}", parent=self.root)
             return
 
@@ -10184,7 +10212,7 @@ class XlefViewer:
         name = self.projects[pid]["name"] if pid in self.projects else "the project"
         return ("\n\nThis section has no pyramid (the small copies that the list's thumbnail and the zoomed-out view are made from, "
                 "without downloading the full image). Once its files are downloaded, you can make one: right-click on the project "
-                f"and choose \"Make pyramids for {name}...\" (it makes a copy of the project, {name}{xlef_pyramids.SUFFIX}.xlef, "
+                f"and choose \"Make pyramids...\" (it makes a copy of the project, {name}{xlef_pyramids.SUFFIX}.xlef, "
                 "to open instead from then on).")
 
     def _files_to_ask(self, entry):
@@ -13106,10 +13134,15 @@ class XlefViewer:
                 if (self.z, self.panel_channels[here]) in self.img.overviews:
                     return
                 note = "Pending..."
+        self._draw_words(note, "loadnote")
+
+    def _draw_words(self, text, tag):
+        """Words in a box in the middle of the canvas, over the picture."""
+        c = self.canvas
         cw, ch = self.screen_size()
-        t = c.create_text(cw / 2, ch / 2, text=note, fill="#e0e0e0", font=("Segoe UI", 16), tags="loadnote")
+        t = c.create_text(cw / 2, ch / 2, text=text, fill="#e0e0e0", font=("Segoe UI", 16), tags=tag)
         x0, y0, x1, y1 = c.bbox(t)
-        c.tag_lower(c.create_rectangle(x0 - 14, y0 - 8, x1 + 14, y1 + 8, fill="#202020", outline="#606060", tags="loadnote"), t)
+        c.tag_lower(c.create_rectangle(x0 - 14, y0 - 8, x1 + 14, y1 + 8, fill="#202020", outline="#606060", tags=tag), t)
 
     # --- annotations: showing and editing (saved into the image's .xlif only by the Save button)
 

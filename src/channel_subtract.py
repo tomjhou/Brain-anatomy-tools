@@ -7,15 +7,14 @@ channels don't quite lie on each other. It is always the original that is shifte
 nothing; only for a part of a pixel is it interpolated (Lanczos-3: a sinc tapered to 6 pixels, which blurs much less than a linear one).
 
     why_not(entry)          None if a section can get such a channel, else the reason
-    Job                     makes the new channel's files for one or more sections, in a thread
+    Job                     works out what the new channel needs for one or more sections, in a thread
     SubtractDialog          the window that picks the channels and the amount, with a preview that can be zoomed
 
-The new channel's pixels go into TIFFs of their own: full resolution beside the section's (<section>--sub01--z00.tif, uncompressed), and,
-if the section has a pyramid, a reduced copy per level beside that level's files, encoded as the level's own channels are. LAS X's files are
-not touched but for the section's .xlif, where the channel is listed in this viewer's own attachment (see xlef_viewer.add_derived_channel):
-LAS X itself doesn't show it. (In a Zeiss .czi, which this viewer never changes, no pixels are written: only what the channel is made of
-is kept, beside the file, and its pixels are worked out as they are read. See Recipe, czi_reader.set_made and
-xlef_viewer.write_made_channels. A .jpx's sections all get it, in a new .jpx: see jpx_add_channel, which this window hands over to.)
+No pixels are written: only what the channel is made of is kept (its recipe: see czi_reader.set_made), in this viewer's own attachment in the
+section's .xlif (see xlef_viewer.add_derived_channel), or beside a Zeiss .czi, which this viewer never changes (xlef_viewer.write_made_channels).
+Its pixels are worked out as they are read (xlef_viewer.MadePlane, czi_reader), from the pyramid's reduced copies too. LAS X and ZEN don't show it.
+A .jpx's sections all get it, in a new .jpx: see jpx_add_channel, which this window hands over to. (Before 2027, an .xlef's channels were
+written out as TIFFs, <section>--sub01--z00.tif, and a reduced copy per pyramid level. Those are still read; ConvertJob replaces them.)
 
 The viewer runs as __main__, so it is not imported here (that would load it a second time): its functions are reached through the module
 that the viewer object's class is from (_viewer_module)."""
@@ -31,12 +30,9 @@ import uuid
 from tkinter import ttk
 
 import numpy as np
-import tifffile
 from PIL import Image, ImageTk
 
-import safe_replace
 import tile_match
-import xlef_pyramids
 from modal_window import hold_input
 
 MAX_AMOUNT = 2.0            # the slider's end: 200% of the adjustment channel (more can be typed)
@@ -48,6 +44,7 @@ MIN_ZOOM_OUT, MAX_ZOOM = 0.8, 16.0      # x the fit's zoom; screen pixels per im
 MAX_SHIFT = 500             # pixels the adjustment channel can be shifted, each way
 FINE_SHIFT = 0.25           # pixels: its smallest step
 CHUNK = 512                 # rows subtracted at once
+MAX_DIFFERENCE = 1          # pixel values that a channel written out as files may be from what its recipe gives (its settings were kept rounded)
 WORKERS = 4
 
 
@@ -267,188 +264,163 @@ def files_why_not(entry, channels, is_online_only):
     return None
 
 
-def extra_bytes(entry):
-    """About how much disk space the new channel of `entry` takes."""
-    if entry.czi:
-        return 0
-    pixels = entry.width * entry.height * entry.nz
-    return int(pixels * (2 if max(c.max_value for c in entry.channels) > 255 else 1) + (pixels / 3 if entry.pyramid else 0))
+def _some_rows(h, n=24):
+    """n rows spread over a height of h."""
+    return sorted({int((k + 0.5) * h / n) for k in range(n)})
 
 
-class Task:
-    """One section's new channel, worked out in the viewer's thread: what to read, and where to write."""
-
-    def __init__(self, xv, entry, base, adjust, amount, background=0.0, by_hand=False, replace=None, shift=(0, 0)):
-        """background: the adjustment channel's, or None to estimate it when the section's turn comes; by_hand: it was picked or typed.
-        replace: the number of the added channel that the new one takes the place of (None: it is one more). shift: (x, y) pixels the adjustment channel is moved by."""
-        self.by_hand, self.replace, self.shift = by_hand, replace, shift
-        self.xv, self.background = xv, background
-        self.entry, self.base, self.adjust, self.amount = entry, base, adjust, amount
-        self.max_value = entry.channels[base].max_value
-        meta = os.path.dirname(entry.xlif_path)
-        home = os.path.dirname(meta) if os.path.basename(meta).lower() == "metadata" else meta
-        stem = os.path.splitext(os.path.basename(entry.xlif_path))[0]
-        levels = [lv for _, lv in xv.pyramid_levels(entry) if lv.files.get((0, 0))]
-        k = 1
-        while True:
-            self.frames = {z: os.path.join(home, f"{stem}--sub{k:02d}--z{z:02d}.tif") for z in range(entry.nz)}
-            self.levels = [{"size": (lv.width, lv.height),
-                            "files": {z: os.path.join(os.path.dirname(lv.files[(0, 0)]),
-                                                      f"{os.path.splitext(os.path.basename(lv.xlif_path))[0]}--sub{k:02d}--z{z:02d}.tif")
-                                      for z in range(entry.nz)}} for lv in levels]
-            if not any(os.path.exists(f) for f in self.all_files()):
-                break
-            k += 1
-        # The levels are encoded with the gamma the viewer decodes this section's levels with.
-        gamma = xlef_pyramids.gamma_for(self.max_value, xv.pyramid_made_here(entry))
-        v = np.minimum(np.arange(65536), self.max_value) / self.max_value
-        self.table = np.rint(255 * v ** (1 / gamma)).astype(np.uint8)
-
-    def all_files(self):
-        return list(self.frames.values()) + [f for lv in self.levels for f in lv["files"].values()]
-
-    def info(self):
-        """What the .xlif says of the channel's files (see xlef_viewer.Channel.derived)."""
-        ch = self.entry.channels
-        return {"base": ch[self.base].name, "adjust": ch[self.adjust].name, "amount": self.amount, "background": self.background, "by_hand": self.by_hand, "shift": self.shift,
-                "date": time.strftime("%Y-%m-%d %H:%M"), "frames": dict(self.frames),
-                "levels": {k: dict(lv["files"]) for k, lv in enumerate(self.levels)}}
+def written_differs(xv, entry, i, recipe, quick=False, progress=None, cancelled=lambda: False):
+    """How far entry's channel number i, written out as files, is from what `recipe` gives: the largest difference of any pixel (quick: of
+    some rows, if they can be read alone)."""
+    worst = 0
+    for z in range(entry.nz):
+        made = xv.MadePlane(entry, recipe, z)
+        f, shape = entry.files[(z, i)], made.shape
+        layout = xv.raw_layout(f, entry.pages.get((z, i)), shape)
+        if quick and layout is not None and made.layout(shape) is not None:
+            a, b = made.reader(), xv._RowReader(f, layout[0], layout[1], entry.width, layout[2])
+            try:
+                pairs = [(a.row(r, 0, entry.width, 1), b.row(r, 0, entry.width, 1)) for r in _some_rows(entry.height)]
+            finally:
+                a.close()
+                b.close()
+        else:
+            tell = None if progress is None else lambda part, z=z: progress((z + 0.8 * part) / entry.nz)
+            new, old = made.whole(tell, cancelled), xv.read_plane_whole(entry, z, i)
+            if new.shape != old.shape:
+                return float("inf")
+            pairs = ((new[r:r + CHUNK], old[r:r + CHUNK]) for r in range(0, entry.height, CHUNK))
+        for a, b in pairs:
+            if cancelled():
+                raise Cancelled()
+            worst = max(worst, int(np.abs(a.astype(np.int32) - b).max(initial=0)))
+        if progress is not None:
+            progress((z + 1) / entry.nz)
+    return worst
 
 
-class Recipe(Task):
-    """The same for a scene of a .czi: nothing is written but what the channel is made of (see the notes at the top)."""
+def recipe_of(xv, entry, i):
+    """The recipe of entry's channel number i, made in this viewer. One that was written out as files kept its settings and the names of the two
+    channels: the channels with these names now are tried, and the recipe is only taken if it gives some rows of the files. None if
+    there is none that does (a channel was renamed since, a file is missing, ...)."""
+    d = entry.channels[i].derived
+    if "recipe" in d:
+        return d["recipe"]
+    if "found_recipe" in d:
+        return d["found_recipe"]
+
+    def named(name):
+        out = []
+        for k, c in enumerate(entry.channels[:i]):
+            if name in (c.name, c.saved_name):
+                r = k if c.derived is None else recipe_of(xv, entry, k)
+                if r is not None:
+                    out.append(r)
+        return out
+    for base in named(d["base"]):
+        for adjust in named(d["adjust"]):
+            r = {"base": base, "adjust": adjust, "amount": float(d["amount"]), "background": float(d["background"]),
+                 "shift": [float(v) for v in d["shift"]], "top": int(entry.channels[i].max_value)}
+            try:
+                if written_differs(xv, entry, i, r, quick=True) <= MAX_DIFFERENCE:
+                    d["found_recipe"] = r
+                    return r
+            except (KeyError, OSError, ValueError):
+                pass
+    return None
+
+
+class Recipe:
+    """One section's new channel, worked out in the viewer's thread: what it is made of."""
 
     def __init__(self, xv, entry, base, adjust, amount, background=0.0, by_hand=False, replace=None, shift=(0, 0), grow=(0, 0)):
+        """background: the adjustment channel's, or None to estimate it when the section's turn comes; by_hand: it was picked or typed.
+        replace: the number of the added channel that the new one takes the place of (None: it is one more). shift: (x, y) pixels the
+        adjustment channel is moved by; grow: how that changes within a tile (a .czi's: see tile_match)."""
         self.by_hand, self.replace, self.shift, self.grow = by_hand, replace, shift, grow
         self.xv, self.background = xv, background
         self.entry, self.base, self.adjust, self.amount = entry, base, adjust, amount
         self.max_value = entry.channels[base].max_value
-        self.frames, self.levels, self.id = {}, [], uuid.uuid4().hex
+        self.id = uuid.uuid4().hex
+        # (a made channel goes in as its own recipe: it can then be changed or removed without this one)
+        self.sources = [i if entry.channels[i].derived is None else recipe_of(xv, entry, i) for i in (base, adjust)]
 
     def info(self):
-        def source(i):                      # (a made channel goes in as its own recipe: it can then be changed or removed without this one)
-            made = self.entry.channels[i].derived
-            return i if made is None else made["recipe"]
-        recipe = {"base": source(self.base), "adjust": source(self.adjust), "amount": float(self.amount),
+        """What is kept of the channel (see xlef_viewer.Channel.derived)."""
+        ch = self.entry.channels
+        recipe = {"base": self.sources[0], "adjust": self.sources[1], "amount": float(self.amount),
                   "background": float(self.background), "shift": [float(s) for s in self.shift], "top": int(self.max_value)}
         if any(self.grow):
             recipe["grow"] = [float(g) for g in self.grow]
-        return {**super().info(), "id": self.id, "recipe": recipe}
+        return {"base": ch[self.base].name, "adjust": ch[self.adjust].name, "amount": self.amount, "background": self.background,
+                "by_hand": self.by_hand, "shift": self.shift, "date": time.strftime("%Y-%m-%d %H:%M"), "frames": {}, "levels": {},
+                "id": self.id, "recipe": recipe}
 
 
 class Job:
-    """Makes the files of `tasks`, one plane at a time (a plane of each of the two channels in memory). The section's metadata is not written
-    here but by the viewer, in its own thread: each finished task is put in `finished`. cancel stops it (the files of the section being
-    made are deleted; the sections finished before stay). failed: [(task, error)]; a section that fails doesn't stop the others.
-    done: how many of the `total` planes are made, the one at work counted in part, by these shares of its time."""
+    """Works out what is still to be known for `tasks` (Recipes): the backgrounds that weren't picked. The section's metadata is not written
+    here but by the viewer, in its own thread: each finished task is put in `finished`. cancel stops it (the sections finished before
+    stay). failed: [(task, error)]; a section that fails doesn't stop the others. done: how many of the `total` sections are."""
 
-    READ, SUBTRACT, WRITE, LEVEL = 0.35, 0.55, 0.8, 0.95       # how far a plane is once it is read, ..., its first pyramid level made
-
-    def __init__(self, tasks, read_plane):
-        self.tasks, self.read_plane = tasks, read_plane
+    def __init__(self, tasks):
+        self.tasks = tasks
         self.cancel = threading.Event()
         self.finished = queue.Queue()
         self.failed = []
-        self.done, self.total = 0, sum(t.entry.nz for t in tasks)
-        self.name = self.step = ""
-        self.at = (0, 0, 1)                 # (the section at work: which one, its plane, of how many)
+        self.done, self.total = 0, len(tasks)
 
     def where(self):
         """What is being done, in words."""
-        k, z, nz = self.at
-        return (self.name + (f" (section {k + 1} of {len(self.tasks)})" if len(self.tasks) > 1 else "")
-                + (f", plane {z + 1} of {nz}" if nz > 1 else "") + (f": {self.step}" if self.step else "")) or "Starting"
+        k = min(self.done, self.total - 1)
+        return self.tasks[k].entry.name + (f" (section {k + 1} of {self.total})" if self.total > 1 else "") + ": estimating the background"
 
     def run(self):
-        for k, t in enumerate(self.tasks):
+        for t in self.tasks:
             if self.cancel.is_set():
                 return
-            self.name, self.at = t.entry.name, (k, 0, t.entry.nz)
-            before = self.done
             try:
                 if t.background is None:
-                    self.step = "estimating the background"
                     t.background = measure_background(t.xv, t.entry, t.adjust)
-                for z in range(t.entry.nz if t.frames else 0):
-                    self.at = (k, z, t.entry.nz)
-                    self._make_plane(t, z, before + z)
-                    self.done = before + z + 1
-                if self.cancel.is_set():
-                    raise Cancelled()
-            except BaseException as e:
-                take_back(t)
-                if isinstance(e, Cancelled):
-                    return
+                self.finished.put(t)
+            except Exception as e:
                 self.failed.append((t, e))
-                self.done = before + t.entry.nz
-                continue
-            self.done = before + t.entry.nz
-            self.finished.put(t)
+            self.done += 1
 
-    def _write(self, path, a, progress=lambda part: None):
-        if self.cancel.is_set():
-            raise Cancelled()
 
-        def bands():
-            for r in range(0, a.shape[0], CHUNK):
-                yield a[r:r + CHUNK]
-                progress(min(r + CHUNK, a.shape[0]) / a.shape[0])       # (the band is written)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".part"
-        try:
-            # (uncompressed: rows are read straight from the file)
-            tifffile.imwrite(tmp, bands(), shape=a.shape, dtype=a.dtype, photometric="minisblack", metadata=None, rowsperstrip=CHUNK)
-            safe_replace.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+class ConvertJob:
+    """Checks, in a thread, that added channels written out as files (todo: [(entry, channel's number)]) are the same when worked out: each good
+    one is put in `finished` as (entry, number, recipe), for the viewer to list so; no file is changed or deleted here. failed: [(entry,
+    number, why not)]."""
 
-    def _make_plane(self, t, z, before):
-        """before: how many planes were made before this one."""
-        def stage(step, start, end):
-            """A stage's progress(part), as a part of the plane's."""
-            self.step, self.done = step, max(self.done, before + start)
+    def __init__(self, xv, todo):
+        self.xv, self.todo, self.tasks = xv, todo, []
+        self.cancel, self.finished, self.failed = threading.Event(), queue.Queue(), []
+        self.done, self.total = 0.0, len(todo)
 
-            def progress(part):
+    def where(self):
+        k = min(int(self.done), self.total - 1)
+        e, i = self.todo[k]
+        return f"{e.name}: checking \"{e.channels[i].saved_name}\"" + (f" ({k + 1} of {self.total})" if self.total > 1 else "")
+
+    def run(self):
+        for k, (e, i) in enumerate(self.todo):
+            def tell(part, k=k):
+                self.done = k + min(part, 0.99)
+            try:
                 if self.cancel.is_set():
-                    raise Cancelled()
-                self.done = max(self.done, before + start + (end - start) * part)
-            return progress
-        tell, read = stage("reading", 0, self.READ), {}
-
-        def read_channel(c):
-            def progress(part):
-                read[c] = part
-                tell(sum(list(read.values())) / 2)
-            return self.read_plane(t.entry, z, c, progress)
-        with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            base, adjust = pool.map(read_channel, (t.base, t.adjust))
-        # (uncompressed files are memory maps, not read yet: they are as the rows are subtracted, which then takes most of the time)
-        tell = stage("subtracting" if read else "reading and subtracting", self.READ if read else 0, self.SUBTRACT)
-        plane = subtract_plane(base, adjust, t.amount, t.background, t.max_value, t.shift, self.cancel.is_set, tell)
-        del base, adjust
-        self._write(t.frames[z], plane, stage("writing", self.SUBTRACT, self.WRITE if t.levels else 1))
-        tell = stage("making its pyramid", self.WRITE, self.LEVEL) if t.levels else None
-        level, size = None, (plane.shape[1], plane.shape[0])
-        for lv in t.levels:
-            half = (size[0] // 2, size[1] // 2)
-            if lv["size"] == half and level is None:
-                level = xlef_pyramids.first_level(plane, half, t.table, tell)
-            elif lv["size"] == half:
-                level = xlef_pyramids.next_level(level, half)
-            else:                           # (a level that isn't half the one before)
-                level = np.asarray(Image.fromarray(t.table[plane] if level is None else level).resize(lv["size"], Image.BOX))
-            size = lv["size"]
-            self._write(lv["files"][z], level)
-
-
-def take_back(task):
-    """Delete what was written for a task (its files are all new: see Task)."""
-    for f in task.all_files():
-        try:
-            os.remove(f)
-        except OSError:
-            pass
+                    return
+                r = recipe_of(self.xv, e, i)
+                if r is None:
+                    raise ValueError("it can't be told what it is made of (was a channel renamed since?)")
+                far = written_differs(self.xv, e, i, r, progress=tell, cancelled=self.cancel.is_set)
+                if far > MAX_DIFFERENCE:
+                    raise ValueError(f"worked out, it differs from its files by up to {far}")
+                self.finished.put((e, i, r))
+            except Cancelled:
+                return
+            except Exception as err:
+                self.failed.append((e, i, err))
+            self.done = k + 1
 
 
 def amount_at(pos):
@@ -1096,7 +1068,7 @@ class SubtractDialog:
                                           "place for it.")
             return
         targets = self._targets()
-        n, extra = len(targets), sum(map(extra_bytes, targets))
+        n = len(targets)
         had = len(self.entries) - n if self.everywhere.get() else 0
         ask = had and any(self._has_name(e) and self._replaceable(e) is not None for e in self.entries)
         skips = (f"{had} of the {len(self.entries)} sections already ha{'s' if had == 1 else 've'} a channel with this name"
@@ -1105,9 +1077,9 @@ class SubtractDialog:
             text = ("The .czi is not changed: these settings are kept in a small file beside it, and the channel is worked out from them "
                     "whenever it is shown. It is for this viewer only: ZEN and other programs don't show it.")
         else:
-            text = (f"Writes about {self.xv.size_text(extra)} of new files. The original channels are not changed. "
+            text = (f"No new images are written: the channel is worked out from the original ones whenever it is shown, and they are not changed. "
                     f"The new channel{' is' if n == 1 else 's are'} for this viewer: LAS X doesn't show {'it' if n == 1 else 'them'}."
-                    + (" The old version's files are deleted." if self.edit is not None else ""))
+                    + (" The old version's files, if it has any, are deleted." if self.edit is not None else ""))
         self.size_note.configure(text=skips + text if n else skips)
 
     # --- the section on show, and its pixels

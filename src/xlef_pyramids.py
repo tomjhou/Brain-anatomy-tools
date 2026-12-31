@@ -93,6 +93,15 @@ def project_files(project_path):
     return base + ".xlef", base
 
 
+def filed_channels(entry):
+    """The channels that go into `entry`'s pyramid: all but those at the end that the viewer works out from the others, from the reduced copies
+    too (see xlef_viewer.MadePlane)."""
+    n = len(entry.channels)
+    while n and "recipe" in (getattr(entry.channels[n - 1], "derived", None) or {}):
+        n -= 1
+    return entry.channels[:n]
+
+
 def level_sizes(width, height):
     """(width, height) of each pyramid level: half, a quarter, ... of the image, rounded down (as LAS X's are), while the longest side
     is at least SMALLEST (the first level always)."""
@@ -134,8 +143,8 @@ def estimate(entries):
     """(planes to make, extra bytes on disk, rough seconds) for these ImageEntries: each plane gives levels of 1/4, 1/16, ... of its
     pixels, one byte each. The time is a guess (measured 2026-11: a compressed plane of 231 million pixels took 2.8 s in one thread, 84 million
     pixels/s; three at a time, say 160 million)."""
-    planes = sum(e.nz * len(e.channels) for e in entries)
-    pixels = sum(e.width * e.height * e.nz * len(e.channels) for e in entries)
+    planes = sum(e.nz * len(filed_channels(e)) for e in entries)
+    pixels = sum(e.width * e.height * e.nz * len(filed_channels(e)) for e in entries)
     return planes, int(pixels / 3), pixels / 160e6
 
 
@@ -348,14 +357,14 @@ class Job:
     def _level_xlif(self, entry, k, size, text, nxt):
         """The .xlif of level k of `entry` (text: the image's own .xlif, for its physical lengths)."""
         w, h = size
-        nz, nch = entry.nz, len(entry.channels)
+        nz, nch = entry.nz, len(filed_channels(entry))
         lengths = _lengths(text)
         (lx, ux), (ly, uy) = lengths.get("1", ("0", "m")), lengths.get("2", ("0", "m"))
         name = self._level_name(entry, k)
         chans = "".join(
             f'          <ChannelDescription DataType="0" ChannelTag="0" Resolution="8" NameOfMeasuredQuantity="" Min="0.000000e+00" '
             f'Max="2.550000e+02" Unit="" LUTName="{_attr(ch.lut)}" IsLUTInverted="0" BytesInc="{c * w * h * nz}" BitInc="0" />\n'
-            for c, ch in enumerate(entry.channels))
+            for c, ch in enumerate(filed_channels(entry)))
         dims = (f'          <DimensionDescription DimID="1" NumberOfElements="{w}" Origin="0.000000e+00" Length="{lx}" Unit="{ux}" '
                 f'BitInc="0" BytesInc="1" />\n'
                 f'          <DimensionDescription DimID="2" NumberOfElements="{h}" Origin="0.000000e+00" Length="{ly}" Unit="{uy}" '
@@ -432,12 +441,12 @@ class Job:
     def _make_all_planes(self):
         """Every level of every plane of the entries, LEVEL_WORKERS planes at a time."""
         jobs = []
-        self.total = sum(e.nz * len(e.channels) for e in self.entries)
+        self.total = sum(e.nz * len(filed_channels(e)) for e in self.entries)
         with concurrent.futures.ThreadPoolExecutor(max_workers=LEVEL_WORKERS) as pool:
             for e in self.entries:
                 sizes = level_sizes(e.width, e.height)
                 table = _gamma_table(max(c.max_value for c in e.channels))
-                jobs += [pool.submit(self._make_plane, e, z, c, table, sizes) for c in range(len(e.channels)) for z in range(e.nz)]
+                jobs += [pool.submit(self._make_plane, e, z, c, table, sizes) for c in range(len(filed_channels(e))) for z in range(e.nz)]
             try:
                 for j in concurrent.futures.as_completed(jobs):
                     j.result()

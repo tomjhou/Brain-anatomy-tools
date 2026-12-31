@@ -646,7 +646,7 @@ class CellsTab(ttk.Frame):
                 ] if on is not None or self.dimmest else []
         if not todo:
             return
-        if any(self.v.is_online_only(f) for f in {e.files.get((c.z, c.ch)) for c in todo} - {None}):
+        if any(self.v.is_online_only(f) for f in {f for c in todo for f in e.plane_files(c.z, c.ch)}):
             self.level_error = "Brightness not measured: some of the image's files are online-only in OneDrive."
             return
         stop, read = threading.Event(), self.v.read_plane_whole
@@ -1611,7 +1611,7 @@ class CellsTab(ttk.Frame):
         if not e.pixel_um:
             self.say("This image has no pixel size, so there is no telling how large a cell is in it.")
             return None
-        files = {e.files.get((z, ch)) for z in planes for ch in self.chs} - {None}
+        files = {f for z in planes for ch in self.chs for f in e.plane_files(z, ch)}
         away = sum(self.v.is_online_only(f) for f in files)
         if away:
             self.say(f"{away} of the files needed are online-only in OneDrive. Download them first: right-click the image in the list > Download "
@@ -1727,7 +1727,7 @@ class CellsTab(ttk.Frame):
         if self.job is not None:
             return
         chs, groups = self.chs, list(self._groups())
-        files = {e.files.get((z, c)) for g in groups for z in [g[0].z] for c in chs} - {None}
+        files = {f for g in groups for c in chs for f in e.plane_files(g[0].z, c)}
         if not groups:
             self.say("No cells found.")
             return

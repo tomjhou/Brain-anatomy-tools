@@ -625,7 +625,8 @@ class Channel:
         self.setting = None      # which of LAS X's settings it was taken with (0: the first), when the file says (see channel_settings)
         self.light = None        # (light x exposure time x gain it was taken with, what else must be the same to compare that): see channel_light
         self.derived = None      # for a channel made in this viewer (see derived_channels), after LAS X's own: {"base", "adjust" (channel
-                                 # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}; in a .czi, no files but "recipe" (see czi_reader.set_made) and "id"
+                                 # names), "amount", "background" (the adjust channel's), "by_hand" (was it picked), "shift" (x, y), "date", "frames": {z: TIFF}, "levels": {pyramid level: {z: TIFF}}}; no files but "recipe" (what it is made of: see czi_reader.set_made
+                                 # and MadePlane) and "id", unless it was made before 2027, when an .xlef's were written out
 
     @property
     def color(self):
@@ -649,7 +650,8 @@ class ImageEntry:
         self.warning = None      # something to check in what was read from its metadata (see las_x_settings), shown when it opens
         self.pyramid = None      # .xlif of LAS X's first reduced copy (_pmd_0), if it made a pyramid; each level names the next
         self.full_bytes = None   # its channel TIFFs' size on disk (bytes), once measured (see XlefViewer._measure_sizes)
-        self.pages = {}          # (z, c) -> page of its file, when the channels are the pages of one OME-TIFF (see _ome_pages), or a
+        self.pages = {}          # (z, c) -> page of its file, when the channels are the pages of one OME-TIFF (see _ome_pages), a MadePlane for
+                                 # a channel worked out from others (its file is then the base channel's, for what is asked of the drive), or a
                                  # RawPlane, when they are all in one .lof file or a block of a .lif (see _raw_planes)
         self.annotations = []    # what was drawn on the image in LAS X (Annotation objects, hidden ones too, as in the file)
         self.annotations_changed = False     # edited in the viewer and not saved yet
@@ -757,6 +759,11 @@ class ImageEntry:
 
     def all_files(self):
         return sorted(set(self.files.values()))
+
+    def plane_files(self, z, c):
+        """The files that plane (z, c) is read from (two or more for a channel worked out from others), those that are named."""
+        page = self.pages.get((z, c))
+        return page.files() if isinstance(page, MadePlane) else [f for f in [self.files.get((z, c))] if f]
 
     def online_only_files(self):
         return [f for f in self.all_files() if is_online_only(f)]
@@ -1114,7 +1121,7 @@ def _image_entry(name, path, element, image, base_dir, lif=None):
             if nm:
                 ch.name = ch.saved_name = nm
                 ch.named = True
-    for ch in derived_channels(mine, base_dir):
+    for ch in derived_channels(mine, base_dir, len(entry.channels)):
         attach_channel(entry, ch)
     tile = next(element.iter("Tile"), None)
     try:
@@ -1194,14 +1201,10 @@ def _share_note(k, n):
     return "No" if k == 0 else "Yes" if k >= n else f"{k} of {n}"
 
 
-SUB_FILE = re.compile(r"--sub\d+--z\d+\.tif$", re.I)       # (the files of a channel made by Subtract channels: see channel_subtract.Task)
-
-
 def added_note(path, n_images):
     """Whether an experiment's images have channels added in this viewer (Subtract channels), for the recent list: "Yes", "No", "5 of 29",
-    or "" if that can't be told (without downloading files that are online-only). An .xlef's are listed in its images' .xlif files, which
-    take a while to read over a network: only those with such a channel's files in their folder are read (all of them, in a copy with
-    pyramids, which uses the original's files)."""
+    or "" if that can't be told (without downloading files that are online-only). An .xlef's are listed in its images' .xlif files:
+    all of them are read, several at once."""
     try:
         if czi_reader.is_czi(path):
             side = vsi_edits_path(path)
@@ -1213,18 +1216,14 @@ def added_note(path, n_images):
             return "" if not about else "Yes" if json.loads(about.decode("utf-8")).get("subtracted_channels") else "No"
         if not path.lower().endswith(".xlef"):
             return "No"
-        homes = {}
-        for f in image_files(path):
-            meta = os.path.dirname(f)               # (an image's .xlif: <folder>/Metadata/<name>.xlif)
-            homes.setdefault(os.path.dirname(meta) if os.path.basename(meta).lower() == "metadata" else meta, []).append(f)
-        in_copy = os.path.splitext(path)[0].lower().endswith(xlef_pyramids.SUFFIX.lower())
-        look = [f for home, files in homes.items() if in_copy or any(map(SUB_FILE.search, os.listdir(home))) for f in files]
+        look = image_files(path)
         if any(map(is_online_only, look)):
             return ""
 
         def has_added(f):
             with open(f, "rb") as x:
-                return b"<DerivedChannel" in x.read()
+                text = x.read()
+            return b"<DerivedChannel" in text or b"<ComputedChannel" in text
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             return _share_note(sum(pool.map(has_added, look)), n_images)
     except (OSError, ValueError, AttributeError, ET.ParseError):
@@ -1289,7 +1288,7 @@ def storage_notes(entries, path):
     kinds = {"raw": [], "ome": [], "tiff": [], "vsi": [], "czi": [], "jpx": [], "ij": []}
     for e in shown:
         raw = e.lif_block is not None or any(isinstance(p, RawPlane) for p in e.pages.values())
-        kinds["czi" if e.czi else "jpx" if e.jpx else "vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if e.pages else "tiff"].append(e)
+        kinds["czi" if e.czi else "jpx" if e.jpx else "vsi" if e.vsi else "ij" if e.tiff else "raw" if raw else "ome" if any(not isinstance(p, MadePlane) for p in e.pages.values()) else "tiff"].append(e)
     names = {"raw": "raw data (.lof / .lif)", "ome": "OME-TIFF (all channels in one file)", "tiff": "separate TIFFs (one per channel and layer)",
              "vsi": "Olympus .vsi (JPEG 2000 tiles in .ets files, with a pyramid)", "czi": "Zeiss .czi (one file)", "jpx": ".jpx (one file: JPEG 2000, which loses a little)",
              "ij": "one TIFF (all its channels and layers)"}
@@ -1787,55 +1786,93 @@ def write_channel_names(path, names):
     return _write_viewer_attachment(path, {"ChannelNames": json.dumps(list(names))}, text, bom)
 
 
-DERIVED = re.compile(r"[ \t]*<DerivedChannel\b.*?</DerivedChannel>[ \t]*\r?\n?", re.S)
+DERIVED = re.compile(r"[ \t]*<(Derived|Computed)Channel\b.*?</\1Channel>[ \t]*\r?\n?", re.S)
 
 
-def derived_channels(attachment, base_dir):
+def derived_channels(attachment, base_dir, own=1 << 20):
     """The channels made in this viewer (see channel_subtract), as Channel objects, from its own attachment in an image's .xlif:
       <DerivedChannel Name="Cy5 minus AF555" LUTName="Red" Max="65535" Black="0" White="3000" Base="Cy5" Adjust="AF555" Amount="0.12"
                       Background="310" ByHand="0" ShiftX="0" ShiftY="0" Date="2026-12-27 14:05">
         <DerivedFrame Z="0" File="..%5CSection1--sub01--z00.tif" />                             (full resolution, one per plane)
         <DerivedLevel Level="0" Z="0" File="..." />                                             (per pyramid level and plane)
     LAS X ignores it. (File="..." as in LAS X's own references, so that moving, renaming, copying or deleting the section takes
-    these files along: see owned_files, _moved_text, xlef_pyramids.Job.)"""
+    these files along: see owned_files, _moved_text, xlef_pyramids.Job.) That is how they were made before 2027; now nothing is written
+    but what the channel is made of, and it is worked out when it is read (see MadePlane):
+      <ComputedChannel Name="..." (the same, to Date) Id="..." Recipe="{...}"></ComputedChannel>
+    (another name, so that an older viewer, which can't show it, passes over it). own: how many channels the image has of its own."""
     out = []
-    for d in (attachment.findall("DerivedChannel") if attachment is not None else []):
+    for d in (attachment if attachment is not None else []):
+        if d.tag not in ("DerivedChannel", "ComputedChannel"):
+            continue
         try:
             ch = Channel(d.get("Name"), d.get("LUTName") or "Gray", int(d.get("Max")), int(d.get("Black")), int(d.get("White")))
             ch.derived = {"base": d.get("Base"), "adjust": d.get("Adjust"), "amount": float(d.get("Amount")),
                           "background": float(d.get("Background") or 0), "by_hand": d.get("ByHand") == "1",
                           "shift": (float(d.get("ShiftX") or 0), float(d.get("ShiftY") or 0)), "date": d.get("Date"),
                           "frames": {int(f.get("Z")): _resolve(f.get("File"), base_dir) for f in d.iter("DerivedFrame")}, "levels": {}}
+            if d.tag == "ComputedChannel":
+                recipe = json.loads(d.get("Recipe") or "")
+                if not czi_reader.good_recipe(recipe, own):
+                    raise ValueError("its recipe isn't one")
+                ch.derived.update(recipe=recipe, id=d.get("Id"), amount=float(recipe["amount"]), background=float(recipe["background"]),
+                                  shift=tuple(map(float, recipe["shift"])))
             for f in d.iter("DerivedLevel"):
                 ch.derived["levels"].setdefault(int(f.get("Level")), {})[int(f.get("Z"))] = _resolve(f.get("File"), base_dir)
-        except (TypeError, ValueError):
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"Not used: an added channel in {base_dir}: {e!r}")
             continue
         out.append(ch)
     return out
 
 
+def _first_own(recipe):
+    """The image's own channel that a recipe's base channel is, or is made from."""
+    while type(recipe) is not int:
+        recipe = recipe["base"]
+    return recipe
+
+
+def _place_channel(entry, i, ch):
+    """`ch`, a channel made in this viewer, is the image's channel number i: where its pixels come from."""
+    for z in range(entry.nz):
+        entry.files.pop((z, i), None)
+        entry.pages.pop((z, i), None)
+    if entry.czi:                           # (worked out by czi_reader)
+        entry.files.update({(z, i): entry.vsi[0] for z in range(entry.nz)})
+    elif "recipe" in ch.derived:
+        first = _first_own(ch.derived["recipe"])
+        for z in range(entry.nz):
+            if entry.files.get((z, first)):
+                entry.files[(z, i)] = entry.files[(z, first)]
+                entry.pages[(z, i)] = MadePlane(entry, ch.derived["recipe"], z)
+    else:
+        entry.files.update({(z, i): f for z, f in ch.derived["frames"].items()})
+
+
 def attach_channel(entry, ch):
     """`ch`, a channel made in this viewer, as the last of the image's channels."""
-    frames = ch.derived["frames"] if not entry.czi else dict.fromkeys(range(entry.nz), entry.vsi[0])       # (a .czi's: worked out from it)
-    entry.files.update({(z, len(entry.channels)): f for z, f in frames.items()})
+    _place_channel(entry, len(entry.channels), ch)
     entry.channels.append(ch)
 
 
 def _derived_xml(ch, base_dir, nl):
     d, a = ch.derived, _xml_attr
     ref = lambda f: xlef_pyramids._ref(f, base_dir)         # noqa: E731
-    lines = [f'          <DerivedChannel Name="{a(ch.name)}" LUTName="{a(ch.lut)}" Max="{ch.max_value}" Black="{ch.black}" '
+    tag, more = "DerivedChannel", ""
+    if "recipe" in d:
+        tag, more = "ComputedChannel", f' Id="{a(d["id"])}" Recipe="{a(json.dumps(d["recipe"]))}"'
+    lines = [f'          <{tag} Name="{a(ch.name)}" LUTName="{a(ch.lut)}" Max="{ch.max_value}" Black="{ch.black}" '
              f'White="{ch.white}" Base="{a(d["base"])}" Adjust="{a(d["adjust"])}" Amount="{d["amount"]:g}" '
-             f'Background="{d["background"]:g}" ByHand="{int(d["by_hand"])}" ShiftX="{d["shift"][0]:g}" ShiftY="{d["shift"][1]:g}" Date="{a(d["date"])}">']
+             f'Background="{d["background"]:g}" ByHand="{int(d["by_hand"])}" ShiftX="{d["shift"][0]:g}" ShiftY="{d["shift"][1]:g}" Date="{a(d["date"])}"{more}>']
     lines += [f'            <DerivedFrame Z="{z}" File="{ref(f)}" />' for z, f in sorted(d["frames"].items())]
     lines += [f'            <DerivedLevel Level="{k}" Z="{z}" File="{ref(f)}" />' for k, fs in sorted(d["levels"].items())
               for z, f in sorted(fs.items())]
-    return nl.join(lines + ["          </DerivedChannel>"]) + nl
+    return nl.join(lines + [f"          </{tag}>"]) + nl
 
 
-def _edit_derived(path, change):
-    """Change the list of <DerivedChannel> elements (their texts) in an image's .xlif: change(texts, newline) gives the new list. Nothing
-    else in the file changes. Checked to read back; backed up (see _write_text)."""
+def _edit_derived(path, change, there=None):
+    """Change the list of <DerivedChannel> and <ComputedChannel> elements (their texts) in an image's .xlif: change(texts, newline) gives the new list. there: how
+    many the file should have (ValueError if not: it was changed meanwhile). Nothing else in the file changes. Checked to read back; backed up (see _write_text)."""
     text, bom = _read_text(path)
     nl = "\r\n" if "\r\n" in text else "\n"
     find = lambda t: re.search(rf'(<Attachment\b[^>]*?\bName="{VIEWER_ATTACHMENT}"[^>]*?)\s*(?:/>|>(.*?)[ \t]*</Attachment>)', t, re.S)  # noqa: E731
@@ -1847,7 +1884,10 @@ def _edit_derived(path, change):
         text = (text[:close.start()] + f'{close.group(1)}  <Attachment Name="{VIEWER_ATTACHMENT}" Application="{VIEWER_ATTACHMENT}" '
                 f'Version="1.0" />{nl}' + text[close.start():])
         m = find(text)
-    new = change(DERIVED.findall(m.group(2) or ""), nl)
+    old = [d.group(0) for d in DERIVED.finditer(m.group(2) or "")]
+    if there is not None and len(old) != there:
+        raise ValueError(f"the file has {len(old)} channels made in this viewer, not {there}")
+    new = change(old, nl)
     body = f">{nl}{''.join(new)}        </Attachment>" if new else " />"
     new_text = text[:m.start()] + m.group(1) + body + text[m.end():]
     mine = [at for at in ET.fromstring(new_text.encode("utf-8")).iter("Attachment") if at.get("Name") == VIEWER_ATTACHMENT]
@@ -1861,23 +1901,19 @@ def add_derived_channel(path, ch):
     return _edit_derived(path, lambda old, nl: old + [_derived_xml(ch, os.path.dirname(path), nl)])
 
 
-def replace_derived_channel(path, k, ch):
+def replace_derived_channel(path, k, ch, there=None):
     """List `ch` in place of the k-th channel made in this viewer (from 0) in the image's .xlif."""
-    return _edit_derived(path, lambda old, nl: old[:k] + [_derived_xml(ch, os.path.dirname(path), nl)] + old[k + 1:])
+    return _edit_derived(path, lambda old, nl: old[:k] + [_derived_xml(ch, os.path.dirname(path), nl)] + old[k + 1:], there)
 
 
-def remove_derived_channel(path, k):
+def remove_derived_channel(path, k, there=None):
     """Take the k-th channel made in this viewer (from 0) off the image's .xlif."""
-    return _edit_derived(path, lambda old, nl: old[:k] + old[k + 1:])
+    return _edit_derived(path, lambda old, nl: old[:k] + old[k + 1:], there)
 
 
 def write_derived_channels(path, channels):
     """The names, colour maps and contrast of the image's channels made in this viewer, into its .xlif."""
-    def change(old, nl):
-        if len(old) != len(channels):
-            raise ValueError(f"the file has {len(old)} channels made in this viewer, not {len(channels)}")
-        return [_derived_xml(ch, os.path.dirname(path), nl) for ch in channels]
-    return _edit_derived(path, change)
+    return _edit_derived(path, lambda old, nl: [_derived_xml(ch, os.path.dirname(path), nl) for ch in channels], len(channels))
 
 
 def write_flip(path, flipped, rotated=0):
@@ -3014,10 +3050,9 @@ class OpenImage:
             return focus_stack.BlockFocusReader(readers, self.entry.width, self.entry.height)
         return _MaxRowReader(readers)
 
-    def files_of(self, z, c, files=None):
-        """The files that plane (z, c) is read from (of `files`, a pyramid level's; default: the image's own), those that are named."""
-        files = self.entry.files if files is None else files
-        return [f for f in (files.get((k, c)) for k in self.layers(z)) if f]
+    def files_of(self, z, c):
+        """The image's files that plane (z, c) is read from, those that are named."""
+        return [f for k in self.layers(z) for f in self.entry.plane_files(k, c)]
 
     def file_of(self, z, c):
         """A file of plane (z, c) (the first plane's, for the max projection), or None: for what is asked of the drive (its speed, ...)."""
@@ -3030,6 +3065,9 @@ class OpenImage:
         if self.combined(z):
             return any(self.is_compressed(k, c) for k in self.layers(z))
         key = (z, c)
+        page = self.entry.pages.get(key)
+        if isinstance(page, MadePlane):
+            return any(self.is_compressed(z, k) for k in page.parts())
         if key not in self.compressed:
             path = self.entry.files.get(key)
             self.compressed[key] = bool(path) and not isinstance(self.entry.pages.get(key), (int, RawPlane)) and tiff_compression(path) not in (None, "none")
@@ -3109,6 +3147,15 @@ class OpenImage:
         if path is None:
             return None
         page = self.entry.pages.get(key)
+        if isinstance(page, MadePlane):     # (from the planes it is made of, which are likely to be in memory)
+            a = page.combine(lambda k: self.plane(z, k, stale, keep), 1)
+            if keep:
+                for k in [k for k in self.decoded if k[0] != z]:
+                    self.decoded.discard(k)
+                    self.planes.pop(k, None)
+                self.decoded.add(key)
+                self.planes[key] = a
+            return a
 
         def one_plane(a):
             while a.ndim > 2:        # a z stack in one file: pick the plane; extra sample axes: take the first
@@ -3186,6 +3233,16 @@ class OpenImage:
                 progress(1.0)
             self._keep_overview(z, c, small, step)
             return small
+        page = self.entry.pages.get(key)
+        if isinstance(page, MadePlane):     # (from the overviews of the channels it is made of, each kept)
+            parts, smalls = page.parts(), {}
+            for i, k in enumerate(parts):
+                smalls[k] = self.overview(z, k, None if progress is None else (lambda f, i=i: progress((i + f) / len(parts))), stale)
+                if smalls[k] is None:
+                    return None
+            small = page.combine(smalls.__getitem__, step)
+            self._keep_overview(z, c, small, step)
+            return small
         small = self._from_pyramid(c, z=z) if self.pyramid is not None else None
         if small is None:
             small = read_plain_rows(self.entry.files.get(key), step, progress=progress,      # (several rows at once)
@@ -3255,7 +3312,7 @@ class OpenImage:
             return None
         while small.ndim > 2:
             small = small[0]
-        if small.dtype != np.uint8:
+        if small.dtype != np.uint8 and not isinstance(level.pages.get((z, c)), MadePlane):
             return None
         return pyramid_to_original(small, self.entry.channels[c].max_value, self.entry)
 
@@ -3303,15 +3360,16 @@ class OpenImage:
             return self._combined_reader(z, readers)
         if self.raw_layout(z, c) is None:
             return None
-        readers = [_RowReader(self.entry.files[(k, c)], *self.raw_layout(k, c)[:2], self.entry.width, self.raw_layout(k, c)[2])
-                   for k in self.layers(z)]
+        readers = [e.pages[(k, c)].reader() if isinstance(e.pages.get((k, c)), MadePlane) else
+                   _RowReader(e.files[(k, c)], *self.raw_layout(k, c)[:2], e.width, self.raw_layout(k, c)[2]) for k in self.layers(z)]
         return self._combined_reader(z, readers)
 
     def level_reader(self, level, z, c, step):
         """As row_reader, from a pyramid level (see _LevelRowReader)."""
-        if self.level_layout(level, z, c) is None or len(self.files_of(z, c, level.files)) != len(self.layers(z)):
+        if self.level_layout(level, z, c) is None or not all(level.files.get((k, c)) for k in self.layers(z)):
             return None
-        readers = [_LevelRowReader(level.files[(k, c)], *self.level_layout(level, k, c)[:2], level.width, step,
+        readers = [level.pages[(k, c)].reader(step) if isinstance(level.pages.get((k, c)), MadePlane) else
+                   _LevelRowReader(level.files[(k, c)], *self.level_layout(level, k, c)[:2], level.width, step,
                                    self.entry.channels[c].max_value, self.level_layout(level, k, c)[2], self.entry)
                    for k in self.layers(z)]
         return self._combined_reader(z, readers)
@@ -3575,6 +3633,8 @@ def plain_layout(path, page=None):
 
 def memmap_plane(path, page=None):
     """A plane through a memory map: a TIFF's image (or an OME-TIFF's page), or a channel in a .lof or .lif."""
+    if isinstance(page, MadePlane):
+        raise ValueError("this channel is worked out from others: it is in no file")
     if isinstance(page, RawPlane):
         return np.memmap(path, page.dtype, "r", raw_start(path, page), page.shape)
     if isinstance(page, TiffSample):
@@ -3585,6 +3645,8 @@ def memmap_plane(path, page=None):
 def read_whole(path, page=None, progress=None):
     """A plane read in full (when it can't be memory-mapped, e.g. a compressed TIFF). progress: told now and then how much of the file
     is read (0-1)."""
+    if isinstance(page, MadePlane):
+        return page.whole(progress)
     if page is None and progress is not None:
         size = os.path.getsize(path)
         data = bytearray(size)
@@ -3609,7 +3671,10 @@ def read_whole(path, page=None, progress=None):
 
 def raw_layout(path, page, shape):
     """(offset, dtype, stride) of a plane that can be read row by row (see plain_layout) holding an image of `shape` (rows, columns);
-    else None."""
+    else None. For a channel worked out from others (page: a MadePlane; its rows are read by MadePlane.reader), of its base channel, if all
+    of them can be."""
+    if isinstance(page, MadePlane):
+        return page.layout(tuple(shape))
     found = plain_layout(path, page)
     return (found[0], found[1], found[3]) if found is not None and found[2] == tuple(shape) else None
 
@@ -3666,6 +3731,146 @@ class _LevelRowReader(_RowReader):
 
     def cost(self, n, step):
         return super().cost(n, step // self.level_step)
+
+
+class MadePlane:
+    """Layer z of a channel made in this viewer (Subtract channels), in an image or a level of its pyramid: no file has it, it is worked out from
+    the image's own channels whenever it is read. It stands where a page of the channel's file would (ImageEntry.pages), so that what reads a
+    plane needn't know: read_whole, raw_layout and read_plain_rows ask it. recipe: what it is made of (see czi_reader.set_made: channels
+    by their number); source: the ImageEntry whose files have them. For a pyramid level: step, 1/step of the image's size, and image, what
+    pyramid_lut asks of the image, with tops, its channels' highest values. The values are the image's own, for a level too (as 16-bit
+    numbers, so that they aren't taken for the level's 8-bit ones), each from the level's pixels of the same place."""
+
+    def __init__(self, source, recipe, z, step=1, image=None):
+        self.source, self.recipe, self.z, self.step, self.image = source, recipe, z, step, image
+
+    def parts(self, recipe=None):
+        """The numbers of the image's own channels it is made from."""
+        recipe = self.recipe if recipe is None else recipe
+        return [recipe] if type(recipe) is int else sorted({*self.parts(recipe["base"]), *self.parts(recipe["adjust"])})
+
+    def files(self):
+        return [f for f in (self.source.files.get((self.z, c)) for c in self.parts()) if f]
+
+    @property
+    def shape(self):
+        return self.source.height, self.source.width
+
+    def _layout(self, c):
+        return raw_layout(self.source.files.get((self.z, c)), self.source.pages.get((self.z, c)), self.shape)
+
+    def layout(self, shape):
+        """(offset, dtype, stride) of its base channel (see raw_layout), if the channels can be read row by row, else None."""
+        found = {c: self._layout(c) for c in self.parts()} if tuple(shape) == self.shape else {0: None}
+        if any(v is None or (self.image is not None and v[1] != np.uint8) for v in found.values()):
+            return None
+        return found[_first_own(self.recipe)]
+
+    def reader(self, level_step=None):
+        """Its rows (see _MadeRowReader); for a level, level_step: asked for in the image's pixels (as a _LevelRowReader's), else in its own."""
+        readers, scale = {}, level_step or 1
+        for c in self.parts():
+            path, (offset, dtype, stride) = self.source.files[(self.z, c)], self._layout(c)
+            if self.image is None:
+                readers[c] = _RowReader(path, offset, dtype, self.source.width, stride)
+            else:
+                readers[c] = _LevelRowReader(path, offset, dtype, self.source.width, scale, self.image.tops[c], stride, self.image)
+        return _MadeRowReader(self.recipe, readers, self.source.width * scale, self.source.height * scale, self.step / scale)
+
+    def combine(self, plane, spacing, progress=None, cancelled=lambda: False):
+        """It, from the channels' arrays, plane(c), in the image's own values, all of the same part, their pixels `spacing` of the image's apart."""
+        return self._made(self.recipe, plane, spacing, progress, cancelled)
+
+    @staticmethod
+    def _made(recipe, plane, spacing, progress, cancelled):
+        # (not a function inside combine: one that calls itself stays in memory a while, and with it the files that `plane` has mapped, which
+        # then can't be renamed or deleted)
+        if type(recipe) is int:
+            return np.asarray(plane(recipe))
+        base, adjust = (MadePlane._made(recipe[k], plane, spacing, None, cancelled) for k in ("base", "adjust"))
+        return channel_subtract.subtract_plane(base, adjust, recipe["amount"], recipe["background"], recipe["top"],
+                                               tuple(s / spacing for s in recipe["shift"]), cancelled, progress, base.size > 1 << 20)
+
+    def whole(self, progress=None, cancelled=lambda: False):
+        """All of it."""
+        have = {}
+
+        def plane(c):
+            if c not in have:
+                path, page = self.source.files[(self.z, c)], self.source.pages.get((self.z, c))
+                try:
+                    a = memmap_plane(path, page)
+                except (ValueError, OSError):
+                    a = read_whole(path, page)
+                while a.ndim > 2:
+                    a = a[self.z if a.shape[0] == self.source.nz else 0]
+                if self.image is not None:
+                    if a.dtype != np.uint8:
+                        raise ValueError(f"{path} is not an 8-bit pyramid level")
+                    a = pyramid_lut(self.image.tops[c], self.image)[a]
+                have[c] = a
+            return have[c]
+        return self.combine(plane, self.step, progress, cancelled)
+
+
+class _MadeRowReader:
+    """Rows of a channel worked out from others (see MadePlane), from a reader for each of those (readers: {number: _RowReader}). width, height:
+    of what the rows are of; unit: how many of the image's pixels one of its is (the shift is in the image's). A shifted row needs up to 6 rows
+    of the other channel: those read are kept for the next rows."""
+    KEEP = 256
+
+    def __init__(self, recipe, readers, width, height, unit):
+        self.recipe, self.readers, self.width, self.height, self.unit = recipe, readers, width, height, unit
+        self.base, self.adjust = (readers[r] if type(r) is int else _MadeRowReader(r, readers, width, height, unit)
+                                  for r in (recipe["base"], recipe["adjust"]))
+        self.out_dtype = self.base.out_dtype
+        self.kept, self.lock = collections.OrderedDict(), threading.Lock()
+
+    def _rows(self, r, x0, n, step):
+        """Row r of the two channels, n pixels from column x0; 0 in both outside the image."""
+        key = (r, x0, n, step)
+        with self.lock:
+            got = self.kept.get(key)
+            mine = got is None
+            if mine:
+                got = self.kept[key] = concurrent.futures.Future()
+                while len(self.kept) > self.KEEP:
+                    self.kept.popitem(last=False)
+        if mine:
+            try:
+                lo, hi = max(0, -(x0 // step)), min(n, -(-(self.width - x0) // step))
+                out = [np.zeros(n, a.out_dtype) for a in (self.base, self.adjust)]
+                if 0 <= r < self.height and hi > lo:
+                    for a, reader in zip(out, (self.base, self.adjust)):
+                        a[lo:hi] = reader.row(r, x0 + lo * step, hi - lo, step)
+                got.set_result(out)
+            except BaseException as e:
+                got.set_exception(e)
+        return got.result()
+
+    def row(self, r, x0, n, step):
+        q = self.recipe
+        sx, sy = (s / (step * self.unit) for s in q["shift"])
+        if not (sx or sy):
+            return channel_subtract.subtract(self.base.row(r, x0, n, step), self.adjust.row(r, x0, n, step), q["amount"], q["background"], q["top"],
+                                             np.empty(n, self.out_dtype))
+        ix, iy = int(np.floor(sx)), int(np.floor(sy))
+        fx, fy = sx - ix, sy - iy
+        left, up = 3 if fx else 0, 3 if fy else 0
+        cols = n + (5 if fx else 0)
+        pairs = [self._rows(r - (iy + k) * step, x0 - (ix + left) * step, cols, step) for k in (range(3, -3, -1) if fy else (0,))]
+        base, adjust = (np.stack([p[i] for p in pairs]) for i in (0, 1))
+        moved = channel_subtract.shifted_rows(adjust, base, up, 1, (fx, fy), q["background"])[:, left:left + n]
+        here, other = self._rows(r, x0, n, step)
+        return channel_subtract.subtract(here[None], moved, q["amount"], q["background"], q["top"], np.empty((1, n), self.out_dtype),
+                                         ((here == 0) & (other == 0))[None])[0]
+
+    def cost(self, n, step):
+        return self.base.cost(n, step) + self.adjust.cost(n, step)
+
+    def close(self):
+        for reader in self.readers.values():
+            reader.close()
 
 
 class _MaxRowReader:
@@ -3741,11 +3946,17 @@ def read_plain_rows(path, step, wait=None, progress=None, chunk=64, page=None):
     """Every step-th row and column of a plain TIFF or a .lof's channel (see plain_layout), several rows read at once (see _RowReader:
     on a network drive several times faster than through a memory map, which fetches them one after another); None if it isn't one.
     wait() and progress(fraction), if given, as for read_rows."""
-    found = plain_layout(path, page)
-    if found is None:
-        return None
-    offset, dtype, (h, w), stride = found
-    reader = _RowReader(path, offset, dtype, w, stride)
+    if isinstance(page, MadePlane):
+        h, w = page.shape
+        if page.layout((h, w)) is None:
+            return None
+        reader = page.reader()
+    else:
+        found = plain_layout(path, page)
+        if found is None:
+            return None
+        offset, dtype, (h, w), stride = found
+        reader = _RowReader(path, offset, dtype, w, stride)
     try:
         rows, cols = -(-h // step), -(-w // step)
         out = np.empty((rows, cols), reader.out_dtype)
@@ -4535,7 +4746,10 @@ def pyramid_lut(max_value, entry=None):
 
 
 def pyramid_to_original(small, max_value, entry=None):
-    """A pyramid level's 8-bit values as the image's own values (0..max_value), undoing the levels' gamma (see pyramid_lut)."""
+    """A pyramid level's 8-bit values as the image's own values (0..max_value), undoing the levels' gamma (see pyramid_lut). (Of a channel worked
+    out from others, they are the image's own already: see MadePlane.)"""
+    if small.dtype != np.uint8:
+        return small
     return pyramid_lut(max_value, entry)[small]
 
 
@@ -4631,12 +4845,18 @@ def _level_of(entry, path, k):
     if any(c.derived is None for c in more):
         return level
     files = [c.derived["levels"].get(k, {}) for c in more]
-    key = (os.path.normcase(path), tuple(tuple(sorted(f.items())) for f in files))
+    recipes = [c.derived.get("recipe") for c in more]
+    key = (os.path.normcase(path), json.dumps(recipes), tuple(tuple(sorted(f.items())) for f in files))
     if key not in _PYRAMID_LEVELS:
         full = copy.copy(level)
         full.channels, full.files, full.pages = list(level.channels), dict(level.files), dict(level.pages)
-        for c, f in zip(more, files):
-            full.files.update({(z, len(full.channels)): p for z, p in f.items()})
+        image = types.SimpleNamespace(pyramid=entry.pyramid, tops=[c.max_value for c in entry.own_channels])
+        for c, f, r in zip(more, files, recipes):
+            i = len(full.channels)
+            if r is not None:
+                f = {z: full.files.get((z, _first_own(r))) for z in range(level.nz)}
+                full.pages.update({(z, i): MadePlane(full, r, z, max(1, round(entry.width / level.width)), image) for z in f})
+            full.files.update({(z, i): p for z, p in f.items() if p})
             full.channels.append(c)
         _PYRAMID_LEVELS[key] = full
     return _PYRAMID_LEVELS[key]
@@ -4673,7 +4893,7 @@ def measure_pyramid_gamma(img, side=768):
     side = min(max(side, 96 * s), e.width, e.height) // s * s
     top = max(c.max_value for c in e.channels)
     best = None
-    for c in range(len(e.channels)):
+    for c in range(len(e.own_channels)):
         full, lev = e.files.get((0, c)), level.files.get((0, c))
         if not full or not lev or not os.path.isfile(full) or not os.path.isfile(lev) or is_online_only(full) or is_online_only(lev):
             continue
@@ -4815,6 +5035,9 @@ def thumb_arrays(entry, size=THUMB_SIZE, preview=None):
             arrays.append(None)
             continue
         page = source.pages.get((0, c))                         # (one of an OME-TIFF's pages, a .lof's channel, or None)
+        if isinstance(page, MadePlane) and all(arrays[k] is not None for k in page.parts()):       # (from the channels before it)
+            arrays.append(page.combine(arrays.__getitem__, step * page.step))
+            continue
         if entry.vsi:                                           # (from its smallest pyramid level that is large enough)
             arrays.append(vsi_reader.overview(*entry.vsi, c, 0, entry.width, entry.height, vsi_reader.pow2_below(step)))
             continue
@@ -5695,6 +5918,8 @@ class XlefViewer:
         self.pyramid_menu_index = fm.index("end")
         fm.add_command(label=CHECK_MENU, command=lambda: self.check_pyramids(self._pyramid_project()))
         self.check_menu_index = fm.index("end")
+        fm.add_command(label=CONVERT_MENU, command=self.convert_channels)
+        self.convert_menu_index = fm.index("end")
         fm.add_command(label=SAVE_XLEF_MENU, command=self.save_as_xlef_command)
         self.xlef_menu_index = fm.index("end")
         fm.add_command(label="Test drive speed...", command=self.test_drive_speed)
@@ -6845,10 +7070,8 @@ class XlefViewer:
         if self.subtract_job is not None:              # (likewise, for the section being made; those finished are kept)
             self.subtract_job.cancel.set()
             self.subtract_thread.join(10)
-            self._subtract_finished()
-            for t in self.subtract_job.tasks:
-                if t not in self.subtract_job.kept:
-                    channel_subtract.take_back(t)
+            if isinstance(self.subtract_job, channel_subtract.Job):     # (a ConvertJob's: left as they are)
+                self._subtract_finished()
         if self.jpx_job is not None:                   # (likewise, once the section it is at is compressed)
             self.jpx_job.cancel.set()
             self.jpx_thread.join(40)
@@ -7100,6 +7323,9 @@ class XlefViewer:
         menu_entry(self.file_menu, self.check_menu_index, name is not None and self.check_job is None and bool(self._checkable(pid)),
                    lambda: self.check_pyramids(self._pyramid_project()),
                    label=CHECK_MENU if name is None else f"Check pyramids of \"{name}\"..." + (" (being done)" if self.check_job else ""))
+        written = len(self._written_channels(pid))
+        menu_entry(self.file_menu, self.convert_menu_index, bool(written) and self.subtract_job is None, self.convert_channels,
+                   label=f"Free disk space from added channels of \"{name}\"..." if written else CONVERT_MENU)
         if pid is not None and self._is_xlef_project(pid):
             label, usable = f"Save \"{name}\" as...", self.xlef_job is None
         elif pid is None or self._xlef_source(pid) is None:
@@ -7927,30 +8153,27 @@ class XlefViewer:
                 return
         if edit is not None and all(numbers[id(e)][2] is None for e in ready):
             edit = None
-        copied = self._copy_beside(ready[0]) if edit is not None else None
+        written = lambda e: numbers[id(e)][2] is not None and bool(e.channels[numbers[id(e)][2]].derived["frames"])     # noqa: E731
+        copied = self._copy_beside(ready[0]) if any(map(written, ready)) else None
         if copied and ask_choice(self.root, title, f"If {os.path.basename(copied)}, the copy with pyramids beside this experiment, was made "
                                  "after the channel, it uses the files that are about to be replaced, and can then no longer show the "
                                  "sections in full.\n\nReplace the channel?", [("Replace it", "go"), ("Cancel", None)]) != "go":
             return
-        need = sum(map(channel_subtract.extra_bytes, ready))
-        try:
-            free = shutil.disk_usage(os.path.dirname(ready[0].xlif_path)).free
-        except OSError:
-            free = None
-        if free is not None and need > free:
-            messagebox.showerror(title, f"There isn't room on the drive: the new channel needs about {size_text(need)}, and "
-                                        f"{size_text(free)} is free.", parent=self.root)
-            return
         me = sys.modules[__name__]
         try:
-            tasks = [(channel_subtract.Recipe if e.czi else channel_subtract.Task)(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)),
-                                                                                        **({"grow": grows.get(id(e), (0, 0))} if e.czi else {}))
-                     for e in ready]
+            tasks = [channel_subtract.Recipe(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2],
+                                             shifts.get(id(e), (0, 0)), grows.get(id(e), (0, 0)) if e.czi else (0, 0)) for e in ready]
+            lost = [t for t in tasks if None in t.sources]
+            if lost:                        # (made from a channel written out by an earlier version)
+                messagebox.showerror(title, "The channel can't be made from an added channel in these sections: it can't be told what that one "
+                                     "is made of (was a channel renamed since?). Use the original channels.\n\n"
+                                     + "\n".join(f"• {t.entry.name}" for t in lost[:12]), parent=self.root)
+                return
             old_files = {} if edit is None else {id(t): self._derived_files(t.entry, t.entry.channels[t.replace]) for t in tasks if t.replace is not None}
         except OSError as err:
             messagebox.showerror(title, f"The channel could not be made: {err}", parent=self.root)
             return
-        job = self.subtract_job = channel_subtract.Job(tasks, read_plane_whole)
+        job = self.subtract_job = channel_subtract.Job(tasks)
         job.kept, job.look, job.old_files, job.left = [], (name, black, white), old_files, []
         started = time.monotonic()
 
@@ -7963,12 +8186,12 @@ class XlefViewer:
                                      "No channel added" if edit is None else "The channel was not replaced") + (" (stopped)" if job.cancel.is_set() else "")
                                     + (f"; {had} skipped (already had a channel with this name)" if had else ""))
             if job.failed:
-                messagebox.showerror(title, "The channel could not be added to these (what was written for them is deleted):\n\n"
+                messagebox.showerror(title, "The channel could not be added to these:\n\n"
                                      + "\n".join(f"• {t.entry.name}: {err}" for t, err in job.failed[:12]), parent=self.root)
             if job.left:
                 messagebox.showwarning(title, "The channel is replaced, but these files of its old version could not be deleted:\n\n"
                                        + "\n".join(job.left[:12]), parent=self.root)
-        if all(not t.frames and t.background is not None for t in tasks):       # (a .czi's: nothing to work out, so no window)
+        if all(t.background is not None for t in tasks):       # (nothing to work out, so no window)
             job.run()
             self._subtract_finished()
             finished()
@@ -8021,7 +8244,7 @@ class XlefViewer:
 
     def _subtract_finished(self):
         """The sections whose new channel is made: listed in each one's .xlif, and shown. (Here, not in the job's thread: Save writes the same
-        files. Written at once, unlike edits: its files are there now.)"""
+        files. Written at once, unlike edits.)"""
         job = self.subtract_job
         name, black, white = job.look
         ready = []
@@ -8047,7 +8270,6 @@ class XlefViewer:
                 if not t.entry.czi:
                     add_derived_channel(t.entry.xlif_path, ch)
             except Exception as err:
-                channel_subtract.take_back(t)
                 job.failed.append((t, err))
                 continue
             job.kept.append(t)
@@ -8067,9 +8289,9 @@ class XlefViewer:
         i, was = t.replace, t.entry.channels[t.replace]
         try:
             if not t.entry.czi:
-                replace_derived_channel(t.entry.xlif_path, i - len(t.entry.own_channels), ch)
+                own = len(t.entry.own_channels)
+                replace_derived_channel(t.entry.xlif_path, i - own, ch, len(t.entry.channels) - own)
         except Exception as err:
-            channel_subtract.take_back(t)
             job.failed.append((t, err))
             return
         job.kept.append(t)
@@ -8081,11 +8303,7 @@ class XlefViewer:
 
             def change():
                 e.channels[i] = mine
-                if e.czi:
-                    return
-                for z in range(e.nz):
-                    e.files.pop((z, i), None)
-                e.files.update({(z, i): f for z, f in mine.derived["frames"].items()})
+                _place_channel(e, i, mine)
             if old in self.channels_on:
                 self.channels_on[old[:i] + (name,) + old[i + 1:]] = self.channels_on[old]
             self._channels_replaced(e, change)
@@ -8104,7 +8322,7 @@ class XlefViewer:
             kept.close()
         self.regions = [r for r in self.regions if r["entry"] is not e]
         self.unkept_previews.pop(e, None)
-        if not e.czi:                       # (nothing was written for it)
+        if not e.czi:                       # (files may have gone with it)
             e.full_bytes = None
         change()
         if e.czi:
@@ -8140,7 +8358,8 @@ class XlefViewer:
             messagebox.showinfo(title, f"\"{ch.name}\" can't be removed here: this section's pyramid was made after the channel, and has it "
                                        "built in. Switch it off instead.", parent=self.root)
             return
-        files, copied = self._derived_files(entry, ch), self._copy_beside(entry)
+        files = self._derived_files(entry, ch)
+        copied = self._copy_beside(entry) if files else None
         shared = (f"\n\nIf {os.path.basename(copied)}, the copy with pyramids beside this experiment, was made after the channel, it uses "
                   "the same files, and this section can then no longer be shown in full there." if copied else "")
         bin_there = has_recycle_bin(entry.xlif_path)
@@ -8153,7 +8372,8 @@ class XlefViewer:
             if entry.czi:
                 write_made_channels([(entry, [c for c in entry.channels if c is not ch])])
             else:
-                remove_derived_channel(entry.xlif_path, [c for c in entry.channels if c.derived is not None].index(ch))
+                made = [c for c in entry.channels if c.derived is not None]
+                remove_derived_channel(entry.xlif_path, made.index(ch), len(made))
         except Exception as err:
             messagebox.showerror(title, f"It could not be removed: {err}", parent=self.root)
             return
@@ -8163,6 +8383,7 @@ class XlefViewer:
             for z in range(entry.nz):
                 for c in range(i, len(entry.channels)):
                     entry.files.pop((z, c), None)
+                    entry.pages.pop((z, c), None)
             del entry.channels[i:]
             for c in left:
                 attach_channel(entry, c)
@@ -8182,6 +8403,128 @@ class XlefViewer:
             self.status.config(text=f"Removed the channel \"{ch.name}\" from {entry.name}")
         except OSError as err:
             messagebox.showwarning(title, f"The channel is removed, but its files could not be deleted:\n\n{err}", parent=self.root)
+
+    def _written_channels(self, pid):
+        """[(section, channel's number)] of a project's added channels that are written out as files, as they were before 2027."""
+        entries = {os.path.normcase(e.xlif_path or ""): e for e in (self._entries_of(pid).values() if pid in self.projects else ())}.values()
+        return [(e, i) for e in entries if channel_subtract.why_not(e) is None
+                for i, c in enumerate(e.channels) if c.derived is not None and c.derived["frames"]]
+
+    def convert_channels(self):
+        """File > Free disk space from added channels: those of the selected project that were written out as files (by versions before 2027)
+        are from now on worked out from the original channels, as new ones are. Each is first checked to come out the same, every pixel;
+        then its files are deleted."""
+        title, pid = "Free disk space", self._pyramid_project()
+        todo = self._written_channels(pid)
+        if not todo or self._save_running(title):
+            return
+        for busy, what in ((self.subtract_job, "A channel is being added."), (self.pyramid_job, "Pyramids are being made."), (self.xlef_job, "An experiment is being copied."),
+                           (self.check_job, "Pyramids are being checked.")):
+            if busy is not None:
+                messagebox.showinfo(title, what + " Wait until that is done.", parent=self.root)
+                return
+        name, copied = self.projects[pid]["name"], self._copy_beside(todo[0][0])
+        if copied:
+            messagebox.showinfo(title, f"This can't be done while {os.path.basename(copied)}, the copy with pyramids beside this experiment, is there: "
+                                "it uses the same files.", parent=self.root)
+            return
+        files = {(id(e), i): self._derived_files(e, e.channels[i]) for e, i in todo}
+        kept = len(todo)
+        todo = [(e, i) for e, i in todo if files[(id(e), i)]]
+        if not todo:
+            messagebox.showinfo(title, f"The {kept} added channels of \"{name}\" use files of another experiment, so nothing can be freed here.", parent=self.root)
+            return
+        away = [e for e, i in todo if channel_subtract.files_why_not(e, range(i + 1), is_online_only)]
+        if away:
+            messagebox.showinfo(title, "Every pixel is compared before anything is deleted, but some full-resolution files are missing or online-only "
+                                f"(download them first), e.g. those of {away[0].name}.", parent=self.root)
+            return
+        size = {k: sum(map(_size_or_0, fs)) for k, fs in files.items()}
+        n, sections = len(todo), len({id(e) for e, _ in todo})
+        bin_there = has_recycle_bin(todo[0][0].xlif_path)
+        if ask_choice(self.root, title, f"{n} added channel{'s' * (n != 1)} in {sections} section{'s' * (sections != 1)} of \"{name}\" "
+                      f"{'are' if n != 1 else 'is'} stored as separate image files, {size_text(sum(size.values()))} in all. The viewer can work "
+                      "them out from the original channels instead, as it does for new ones.\n\nEach is compared with its files first, every pixel. "
+                      "Only if they match are its files deleted" + (" (to the Recycle Bin)." if bin_there else ": for good, as this drive has no "
+                      "Recycle Bin.") + " The original channels are not changed.\n\nVersions of this viewer older than this one will no longer show "
+                      "these channels.", [("Check and free space", "go"), ("Cancel", None)]) != "go":
+            return
+        job = self.subtract_job = channel_subtract.ConvertJob(sys.modules[__name__], todo)
+        good, freed, left = [], 0, []
+        self.subtract_thread = threading.Thread(target=job.run, daemon=True)
+        dlg = tk.Toplevel(self.root)
+        dlg.title(title)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+        label = ttk.Label(body, text="Starting ...", width=70)
+        label.pack(anchor=tk.W)
+        bar = ttk.Progressbar(body, length=480, maximum=max(1, job.total))
+        bar.pack(fill=tk.X, pady=(8, 8))
+        ttk.Label(body, text="Canceling keeps what is done so far.", style="Muted.TLabel").pack(anchor=tk.W)
+        ttk.Button(body, text="Cancel", command=job.cancel.set).pack(side=tk.RIGHT, pady=(10, 0))
+        dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
+        dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
+        started = time.monotonic()
+        self.subtract_thread.start()
+
+        def convert(e, i, recipe):
+            nonlocal freed
+            try:
+                self._convert_channel(e, i, recipe)
+            except Exception as err:
+                job.failed.append((e, i, err))
+                return
+            good.append((e, i))
+            gone = files[(id(e), i)]
+            try:
+                self._discard(gone)
+            except OSError:
+                left.extend(f for f in gone if os.path.exists(f))
+            freed += size[(id(e), i)] - sum(map(_size_or_0, gone))
+
+        def poll():
+            alive = self.subtract_thread.is_alive()         # (asked first: what it finished before that is then in the queue)
+            bar["value"] = job.done
+            seconds = int(time.monotonic() - started)
+            label.config(text=("Stopping ..." if job.cancel.is_set() else job.where()) + f"   ({seconds // 60}:{seconds % 60:02d})")
+            while not job.finished.empty():
+                convert(*job.finished.get_nowait())
+            if alive:
+                self.root.after(60, poll)
+                return
+            dlg.destroy()
+            self.subtract_job = self.subtract_thread = None
+            self.status.config(text=f"{len(good)} of {n} added channel{'s' * (n != 1)} converted, {size_text(freed)} freed"
+                                    + (" (stopped)" if job.cancel.is_set() else ""))
+            if job.failed:
+                messagebox.showwarning(title, "These channels were left as they are, with their files:\n\n"
+                                       + "\n".join(f"• {e.name}, {e.channels[i].name}: {err}" for e, i, err in job.failed[:12])
+                                       + ("\n..." if len(job.failed) > 12 else ""), parent=self.root)
+            if left:
+                messagebox.showwarning(title, "These files are no longer used, but could not be deleted:\n\n" + "\n".join(left[:12]), parent=self.root)
+        poll()
+
+    def _convert_channel(self, entry, i, recipe):
+        """Section `entry`'s channel number i, written out as files, is from now on worked out by `recipe`. Its name, color and contrast stay,
+        also those changed and not saved yet (which stay so)."""
+        was = entry.channels[i]
+        new = {**{k: v for k, v in was.derived.items() if k != "found_recipe"}, "frames": {}, "levels": {}, "recipe": recipe, "id": uuid.uuid4().hex}
+        saved = Channel(was.saved_name, was.saved_lut, was.max_value, was.saved_black, was.saved_white)
+        saved.derived = new
+        own = len(entry.own_channels)
+        replace_derived_channel(entry.xlif_path, i - own, saved, len(entry.channels) - own)
+        for e in self._shown_as(entry):
+            if i >= len(e.channels) or e is not entry and not self._same_made(e.channels[i], was):
+                continue
+            mine = copy.copy(e.channels[i])
+            mine.derived = dict(new)
+
+            def change():
+                e.channels[i] = mine
+                _place_channel(e, i, mine)
+            self._channels_replaced(e, change)
 
     # --- a .lif saved as an .xlef (this viewer only reads a .lif: the copy can be edited)
 
@@ -9531,6 +9874,9 @@ class XlefViewer:
                             if pct != last:
                                 last = pct
                                 self.results.put(("preload_progress", gen, (item, pct)))
+                        if isinstance(pages.get((0, c)), MadePlane):        # (from the channels before it)
+                            arrays.append(pages[(0, c)].combine(arrays.__getitem__, step))
+                            continue
                         a = read_rows(f, 1 if level is not None else step, lambda: wait(entry), progress, page=pages.get((0, c)))
                         if not isinstance(a, np.ndarray):
                             break                       # ("stop" or "skip")
@@ -12544,11 +12890,9 @@ class XlefViewer:
                 if stale():
                     raise StaleRead()
                 if level is not None:        # (this layer's file of the same pyramid level, as the sharp view was read: see redraw)
-                    layout = img.level_layout(level, z, c)
-                    if layout is None:
+                    reader = img.level_reader(level, z, c, step)
+                    if reader is None:
                         return None          # (not a plain file: this layer is left out)
-                    reader = _LevelRowReader(level.files[(z, c)], layout[0], layout[1], level.width, step, e.channels[c].max_value, layout[2],
-                                             e)
                 else:
                     reader = img.row_reader(z, c)
                 if reader is not None:
@@ -14030,7 +14374,8 @@ class XlefViewer:
         if self.check_job not in (None, True):
             jobs.append(("checking pyramids", self.check_job.cancel.set))
         if self.subtract_job is not None:
-            jobs.append(("adding a channel (the sections finished so far keep it)", self.subtract_job.cancel.set))
+            jobs.append(("adding a channel (the sections finished so far keep it)" if isinstance(self.subtract_job, channel_subtract.Job) else
+                         "freeing disk space from added channels (those done so far stay so)", self.subtract_job.cancel.set))
         return jobs + [(what, stop) for what, stop, reads in self.analysis.jobs() if reads]
 
     def _files_free_for_moving(self):
@@ -16453,6 +16798,7 @@ class LutChooser:
 
 
 PYRAMID_MENU = "Make pyramids for the selected experiment..."
+CONVERT_MENU = "Free disk space from added channels (none stored as files)"
 CHECK_MENU = "Check pyramids of the selected experiment..."
 SAVE_XLEF_MENU = "Save as .xlef..."
 SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef...", ".jpx": "Save as .xlef..."}

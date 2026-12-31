@@ -343,7 +343,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   and the folder's _points.csv dates -> GET /transforms and the 'transforms' event carry `pieces` -> #piecesNote and red
   slider ticks (scene3d.setStaleSections); StackInAtlas._refresh re-sends a section's picture 0.4 s after its pieces change.
   Split outline (2026-12-30; outline_split.py, geometry only; PiecesTool.split_outline): one outline around two things cut in two, the
-  smaller part a Piece: at the narrowest point (length across / sqrt of the smaller part's area; refused above MAX_RATIO), or
+  parts Pieces (both, Edit pieces on or off; what older splits left is made one by a click, PiecesTool.rest_clicked): at the narrowest point (length across / sqrt of the smaller part's area; refused above MAX_RATIO), or
   through the pair of lines selected (Aligner.cut_lines: two clicked, sel_lines, or two runs from a dragged box). case_points stays
   the one whole outline (saved, edited, masks a .czi; saved_points locates its source box: never shrink it); what is shown,
   leveled with and sent to Step 6 is Section.rest_points (without pieces moved or hidden). Delete tissue = Piece.hidden,

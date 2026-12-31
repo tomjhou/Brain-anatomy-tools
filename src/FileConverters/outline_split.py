@@ -121,6 +121,19 @@ def join(polys):
     return out
 
 
+def with_holes(P, holes):
+    """The outline P with holes in it: from its closest vertex to each a line of no width there, round it the other way, and back."""
+    P = P if area(P) >= 0 else P[::-1]
+    left = [q[::-1] if area(q) >= 0 else q for q in holes]
+    while left:
+        D = [np.hypot(P[:, None, 0] - q[None, :, 0], P[:, None, 1] - q[None, :, 1]) for q in left]
+        n = int(np.argmin([d.min() for d in D]))
+        q = left.pop(n)
+        i, j = np.unravel_index(int(np.argmin(D[n])), D[n].shape)
+        P = np.vstack([P[:i + 1], np.roll(q, -j, axis=0), q[j:j + 1], P[i:]])
+    return P
+
+
 def _dense(P, step):
     """Points along the outline at most `step` apart, its vertices among them: (points, the edge each is on)."""
     pts, edge = [], []

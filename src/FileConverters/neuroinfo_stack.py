@@ -2678,9 +2678,10 @@ def _filled(P, shape, k=1.0):
     return m
 
 
-def outline_minus(P, gone, cells=1500):
+def outline_minus(P, gone, cells=1500, holes=False):
     """The outline P without what the outlines `gone` cover: P itself (the same array) if they are off it, else drawn on a grid `cells`
-    across; of parts left apart, those over 1 % of what is left, as one outline (union_outline). Empty (0, 2) if nothing is left."""
+    across; of parts left apart, those over 1 % of what is left, as one outline (union_outline). Empty (0, 2) if nothing is left.
+    holes: what is taken out of the middle stays out, by a line of no width to it (else the outline goes round it as before)."""
     P = np.asarray(P, float).reshape(-1, 2)
     lo, span = P.min(0), max(float(np.ptp(P, axis=0).max()), 1e-9)
     k = (cells - 1) / span
@@ -2692,6 +2693,17 @@ def outline_minus(P, gone, cells=1500):
     if not cv2.erode(whole & m, three).any():                       # (only touching)
         return P
     left = cv2.morphologyEx(whole & (1 - m), cv2.MORPH_OPEN, three)     # (no slivers along an edge they share)
+    if holes:
+        import outline_split
+        found, tree = cv2.findContours(left, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        areas = [cv2.contourArea(c) for c in found]
+        poly = lambda c: (cv2.approxPolyDP(c, 0.8, True).reshape(-1, 2).astype(float) - 1) / k + lo
+        most, parts = sum(a for a, t in zip(areas, tree[0]) if t[3] < 0) if found else 0, []
+        for n, t in enumerate(tree[0] if found else ()):
+            if t[3] < 0 and areas[n] > 0.01 * most and len(poly(found[n])) >= 3:
+                inner = [poly(found[m]) for m, u in enumerate(tree[0]) if u[3] == n and areas[m] > 25]
+                parts.append(outline_split.with_holes(poly(found[n]), [q for q in inner if len(q) >= 3]))
+        return outline_split.join(parts) if parts else np.zeros((0, 2))
     found, _ = cv2.findContours(left, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     areas = [cv2.contourArea(c) for c in found]
     parts = [cv2.approxPolyDP(c, 0.8, True).reshape(-1, 2).astype(float) for c, a in zip(found, areas) if a > 0.01 * sum(areas)]

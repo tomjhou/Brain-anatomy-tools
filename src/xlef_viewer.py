@@ -1147,7 +1147,7 @@ def drive_missing(path):
     return root if root is not None and not os.path.isdir(root) else None
 
 
-def count_images(path, _seen=None):
+def count_images(path):
     """How many images an .xlef holds, counting those inside its folders (.xlcf, or a nested .xlef). Reads only those container files,
     not the images' own .xlif files."""
     if path.lower().endswith(".lif"):          # (one file: its XML lists every image)
@@ -1158,13 +1158,18 @@ def count_images(path, _seen=None):
         return czi_reader.count(path)[0]
     if jpx_reader.is_jpx(path):
         return jpx_reader.count(path)[0]
+    return len(image_files(path))
+
+
+def image_files(path, _seen=None):
+    """The .xlif files of the images an .xlef holds, counting those inside its folders: see count_images."""
     seen = set() if _seen is None else _seen
     key = os.path.normcase(os.path.abspath(path))
     if key in seen:
-        return 0
+        return []
     seen.add(key)
     kids = ET.parse(path).getroot().find("Element/Children")
-    n = 0
+    out = []
     for ref in (kids if kids is not None else []):
         if not ref.get("File"):
             continue
@@ -1174,14 +1179,56 @@ def count_images(path, _seen=None):
             continue
         if low.endswith((".xlcf", ".xlef")):
             try:
-                n += count_images(child, seen)
+                out += image_files(child, seen)
             except (OSError, ET.ParseError):
-                if low.endswith(".xlcf"):           # (an unreadable folder file: count what is on disk, see _folder_from_disk)
+                if low.endswith(".xlcf"):           # (an unreadable folder file: what is on disk, see _folder_from_disk)
                     folder = _folder_from_disk(child)
-                    n += _count_folder(folder) if folder is not None else 0
+                    out += _files_in(folder) if folder is not None else []
         else:
-            n += 1
-    return n
+            out.append(child)
+    return out
+
+
+def _share_note(k, n):
+    """"Yes", "No", or "5 of 29", for the recent list."""
+    return "No" if k == 0 else "Yes" if k >= n else f"{k} of {n}"
+
+
+SUB_FILE = re.compile(r"--sub\d+--z\d+\.tif$", re.I)       # (the files of a channel made by Subtract channels: see channel_subtract.Task)
+
+
+def added_note(path, n_images):
+    """Whether an experiment's images have channels added in this viewer (Subtract channels), for the recent list: "Yes", "No", "5 of 29",
+    or "" if that can't be told (without downloading files that are online-only). An .xlef's are listed in its images' .xlif files, which
+    take a while to read over a network: only those with such a channel's files in their folder are read (all of them, in a copy with
+    pyramids, which uses the original's files)."""
+    try:
+        if czi_reader.is_czi(path):
+            side = vsi_edits_path(path)
+            if os.path.exists(side) and is_online_only(side):
+                return ""
+            return _share_note(sum(1 for sc in (read_vsi_edits(path) or {"scenes": []})["scenes"] if isinstance(sc, dict) and sc.get("made")), n_images)
+        if jpx_reader.is_jpx(path):         # (a new .jpx, every section with the channel: only the Section Assembler's say so)
+            about = jpx_reader.Stack(path).aligner
+            return "" if not about else "Yes" if json.loads(about.decode("utf-8")).get("subtracted_channels") else "No"
+        if not path.lower().endswith(".xlef"):
+            return "No"
+        homes = {}
+        for f in image_files(path):
+            meta = os.path.dirname(f)               # (an image's .xlif: <folder>/Metadata/<name>.xlif)
+            homes.setdefault(os.path.dirname(meta) if os.path.basename(meta).lower() == "metadata" else meta, []).append(f)
+        in_copy = os.path.splitext(path)[0].lower().endswith(xlef_pyramids.SUFFIX.lower())
+        look = [f for home, files in homes.items() if in_copy or any(map(SUB_FILE.search, os.listdir(home))) for f in files]
+        if any(map(is_online_only, look)):
+            return ""
+
+        def has_added(f):
+            with open(f, "rb") as x:
+                return b"<DerivedChannel" in x.read()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            return _share_note(sum(pool.map(has_added, look)), n_images)
+    except (OSError, ValueError, AttributeError, ET.ParseError):
+        return ""
 
 
 def pyramid_note(path, n_images):
@@ -1215,7 +1262,7 @@ def pyramid_note(path, n_images):
             k = len(images)
     except (OSError, ValueError, ET.ParseError):
         return "No"
-    return "No" if k == 0 else "Yes" if k >= n_images else f"{k} of {n_images}"
+    return _share_note(k, n_images)
 
 
 def _resolution_text(step):
@@ -1279,8 +1326,8 @@ def storage_notes(entries, path):
     return lines
 
 
-def _count_folder(folder):
-    return sum(_count_folder(c) if isinstance(c, FolderEntry) else 1 for c in folder.children)
+def _files_in(folder):
+    return [f for c in folder.children for f in (_files_in(c) if isinstance(c, FolderEntry) else [c.xlif_path])]
 
 
 # LAS X annotation types (<Annotation type=...> in an image's "Annotations" attachment), worked out from LAS X 1.15's own drawing of them.
@@ -6835,13 +6882,13 @@ class XlefViewer:
         def details(path):
             if drive_root(path) in gone or not os.path.exists(path) and drive_missing(path):
                 gone.add(drive_root(path))
-                return {"images": "", "pyramid": "", "when": "(drive not found)"}
+                return {"images": "", "pyramid": "", "added": "", "when": "(drive not found)"}
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
             if (czi_reader.is_czi(path) and not czi_reader.available()
                     or path.lower().endswith((".czi", ".jpx", ".lif", ".vsi")) and is_online_only(path)):    # (looking into it would download it)
-                return {"images": "", "pyramid": "", "when": when}
+                return {"images": "", "pyramid": "", "added": "", "when": when}
             n = count_images(path)
-            return {"images": str(n), "pyramid": pyramid_note(path, n), "when": when}
+            return {"images": str(n), "pyramid": pyramid_note(path, n), "added": added_note(path, n), "when": when}
         self.open_dialog_up = True                  # (the automatic update may restart the viewer under this dialog: see _auto_blocked)
         try:
             result = self._ask_open_file(details)
@@ -6873,12 +6920,14 @@ class XlefViewer:
             self.root, self.settings["recent_files"], title="Open a Leica experiment", noun="experiment",
             filetypes=[("Leica, Zeiss, Olympus, JPX or TIFF", "*.xlef *.xlif *.lif *.czi *.vsi *.jpx *.tif *.tiff"), ("Leica experiment", "*.xlef *.xlif *.lif"),
                        ("Zeiss ZEN", "*.czi"), ("Olympus cellSens", "*.vsi"), ("Section stack (NeuroInfo, Section Assembler)", "*.jpx"), ("ImageJ TIFF", "*.tif *.tiff"), ("All files", "*.*")],
-            columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False),
+            columns=[("name", "Experiment", 280, "w", True), ("images", "Images", 70, "e", False), ("pyramid", "Pyramid", 80, "w", False), ("added", "Added channels", 110, "w", False),
                      ("folder", "Folder", 420, "w", True), ("when", "Modified", 130, "w", False)],
             details=details, on_remove=self.remove_recent, drop=self.dnd_files is not None, multiple=True,
             heading_tips={"pyramid": "A pyramid is a set of lower-resolution copies of each image, made by LAS X. When zoomed out, the "
                                      "viewer shows these smaller copies instead of reading the full-resolution image, so it displays much "
-                                     "faster at low magnification.\n\nYes: every image has one. No: none do. \"5 of 29\": only some."})
+                                     "faster at low magnification.\n\nYes: every image has one. No: none do. \"5 of 29\": only some.",
+                          "added": "Channels added in this viewer with Subtract channels.\n\nYes: every image has one or more. No: none do. "
+                                   "\"5 of 29\": only some. Empty: it can't be told."})
 
     def open_xlef(self, path, offer_pyramids=True, offer_copy=True):
         path = os.path.normpath(path)
@@ -9038,6 +9087,14 @@ class XlefViewer:
             czi_reader.forget(path)             # (else it could not be moved or deleted while the viewer runs)
         elif jpx_reader.is_jpx(path):
             jpx_reader.forget(path)             # (gigabytes, once zoomed in)
+
+    def close_all(self):
+        """Close every open project; with unsaved changes in any, asking first, once for all of them (as on closing the viewer)."""
+        if self._save_running("Close all projects") or not self.saved_or_discarded(closing=True):
+            return
+        for pid in list(self.projects):
+            self.equalized.discard(os.path.normcase(self.projects[pid]["path"]))
+            self.close_project(pid, ask=False)
 
     def _label_item(self, item):
         """An image's or folder's name in the list: its name (a cloud after an image with online-only files), a red * after it (see _place_unsaved_mark) while it has
@@ -14628,6 +14685,8 @@ class XlefViewer:
             add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid], behind=True),
                            bool(self._unsaved_names(pid)))
             menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
+            if len(self.projects) > 1:
+                menu.add_command(label=f"Close all {len(self.projects)} projects", command=self.close_all)
 
     def _item_menu(self, item, x_root, y_root):
         """Right-click on a section (list or thumbnail): download higher resolution images of it (or of every section: the
@@ -15312,8 +15371,8 @@ class XlefViewer:
             lines = lines[:limit - 1] + [f"• and {len(lines) - limit + 1} more"]
         return lines
 
-    def saved_or_discarded(self):
-        """Before closing the viewer: True if there are no unsaved changes (renames, annotations, ...), or the user chose Save (and
+    def saved_or_discarded(self, closing=False):
+        """Before closing the viewer (or, closing, all its projects: those saved are then not read again): True if there are no unsaved changes (renames, annotations, ...), or the user chose Save (and
         everything was saved: see save_annotations) or Don't save. False for Cancel, or if Save left something unsaved (its own
         confirmation cancelled, or a file that could not be written: the viewer stays open to show what)."""
         if self.save_job is not None:
@@ -15330,7 +15389,7 @@ class XlefViewer:
                             "These have unsaved changes:\n\n" + "\n".join(lines) + "\n\nSave them before closing?",
                             [("Save", "save"), ("Don't save", "discard"), ("Cancel", None)])
         if answer == "save":
-            self.save_annotations()
+            self.save_annotations(closing=set(self.projects) if closing else ())
             return not self._all_unsaved_names()
         return answer == "discard"
 

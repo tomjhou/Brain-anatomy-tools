@@ -50,6 +50,7 @@ NAMED = {"Red": (255, 0, 0), "Green": (0, 255, 0), "Blue": (0, 0, 255), "Cyan": 
 
 _POOL = concurrent.futures.ThreadPoolExecutor(WORKERS, thread_name_prefix="czi")        # (decodes tiles; its jobs wait for nothing else)
 _FILES = {}                      # normcase path -> (its size and time, CziSlide)
+_COUNTS = {}            # normcase(path) -> ((size, date), what count found)
 _FILES_LOCK = threading.Lock()
 _MADE = {}                       # (normcase path, scene) -> the recipes of the channels made in it: see set_made
 
@@ -102,9 +103,24 @@ def read(path, index, c, z, rect, size=None):
 
 
 def count(path):
-    """(how many scenes, how many of them have a pyramid)."""
-    s = slide(path)
-    return len(s.scenes), sum(1 for sc in s.scenes if len(sc.scales) > 1)
+    """(how many scenes, how many of them have a pyramid). For the list of recent files: one that isn't open already is closed again (an open
+    file can't be renamed, moved or deleted)."""
+    if czifile is None:
+        raise RuntimeError(MISSING)
+    st = os.stat(path)
+    key, stamp = os.path.normcase(os.path.abspath(path)), (st.st_size, st.st_mtime_ns)
+    known = _COUNTS.get(key)
+    if known is None or known[0] != stamp:
+        with _FILES_LOCK:
+            got = _FILES.get(key)
+        mine = got is None or got[0] != stamp
+        s = CziSlide(path) if mine else got[1]
+        try:
+            known = _COUNTS[key] = (stamp, (len(s.scenes), sum(1 for sc in s.scenes if len(sc.scales) > 1)))
+        finally:
+            if mine:
+                s.let_go()
+    return known[1]
 
 
 def set_made(path, index, recipes):

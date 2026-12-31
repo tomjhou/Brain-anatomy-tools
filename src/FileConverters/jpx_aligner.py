@@ -53,6 +53,7 @@ from section_order import OrderGrid, THUMB_W, THUMB_H
 from tooltip import Tooltip, ListItemTips
 import step4_level
 import step4_pieces
+import outline_split
 from order_editor import OrderEditor, SIZES, placeholder_image
 
 ns.ensure_packages({"PIL": "pillow"})
@@ -679,7 +680,7 @@ class OrderDialog:
         sec = self.by_frame[frame]
         if sec.placeholder:
             return ImageTk.PhotoImage(Image.fromarray(placeholder_image(tw, th)), master=app.root)
-        P = sec.stack_points
+        P = sec.rest_stack_points
         if not len(P):
             return None
         px = stack.pixel_um
@@ -803,7 +804,7 @@ class Aligner:
         self.thumb_job = None
         self.frame_previews = set()  # indices of sections whose preview is the JPX's own frame (not rendered from a source image)
         self.cur = 0
-        self.undo = []              # steps, newest last: an alignment edit is a list of (section frame, Edit before the change); an outline edit is ("outline", section frame, its outline before the change)
+        self.undo = []              # steps, newest last: an alignment edit is a list of (section frame, Edit before the change); an outline edit is ("outline", section frame, its outline before the change, the split of it shown then or None)
         self.drag = None
         self.view = None            # (scale view px per canvas px, ox, oy)
         self.fitted = True          # the view is the fit-to-window one (not panned or zoomed by hand since)
@@ -811,6 +812,7 @@ class Aligner:
         self.sel_outline = False    # the current section's outline is selected (its vertices show as squares)
         self.image_selected = False  # what sel_outline was when the picture was last drawn (the opacity depends on it)
         self.sel_vertices = set()   # indices of the selected vertices of that outline (red squares)
+        self.sel_lines = []         # the lines of it clicked (each by its first vertex), while sel_vertices are just their ends: lines_selected
         self.odrag = None           # an outline gesture in progress (moving vertices, or a rubber band)
         self.prov_sel = set()       # vertices inside the rubber band while it is being dragged
         self.last_ref = None        # the comparison section and opacity of the last redraw, for the overlay
@@ -949,6 +951,7 @@ class Aligner:
         ttk.Label(draw, foreground="gray30", justify=tk.LEFT,
                   text="click an outline: select it\nthen: drag a square = move it\n"
                        "drag a line = move the line\ndrag a box = select squares\ndrag a selection = move the group\n"
+                       "click a line = select it; Shift-click adds\n"
                        "double-click a line = add a vertex\nDelete = remove vertex / outline\n"
                        "click elsewhere: deselect").pack(anchor="w")
         ttk.Label(left, text="* changed since opened\n~ edited  |  F flipped", foreground="gray30",
@@ -1336,8 +1339,11 @@ class Aligner:
             return ""
         if self.pieces.active():
             return self.pieces.hint()
+        if self.pieces.parts() is not None and not (self.mod_shift or self.mod_ctrl or self.sel_outline or self.hover is not None):
+            return "Outline split: click the red outline to edit its points  ·  DEL takes the red part out of the outline  ·  Click another part to select it  ·  Split outline: splits the red part  ·  Esc: end"
         if self.mod_shift:
-            text = "Drag to rotate the section"
+            text = ("Click without dragging to add this to the selection (two lines: Split outline cuts through them); drag to rotate the section"
+                    if self.sel_outline and self.hover is not None else "Drag to rotate the section")
         elif self.mod_ctrl:
             text = "Drag to pan the view"
         elif self.hover is not None:
@@ -1347,7 +1353,8 @@ class Aligner:
                 text = (f"Drag to move {what}; DEL deletes the selected points" if self.sel_outline else
                         "Click to select this point, or drag it")
             else:
-                text = (f"Drag to move {what}; double-click to add a point" if self.sel_outline else
+                text = (f"Click to select this line (Shift-click: one more), drag to move {what}; double-click to add a point"
+                        if self.sel_outline else
                         "Click to select the outline, or drag this line; double-click to add a point")
         elif self.sel_outline:
             text = "Drag a box to select several points, then drag any of them to move them all; click empty space to deselect"
@@ -2779,6 +2786,8 @@ class Aligner:
                             "Export to write them there.")
 
     def do_undo(self):
+        if self.stack and not self.busy and self.pieces.undo_split():      # (the split shown is what was done last)
+            return
         if not self.stack or self.busy or not self.undo:
             return
         step = self.undo.pop()
@@ -3005,6 +3014,10 @@ class Aligner:
         d = self.drag
         if not d or not self.view:
             return
+        if d.get("add") is not None or d.get("part") is not None:    # (Shift- or Ctrl-press on the selected outline, or a press
+            if math.hypot(event.x - d["x"], event.y - d["y"]) <= 4:    # on a split one: a click unless it moves)
+                return
+            d["add"] = d["part"] = None
         if d["mode"] == "pan":
             s, ox, oy = d["view"]
             self.view = self.clamp_view((s, ox + event.x - d["x"], oy + event.y - d["y"]))
@@ -3044,6 +3057,10 @@ class Aligner:
             self.outline_release(_event)
             return
         d, self.drag = self.drag, None
+        if d and d.get("add") is not None:
+            self.toggle_selected(d["add"])
+        if d and d.get("part") is not None:
+            self.pieces.part_clicked(*d["part"])
         if d and "edit" in d:
             s = self.stack.sections[self.cur]
             if s.edit.same_as(d["edit"]):
@@ -3069,6 +3086,18 @@ class Aligner:
             self.end_midline_pick("Shift all sections across: canceled.")
             return "break"
         if self.pieces.active() and self.pieces.on_key(event) == "break":
+            return "break"
+        if self.pieces.parts() is not None and (k == "Escape" or k == "Delete" and event.widget is self.canvas):
+            if k == "Delete":
+                if self.sel_outline and self.sel_vertices:
+                    self.delete_selection()                    # (points of the part being edited)
+                else:
+                    self.pieces.remove_part()
+            elif self.sel_outline:
+                self.sel_outline, self.sel_vertices = False, set()      # (first out of editing the part)
+                self.draw_overlay()
+            else:
+                self.pieces.end_split()
             return "break"
         if event.widget is self.canvas and self.sel_outline:   # (with an outline selected on the image)
             if k == "Delete":
@@ -3524,8 +3553,22 @@ class Aligner:
 
     HIT_PX = 8   # how close (screen pixels) a click must be to a vertex or an edge of the outline
 
+    def edited_points(self, sec):
+        """The points the mouse and keys edit: the section's outline, or, while it is split (Split outline), the part selected."""
+        part = self.pieces.selected_part(sec)
+        return sec.case_points if part is None else part
+
+    def set_edited_points(self, sec, pts):
+        if self.pieces.selected_part(sec) is None:
+            sec.case_points = pts
+        else:
+            self.pieces.set_selected_part(sec, pts)
+
     def outline_view_points(self, sec):
-        """The outline's vertices in canvas pixels, an (n, 2) array."""
+        """The outline's vertices (edited_points) in canvas pixels, an (n, 2) array."""
+        part = self.pieces.selected_part(sec)
+        if part is not None:
+            return self.pieces.src_to_view(sec, part) if len(part) and self.view else np.zeros((0, 2))
         P = sec.stack_points
         if not len(P) or not self.view:
             return np.zeros((0, 2))
@@ -3548,9 +3591,10 @@ class Aligner:
     def hit_test(self, x, y):
         """('vertex', i) or ('edge', i, (x, y) nearest point on the edge from vertex i to the next) for a click at canvas pixel
         (x, y) near the current section's outline, else None. A vertex wins over an edge."""
-        V = self.outline_view_points(self.stack.sections[self.cur])
+        sec = self.stack.sections[self.cur]
+        V = self.outline_view_points(sec)
         n = len(V)
-        if not n:
+        if not n or not self.on_shown_outline(sec, x, y):
             return None
         d = np.hypot(V[:, 0] - x, V[:, 1] - y)
         i = int(np.argmin(d))
@@ -3570,13 +3614,13 @@ class Aligner:
 
     def push_outline_undo(self, sec):
         """Remember the section's outline as it is, before a change to it, as a step of the one Undo history (with the alignment edits)."""
-        self.undo.append(("outline", sec.frame, sec.case_points.copy()))
+        self.undo.append(("outline", sec.frame, sec.case_points.copy(), self.pieces.parts()))
         if len(self.undo) > 500:
             self.undo.pop(0)
 
     def undo_outline_step(self, step):
         """Undo of an outline edit: put the section's outline back as it was, and show that section."""
-        _tag, frame, points = step
+        _tag, frame, points, split = step
         sec = self.by_frame(frame)
         if sec is None:
             return
@@ -3585,6 +3629,7 @@ class Aligner:
         self.sel_outline, self.sel_vertices, self.odrag = False, set(), None
         if i != self.cur:
             self.select(i)
+        self.pieces.show_split(split, points)                 # (made on a part of a split outline: its parts as they were)
         self.refresh_list_item(i)
         self.draw_overlay()
 
@@ -3592,12 +3637,46 @@ class Aligner:
         """The outline's vertices a drag starting on `hit` (('vertex', i) or ('edge', i, ...)) would move: a point or line that is
         part of the selection moves the whole selection (with the line's two ends); one that is not moves alone."""
         sec = self.stack.sections[self.cur] if self.stack else None
-        n = len(sec.case_points) if sec is not None else 0
+        n = len(self.edited_points(sec)) if sec is not None else 0
         if hit is None or not n or hit[1] >= n:
             return []
         ends = {hit[1]} if hit[0] == "vertex" else {hit[1], (hit[1] + 1) % n}
         sel = self.sel_vertices if self.sel_outline else set()
         return sorted(sel | ends) if ends & sel else sorted(ends)
+
+    def select_lines(self, lines):
+        """Lines of the current outline (each by its first vertex) selected: their end points are the selected points."""
+        n = len(self.edited_points(self.stack.sections[self.cur]))
+        self.sel_lines = list(lines)
+        self.sel_vertices = {v for k in lines for v in (k, (k + 1) % n)}
+
+    def lines_selected(self):
+        """The lines clicked, while they are still what is selected (another selection of points takes their place)."""
+        sec = self.stack.sections[self.cur] if self.stack else None
+        n = len(self.edited_points(sec)) if sec is not None else 0
+        ends = {v for k in self.sel_lines for v in (k, (k + 1) % n)} if n else set()
+        return self.sel_lines if self.sel_outline and self.sel_vertices and ends == self.sel_vertices else []
+
+    def cut_lines(self):
+        """The pair of places Split outline cuts through, ([line, ...], [line, ...]), or None (it finds the narrowest itself): two lines
+        clicked, or a selection of points (a box dragged over a neck) that makes two runs of lines."""
+        if not self.sel_outline or not self.sel_vertices:
+            return None
+        lines = self.lines_selected()
+        if lines:
+            return ([lines[0]], [lines[1]]) if len(lines) == 2 else None
+        runs = outline_split.runs(len(self.edited_points(self.stack.sections[self.cur])), self.sel_vertices)
+        return tuple(runs) if len(runs) == 2 else None
+
+    def toggle_selected(self, hit):
+        """Shift-click on the selected outline: that line or point added to the selection, or taken out of it."""
+        if hit[0] == "edge":
+            lines = self.lines_selected()
+            same = outline_split.same_line(self.edited_points(self.stack.sections[self.cur]), hit[1])      # (a merge's line, there and back: both)
+            self.select_lines([k for k in lines if k not in same] if hit[1] in lines else lines + [k for k in same if k not in lines])
+        else:
+            self.sel_vertices = self.sel_vertices ^ {hit[1]}
+        self.draw_overlay()
 
     def draw_vertex_marks(self, provisional=None):
         """White squares on the current outline's vertices while it is selected or the pointer is within reach of it (the
@@ -3610,7 +3689,7 @@ class Aligner:
         c = self.canvas
         c.delete("vmarks")
         sec = self.stack.sections[self.cur] if self.stack else None
-        n = len(sec.case_points) if sec is not None else 0
+        n = len(self.edited_points(sec)) if sec is not None else 0
         hover = self.hover if (sec is not None and n and self.hover is not None) else None
         if sec is not None and n and (self.sel_outline or hover is not None):
             selected = self.sel_vertices if provisional is None else provisional
@@ -3621,7 +3700,14 @@ class Aligner:
                 if k in grab and (k + 1) % n in grab:
                     a, b = V[k], V[(k + 1) % n]
                     c.create_line(a[0], a[1], b[0], b[1], fill="white", width=3, tags=("overlay", "vmarks"))
+            pair = self.cut_lines() if provisional is None else None
+            for k in {k for run in pair for k in run} if pair else self.lines_selected() if provisional is None else ():
+                a, b = V[k], V[(k + 1) % n]                  # (the lines selected; what Split outline would cut through)
+                c.create_line(a[0], a[1], b[0], b[1], fill="red", width=3, tags=("overlay", "vmarks"))
+            away = self.away_vertices(sec, V) if not self.sel_outline and self.pieces.parts() is None else ()
             for i, (x, y) in enumerate(V):
+                if i in away:
+                    continue
                 red = i in selected
                 over = i in grab
                 half = 6 if over else 4
@@ -3636,7 +3722,9 @@ class Aligner:
             info, sel_text = f"Outline: {n} vertices", ""
         else:
             sel = len(self.sel_vertices if provisional is None else provisional)
-            info, sel_text = f"Outline selected: {n} vertices", (f"{sel} selected" if sel else "")
+            lines = len(self.lines_selected()) if provisional is None else 0
+            info = f"Outline selected: {n} vertices"
+            sel_text = f"{lines} line{'s' if lines != 1 else ''} selected" if lines else f"{sel} selected" if sel else ""
         self.var_draw_info.set(info)
         self.var_draw_sel.set(sel_text)
 
@@ -3660,13 +3748,32 @@ class Aligner:
             self.draw_vertex_marks()
         self.refresh_canvas_cursor()
 
+    def away_vertices(self, sec, V):
+        """The vertices (V: in canvas pixels) of the outline's parts that are pieces moved or hidden: not marked, and not to be hit, until
+        the outline is selected (the whole of it is shown then)."""
+        gone = [self.pieces.src_to_view(sec, p.points).astype(np.float32).reshape(-1, 1, 2)
+                for p in sec.pieces if p.placed and len(p.points) >= 3]
+        return {i for i, (x, y) in enumerate(V) if any(cv2.pointPolygonTest(Q, (float(x), float(y)), True) > -1.0 for Q in gone)}
+
+    def rest_view_points(self, sec):
+        """The outline as shown (without its pieces moved or hidden), in canvas pixels."""
+        P = self.shown(sec).rest_stack_points
+        return np.array([self.um_to_view(p) for p in P]).reshape(-1, 2)
+
+    def on_shown_outline(self, sec, x, y):
+        """Whether (x, y) is by the outline as shown: a part of it moved or hidden is not there to be clicked."""
+        if self.sel_outline or self.pieces.parts() is not None or sec.rest_points is sec.case_points:
+            return True
+        V = self.rest_view_points(sec).astype(np.float32)
+        return len(V) >= 3 and abs(cv2.pointPolygonTest(V.reshape(-1, 1, 2), (float(x), float(y)), True)) <= self.HIT_PX + 2
+
     def outside_outline(self, x, y):
         """Whether canvas pixel (x, y) is outside the current section's outline (False when it has none: the whole picture is it)."""
         sec = self.stack.sections[self.cur] if self.stack else None
         if sec is None or len(sec.case_points) < 3 or not self.view:
             return False
-        V = self.outline_view_points(sec).astype(np.float32)
-        return cv2.pointPolygonTest(V.reshape(-1, 1, 2), (float(x), float(y)), False) < 0
+        V = self.rest_view_points(sec).astype(np.float32)
+        return len(V) >= 3 and cv2.pointPolygonTest(V.reshape(-1, 1, 2), (float(x), float(y)), False) < 0
 
     def on_leave_canvas(self, _event=None):
         self.pointer_in_canvas = False
@@ -3687,14 +3794,20 @@ class Aligner:
             return self.pieces.on_press(event)
         mode = "rotate" if event.state & 0x1 else "pan" if event.state & 0x4 else "move"
         if not self.stack or not self.view or mode != "move":
-            return self.press(event, mode)
+            self.press(event, mode)
+            if self.sel_outline and self.stack and self.view:       # (a click, not a drag, on the outline: one more line or point)
+                self.drag["add"] = self.hit_test(event.x, event.y)
+            return
         sec = self.stack.sections[self.cur]
         if not len(sec.case_points):
             return self.press(event, mode)
         hit = self.hit_test(event.x, event.y)
         if not self.sel_outline and hit is None:
             # (outside the outline a plain drag rotates the section, as Shift-drag does; inside it moves it)
-            return self.press(event, "rotate" if self.outside_outline(event.x, event.y) else mode)
+            self.press(event, "rotate" if self.outside_outline(event.x, event.y) else mode)
+            if self.pieces.parts() is not None:                      # (a click, not a drag: that part of the split outline selected)
+                self.drag["part"] = (event.x, event.y)
+            return
         self.canvas.focus_set()
         ctx = {"x0": event.x, "y0": event.y, "moved": False, "kind": "none"}
         if hit is not None and hit[0] == "vertex":
@@ -3703,13 +3816,15 @@ class Aligner:
                 self.sel_outline, self.sel_vertices = True, {i}
             elif i not in self.sel_vertices:
                 self.sel_vertices = {i}
-            ctx.update(kind="vertex", clicked=i, start=sec.case_points.copy(), idx=sorted(self.sel_vertices))
+            ctx.update(kind="vertex", clicked=i, start=self.edited_points(sec).copy(), idx=sorted(self.sel_vertices))
         elif hit is not None and hit[0] == "edge":
             # (on a line: a click selects the outline; a drag moves the line, its two end points together, and with them the
             # selected points when the line is one of theirs: drag_set)
             if not self.sel_outline:
                 self.sel_outline, self.sel_vertices = True, set()
-            ctx.update(kind="edge", start=sec.case_points.copy(), idx=self.drag_set(hit))
+            else:
+                ctx["line"] = hit[1]                                 # (a click: this line selected)
+            ctx.update(kind="edge", start=self.edited_points(sec).copy(), idx=self.drag_set(hit))
         elif hit is None:
             ctx.update(kind="rubber")
             self.prov_sel = set()
@@ -3728,8 +3843,8 @@ class Aligner:
             return self.on_left_press(event)
         j, (qx, qy) = hit[1], hit[2]
         self.push_outline_undo(sec)
-        pts = sec.case_points
-        sec.case_points = np.insert(pts, j + 1, self.view_to_source(sec, qx, qy), axis=0)
+        pts = self.edited_points(sec)
+        self.set_edited_points(sec, np.insert(pts, j + 1, self.view_to_source(sec, qx, qy), axis=0))
         self.sel_outline, self.sel_vertices, self.odrag = True, {j + 1}, None
         self.canvas.focus_set()
         self.refresh_list_item(sec.index)
@@ -3742,7 +3857,7 @@ class Aligner:
             d["moved"] = True
             if d["kind"] in ("vertex", "edge"):
                 self.push_outline_undo(sec)
-                sec.case_points = d["start"].copy()
+                self.set_edited_points(sec, d["start"].copy())
         if not d["moved"]:
             return
         if d["kind"] in ("vertex", "edge"):
@@ -3751,7 +3866,7 @@ class Aligner:
             delta = self.stack_delta_to_source(sec, (event.x - d["x0"]) / s * px, -(event.y - d["y0"]) / s * px)
             pts = d["start"].copy()
             pts[d["idx"]] += delta
-            sec.case_points = pts
+            self.set_edited_points(sec, pts)
             self.draw_overlay()
         elif d["kind"] == "rubber":
             self.canvas.delete("rubber")
@@ -3774,12 +3889,15 @@ class Aligner:
                 self.refresh_list_item(sec.index)
         elif d["kind"] == "edge" and d["moved"]:
             self.refresh_list_item(sec.index)
+        elif d["kind"] == "edge" and "line" in d:
+            self.select_lines(outline_split.same_line(self.edited_points(sec), d["line"]))      # (a merge's line, there and back: both)
         elif d["kind"] == "rubber":
             self.canvas.delete("rubber")
             if d["moved"]:
                 self.sel_vertices = set(self.prov_sel)   # the outline stays selected
             else:
                 self.sel_outline, self.sel_vertices = False, set()   # a click on empty image: back to moving the section
+                self.pieces.part_clicked(d["x0"], d["y0"], end=False)     # (split: on another part, that one selected)
         self.prov_sel = set()
         self.draw_overlay()
 
@@ -3807,8 +3925,11 @@ class Aligner:
     def delete_selection(self):
         """Delete: the selected vertices, or, with only the outline selected, the whole outline (after asking)."""
         sec = self.stack.sections[self.cur]
-        n = len(sec.case_points)
+        n = len(self.edited_points(sec))
         if not (self.sel_outline and n):
+            return
+        if self.pieces.parts() is not None and (not self.sel_vertices or n - len(self.sel_vertices) < 3):
+            self.pieces.remove_part()                       # (split: the whole of the part selected)
             return
         whole, asked = not self.sel_vertices, False
         if self.sel_vertices and n - len(self.sel_vertices) < 3:
@@ -3827,7 +3948,7 @@ class Aligner:
             self.sel_outline = False
         else:
             keep = [i for i in range(n) if i not in self.sel_vertices]
-            sec.case_points = sec.case_points[keep]
+            self.set_edited_points(sec, self.edited_points(sec)[keep])
         self.sel_vertices = set()
         self.refresh_list_item(sec.index)
         self.draw_overlay()
@@ -3835,9 +3956,9 @@ class Aligner:
     def nudge_vertices(self, dx_um, dy_um):
         sec = self.stack.sections[self.cur]
         self.key_undo(("points", sec.frame, frozenset(self.sel_vertices)), lambda: self.push_outline_undo(sec))
-        pts = sec.case_points.copy()
+        pts = self.edited_points(sec).copy()
         pts[sorted(self.sel_vertices)] += self.stack_delta_to_source(sec, dx_um, dy_um)
-        sec.case_points = pts
+        self.set_edited_points(sec, pts)
         self.refresh_list_item(sec.index)
         self.draw_overlay()
 
@@ -3867,7 +3988,11 @@ class Aligner:
         return s
 
     def draw_outline(self, sec, color, dash=None):
-        pts = self.shown(sec).stack_points
+        if self.stack and sec is self.stack.sections[self.cur] and self.pieces.parts() is not None:
+            self.pieces.draw_parts(sec, color)
+            return
+        sec = self.shown(sec)       # (the whole outline while it is selected for editing; else without its pieces moved or hidden)
+        pts = sec.stack_points if self.sel_outline and sec.index == self.cur else sec.rest_stack_points
         if len(pts) < 2:
             return
         coords = []

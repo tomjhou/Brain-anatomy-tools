@@ -416,14 +416,14 @@ def section_texture(rgb, mask, max_px=TEXTURE_MAX_PX):
 
 
 def outline_polys(sec, is_frame):
-    """The section's outline, and those of its pieces moved away from it (Step 4), shown: in stack um where the frame has
+    """The section's outline (without its pieces moved or hidden in Step 4), and those of its pieces moved, shown: in stack um where the frame has
     them (is_frame: the saved placement), else in source um (where the section's own placement puts them now)."""
-    P = sec.case_points
-    if not len(P):
+    if not len(sec.case_points):
         return []
+    P = sec.rest_points
     base = sec.effective(sec.saved_edit) if is_frame else sec.effective()
     R, t = base
-    polys = [(R @ P.T).T + t if is_frame else P]
+    polys = [(R @ P.T).T + t if is_frame else P] if len(P) >= 3 else []
     for p in sec.pieces:
         if p.placed and not p.hidden and len(p.points) >= 3:
             Q = sec.piece_points(p, base)                         # (stack um)

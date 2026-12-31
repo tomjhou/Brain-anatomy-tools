@@ -577,6 +577,24 @@ class Section:
         R, t = self.effective()
         return (R @ self.case_points.T).T + t
 
+    @property
+    def rest_points(self):
+        """The outline (source um) without its pieces that were moved or hidden: what is still where the section has it. What is shown
+        and used as the section's outline (Step 4's picture, leveling, Step 6); case_points, the whole one, is what is edited and saved."""
+        gone = [p.points for p in self.pieces if p.placed and len(p.points) >= 3]
+        if not gone or len(self.case_points) < 3:
+            return self.case_points
+        key = (self.case_points.tobytes(), tuple(P.tobytes() for P in gone))
+        kept = self.__dict__.get("_rest")
+        if kept is None or kept[0] != key:
+            kept = self.__dict__["_rest"] = (key, outline_minus(self.case_points, gone))
+        return kept[1]
+
+    @property
+    def rest_stack_points(self):
+        R, t = self.effective()
+        return (R @ self.rest_points.T).T + t
+
     def piece_effective(self, piece, base=None):
         """(R, t) of a piece: source um -> stack um (the section's placement, `base` or its own, then the piece's move)."""
         R, t = self.effective() if base is None else base
@@ -2658,6 +2676,48 @@ def _filled(P, shape, k=1.0):
     m = np.zeros(shape, np.uint8)
     cv2.fillPoly(m, [np.round(np.asarray(P) * k * 16).astype(np.int32)], 1, shift=4)
     return m
+
+
+def outline_minus(P, gone, cells=1500):
+    """The outline P without what the outlines `gone` cover: P itself (the same array) if they are off it, else drawn on a grid `cells`
+    across; of parts left apart, those over 1 % of what is left, as one outline (union_outline). Empty (0, 2) if nothing is left."""
+    P = np.asarray(P, float).reshape(-1, 2)
+    lo, span = P.min(0), max(float(np.ptp(P, axis=0).max()), 1e-9)
+    k = (cells - 1) / span
+    shape = (int(np.ceil(np.ptp(P[:, 1]) * k)) + 3, int(np.ceil(np.ptp(P[:, 0]) * k)) + 3)
+    whole, m = _filled((P - lo) * k + 1, shape), np.zeros(shape, np.uint8)
+    for Q in gone:
+        m |= _filled((np.asarray(Q, float) - lo) * k + 1, shape)
+    three = np.ones((3, 3), np.uint8)
+    if not cv2.erode(whole & m, three).any():                       # (only touching)
+        return P
+    left = cv2.morphologyEx(whole & (1 - m), cv2.MORPH_OPEN, three)     # (no slivers along an edge they share)
+    found, _ = cv2.findContours(left, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    areas = [cv2.contourArea(c) for c in found]
+    parts = [cv2.approxPolyDP(c, 0.8, True).reshape(-1, 2).astype(float) for c, a in zip(found, areas) if a > 0.01 * sum(areas)]
+    parts = [(c - 1) / k + lo for c in parts if len(c) >= 3]
+    return union_outline(parts, cells) if parts else np.zeros((0, 2))
+
+
+def outline_overlap(P, Q, cells=1500):
+    """The part of the outline Q inside the outline P (the largest, if in several): Q itself if it is all in P (to the grid's step);
+    empty (0, 2) if none is."""
+    P, Q = (np.asarray(q, float).reshape(-1, 2) for q in (P, Q))
+    none = np.zeros((0, 2))
+    if len(P) < 3 or len(Q) < 3:
+        return none
+    lo, span = Q.min(0), max(float(np.ptp(Q, axis=0).max()), 1e-9)
+    k = (cells - 1) / span
+    shape = (int(np.ceil(np.ptp(Q[:, 1]) * k)) + 3, int(np.ceil(np.ptp(Q[:, 0]) * k)) + 3)
+    q = _filled((Q - lo) * k + 1, shape)
+    both = q & _filled((P - lo) * k + 1, shape)
+    if not both.any():
+        return none
+    if not cv2.erode(q & (1 - both), np.ones((3, 3), np.uint8), iterations=2).any():
+        return Q
+    found, _ = cv2.findContours(both, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    c = cv2.approxPolyDP(max(found, key=cv2.contourArea), 0.8, True).reshape(-1, 2).astype(float)
+    return (c - 1) / k + lo if len(c) >= 3 else none
 
 
 def union_outline(polys, cells=1500):

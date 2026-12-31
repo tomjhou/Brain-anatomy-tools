@@ -340,6 +340,19 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   [Piece copies]). Step 6: atlas_view3d.pieces_out_of_date compares pieces_changed_at with each section's transform file
   and the folder's _points.csv dates -> GET /transforms and the 'transforms' event carry `pieces` -> #piecesNote and red
   slider ticks (scene3d.setStaleSections); StackInAtlas._refresh re-sends a section's picture 0.4 s after its pieces change.
+  Split outline (2026-12-30; outline_split.py, geometry only; PiecesTool.split_outline): one outline around two things cut in two, the
+  smaller part a Piece: at the narrowest point (length across / sqrt of the smaller part's area; refused above MAX_RATIO), or
+  through the pair of lines selected (Aligner.cut_lines: two clicked, sel_lines, or two runs from a dragged box). case_points stays
+  the one whole outline (saved, edited, masks a .czi; saved_points locates its source box: never shrink it); what is shown,
+  leveled with and sent to Step 6 is Section.rest_points (without pieces moved or hidden). Delete tissue = Piece.hidden,
+  Unsplit = the piece removed; the Delete key hides (it used to remove the piece).
+  A merge's bridge is two edges on each other (76 in G5): a click selects both (outline_split.same_line).
+  With Edit pieces off (user: remove part of the outline without touching pixels) no piece is made: PiecesTool.split holds the two
+  parts, only shown (parts() drops it once anything else is done; Undo / Esc / Unsplit cancel it), and remove_part sets case_points to
+  the others joined (outline_split.join: along the cuts they share, else by a bridge of no width; an "outline" undo step), as an edit of
+  its points would. The selected part's points are edited by the aligner's own code (edited_points / set_edited_points; case_points = the
+  parts joined after each change; "outline" undo steps carry the split shown). Edit pieces turned on makes the
+  parts pieces (parts_to_pieces). Split outline again splits what is selected: that part (split_part) or, Edit pieces on, that piece (split_piece).
   Autosave (2026-12-30): the project file is made on the Tk thread but written by a thread (section_project.FileWrite, one write, in order);
   every other save, load, rename waits for it. Written by json.dump on the Tk thread (~130 small writes), 1 MB froze Step 4 for most of a
   minute while the server was busy. Never write to a project's folder from a timer on the Tk thread.

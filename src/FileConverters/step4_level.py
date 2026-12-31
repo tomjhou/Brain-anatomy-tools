@@ -55,7 +55,7 @@ def level_items(stack, previews, frame_previews):
         P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])   # source px -> preview px
         A = S @ np.linalg.inv(P @ M) @ np.diag([pw, ph, 1.0])    # texture (s, t) -> frame um
         n = sec.index + 1
-        pts = sec.stack_points
+        pts = sec.rest_stack_points
         if len(pts) >= 3:
             uv = np.column_stack([pts[:, 0], -pts[:, 1], np.ones(len(pts))])
             pp = (np.diag([pw, ph, 1.0]) @ np.linalg.inv(A) @ uv.T).T[:, :2]

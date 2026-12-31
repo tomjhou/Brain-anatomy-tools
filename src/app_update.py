@@ -662,7 +662,8 @@ class AutoUpdate(_OnWindow):
         True for now. Over the window that has the input (the app's own, or a dialog of it), on its monitor."""
         import tkinter as tk
         from tkinter import ttk
-        owner = self.root.grab_current() or self.root
+        from modal_window import hold_input, input_holder
+        owner = input_holder(self.root) or self.root
         app = self.hooks.get("app", "app")
         dlg = tk.Toplevel(owner)
         dlg.withdraw()
@@ -708,7 +709,7 @@ class AutoUpdate(_OnWindow):
         dlg.deiconify()
         now.focus_set()
         try:
-            dlg.grab_set()
+            hold_input(dlg)
         except tk.TclError:
             pass
         owner.wait_window(dlg)

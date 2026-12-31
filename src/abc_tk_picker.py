@@ -27,6 +27,7 @@ from PIL import Image, ImageTk
 
 import abc_core as core
 from tk_dash import dash
+from modal_window import hold_input
 
 ACCENT = "#1f5fa8"
 HOVER_RADIUS_MM = 0.010            # a cell is "under the pointer" within 10 um (the matplotlib window's rule too)
@@ -1719,7 +1720,7 @@ class SectionWindow:
         if self.own_root:
             self.root.mainloop()
         else:
-            self.root.grab_set()
+            hold_input(self.root)
             self.root.wait_window(self.root)         # (a child window: this returns when it is closed, the parent's loop goes on)
 
 

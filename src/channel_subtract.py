@@ -32,6 +32,7 @@ import tifffile
 from PIL import Image, ImageTk
 
 import xlef_pyramids
+from modal_window import hold_input
 
 MAX_AMOUNT = 2.0            # the slider's end: 200% of the adjustment channel (more can be typed)
 MAX_TYPED = 50.0            # the most that can be typed (5000%)
@@ -643,7 +644,7 @@ class SubtractDialog:
             self._everywhere_changed()
         self.name.trace_add("write", lambda *a: self._later("name", 150, self._size_note))
         self.slider.focus_set()
-        win.grab_set()
+        hold_input(win)
         self._poll()
 
     # --- what is picked

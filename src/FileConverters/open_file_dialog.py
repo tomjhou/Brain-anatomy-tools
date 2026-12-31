@@ -26,6 +26,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from color_button import ColorButton
 from tooltip import HeadingTips, monitor_area
+from modal import hold_input
 
 SELECTED_BG = "#2f6fd4"      # the toggle button of the panel showing
 IDLE_BG = "#e8e8e8"
@@ -148,7 +149,7 @@ def ask_new_name(parent, path, ending, rename, noun="file"):
     entry.focus_set()
     entry.select_range(0, tk.END)
     entry.icursor(tk.END)
-    dlg.grab_set()
+    hold_input(dlg)
     dlg.wait_window()
     return result[0] if result else None
 
@@ -522,7 +523,7 @@ def ask_open_file(parent, recent, *, title="Open", noun="file", filetypes=(("All
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     place_on_parent_monitor(dlg, parent)
     dlg.deiconify()
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     closed.set()
     return (chosen if multiple else chosen[0]) if chosen else None

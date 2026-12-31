@@ -45,6 +45,7 @@ import numpy as np
 import tifffile
 from PIL import Image, ImageDraw, ImageTk
 import logging
+from modal_window import hold_input, input_holder
 
 
 class _LeicaZeroTagFilter(logging.Filter):
@@ -6651,7 +6652,7 @@ class XlefViewer:
         note.wm_geometry(f"+{x}+{y}")
         note.lift()
         try:
-            note.grab_set()                         # (no clicks on the viewer in the second before it closes)
+            hold_input(note)                         # (no clicks on the viewer in the second before it closes)
         except tk.TclError:
             pass
         self.restart_note = note
@@ -6660,7 +6661,7 @@ class XlefViewer:
         """The window a question goes over: the dialog that has the input (e.g. the open dialog, shown at launch), else the main
         window; a question over the main window would be hidden behind that dialog, and its answer blocked."""
         try:
-            top = self.root.grab_current()
+            top = input_holder(self.root)
             if top is not None and top.winfo_exists():
                 return top
         except (tk.TclError, KeyError):
@@ -8213,7 +8214,7 @@ class XlefViewer:
         dlg.protocol("WM_DELETE_WINDOW", job.cancel.set)
         dlg.bind("<Escape>", lambda e: job.cancel.set())
         dlg.geometry(f"+{self.root.winfo_rootx() + 200}+{self.root.winfo_rooty() + 160}")
-        dlg.grab_set()                  # (nothing is changed in the viewer meanwhile)
+        hold_input(dlg)                  # (nothing is changed in the viewer meanwhile)
         self.xlef_job, self.xlef_thread = job, threading.Thread(target=work, daemon=True)
         started = time.monotonic()
         self.xlef_thread.start()
@@ -10064,7 +10065,7 @@ class XlefViewer:
             pass
         box.focus_set()
         box.select_range(0, tk.END)
-        dlg.grab_set()
+        hold_input(dlg)
         self.rename_dialog = dlg                # (for tests)
         return dlg
 
@@ -16174,7 +16175,7 @@ class LutChooser:
         win.protocol("WM_DELETE_WINDOW", self.cancel)
         win.bind("<Escape>", lambda e: self.cancel())
         self._show(self.original)
-        win.grab_set()
+        hold_input(win)
 
     def _show(self, name):
         """Show `name` as the choice: on the image, the channel's swatch and slider, the list's highlight and the preview bar."""
@@ -16324,7 +16325,7 @@ class JpxChannelDialog:
         x, y = parent.winfo_rootx() + 160, parent.winfo_rooty() + 100
         left, top, right, bottom = monitor_area(parent, x, y)
         dlg.geometry(f"+{max(left, min(x, right - dlg.winfo_reqwidth() - 20))}+{max(top, min(y, bottom - dlg.winfo_reqheight() - 60))}")
-        dlg.grab_set()
+        hold_input(dlg)
         parent.wait_window(dlg)
 
     def chosen(self):
@@ -16404,7 +16405,7 @@ class JpxCopyDialog:
         self.thread.start()
         self.count()
         self.poll()
-        dlg.grab_set()
+        hold_input(dlg)
         parent.wait_window(dlg)
 
     def measure(self):
@@ -16507,7 +16508,7 @@ def ask_choice(parent, title, message, choices, check=None):
     dlg.bind("<Return>", lambda e: pick(choices[0][1]))
     dlg.bind("<Escape>", lambda e: pick(None))
     dlg.geometry(f"+{parent.winfo_rootx() + 140}+{parent.winfo_rooty() + 100}")
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     value = result[0] if result else None
     return (value, ticked.get()) if check else value
@@ -16664,7 +16665,7 @@ def ask_repairs(parent, found, compare, keep_on_screen, side=280):
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     dlg.geometry(f"+{parent.winfo_rootx() + 140}+{parent.winfo_rooty() + 60}")
     keep_on_screen(dlg)
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     return result[0] if result else None
 
@@ -16759,7 +16760,7 @@ def ask_download(parent, title, message, options, estimate, all_info):
     dlg.bind("<Return>", lambda e: pick(("this", step())) if choices else None)
     dlg.bind("<Escape>", lambda e: pick("cancel"))
     dlg.geometry(f"+{parent.winfo_rootx() + 160}+{parent.winfo_rooty() + 140}")
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     return result[0] if result else "cancel"
 
@@ -16801,7 +16802,7 @@ def ask_text(parent, title, initial, color=None):
     box.bind(f"<{SHORTCUT}-Return>", ok)
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     box.focus_set()
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     if not result:
         return None

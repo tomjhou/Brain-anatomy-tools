@@ -23,6 +23,7 @@ import ast
 import abc_core as core
 from abc_tk_umap import rank_color, plural_name
 from abc_tk_umap_export import hexcolor
+from modal_window import hold_input
 
 MAX_LABELED_GROUPS = 2000        # a per-group plot names its points up to this many groups (a supertype plot has about 1,200; the 5,000+ clusters are left unnamed)
 LARGEST_GROUP_AREA = 700.0       # a per-group plot: the marker area (points squared) of the group with the most cells; the others by the square root of
@@ -2440,7 +2441,7 @@ class AnalyzeWindow:
         y = self.top.winfo_rooty() + (self.top.winfo_height() - dlg.winfo_reqheight()) // 3
         dlg.geometry(f"+{max(x, 0)}+{max(y, 0)}")
         try:
-            dlg.grab_set()
+            hold_input(dlg)
         except tk.TclError:
             pass
         first.focus_set()

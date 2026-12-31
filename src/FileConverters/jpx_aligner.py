@@ -65,6 +65,7 @@ import cv2  # noqa: E402
 import imagecodecs  # noqa: E402
 import numpy as np  # noqa: E402
 from PIL import Image, ImageTk  # noqa: E402
+from modal import hold_input  # noqa: E402
 
 # Brightness histograms of the section pictures (for the Auto buttons of the display levels): the pixel values 1..65535 in LEVEL_BINS bins
 # equal in ratio (about 0.5 % wide each), so that the dim end, where the black point lies, is as finely resolved as the bright end.
@@ -503,7 +504,7 @@ class ExportProgressDialog:
         x = app.root.winfo_rootx() + max((app.root.winfo_width() - dlg.winfo_reqwidth()) // 2, 20)
         y = app.root.winfo_rooty() + max((app.root.winfo_height() - dlg.winfo_reqheight()) // 3, 20)
         dlg.geometry(f"+{x}+{y}")
-        dlg.grab_set()                  # (the stack is busy being written: nothing else to do in the main window until it is done)
+        hold_input(dlg)                  # (the stack is busy being written: nothing else to do in the main window until it is done)
         self.tick()
 
     @staticmethod
@@ -623,7 +624,7 @@ class OrderDialog:
         dlg.bind("<Escape>", lambda e: self.close())
         dlg.bind("<Control-z>", lambda e: self.editor.undo(e))
         dlg.update_idletasks()
-        dlg.grab_set()
+        hold_input(dlg)
         self.grid.draw()
         self.fill()
 

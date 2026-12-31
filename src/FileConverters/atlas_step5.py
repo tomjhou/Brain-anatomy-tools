@@ -20,6 +20,7 @@ from tkinter import messagebox, simpledialog
 
 import atlas_alignment as aa
 import atlas_view3d as v3
+from modal import hold_input
 
 REBUILD_CHECK_MS = 3000     # how often to look for section pictures that arrived since the 3D view was made
 
@@ -1145,7 +1146,7 @@ def ask_unsaved_on_close(root, editor, discard="closes and throws them away for 
     dlg.lift()
     dlg.focus_force()
     save.focus_set()
-    dlg.grab_set()
+    hold_input(dlg)
     dlg.wait_window()
     if answer["choice"] == "discard":
         editor.discard_edits()
@@ -1278,7 +1279,7 @@ def save_as_from_window(root, editor):
     entry.focus_set()
     entry.select_range(0, tk.END)
     entry.icursor(tk.END)
-    dlg.grab_set()
+    hold_input(dlg)
     poll()
     dlg.wait_window()
     if st["folder"] is None:

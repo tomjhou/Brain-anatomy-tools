@@ -24,6 +24,7 @@ import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from modal_window import hold_input, input_holder
 
 CELL_TYPES = (("Neurons", "Neurons"), ("NonNeurons", "Non-neurons"), ("All", "All cells"))      # (value, the words on the screen)
 ACCENT = "#1f5fa8"
@@ -1090,7 +1091,7 @@ class RunPicker:
         x = parent.winfo_rootx() + max((parent.winfo_width() - self.top.winfo_width()) // 2, 0)
         y = parent.winfo_rooty() + 40
         self.top.geometry(f"+{x}+{y}")
-        self.top.grab_set()
+        hold_input(self.top)
         # the window is drawn first, with its "Looking for projects" note, and only then is anything asked of the drive (or memory tidied, see
         # pause_collector): a network drive waking up, or a big folder, used to hold the window back with nothing on the screen
         self.top.update()
@@ -1127,7 +1128,7 @@ def start_auto_update(root, button, helpers):
         if QUESTIONS["open"]:
             return True
         try:
-            top = root.grab_current()
+            top = input_holder(root)
             return top is not None and top is not root and top.winfo_exists()
         except (tk.TclError, KeyError):
             return False
@@ -1177,7 +1178,7 @@ def check_for_update(root, button, changes=None, helpers=None):
         """The window a question goes over: the dialog that has the input (e.g. the project list), else the launch screen; a question over
         the launch screen would be hidden behind that dialog, and its answer blocked."""
         try:
-            top = root.grab_current()
+            top = input_holder(root)
             if top is not None and top.winfo_exists():
                 return top
         except (tk.TclError, KeyError):

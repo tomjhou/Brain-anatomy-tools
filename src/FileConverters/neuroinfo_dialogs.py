@@ -3,6 +3,7 @@ import os
 import time
 import tkinter as tk
 from tkinter import filedialog, ttk
+from modal import hold_input
 
 
 def missing_files_dialog(parent, jpx_name, missing):
@@ -33,7 +34,7 @@ def missing_files_dialog(parent, jpx_name, missing):
     dlg.protocol("WM_DELETE_WINDOW", lambda: choose("remove"))
     dlg.update_idletasks()
     dlg.geometry(f"+{parent.winfo_rootx() + 100}+{parent.winfo_rooty() + 80}")
-    dlg.grab_set()
+    hold_input(dlg)
     dlg.wait_window()
     return result["value"]
 
@@ -98,6 +99,6 @@ def locate_file(parent, kind, expected, folder, candidates, reason="missing", de
     dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
     dlg.update_idletasks()
     dlg.geometry(f"+{parent.winfo_rootx() + 80}+{parent.winfo_rooty() + 80}")
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     return result["path"]

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tkinter as tk
 from tkinter import messagebox, ttk
+from modal import hold_input
 
 AUTO_UPDATE_NOTE = ("Applies to all the Brain-anatomy-tools apps on this computer. The assembler updates only while this start window is\n"
                     "showing, never while a tool is open. Off: the Check for updates button only says that updates are available.")
@@ -225,5 +226,5 @@ def settings_dialog(root, app_update=None):
     ttk.Button(body, text="Close", command=dlg.destroy).pack(anchor=tk.E, pady=(12, 0))
     dlg.bind("<Escape>", lambda e: dlg.destroy())
     dlg.geometry(f"+{root.winfo_rootx() + 40}+{root.winfo_rooty() + 40}")      # (on the window's own monitor: no clamping at 0)
-    dlg.grab_set()
+    hold_input(dlg)
     return dlg

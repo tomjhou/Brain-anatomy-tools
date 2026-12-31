@@ -197,7 +197,8 @@ def show_error(parent, title, message, path):
     dlg.lift()
     dlg.attributes("-topmost", True)
     dlg.after(300, lambda: dlg.winfo_exists() and dlg.attributes("-topmost", False))
-    dlg.grab_set()
+    from modal_window import hold_input
+    hold_input(dlg)
     dlg.wait_window()
     return dlg
 

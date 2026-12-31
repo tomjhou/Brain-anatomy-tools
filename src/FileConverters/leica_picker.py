@@ -20,6 +20,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import leica_images as li
+from modal import hold_input
 
 ORDERS = (("listed", "As listed in the project"), ("number", "By the number in each image's name"))
 BOX_OFF, BOX_ON, BOX_SOME = "☐", "☑", "▣"
@@ -306,7 +307,7 @@ def choose_images(parent, xlef_path, thumb=None):
     dlg.bind("<Control-A>", tick_all)
     place_on_parent_monitor(dlg, parent)
     dlg.deiconify()
-    dlg.grab_set()
+    hold_input(dlg)
     tree.focus_set()
     parent.wait_window(dlg)
     return result["paths"]

@@ -20,6 +20,7 @@ import pandas as pd
 
 import abc_core as core
 import screen_area
+from modal_window import hold_input
 
 MIN_SUBSET_CELLS = 100             # fewer cells than this have too little to embed
 PCA_COMPONENTS = 50                # as for a run: what Analyze subset offers to begin with
@@ -125,7 +126,7 @@ def ask_pca_components(parent, n_cells, n_groups):
     screen_area.center_over(dlg, parent)                                    # (in the middle of the window, on its monitor)
     spin.focus_set()
     spin.selection_range(0, tk.END)
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     value = result["value"]
     var = spin = row = body = buttons = dlg = None                 # (the variable is freed here, on this thread, while Tk is up)

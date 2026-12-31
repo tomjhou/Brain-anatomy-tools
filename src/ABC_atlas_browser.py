@@ -4407,7 +4407,8 @@ def ensure_imputed_gene_dataset_loaded(imputed_state, abc_cache):
     )
     imputed_state['progress_win'] = proc_fig
     try:
-        proc_fig._top.grab_set()          # (the rest of the app waits for it: a second click on Imputed Gene would open a second window and leave this one frozen)
+        from modal_window import hold_input
+        hold_input(proc_fig._top)          # (the rest of the app waits for it: a second click on Imputed Gene would open a second window and leave this one frozen)
     except Exception:
         pass
     try:
@@ -6025,7 +6026,8 @@ def prompt_deg_comparison_mode(parent_window, title, level_name, n_selected=None
     dw, dh = dialog.winfo_width(), dialog.winfo_height()
     dialog.geometry(f"+{px + max(0, (pw - dw) // 2)}+{py + max(0, (ph - dh) // 2)}")
 
-    dialog.grab_set()
+    from modal_window import hold_input
+    hold_input(dialog)
     dialog.focus_set()
     dialog.wait_window()  # blocks here (this window's own local event loop) until destroy() above
     return result['value']
@@ -6476,7 +6478,8 @@ def prompt_viewer_settings_dialog(parent_window, current_settings, umap_params=N
         dw, dh = dialog.winfo_width(), dialog.winfo_height()
         dialog.geometry(f"+{px + max(0, (pw - dw) // 2)}+{py + max(0, (ph - dh) // 2)}")
 
-    dialog.grab_set()
+    from modal_window import hold_input
+    hold_input(dialog)
     dialog.focus_set()
     try:
         dialog.wait_window()

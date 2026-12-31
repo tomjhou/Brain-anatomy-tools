@@ -16,3 +16,9 @@ monitor. Users have monitors to the left of the main one, where screen x is nega
 - Only a dialog with no window behind it at all (an error at startup, before any window) may fall back to the main monitor.
 - To test a placement, fake a widget at negative x (override its `winfo_rootx`) and check that `monitor_area` of where the dialog
   went is that widget's monitor.
+
+## Dialogs that hold the input
+
+Use `hold_input(dlg)`, not `dlg.grab_set()`, and `input_holder(widget)`, not `widget.grab_current()` (`src/modal_window.py`; in
+`src/FileConverters` from `modal`). With Tk's own, an app minimized while such a dialog is open, or before one opens, can't be brought
+back from the taskbar: the dialog is hidden with its window but still blocks it (user, 2026-12-31).

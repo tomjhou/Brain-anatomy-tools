@@ -31,6 +31,7 @@ ns.ensure_packages({"PIL": "pillow"})
 # --- updates: as in the other apps (app_update.py, in src: the setting is one for all the apps on this computer)
 
 from assembler_settings import settings_dialog, updater as _updater      # (Settings: shared with the tools' windows)
+from modal import input_holder
 
 UPDATES = {"started": False, "done": False, "changes": None, "auto_tried": False, "error": None}    # (the check at launch: once per run, not per start window)
 
@@ -117,7 +118,7 @@ def _update_buttons(root, header, app_update):
 
     def blocked():
         try:
-            top = root.grab_current()
+            top = input_holder(root)
             return top is not None and top is not root and top.winfo_exists()
         except (tk.TclError, KeyError):
             return False

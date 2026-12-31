@@ -37,6 +37,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 
 from open_file_dialog import place_on_parent_monitor, sort_key
+from modal import hold_input
 
 COLUMNS = [  # (key, heading, width, anchor)
     ("name", "Folder", 260, "w"), ("kind", "Made by", 150, "w"), ("sections", "Sections", 70, "e"),
@@ -313,7 +314,7 @@ def _ask_rename(parent, folder):
     dlg.lift()
     entry.focus_set()
     entry.select_range(0, tk.END)
-    dlg.grab_set()
+    hold_input(dlg)
     dlg.wait_window()
     return result["folder"]
 
@@ -553,7 +554,7 @@ def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
     def rename(iid):
         folder = rows[iid][0]
         new = _ask_rename(dlg, folder)
-        dlg.grab_set()                                   # (the rename dialog had it)
+        hold_input(dlg)                                   # (the rename dialog had it)
         if new is None:
             return
         _, values, stamp = rows[iid]
@@ -596,7 +597,7 @@ def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
     dlg.after(300, lambda: dlg.winfo_exists() and dlg.attributes("-topmost", False))
     dlg.focus_force()
     tree.focus_set()
-    dlg.grab_set()
+    hold_input(dlg)
     dlg.wait_window()
     stop.set()                                           # (the counting stops after the file it is on; its count is cached)
     return result["folder"]

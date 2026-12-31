@@ -23,6 +23,7 @@ from tk_dash import dash
 import screen_area
 from screen_area import place_beside
 from abc_tk_picker import SectionData, ZoomView, prompt_subregion_selection_tk
+from modal_window import hold_input
 
 SECTION_Z_LABEL_FONTSIZE = 8          # points: the z label at the top-right of each thumbnail
 SELECT_COLOR, ROI_COLOR = "#ff0000", "#ff8c00"
@@ -57,7 +58,7 @@ class ProgressWindow:
         self.top.geometry(f"+{parent.winfo_rootx() + 200}+{parent.winfo_rooty() + 200}")
         if modal:                          # (over a window that holds the grab, as the section window does: or its Cancel could not be clicked)
             try:
-                self.top.grab_set()
+                hold_input(self.top)
             except tk.TclError:
                 pass
 
@@ -386,7 +387,7 @@ class GridWindow:
             win.close()
             if over is not None:
                 try:
-                    over.grab_set()
+                    hold_input(over)
                 except tk.TclError:
                     pass
         return True

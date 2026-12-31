@@ -17,6 +17,7 @@ import keep_awake
 from cellpose_engine import Stopped
 from color_button import ColorButton
 from tooltip import Tooltip
+from modal_window import hold_input
 
 TILE = 2048                  # a large area is searched in squares of this many image pixels, each with a margin around it
 METHODS = {"cellpose": "Cellpose", "simple": "Simple (bright, filled cells)"}
@@ -1958,7 +1959,7 @@ class CellsTab(ttk.Frame):
         dlg.geometry(f"+{root.winfo_rootx() + 160}+{root.winfo_rooty() + 110}")
         self.v._keep_on_screen(dlg)
         dlg.bind("<Escape>", lambda e: dlg.destroy())
-        dlg.grab_set()
+        hold_input(dlg)
 
     # --- export
 

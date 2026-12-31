@@ -34,6 +34,7 @@ from pathlib import Path
 
 from app_identity import use_windowless_log
 import screen_area
+from modal_window import hold_input, input_holder
 
 _STARTUP_T0 = time.perf_counter()
 use_windowless_log('ccf_browser', 'The CCF browser')   # started without a console (pythonw.exe): output to a log file
@@ -259,7 +260,7 @@ def ask_choice(parent, title, text, buttons):
     dlg.update_idletasks()
     if own_root is None:
         dlg.geometry(f"+{parent.winfo_rootx() + 100}+{parent.winfo_rooty() + 100}")
-    dlg.grab_set()
+    hold_input(dlg)
     parent.wait_window(dlg)
     if own_root is not None:
         own_root.destroy()
@@ -1693,7 +1694,7 @@ class CCFBrowser:
         if self.busy_label or (self.settings_window is not None and self.settings_window.winfo_exists()):
             return True
         try:
-            if self.root.grab_current() is not None:
+            if input_holder(self.root) is not None:
                 return True
         except (tk.TclError, KeyError):                     # (KeyError: a window tkinter did not make, e.g. a drop-down list)
             return True
@@ -3297,7 +3298,7 @@ class CCFBrowser:
         ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side='left')
         win.bind('<Return>', lambda e: apply())
         win.bind('<Escape>', lambda e: win.destroy())
-        win.grab_set()
+        hold_input(win)
 
     def toggle_all(self, slot):
         """Switch every group of the slot off if all are on, otherwise all on."""
@@ -3385,7 +3386,7 @@ class CCFBrowser:
         dlg.update_idletasks()
         dlg.geometry(f"+{self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2}"
                      f"+{self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_reqheight()) // 3}")
-        dlg.grab_set()
+        hold_input(dlg)
         self.root.wait_window(dlg)
         if result and result[0]:
             self.image_format = result[0]

@@ -17,6 +17,7 @@ import pandas as pd
 
 import abc_core as core
 import screen_area
+from modal_window import hold_input
 
 EXPORT_FONTSIZE = 14
 EXPORT_AXES_PX = 6400                         # the UMAP's plotting square in a saved file, at the save DPI
@@ -259,7 +260,7 @@ class ExportsMixin:
         dlg.update_idletasks()
         try:                                        # (in the middle of the window, not in a corner of the screen)
             screen_area.center_over(dlg, owner, vertical=1 / 3)
-            dlg.grab_set()
+            hold_input(dlg)
         except tk.TclError:
             pass
         owner.wait_window(dlg)
@@ -1420,7 +1421,7 @@ class ExportsMixin:
         top.bind("<Return>", lambda e: ok())
         top.bind("<Escape>", lambda e: top.destroy())
         self.center_dialog(top)
-        top.grab_set()
+        hold_input(top)
         self.root.wait_window(top)
         return result[0] if result else None
 

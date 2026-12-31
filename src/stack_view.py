@@ -42,6 +42,8 @@ from tkinter import ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+import safe_replace
+
 try:
     import numba
 except ImportError:                 # (installed with the ABC atlas browser's packages; without it, numpy draws the 3D view, slower)
@@ -98,7 +100,7 @@ def write_project3d(path, name, settings, shared=None):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1)
-    os.replace(tmp, path)
+    safe_replace.replace(tmp, path)
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ data

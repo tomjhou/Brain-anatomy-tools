@@ -18,6 +18,8 @@ import zipfile
 import numpy as np
 import tifffile
 
+import safe_replace
+
 TIFF_EXTENSIONS = (".tif", ".tiff")
 ROI_EXTENSIONS = (".roi", ".zip")
 DEFAULT_COLORS = ["Red", "Green", "Blue", "Gray", "Cyan", "Magenta", "Yellow"]        # ImageJ's own, for channels without a color map
@@ -409,7 +411,7 @@ def write_rois(path, shapes):
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
             for name, _, data in made:
                 z.writestr(name + ".roi", data)
-        os.replace(tmp, path)
+        safe_replace.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

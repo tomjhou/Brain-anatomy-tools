@@ -7,6 +7,7 @@ import math
 import os
 import re
 import struct
+import sys
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -18,6 +19,12 @@ import numpy as np
 import leica_images
 import neuroinfo_stack as ns
 import tiff_images
+
+try:
+    from safe_replace import replace
+except ImportError:                 # (in src, beside this folder)
+    sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))     # (after this folder: its modules come first)
+    from safe_replace import replace
 
 PROJECT_FORMAT = "section-project"
 PROJECT_VERSION = 1
@@ -90,7 +97,7 @@ def record_jpx_sections(project_path, count):
     tmp = project_path + ".partial"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, separators=(",", ":"))
-    os.replace(tmp, project_path)
+    replace(tmp, project_path)
 
 
 def sections_text(path):
@@ -326,7 +333,7 @@ class FileWrite:
                 data = memoryview(self.text.encode("utf-8"))
                 while len(data):
                     data = data[f.write(data):]
-            os.replace(tmp, self.path)
+            replace(tmp, self.path)
         except Exception as e:
             self.error = e
         self.text = None

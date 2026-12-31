@@ -34,6 +34,7 @@ import numpy as np
 import tifffile
 from PIL import Image, ImageTk
 
+import safe_replace
 import xlef_pyramids
 from modal_window import hold_input
 
@@ -366,7 +367,7 @@ class Job:
         try:
             # (uncompressed: rows are read straight from the file)
             tifffile.imwrite(tmp, bands(), shape=a.shape, dtype=a.dtype, photometric="minisblack", metadata=None, rowsperstrip=CHUNK)
-            os.replace(tmp, path)
+            safe_replace.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)

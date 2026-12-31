@@ -89,6 +89,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "Fil
 from open_file_dialog import ask_open_file
 import leica_luts           # (LAS X's colour maps, sampled: see lut_table)
 import app_update          # (the Update menu)
+import safe_replace         # (a file put in the place of another, on a server that refuses it for a moment)
 import pyramid_check        # (damaged pyramid files found, and repaired: see XlefViewer.check_pyramids)
 import xlef_pyramids        # (pyramids for an experiment that has none: see XlefViewer.make_pyramids)
 import imagej_tiff          # (ImageJ TIFFs and ROI files: see load_tiff)
@@ -1534,7 +1535,7 @@ def _write_text(path, new_text, bom):
     tmp = path + ".xlef_viewer_tmp"
     with open(tmp, "wb") as f:
         f.write((b"\xef\xbb\xbf" if bom else b"") + new_text.encode("utf-8"))
-    os.replace(tmp, path)
+    safe_replace.replace(tmp, path)
     return backup
 
 
@@ -2575,19 +2576,24 @@ def _made_known(entry):
     czi_reader.set_made(*entry.vsi, [c.derived["recipe"] for c in entry.channels if c.derived is not None])
 
 
-def write_made_channels(entry, channels):
-    """Write the channels made in a .czi's scene (all of them) into its sidecar, at once and nothing else: what else was edited waits for Save."""
-    path, index = entry.vsi
-    data = read_vsi_edits(path) or {"scenes": []}
-    scene = next((sc for sc in data["scenes"] if isinstance(sc, dict) and sc.get("index") == index), None)
-    if scene is None or scene.get("scene") != entry.vsi_scene:
-        data["scenes"] = [sc for sc in data["scenes"] if sc is not scene]
-        scene = {"index": index, "scene": entry.vsi_scene}
-        data["scenes"].append(scene)
-    scene["made"] = _made_state(channels)
-    if not scene["made"]:
-        del scene["made"]
-    _write_edits_file(path, [sc for sc in data["scenes"] if sc is not scene or len(sc) > 2])
+def write_made_channels(changes):
+    """Write the channels made in scenes of one .czi into its sidecar, at once and nothing else: what else was edited waits for Save.
+    changes: [(a scene's entry, all of the channels made in it)]. The file is written once for all of them."""
+    path = changes[0][0].vsi[0]
+    scenes = (read_vsi_edits(path) or {"scenes": []})["scenes"]
+    for entry, channels in changes:
+        index = entry.vsi[1]
+        scene = next((sc for sc in scenes if isinstance(sc, dict) and sc.get("index") == index), None)
+        scenes = [sc for sc in scenes if sc is not scene]
+        if scene is None or scene.get("scene") != entry.vsi_scene:
+            scene = {"index": index, "scene": entry.vsi_scene}
+        scene.pop("made", None)
+        made = _made_state(channels)
+        if made:
+            scene["made"] = made
+        if len(scene) > 2:
+            scenes.append(scene)
+    _write_edits_file(path, scenes)
 
 
 def _vsi_changes(entry):
@@ -2677,11 +2683,15 @@ def _write_edits_file(vsi, scenes):
     if not scenes and not os.path.exists(path):
         return None
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text + "\n")
-    if os.path.exists(path):
-        shutil.copy2(path, path + BACKUP_SUFFIX)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        if os.path.exists(path):
+            shutil.copy2(path, path + BACKUP_SUFFIX)
+        safe_replace.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return path
 
 
@@ -7956,21 +7966,27 @@ class XlefViewer:
         files. Written at once, unlike edits: its files are there now.)"""
         job = self.subtract_job
         name, black, white = job.look
-        while True:
-            try:
-                t = job.finished.get_nowait()
-            except queue.Empty:
-                return
-            if t.replace is not None:
-                self._replace_finished(job, t)
-                continue
-            base = t.entry.channels[t.base]
+        ready = []
+        while not job.finished.empty():
+            t = job.finished.get_nowait()
+            base = t.entry.channels[t.base if t.replace is None else t.replace]         # (whose color and contrast it takes)
             ch = Channel(name, base.lut, t.max_value, base.black if black is None else black, base.white if white is None else white)
             ch.derived = t.info()
+            ready.append((t, ch))
+        in_czi = [(t, ch) for t, ch in ready if t.entry.czi]
+        if in_czi:                          # (all in one file: written once)
             try:
-                if t.entry.czi:
-                    write_made_channels(t.entry, t.entry.channels + [ch])
-                else:
+                write_made_channels([(t.entry, t.entry.channels + [ch] if t.replace is None else
+                                      t.entry.channels[:t.replace] + [ch] + t.entry.channels[t.replace + 1:]) for t, ch in in_czi])
+            except Exception as err:
+                job.failed += [(t, err) for t, _ in in_czi]
+                ready = [r for r in ready if r not in in_czi]
+        for t, ch in ready:
+            if t.replace is not None:
+                self._replace_finished(job, t, ch)
+                continue
+            try:
+                if not t.entry.czi:
                     add_derived_channel(t.entry.xlif_path, ch)
             except Exception as err:
                 channel_subtract.take_back(t)
@@ -7987,16 +8003,12 @@ class XlefViewer:
                 mine = copy.copy(ch)
                 self._channels_replaced(e, lambda: attach_channel(e, mine))
 
-    def _replace_finished(self, job, t):
+    def _replace_finished(self, job, t, ch):
         """A section's added channel is made anew (see _subtract_finished): the new one takes its place, and the old one's files go."""
-        name, black, white = job.look
+        name = job.look[0]
         i, was = t.replace, t.entry.channels[t.replace]
-        ch = Channel(name, was.lut, t.max_value, was.black if black is None else black, was.white if white is None else white)
-        ch.derived = t.info()
         try:
-            if t.entry.czi:
-                write_made_channels(t.entry, t.entry.channels[:i] + [ch] + t.entry.channels[i + 1:])
-            else:
+            if not t.entry.czi:
                 replace_derived_channel(t.entry.xlif_path, i - len(t.entry.own_channels), ch)
         except Exception as err:
             channel_subtract.take_back(t)
@@ -8081,7 +8093,7 @@ class XlefViewer:
             return
         try:
             if entry.czi:
-                write_made_channels(entry, [c for c in entry.channels if c is not ch])
+                write_made_channels([(entry, [c for c in entry.channels if c is not ch])])
             else:
                 remove_derived_channel(entry.xlif_path, [c for c in entry.channels if c.derived is not None].index(ch))
         except Exception as err:

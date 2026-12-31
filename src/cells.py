@@ -12,6 +12,8 @@ import shutil
 import numpy as np
 from PIL import Image, ImageDraw
 
+import safe_replace
+
 SUFFIX = ".cells.json"
 AUTO, ADDED, DRAWN = "auto", "added", "drawn"        # found by detection; by a click on it; drawn by hand
 
@@ -393,7 +395,7 @@ def write(path, cells, size, channels):
             raise ValueError("the cells did not read back as written")
         if os.path.exists(path):
             shutil.copy2(path, path + ".bak")
-        os.replace(tmp, path)
+        safe_replace.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -439,7 +441,7 @@ def write_csv(path, cells, entry, chs, groups, min_planes, read_box, progress=No
             w = csv.writer(f)
             w.writerow(head)
             w.writerows(rows[c.id] for c in cells)
-        os.replace(tmp, path)
+        safe_replace.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

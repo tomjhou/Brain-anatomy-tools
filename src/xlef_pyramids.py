@@ -26,6 +26,8 @@ from urllib.parse import quote, unquote
 import numpy as np
 import tifffile
 
+import safe_replace
+
 GAMMA = 1.8             # LAS X's 8-bit pyramid levels of a 12-bit image (or one of fewer bits: not measured, assumed the same)
 GAMMA_16 = 2.48         # ... and of a 16-bit one (e.g. Lightning's output)
 
@@ -331,7 +333,7 @@ class Job:
             tmp = path + ".part"
             try:
                 tifffile.imwrite(tmp, level, photometric="minisblack")      # (uncompressed: rows are read straight from the file)
-                os.replace(tmp, path)
+                safe_replace.replace(tmp, path)
             finally:
                 if os.path.exists(tmp):
                     os.remove(tmp)

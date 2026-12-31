@@ -31,7 +31,9 @@ BIG_DEG, BIG_UM = 1.0, 50.0            # (a correction this large or more is cou
 
 def level_items(stack, previews, frame_previews):
     """(items, frames, fixed): items for section_symmetry.level_stack, [(number, img, mask, st_to_uv, pivot_uv, midline_u)] in stack
-    order (number = the section's position + 1); frames {number: frame}; fixed: the numbers of sections held where they are."""
+    order (number = the section's position + 1); frames {number: frame}; fixed: the numbers of sections held where they are.
+    Each is measured as repaired: its pieces where they were moved, without those deleted (user, 2026-12-30)."""
+    import atlas_view3d as v3
     import cv2
     px = stack.pixel_um
     S = np.diag([px, px, 1.0])                                    # (canvas px -> frame um)
@@ -44,14 +46,20 @@ def level_items(stack, previews, frame_previews):
         if pv is None:
             continue
         img, kx, ky = pv
-        ph, pw = img.shape[:2]
         is_frame = sec.frame in frame_previews
+        moved = not is_frame and any(p.placed for p in sec.pieces)
+        if moved and not v3.outline_polys(sec, False) and len(sec.case_points):
+            continue                                              # (all of it deleted: nothing to measure)
+        off = (0.0, 0.0) if is_frame else ns.section_source_offset(sec, stack)
+        if moved:
+            img, off = v3.room_for_pieces(sec, stack, img, kx, ky, off)
+        ph, pw = img.shape[:2]
         if is_frame:                                              # (the JPX's own frame: already on the canvas)
             M = np.eye(3)
         else:
             R, t = sec.effective()
             M = np.vstack([ns.canvas_to_source_matrix(R, t, px), [0, 0, 1]])        # canvas px -> source px
-            M[:2, 2] += ns.section_source_offset(sec, stack)
+            M[:2, 2] += off
         P = np.array([[1 / kx, 0, 0.5 / kx - 0.5], [0, 1 / ky, 0.5 / ky - 0.5], [0, 0, 1]])   # source px -> preview px
         A = S @ np.linalg.inv(P @ M) @ np.diag([pw, ph, 1.0])    # texture (s, t) -> frame um
         n = sec.index + 1
@@ -62,8 +70,12 @@ def level_items(stack, previews, frame_previews):
             mask = np.zeros((ph, pw), np.uint8)
             cv2.fillPoly(mask, [np.round(pp * 16).astype(np.int32)], 1, shift=4)
             mask = mask.astype(bool)
+        elif len(sec.case_points) >= 3:                           # (all of it is in moved pieces, drawn below)
+            mask = np.zeros((ph, pw), bool)
         else:
             mask = np.asarray(img).max(axis=2) > 0
+        if moved:
+            img, mask = v3.pieces_on_texture(sec, stack, np.array(img, np.float32), mask, kx, ky, off)     # (a copy: drawn on)
         q = sec.center + np.array([sec.edit.dx_um, sec.edit.dy_um])              # (where it turns about now)
         items.append((n, np.asarray(img, np.float32), mask, A, (float(q[0]), float(-q[1])), midline))
         frames[n] = sec.frame

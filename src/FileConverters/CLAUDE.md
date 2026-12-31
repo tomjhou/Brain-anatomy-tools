@@ -326,7 +326,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   with three Canvas strip charts, no Interpolate, no hand tweaks): frame = the stack canvas (u = x um, v = -y um),
   midline = canvas_w/2; st_to_uv from the aligner's warp_section chain (canvas px <- source px <- preview px).
   Corrections go into the section's Edit (rotation -= deg, dx += du, dy -= dv: a turn about centre+shift composes
-  exactly), Apply = one undo step. Sections with frame previews / not renderable are passed as `fixed`. The preview is
+  exactly), Apply = one undo step. Sections with frame previews / not renderable are passed as `fixed`.
+  Both levelings measure a section as repaired in Step 4: moved pieces where they are now, deleted ones left out
+  (atlas_view3d.room_for_pieces, then pieces_on_texture; a section deleted whole is left out). The preview is
   Aligner.level_preview {frame: row}, drawn through Aligner.shown(sec) (picture, outline, pivot cross only). Closing
   the window (or quitting the aligner) with an estimate not applied asks: Apply / close without / stay.
   Step 4 pieces (`step4_pieces.py`, the Pieces box under Current section): `ns.Piece` = outline in source um + its own

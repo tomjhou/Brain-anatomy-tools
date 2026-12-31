@@ -462,6 +462,23 @@ def pieces_on_texture(sec, stack, rgb, mask, kx, ky, source_offset=(0.0, 0.0)):
     return out, alpha.astype(bool)
 
 
+def room_for_pieces(sec, stack, img, kx, ky, source_offset=(0.0, 0.0)):
+    """(img, source_offset) of a section's preview, with blank margins added where its moved pieces (Step 4) go past its edges
+    (at most its own size on a side): what pieces_on_texture draws them in for the leveling estimates, so that none is cut off."""
+    P = [np.linalg.solve(R, (sec.piece_points(p) - t).T).T for R, t in [sec.effective()]
+         for p in sec.pieces if p.placed and not p.hidden and len(p.points) >= 3]
+    if not P:
+        return img, source_offset
+    h, w = img.shape[:2]
+    P = np.vstack(P) / stack.pixel_um
+    x, y = (P[:, 0] + source_offset[0]) / kx, (-P[:, 1] + source_offset[1]) / ky                 # (preview px)
+    left, right = (int(np.clip(np.ceil(v) + 2, 0, w)) if v > 0 else 0 for v in (-x.min(), x.max() - w))
+    top, bottom = (int(np.clip(np.ceil(v) + 2, 0, h)) if v > 0 else 0 for v in (-y.min(), y.max() - h))
+    if left or right or top or bottom:
+        img = np.pad(img, ((top, bottom), (left, right)) + ((0, 0),) * (img.ndim - 2))
+    return img, (source_offset[0] + left * kx, source_offset[1] + top * ky)
+
+
 def outline_mask(sec, stack, is_frame, preview_shape, kx, ky, source_offset=(0.0, 0.0)):
     """The section's outline filled, on its preview's pixels (all True if it has no outline); its moved pieces' (Step 4) too."""
     import cv2
@@ -1060,12 +1077,20 @@ class StackInAtlas:
             if parts is None:
                 continue
             img, kx, ky, is_frame, off, n = parts
+            if len(sec.case_points) and not outline_polys(sec, is_frame):
+                continue                                                    # (all of it deleted in Step 4: nothing to measure)
+            moved = not is_frame and any(p.placed for p in sec.pieces)      # (measured as repaired; frames have them already)
+            if moved:
+                img, off = room_for_pieces(sec, self.stack, img, kx, ky, off)
+                parts = img, kx, ky, is_frame, off, n
             if len(sec.case_points):
                 mask = outline_mask(sec, self.stack, is_frame, img.shape, kx, ky, off)
             elif self.colorize is not None:
                 mask = self.colorize_of(sec.frame)(img).max(axis=2) > NO_OUTLINE_THRESHOLD
             else:
                 mask = img.max(axis=2) > 0
+            if moved:
+                img, mask = pieces_on_texture(sec, self.stack, np.array(img, np.float32), mask, kx, ky, off)      # (a copy: drawn on)
             F = ed.view_frame(n)                                            # (the 2D view's frame for it: its own plane)
             A = atlas_slice.plane_affine(self._matrix(sec, parts), F)
             pivot = ed.pivots.get(n, self.reg.sections[n].center)

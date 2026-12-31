@@ -491,6 +491,7 @@ class SubtractDialog:
         self.name_typed = False
         self.closed = False
         self.scatter = None                 # the scatterplot's window, while it is open
+        self.pointer = None                 # where the mouse is on the preview (canvas x, y), for the scatterplot
         self.set_background = None          # the adjustment channel's background, if picked or typed here (then for every section)
         self.found = {}                     # (id of a section, channel) -> its background as estimated
         # id of a section -> the adjustment channel is moved by this many of its pixels (x, y): each section's own, none at first (or as its
@@ -690,6 +691,8 @@ class SubtractDialog:
         c.bind("<ButtonPress-1>", self._press)
         c.bind("<B1-Motion>", self._pan)
         c.bind("<Double-Button-1>", lambda e: self.fit())
+        c.bind("<Motion>", lambda e: self._pointed((e.x, e.y)))
+        c.bind("<Leave>", lambda e: self._pointed(None))
         win.bind("<Escape>", lambda e: self._stop_picking() if self.picking else self.close())
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.minsize(640, 460)
@@ -1331,6 +1334,23 @@ class SubtractDialog:
             self.scatter = channel_scatter.ScatterWindow(self)
         else:
             self.scatter.win.lift()
+
+    def _pointed(self, at):
+        self.pointer = at
+        if self.scatter is not None:
+            self.scatter.show_pointer()
+
+    def under_pointer(self):
+        """The pixel under the mouse on the preview, as shown there: (adjustment channel's value, shifted as in the new channel; base channel's; how many
+        of the image's pixels, across, it is the average of). None if the mouse isn't on the section, or it is still being read."""
+        if self.pointer is None or self.source is None or self.sampled is None:
+            return None
+        x, y = self.pointer
+        base, adjust = self.sampled
+        if not (0 <= y < base.shape[0] and 0 <= x < base.shape[1]) or not (base[y, x] or adjust[y, x]):
+            return None
+        step = self.detail["step"] if self._covers(self.detail) else self.source["step"]
+        return float(adjust[y, x]), float(base[y, x]), max(step, int(round(1 / self.scale)), 1)
 
     def view_part(self):
         """The image's part in view, as whole pixels (x0, y0, x1, y1)."""

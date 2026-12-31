@@ -13,6 +13,8 @@ from tkinter import ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+from modal_window import hold_input
+
 PATCH = 64                  # pixels: a patch's side
 PATCHES = 48                # how many are read of a view that is larger than them all
 EXTRA = 8                   # pixels read around a patch beyond the shift: small nudges then need no new reading
@@ -20,6 +22,7 @@ SETTLE_MS = 250             # the view must rest this long before pixels are rea
 DOT = 2                     # screen pixels: a dot's side
 LEFT, BOTTOM, TOP, RIGHT = 62, 44, 10, 14          # the margins around the plot
 DOTS = {"light": (32, 96, 176), "dark": (110, 168, 255)}
+POINTED = {"light": "#c000a0", "dark": "#ffe040"}       # the mark for the pixel under the mouse in the preview
 LINE, TREND = "#ff6a3d", {"light": "#208030", "dark": "#7fe08a"}
 
 
@@ -114,7 +117,12 @@ class ScatterWindow:
         self.x = self.y = np.zeros(0, np.float32)
         self.curve = []
         self.sharp = True
-        self.full = self.view = (0.0, 1.0, 0.0, 1.0)         # (x from, to, y from, to): of all the dots, and as zoomed
+        self.auto = self.view = (0.0, 1.0, 0.0, 1.0)         # (x from, to, y from, to): of all the dots, and as shown
+        self.zoomed = False                 # (with the wheel, since)
+        # (axis, 0: x, 1: y; its channel's name) -> (from, to), where a fixed range was chosen: kept until the viewer is closed, so that sections can be compared
+        if not hasattr(dialog.v, "scatter_ranges"):
+            dialog.v.scatter_ranges = {}
+        self.fixed = dialog.v.scatter_ranges
         self.counts = self.photo = None
         self.closed = False
         self.jobs = {}
@@ -146,7 +154,9 @@ class ScatterWindow:
         c.bind("<MouseWheel>", lambda e: self._zoom(1.25 ** dialog.xv.wheel_notches(e.delta), e.x, e.y))
         c.bind("<Button-4>", lambda e: self._zoom(1.25, e.x, e.y))
         c.bind("<Button-5>", lambda e: self._zoom(1 / 1.25, e.x, e.y))
-        c.bind("<Double-Button-1>", lambda e: self._reset_zoom())
+        c.bind("<Double-Button-1>", lambda e: self._reset_zoom() if self._axis_at(e.x, e.y) is None else None)
+        c.bind("<Button-1>", lambda e: self._clicked(e.x, e.y))
+        c.bind("<Motion>", lambda e: c.configure(cursor="" if self._axis_at(e.x, e.y) is None else "hand2"))
         win.bind("<Escape>", lambda e: (self.close(), "break")[1])
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.minsize(360, 320)
@@ -189,6 +199,7 @@ class ScatterWindow:
             self.token += 1                 # (whatever is being read is of no use now)
             if fresh:                       # (other channels: these dots say nothing of them. Of a view that moved, they stay until the new ones are in)
                 self.pieces, self.made_for = [], None
+                self.zoomed = False
                 self._pair_up()
             if want is not None:
                 self._later("read", SETTLE_MS, self._read)
@@ -196,6 +207,7 @@ class ScatterWindow:
             self._later("pair", 15, self._pair_up)
         if self.lined_for != (self.d.amount, self.d.background):
             self._draw_lines()
+        self.show_pointer()
 
     def _moves(self):
         return self.d.shift, self.d.grow, self.d.background
@@ -281,17 +293,16 @@ class ScatterWindow:
                 ys.append(base[there])
         self.x, self.y = (np.concatenate(v).astype(np.float32) if v else np.zeros(0, np.float32) for v in (xs, ys))
         self.curve = trend(self.x, self.y)
-        was, zoomed = self.full, self.view != self.full
         if len(self.x):
-            self.full = tuple(float(v) for a in (self.x, self.y) for v in self._range(a))
+            self.auto = tuple(float(v) for a in (self.x, self.y) for v in self._range(a))
             text = f"{len(self.x):,} pixels of the part in view in the preview" + (
-                f", from {len(self.pieces)} patches (half of them chosen to include bright cells)." if len(self.pieces) > 1 else ".")
+                f", from {len(self.pieces)} patches (half of them chosen to include bright cells)." if len(self.pieces) > 1 else ".") + " Click an axis to set its range."
             self.note.configure(text=self.problem or text)
         elif self.pieces or self.asked is None:
             self.note.configure(text=(self.pieces and self.problem) or "")
         elif getattr(self, "problem", ""):
             self.note.configure(text=self.problem)
-        if not zoomed or was == (0.0, 1.0, 0.0, 1.0):
+        if not self.zoomed:
             self.view = self.full
         self._draw()
 
@@ -300,6 +311,93 @@ class ScatterWindow:
         lo, hi = float(a.min()), float(a.max())
         room = 0.03 * max(hi - lo, 1)
         return max(lo - room, 0), hi + room
+
+    # --- the axes' ranges
+
+    def _name(self, axis):
+        """The name of the channel on an axis (0: x, the adjustment channel; 1: y, the base channel)."""
+        return self.d.img.entry.channels[self.d.pair()[1 - axis]].name
+
+    def _fixed(self, axis):
+        return self.fixed.get((axis, self._name(axis)))
+
+    @property
+    def full(self):
+        """The ranges when not zoomed: fixed, where that was chosen, else of all the dots."""
+        return tuple(float(v) for axis in (0, 1) for v in self._fixed(axis) or self.auto[2 * axis:2 * axis + 2])
+
+    def _axis_at(self, x, y):
+        """Which axis (its numbers or its name) is at this place of the canvas: 0 (x), 1 (y), or None."""
+        left, top, w, h = self._plot()
+        return 0 if y > top + h and x >= left else 1 if x < left and y <= top + h else None
+
+    def _clicked(self, x, y):
+        axis = self._axis_at(x, y)
+        if axis is not None and self.d.img is not None:
+            self.ask_range(axis)
+
+    def set_range(self, axis, limits):
+        """limits: (from, to), or None: of all the dots, whatever they are."""
+        if limits is None:
+            self.fixed.pop((axis, self._name(axis)), None)
+        else:
+            self.fixed[(axis, self._name(axis))] = limits
+        self._reset_zoom()
+
+    def ask_range(self, axis):
+        """A click on an axis: automatic, or a range to be typed."""
+        dlg = tk.Toplevel(self.win)
+        dlg.title(f"Range of the {'xy'[axis]} axis")
+        dlg.transient(self.win)
+        dlg.resizable(False, False)
+        body = ttk.Frame(dlg, padding=12)
+        body.pack()
+        ttk.Label(body, text=f"{self._name(axis)} ({'xy'[axis]} axis)").grid(row=0, column=0, columnspan=4, sticky=tk.W, pady=(0, 6))
+        fixed = self._fixed(axis)
+        kind = tk.StringVar(dlg, "auto" if fixed is None else "fixed")
+        ttk.Radiobutton(body, text="Auto: fits all the dots", value="auto", variable=kind).grid(row=1, column=0, columnspan=4, sticky=tk.W)
+        ttk.Radiobutton(body, text="Fixed: from", value="fixed", variable=kind, command=lambda: boxes[0].focus_set()).grid(row=2, column=0, sticky=tk.W, pady=(4, 0))
+        texts, boxes = [], []
+        for k, v in enumerate(fixed or [round(v) for v in self.view[2 * axis:2 * axis + 2]]):
+            texts.append(tk.StringVar(dlg, f"{v:.10g}"))
+            boxes.append(ttk.Entry(body, textvariable=texts[k], width=9, justify=tk.RIGHT))
+            boxes[k].grid(row=2, column=1 + 2 * k, padx=4, pady=(4, 0))
+            boxes[k].bind("<Key>", lambda e: kind.set("fixed") if e.char and e.char.isprintable() or e.keysym in ("BackSpace", "Delete") else None)
+            boxes[k].bind("<FocusIn>", lambda e: e.widget.select_range(0, tk.END))
+        ttk.Label(body, text="to").grid(row=2, column=2, pady=(4, 0))
+        ttk.Label(body, text="A fixed range stays for this channel, in other sections too,\nuntil you set it back or close the viewer.",
+                  style="Muted.TLabel").grid(row=3, column=0, columnspan=4, sticky=tk.W, pady=(8, 0))
+        wrong = ttk.Label(body, text="", foreground=self._color("warn"))
+        wrong.grid(row=4, column=0, columnspan=4, sticky=tk.W)
+        row = ttk.Frame(body)
+        row.grid(row=5, column=0, columnspan=4, sticky=tk.E, pady=(6, 0))
+
+        def done():
+            dlg.grab_release()
+            dlg.destroy()
+            hold_input(self.d.win)          # (which had it before)
+
+        def accept():
+            limits = None
+            if kind.get() == "fixed":
+                try:
+                    limits = tuple(float(t.get().strip().replace(",", ".")) for t in texts)
+                except ValueError:
+                    limits = (0, 0)
+                if not (np.isfinite(limits).all() and limits[1] > limits[0]):
+                    wrong.configure(text="Type two numbers, the smaller one first.")
+                    return
+            done()
+            self.set_range(axis, limits)
+        ttk.Button(row, text="OK", command=accept).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(row, text="Cancel", command=done).pack(side=tk.LEFT)
+        dlg.bind("<Return>", lambda e: accept())
+        dlg.bind("<Escape>", lambda e: (done(), "break")[1])
+        dlg.protocol("WM_DELETE_WINDOW", done)
+        dlg.geometry(f"+{self.canvas.winfo_rootx() + 80}+{self.canvas.winfo_rooty() + 120}")
+        self.d.v._keep_on_screen(dlg)
+        (boxes[0] if fixed else dlg).focus_set()
+        hold_input(dlg)
 
     # --- drawing
 
@@ -329,9 +427,10 @@ class ScatterWindow:
         self.image = c.create_image(left, top, anchor=tk.NW)
         c.create_rectangle(left, top, left + w, top + h, outline=self._color("muted"))
         if self.d.img is not None:
-            b, a = (self.d.img.entry.channels[i].name for i in self.d.pair())
-            c.create_text(left + w / 2, top + h + 22, anchor=tk.N, text=f"{a} (adjustment channel)", fill=fg)
-            c.create_text(4, top + h / 2, anchor=tk.N, angle=90, text=f"{b} (base channel)", fill=fg)
+            a, b = (f"{self._name(axis)} ({what}{', fixed range' if self._fixed(axis) else ''})"
+                    for axis, what in enumerate(("adjustment channel", "base channel")))
+            c.create_text(left + w / 2, top + h + 22, anchor=tk.N, text=a, fill=fg)
+            c.create_text(4, top + h / 2, anchor=tk.N, angle=90, text=b, fill=fg)
         if len(self.x):
             px = np.floor((self.x - xa) / (xb - xa) * w - (DOT - 1) / 2).astype(np.int64)
             py = np.floor(h - (self.y - ya) / (yb - ya) * h - (DOT - 1) / 2).astype(np.int64)
@@ -339,7 +438,7 @@ class ScatterWindow:
             ok = (px >= -DOT) & (px < w) & (py >= -DOT) & (py < h)
             n = np.bincount((py[ok] + DOT) * wide + px[ok] + DOT, minlength=wide * tall).reshape(tall, wide)
             self.counts = sum(n[DOT - j:DOT - j + h, DOT - i:DOT - i + w] for j in range(DOT) for i in range(DOT))
-            if not self.by_hand and self.view == self.full:
+            if not self.by_hand and not self.zoomed:
                 self._set_opacity(good_opacity(self.counts))
             self._paint()
         self._draw_lines()
@@ -376,6 +475,7 @@ class ScatterWindow:
         c.delete("lines")
         d = self.d
         self.lined_for = (d.amount, d.background)
+        self.show_pointer()
         if not len(self.x):
             return
         left, top, w, h = self._plot()
@@ -386,6 +486,28 @@ class ScatterWindow:
         f = lambda x: level + slope * (x - d.background)        # noqa: E731
         self._line([(xa, f(xa)), (xb, f(xb))], LINE, 2)
         c.create_text(left + 8, top + 6, anchor=tk.NW, fill=LINE, tags="lines", text=f"{100 * slope:.4g}% of the adjustment channel")
+
+    def show_pointer(self):
+        """Mark where the pixel under the mouse in the preview is in the plot (at the edge, if it is outside), and say its two values."""
+        c = self.canvas
+        c.delete("pointer")
+        got = self.d.under_pointer() if len(self.x) else None
+        if got is None:
+            return
+        x, y, across = got
+        name_b, name_a = (self.d.img.entry.channels[i].name for i in self.d.pair())
+        left, top, w, h = self._plot()
+        px, py = self._to_canvas(x, y)
+        color = POINTED[self._theme()]
+        inside = left <= px <= left + w and top <= py <= top + h
+        px, py = min(max(px, left), left + w), min(max(py, top), top + h)
+        c.create_oval(px - 7, py - 7, px + 7, py + 7, outline=color, width=2, tags="pointer", dash=() if inside else (2, 2))
+        if inside:
+            c.create_oval(px - 2, py - 2, px + 2, py + 2, fill=color, outline="", tags="pointer")
+        c.create_text(left + w - 6, top + 6, anchor=tk.NE, justify=tk.RIGHT, fill=color, tags="pointer",
+                      text=f"Under the mouse: {name_a} {x:.0f}, {name_b} {y:.0f}" + (f"\n(average of about {across} x {across} pixels: zoom in for single ones)"
+                                                                           if across > 1 else "")
+                      + ("" if inside else "\n(outside the plot)"))
 
     def _line(self, points, color, width):
         """A line through data points, cut at the plot's edge."""
@@ -408,15 +530,20 @@ class ScatterWindow:
         left, top, w, h = self._plot()
         xa, xb, ya, yb = self.view
         fx, fy = min(max((x - left) / w, 0), 1), min(max((top + h - y) / h, 0), 1)
-        out = []
-        for lo, hi, f, (least, most) in ((xa, xb, fx, self.full[:2]), (ya, yb, fy, self.full[2:])):
+        out, full = [], self.full
+        for axis, (lo, hi, f, (least, most)) in enumerate(((xa, xb, fx, full[:2]), (ya, yb, fy, full[2:]))):
+            if self._fixed(axis):           # (stays as it was set)
+                out += [least, most]
+                continue
             span = min(max((hi - lo) / factor, min(10, most - least)), most - least)
             start = min(max(lo + f * (hi - lo) - f * span, least), most - span)
             out += [start, start + span]
-        self.view = self.full if (out[1] - out[0], out[3] - out[2]) == (self.full[1] - self.full[0], self.full[3] - self.full[2]) else tuple(out)
+        self.zoomed = not np.allclose(out, full)
+        self.view = tuple(out) if self.zoomed else full
         self._later("draw", 1, self._draw)
 
     def _reset_zoom(self):
+        self.zoomed = False
         self.view = self.full
         self._draw()
 

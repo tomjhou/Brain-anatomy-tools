@@ -82,6 +82,14 @@ def image(xlif):
     return e
 
 
+def file_bytes(entry):
+    """How much room an image's full-resolution files take, in bytes (asked of the drive: nothing is read or downloaded); those that are
+    missing count as 0. (An image in a .lif: its part of that file, which load_entry knows.)"""
+    if entry.full_bytes is None:
+        entry.full_bytes = sum(map(_xv()._size_or_0, entry.all_files()))
+    return entry.full_bytes
+
+
 def is_image(node):
     return isinstance(node, _xv().ImageEntry)
 

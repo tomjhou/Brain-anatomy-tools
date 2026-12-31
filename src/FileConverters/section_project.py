@@ -507,7 +507,7 @@ def slide_info(path):
             raise ValueError(f"{leica_images.display_name(path)}: {leica_images.why_not(e)}")
         chans = [ns.ChannelInfo(c.name or f"channel {i}", rgb)
                  for i, (c, rgb) in enumerate(zip(e.channels, leica_images.channel_colors(e)))]
-        return SlideInfo(path, 1, float(e.pixel_um or 0.0), chans, int(getattr(e, "full_bytes", 0) or 0))
+        return SlideInfo(path, 1, float(e.pixel_um or 0.0), chans, leica_images.file_bytes(e))
     if is_jp2(path):
         w, h, nc, px = jp2_header(path)
         chans = [c for c in ns.read_xmp_channels(path)[:nc]] if not path.lower().endswith((".j2k", ".j2c")) else []

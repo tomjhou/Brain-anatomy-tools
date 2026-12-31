@@ -32,6 +32,7 @@ from tkinter import ttk
 import numpy as np
 from PIL import Image, ImageTk
 
+import channel_scatter
 import tile_match
 from modal_window import hold_input
 
@@ -489,6 +490,7 @@ class SubtractDialog:
         self.jobs = {}                      # after() jobs, by what they are for
         self.name_typed = False
         self.closed = False
+        self.scatter = None                 # the scatterplot's window, while it is open
         self.set_background = None          # the adjustment channel's background, if picked or typed here (then for every section)
         self.found = {}                     # (id of a section, channel) -> its background as estimated
         # id of a section -> the adjustment channel is moved by this many of its pixels (x, y): each section's own, none at first (or as its
@@ -637,6 +639,10 @@ class SubtractDialog:
         for value, text in (("result", "Result"), ("base", "Base channel (before)"), ("adjust", "Adjustment channel")):
             ttk.Radiobutton(row, text=text, value=value, variable=self.show, command=self._show_picked).pack(side=tk.LEFT, padx=(8, 0))
         ttk.Button(row, text="Fit", width=5, command=self.fit).pack(side=tk.RIGHT)
+        b = ttk.Button(row, text="Scatterplot...", command=self.open_scatter)
+        b.pack(side=tk.RIGHT, padx=(0, 6))
+        self.xv.Tooltip(b, "Plots the base channel's pixels against the adjustment channel's, for the part in view, with the line that the amount "
+                           "stands for: shows whether one amount fits both dim and bright pixels.")
         self.note = ttk.Label(row, text="", style="Muted.TLabel")
         self.note.pack(side=tk.RIGHT, padx=(0, 10))
 
@@ -1301,6 +1307,10 @@ class SubtractDialog:
                 if kind == "match":
                     self._have_match(*data)
                     continue
+                if kind == "scatter":
+                    if self.scatter is not None:
+                        self.scatter.arrived(token, *data)
+                    continue
                 if token != self.token:
                     continue
                 if kind == "overview":
@@ -1313,6 +1323,35 @@ class SubtractDialog:
         except queue.Empty:
             pass
         self.jobs["poll"] = self.win.after(30, self._poll)
+
+    # --- the scatterplot (see channel_scatter)
+
+    def open_scatter(self):
+        if self.scatter is None:
+            self.scatter = channel_scatter.ScatterWindow(self)
+        else:
+            self.scatter.win.lift()
+
+    def view_part(self):
+        """The image's part in view, as whole pixels (x0, y0, x1, y1)."""
+        w, h = self.size()
+        e = self.img.entry
+        xs, ys = zip(self._axes(0, 0), self._axes(w, h))
+        return (max(int(np.floor(min(xs))), 0), max(int(np.floor(min(ys))), 0), min(int(np.ceil(max(xs))), e.width), min(int(np.ceil(max(ys))), e.height))
+
+    def files_why_not(self, pair):
+        return files_why_not(self.img.entry, pair, self.xv.is_online_only)
+
+    def moved_part(self, base, adjust, corner, box):
+        """The part box = (first row, end, first column, end) of `adjust`, full-resolution pixels whose first is the image's `corner` (x, y), shifted as
+        in the new channel (float32)."""
+        r0, r1, c0, c1 = box
+        if any(self.grow):
+            tiles = self.xv.czi_reader.tiles(*self.img.entry.vsi, self.pair()[1], self.z)
+            return move_in_tiles(adjust, base, self.background, self.shift, self.grow, tiles, corner, 1, box)
+        if not any(self.shift):
+            return adjust[r0:r1, c0:c1]
+        return shifted_rows(adjust, base, r0, r1 - r0, self.shift, self.background)[:, c0:c1]
 
     # --- drawing
 
@@ -1400,6 +1439,11 @@ class SubtractDialog:
         return out
 
     def draw(self):
+        self._draw_preview()
+        if self.scatter is not None:
+            self.scatter.follow()
+
+    def _draw_preview(self):
         if self.source is None:
             self.canvas.delete("all")
             w, h = self.size()
@@ -1499,6 +1543,8 @@ class SubtractDialog:
         self.token += 1
         for job in self.jobs.values():
             self.win.after_cancel(job)
+        if self.scatter is not None:
+            self.scatter.close()
         self.win.grab_release()
         self.win.destroy()
         self.img.close()

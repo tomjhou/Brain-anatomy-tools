@@ -35,6 +35,7 @@ import tifffile
 from PIL import Image, ImageTk
 
 import safe_replace
+import tile_match
 import xlef_pyramids
 from modal_window import hold_input
 
@@ -205,6 +206,34 @@ def subtract_plane(base, adjust, amount, background=0.0, top=65535, shift=(0, 0)
     return out
 
 
+def move_in_tiles(adjust, base, background, shift, grow, tiles, corner, step, box):
+    """The part box = (first row, end, first column, end) of `adjust`, moved as tile_match.move says. What is outside the scan's tiles counts as
+    background, as in shifted_rows."""
+    a = np.array(adjust, np.float32)
+    a[(adjust == 0) & (base == 0)] = background
+    return tile_match.move(a, corner, step, shift, grow, tiles, box)
+
+
+def subtract_in_tiles(base, adjust, amount, background, top, shift, grow, tiles, corner, step, box, threads=False):
+    """subtract() of the part `box` of two pictures (which have what is around it too), the adjustment channel moved by move_in_tiles."""
+    r0, r1, c0, c1 = box
+    out = np.empty((r1 - r0, c1 - c0), np.dtype(base.dtype).newbyteorder("="))
+    far = int(np.ceil(tile_match.reach(shift, grow, tiles)[1] / step)) + 4
+
+    def part(r, n):
+        y0, y1 = max(r0 + r - far, 0), min(r0 + r + n + far, len(base))
+        moved = move_in_tiles(adjust[y0:y1], base[y0:y1], background, shift, grow, tiles, (corner[0], corner[1] + y0 * step), step,
+                              (r0 + r - y0, r0 + r + n - y0, c0, c1))
+        rows, other = (a[r0 + r:r0 + r + n, c0:c1] for a in (base, adjust))
+        subtract(rows, moved, amount, background, top, out[r:r + n], (rows == 0) & (other == 0))
+    if threads:
+        in_rows(part, len(out))
+    else:
+        for r in range(0, len(out), CHUNK):
+            part(r, min(CHUNK, len(out) - r))
+    return out
+
+
 def why_not(entry):
     """None if `entry` can get a channel made by subtraction, else why not (from what is known already: no file is looked at)."""
     if getattr(entry, "copy_of", None):
@@ -289,8 +318,8 @@ class Task:
 class Recipe(Task):
     """The same for a scene of a .czi: nothing is written but what the channel is made of (see the notes at the top)."""
 
-    def __init__(self, xv, entry, base, adjust, amount, background=0.0, by_hand=False, replace=None, shift=(0, 0)):
-        self.by_hand, self.replace, self.shift = by_hand, replace, shift
+    def __init__(self, xv, entry, base, adjust, amount, background=0.0, by_hand=False, replace=None, shift=(0, 0), grow=(0, 0)):
+        self.by_hand, self.replace, self.shift, self.grow = by_hand, replace, shift, grow
         self.xv, self.background = xv, background
         self.entry, self.base, self.adjust, self.amount = entry, base, adjust, amount
         self.max_value = entry.channels[base].max_value
@@ -302,6 +331,8 @@ class Recipe(Task):
             return i if made is None else made["recipe"]
         recipe = {"base": source(self.base), "adjust": source(self.adjust), "amount": float(self.amount),
                   "background": float(self.background), "shift": [float(s) for s in self.shift], "top": int(self.max_value)}
+        if any(self.grow):
+            recipe["grow"] = [float(g) for g in self.grow]
         return {**super().info(), "id": self.id, "recipe": recipe}
 
 
@@ -437,6 +468,16 @@ def shrunk(a, f):
     return np.asarray(a[:h * f, :w * f], np.float32).reshape(h, f, w, f).mean(axis=(1, 3))
 
 
+def grow_of(ch):
+    """How the shift of a channel made here changes within each tile (see tile_match)."""
+    return tuple(ch.derived.get("recipe", {}).get("grow", (0, 0)))
+
+
+def scaling(across, down):
+    """What the adjustment channel is scaled by, in words, e.g. "scaled by -0.045% across, -0.041% down" (smaller)."""
+    return f"scaled by {100 * across:+.3f}% across, {100 * down:+.3f}% down"
+
+
 def channel_at(home, i, entry):
     """The number, in section `entry`, of the channel that is number i in section `home`, by its name; None if it has none (or several,
     and not one at the same place)."""
@@ -453,9 +494,9 @@ class SubtractDialog:
     background. Moving the slider only computes the pixels on screen again, so it follows at once.
     entries: the sections that it may be added to (`entry` among them); those with both channels picked are offered. With "All", each gets
     the same amount and shift, but for those that have a channel of the new one's name: they are left as they are.
-    on_accept(entries, base, adjust, amount, name, black, white, backgrounds, by_hand, edit, shifts, had) is called on "Add channel", with the
+    on_accept(entries, base, adjust, amount, name, black, white, backgrounds, by_hand, edit, shifts, had, grows) is called on "Add channel", with the
     window closed (backgrounds: the adjustment channel's for each of the entries; None: to be estimated; by_hand: picked or typed;
-    shifts: the adjustment channel's in each; base, adjust, edit: the channels' numbers in each; had: how many had the name).
+    shifts, grows: the adjustment channel's in each, and how it changes within a tile (see tile_match); base, adjust, edit: the channels' numbers in each (edit: None for a section it is added to); had: how many had the name).
     edit: the number of an added channel to make anew, in its place: the window opens as that one was made."""
 
     def __init__(self, viewer, entry, entries, on_accept, edit=None):
@@ -481,6 +522,9 @@ class SubtractDialog:
         # id of a section -> the adjustment channel is moved by this many of its pixels (x, y): each section's own, none at first (or as its
         # added channel was made, when that is made anew)
         self.shifts = {} if made is None else {id(e): tuple(e.channels[channel_at(entry, edit, e)].derived["shift"]) for e in entries}
+        self.grows = {} if made is None else {id(e): grow_of(e.channels[channel_at(entry, edit, e)]) for e in entries}      # (likewise: see tile_match)
+        self.common_grow = (0, 0)           # (goes with `common`)
+        self.matched, self.matching = {}, None      # (section, channels) -> (shift, grow) as measured; the pair being measured
         self.common = None                  # the shift for all sections, while "All" is chosen (None: each one's own)
         self.nudged = False
         self.picking = False                # (the next click on the preview picks the background)
@@ -600,8 +644,17 @@ class SubtractDialog:
             b = ttk.Radiobutton(row, text=text, value=value, variable=self.step, takefocus=0)
             b.pack(side=tk.LEFT, padx=(6, 0))
             self.xv.Tooltip(b, "How far the arrow buttons and keys move it. " + tip)
-        self.unshift_button = ttk.Button(row, text="Reset", width=6, takefocus=0, command=lambda: self.set_shift((0, 0)))
+        self.unshift_button = ttk.Button(row, text="Reset", width=6, takefocus=0, command=lambda: self.set_shift((0, 0), (0, 0)))
         self.unshift_button.pack(side=tk.LEFT, padx=(6, 0))
+        self.match_button = ttk.Button(row, text="Match automatically", takefocus=0, command=self.match)
+        if entry.czi:                       # (the only kind that says where the camera's tiles are)
+            self.match_button.pack(side=tk.LEFT, padx=(6, 0))
+            self.xv.Tooltip(self.match_button, "Measures how the two channels lie on each other in this section, and moves the adjustment channel to "
+                                               "fit. The lens magnifies each color a little differently, so the shift that is needed changes across "
+                                               "each of the camera's tiles, and jumps where two tiles meet: this follows it. The arrows then still "
+                                               "move all of it.")
+            row = ttk.Frame(bottom)         # (a match has more to say than fits beside the buttons)
+            row.pack(fill=tk.X, pady=(2, 0))
         self.shift_note = ttk.Label(row, text="", style="Muted.TLabel")
         self.shift_note.pack(side=tk.LEFT, padx=(8, 0))
 
@@ -635,7 +688,7 @@ class SubtractDialog:
             if not self.jpx:
                 self.all_button.pack(side=tk.RIGHT)
             self.xv.Tooltip(self.all_button, "The same channels, amount and shift for every section of the project that has both channels. A "
-                                             "section that already has a channel with the new one's name is skipped.")
+                                             "section already has a channel with the new one's name, you are asked whether to replace it.")
             if self.jpx:
                 ttk.Label(row, text=f"For all {len(entries)} sections of the stack").pack(side=tk.RIGHT)
             else:
@@ -715,6 +768,52 @@ class SubtractDialog:
         name, edit = self.name.get().strip().lower(), None if self.edit is None else self._at(self.edit, entry)
         return any(c.name.lower() == name for i, c in enumerate(entry.channels) if i != edit)
 
+    def _replaceable(self, entry):
+        """The number of the channel in `entry` that has the name typed for the new one, if the new one can take its place: it was made here, and
+        the new one isn't to be made from it. Else None."""
+        name = self.name.get().strip().lower()
+        hits = [i for i, c in enumerate(entry.channels) if c.name.lower() == name]
+        if self.jpx or self.edit is not None or len(hits) != 1 or entry.channels[hits[0]].derived is None:
+            return None
+        return None if hits[0] in [self._at(i, entry) for i in self._picked()] else hits[0]
+
+    def _ask_replace(self, name, entries):
+        """Sections of the ones chosen have a channel made here with the new one's name: replace it there? The sections to go on with, and for
+        each the number of the channel to replace (None: one is added); None: cancelled. entries: those without such a channel."""
+        chosen = self.entries if self.everywhere.get() else [self.img.entry]
+        old = {id(e): self._replaceable(e) for e in chosen if self._has_name(e)}
+        there = [e for e in chosen if old.get(id(e)) is not None]
+        if not there:
+            return entries, None
+        stuck, others = len(old) - len(there), len(chosen) - len(old)
+        kinds = {}
+        for e in there:
+            d = e.channels[old[id(e)]].derived
+            kind = f"{d['base']} minus {100 * d['amount']:g}% of {d['adjust']}"
+            kinds[kind] = kinds.get(kind, 0) + 1
+        n = len(there)
+        if len(chosen) > 1:
+            text = f"{n} of the {len(chosen)} sections already ha{'s' if n == 1 else 've'} a channel named \"{name}\", made here:\n\n"
+        else:
+            text = f"This section already has a channel named \"{name}\", made here:\n\n"
+        lines = [f"\u2022 {kind}" + (f" ({k} section{'s' * (k != 1)})" if len(chosen) > 1 else "") for kind, k in kinds.items()]
+        text += "\n".join(lines[:8] + ["..."] * (len(lines) > 8)) + (
+            "\n\nReplace it with the new one? The old version can't be brought back." if n == 1 else
+            "\n\nReplace them with the new one? The old versions can't be brought back.")
+        if stuck:
+            text += (f"\n\n{stuck} other section{'s have' if stuck != 1 else ' has'} a channel with this name that can't be replaced, and will be "
+                     "skipped.")
+        choices = [("Replace" if n == 1 else f"Replace all {n}", "replace")]
+        if others:
+            choices.append((f"Only add to the other {others}" if others > 1 else "Only add to the other one", "skip"))
+        answer = self.xv.ask_choice(self.win, "Subtract channels", text, choices + [("Cancel", None)])
+        if answer is None:
+            return None
+        if answer == "skip":
+            return entries, None
+        go = [e for e in chosen if id(e) not in old or old[id(e)] is not None]
+        return go, [old.get(id(e)) for e in go]
+
     def _targets(self):
         """The sections that the channel would be added to."""
         if self.jpx:
@@ -725,9 +824,9 @@ class SubtractDialog:
         """"This section" or "All": for all, the shift is the one on show (but added channels made anew keep each its own, until it is
         changed here); back to one, that one keeps it."""
         if self.everywhere.get():
-            self.common = self.shift if self.edit is None or self.nudged else None
+            self.common_grow, self.common = self.grow, self.shift if self.edit is None or self.nudged else None
         elif self.common is not None:
-            self.shifts[id(self.img.entry)], self.common = self.common, None
+            self.shifts[id(self.img.entry)], self.grows[id(self.img.entry)], self.common = self.common, self.common_grow, None
         self._show_shift()
         self._size_note()
 
@@ -745,6 +844,10 @@ class SubtractDialog:
         self.base_box.selection_clear()
         self.adjust_box.selection_clear()
         if read:
+            if (b, a) != self.grow_for:     # (nor how two others lie on each other)
+                self.grows.clear()
+                self.common_grow = (0, 0)
+            self.grow_for = (b, a)
             if a != self.back_of:           # (another channel's background says nothing of this one's)
                 self.set_background = None
             self.back_of = a
@@ -756,7 +859,7 @@ class SubtractDialog:
             self._make_contrast()
             self._read_overview()
         else:
-            self.back_of = a
+            self.back_of, self.grow_for = a, (b, a)
 
     def _shown_channel(self):
         b, a = self.pair()
@@ -840,16 +943,62 @@ class SubtractDialog:
             return self.common
         return self.shifts.get(id(self.img.entry), (0, 0))
 
-    def set_shift(self, shift):
-        """shift: (x, y) in the image's pixels, to the quarter (see FINE_SHIFT)."""
-        shift = tuple(round(min(max(s, -MAX_SHIFT), MAX_SHIFT) / FINE_SHIFT) * FINE_SHIFT for s in shift)
+    @property
+    def grow(self):
+        """How the shift changes within each of the camera's tiles, in the section on show (see tile_match)."""
+        if self.common is not None:
+            return self.common_grow
+        return self.grows.get(id(self.img.entry), (0, 0))
+
+    def set_shift(self, shift, grow=None):
+        """shift: (x, y) in the image's pixels. grow: None: as it is."""
+        shift = tuple(round(min(max(s, -MAX_SHIFT), MAX_SHIFT), 2) for s in shift)
+        grow = self.grow if grow is None else grow
         self.nudged = True
         if self.everywhere.get():
-            self.common = shift
+            self.common, self.common_grow = shift, grow
         else:
-            self.shifts[id(self.img.entry)] = shift
+            self.shifts[id(self.img.entry)], self.grows[id(self.img.entry)] = shift, grow
         self._show_shift()
         self._view_changed()
+
+    def match(self):
+        """Measure how the two channels lie on each other (see tile_match), in the background, and move the adjustment channel so."""
+        entry, (b, a) = self.img.entry, self.pair()
+        key = (id(entry), b, a)
+        if self.matching is not None:
+            return
+        if key in self.matched:
+            self.set_shift(*self.matched[key])
+            return
+        why = "pick two different channels" if a == b else files_why_not(entry, (b, a), self.xv.is_online_only)
+        if why is not None:
+            self.xv.messagebox.showinfo("Match automatically", f"The channels can't be matched: {why}.", parent=self.win)
+            return
+        self.matching = key
+        self.match_button.configure(state=tk.DISABLED, text="Measuring...")
+        results, z = self.results, self.z
+
+        def work():
+            try:
+                got = tile_match.measure(*entry.vsi, b, a, z, stop=lambda: self.closed)
+            except Exception as e:
+                got = e
+            results.put(("match", None, (key, got)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _have_match(self, key, got):
+        self.matching = None
+        self.match_button.configure(state=tk.NORMAL, text="Match automatically")
+        here = key == (id(self.img.entry), *self.pair())
+        if isinstance(got, Exception):
+            if here:
+                self.xv.messagebox.showinfo("Match automatically", f"The channels can't be matched in this section: {got}.\n\nThe shift is left as it "
+                                            "was. Try another section (\"Preview on\"), or use the arrows.", parent=self.win)
+            return
+        self.matched[key] = got
+        if here:                            # (else: another section or channel was picked meanwhile)
+            self.set_shift(*got)
 
     def _show_shift(self):
         """The shift, e.g. "-0.75px (left), +0.5px (down)", as seen on the screen (a turned or mirrored section's x and y are other ways than the image's)."""
@@ -860,6 +1009,9 @@ class SubtractDialog:
             only = " (all sections)" if self.common is not None else " (each section keeps its own)"
         else:
             only = " (this section only)" if len(self.entries) > 1 else ""
+        if any(self.grow):
+            across, along = self.grow if self.quarter % 2 == 0 else self.grow[::-1]
+            words = [(", ".join(words) or "Not shifted") + f" at each tile's center; {scaling(across, along)}"]
         self.shift_note.configure(text=", ".join(words) + only if words else
                                   "Not shifted" + (only if self.everywhere.get() and self.common is None else
                                                    " (arrow keys: click on the preview first)"))
@@ -946,8 +1098,9 @@ class SubtractDialog:
         targets = self._targets()
         n, extra = len(targets), sum(map(extra_bytes, targets))
         had = len(self.entries) - n if self.everywhere.get() else 0
-        skips = (f"{had} of the {len(self.entries)} sections already ha{'s' if had == 1 else 've'} a channel with this name and will be "
-                 "skipped. ") if had else ""
+        ask = had and any(self._has_name(e) and self._replaceable(e) is not None for e in self.entries)
+        skips = (f"{had} of the {len(self.entries)} sections already ha{'s' if had == 1 else 've'} a channel with this name"
+                 + (": you will be asked whether to replace it. " if ask else " and will be skipped. ")) if had else ""
         if self.home.czi:
             text = ("The .czi is not changed: these settings are kept in a small file beside it, and the channel is worked out from them "
                     "whenever it is shown. It is for this viewer only: ZEN and other programs don't show it.")
@@ -1173,6 +1326,9 @@ class SubtractDialog:
         try:
             while True:
                 kind, token, data = self.results.get_nowait()
+                if kind == "match":
+                    self._have_match(*data)
+                    continue
                 if token != self.token:
                     continue
                 if kind == "overview":
@@ -1207,7 +1363,7 @@ class SubtractDialog:
         ix, iy = self._axes(np.arange(w) + 0.5, np.arange(h) + 0.5)      # (one of them along x, the other along y: see _axes)
         rows, cols = arrays[0].shape
         out, moves = [], [(0, 0), self.shift]
-        exact = s == 1 and any(self.shift)
+        exact = s == 1 and any((*self.shift, *self.grow))        # (else, what changes within a tile is less than half a pixel here: left out)
         if exact:                           # (the image's own pixels: shifted just as they will be in the new channel)
             arrays, moves = [arrays[0], self._shifted(d)], [(0, 0), (0, 0)]
         for a, (dx, dy) in zip(arrays, moves):
@@ -1237,6 +1393,13 @@ class SubtractDialog:
         base, adjust = (a[view] for a in d["arrays"])
         out = np.empty(d["arrays"][1].shape, np.float32)
         part = out[view]
+        if any(self.grow) and part.size:
+            e = self.img.entry
+            tiles = self.xv.czi_reader.tiles(*e.vsi, self.pair()[1], self.z)
+            part[:] = move_in_tiles(adjust, base, background, shift, self.grow, tiles, (left + view[1].start, top + view[0].start), 1,
+                                    (0, part.shape[0], 0, part.shape[1]))
+            part[(base == 0) & (adjust == 0)] = 0
+            return out
         for r in range(0, len(part), 64):           # (a few rows at a time stay in the processor's cache)
             part[r:r + 64] = shifted_rows(adjust, base, r, len(part[r:r + 64]), shift, background)
         part[(base == 0) & (adjust == 0)] = 0
@@ -1244,7 +1407,7 @@ class SubtractDialog:
 
     def result(self):
         """The view's pixels as shown (values, float32)."""
-        made_for = (self.shift, self.background) if any(self.shift) else None
+        made_for = (self.shift, self.grow, self.background) if any((*self.shift, *self.grow)) else None
         if self.sampled is None or self.sampled_for != made_for:
             self.sampled_for = made_for
             use = self.detail if self._covers(self.detail) else self.source
@@ -1325,11 +1488,17 @@ class SubtractDialog:
         if self.jpx and name and not entries:
             mb.showinfo("Subtract channels", f"The stack already has a channel named \"{name}\". Give the new one another name.", parent=self.win)
             return
+        replaced = None
+        if name and not self.jpx:
+            answer = self._ask_replace(name, entries)
+            if answer is None:
+                return
+            entries, replaced = answer
         if name and not entries:
             mb.showinfo("Subtract channels", f"All {len(self.entries)} sections already have a channel named \"{name}\". Give the new one "
                         "another name, or edit the channel that is there (right-click its color swatch, above the contrast sliders).", parent=self.win)
             return
-        same = [] if self.everywhere.get() else [c for i, c in enumerate(entry.channels) if c.name.lower() == name.lower()
+        same = [] if self.everywhere.get() or replaced is not None else [c for i, c in enumerate(entry.channels) if c.name.lower() == name.lower()
                                                  and (self.edit is None or i != self._at(self.edit))]
         if not name or same:
             mb.showinfo("Subtract channels", "Give the new channel a name that no other channel has."
@@ -1340,15 +1509,16 @@ class SubtractDialog:
         lo, hi = self._levels_of(b)
         amount = self.amount
         bases, adjusts = ([self._at(i, e) for e in entries] for i in self._picked())
-        edits = None if self.edit is None else [self._at(self.edit, e) for e in entries]
+        edits = replaced if self.edit is None else [self._at(self.edit, e) for e in entries]
         had = len(self.entries) - len(entries) if self.everywhere.get() else 0
         shifts = [self.shifts.get(id(e), (0, 0)) if self.common is None else self.common for e in entries]
+        grows = [self.grows.get(id(e), (0, 0)) if self.common is None else self.common_grow for e in entries]
         backgrounds = [self.found.get((id(e), i)) if self.set_background is None else self.set_background for e, i in zip(entries, adjusts)]
         was = self._contrast_from(b)
         black_white = (lo, hi) if (lo, hi) != (was.black, was.white) else (None, None)
         by_hand = self.set_background is not None
         self.close()
-        self.on_accept(entries, bases, adjusts, amount, name, *black_white, backgrounds, by_hand, edits, shifts, had)
+        self.on_accept(entries, bases, adjusts, amount, name, *black_white, backgrounds, by_hand, edits, shifts, had, grows)
 
     def close(self):
         if self.closed:

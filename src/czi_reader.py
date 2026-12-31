@@ -29,6 +29,8 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
+import tile_match
+
 try:
     import czifile
 except ImportError:              # (the viewer still runs: a .czi then says what to install)
@@ -107,7 +109,7 @@ def count(path):
 
 def set_made(path, index, recipes):
     """The channels made in scene `index`, numbered on from the file's own: each {"base", "adjust": a channel's number in the file, or the
-    recipe of a made one; "amount", "background", "shift": (x, y) full-resolution pixels, "top": its highest value}. (Kept when the file
+    recipe of a made one; "amount", "background", "shift": (x, y) full-resolution pixels, "top": its highest value; perhaps "grow": (x, y), how the shift changes within a tile: see tile_match}. (Kept when the file
     is closed: see forget.)"""
     _MADE[(os.path.normcase(os.path.abspath(path)), index)] = tuple(recipes)
 
@@ -117,10 +119,26 @@ def good_recipe(r, n):
     def channel(c):
         return 0 <= c < n if type(c) is int else good_recipe(c, n)
     try:
+        grow = r.get("grow", (0, 0))
         return (all(map(channel, (r["base"], r["adjust"]))) and len(r["shift"]) == 2 and r["top"] >= 1
+                and len(grow) == 2 and all(abs(v) <= 0.01 for v in grow)
                 and all(math.isfinite(v) for v in (r["amount"], r["background"], r["top"], *r["shift"])))
-    except (KeyError, TypeError, ValueError):
+    except (AttributeError, KeyError, TypeError, ValueError):
         return False
+
+
+def tiles(path, index, c, z=0):
+    """Where the camera's tiles of a channel lie in scene `index`: [(x, y, w, h)], full-resolution pixels, those on top last. Of a made
+    channel: those of the channel it was made from."""
+    s = slide(path)
+    return s.places(index, s.own_channel(index, c), z)
+
+
+def tile_pairs(path, index, c1, c2, z=0):
+    """The tiles that two channels both have: [(x, y, w, h)], and a function that gives the k-th's pixels in each, as the camera took them
+    (where they overlap too)."""
+    s = slide(path)
+    return s.tile_pairs(index, s.own_channel(index, c1), s.own_channel(index, c2), z)
 
 
 def _color(text):
@@ -370,10 +388,7 @@ class CziSlide:
     def _read(self, index, c, z, rect, size):
         own = self.nc * self.samples
         if c >= own:
-            made = self.made.get(index, ()) if self.made is not None else _MADE.get((os.path.normcase(os.path.abspath(self.path)), index), ())
-            if c - own >= len(made):
-                raise ValueError(f"{os.path.basename(self.path)} has no channel {c + 1}")
-            return self._read_made(index, made[c - own], z, rect, size)
+            return self._read_made(index, self._recipe(index, c), z, rect, size)
         sc = self.scenes[index]
         x, y, w, h = (int(v) for v in rect)
         sw, sh = (w, h) if not size or not size[0] else (int(size[0]), int(size[1]))
@@ -385,6 +400,34 @@ class CziSlide:
             return np.concatenate([self._part(sc, c, sample, z, scale, x, y + r * (h // sh), w, min(rows, sh - r) * (h // sh), sw,
                                               min(rows, sh - r)) for r in range(0, sh, rows)])
         return self._part(sc, c, sample, z, scale, x, y, w, h, sw, sh)
+
+    def _recipe(self, index, c):
+        made = self.made.get(index, ()) if self.made is not None else _MADE.get((os.path.normcase(os.path.abspath(self.path)), index), ())
+        k = c - self.nc * self.samples
+        if k >= len(made):
+            raise ValueError(f"{os.path.basename(self.path)} has no channel {c + 1}")
+        return made[k]
+
+    def own_channel(self, index, c):
+        """The file's own channel that channel c (a number, or a recipe) is, or was made from."""
+        if type(c) is int and c >= self.nc * self.samples:
+            c = self._recipe(index, c)
+        while type(c) is not int:
+            c = c["base"]
+        return c
+
+    def places(self, index, c, z):
+        sc = self.scenes[index]
+        return [(t.x - sc.x, t.y - sc.y, t.w, t.h) for t in sc.tiles.get((1, c // self.samples, z), ())]
+
+    def tile_pairs(self, index, c1, c2, z):
+        sc = self.scenes[index]
+        one, two = ({(t.x - sc.x, t.y - sc.y, t.w, t.h): t for t in sc.tiles.get((1, c // self.samples, z), ())} for c in (c1, c2))
+        both = [k for k in one if k in two]
+
+        def read(k):
+            return [self._tile(t[both[k]].entry).result()[0][..., c % self.samples] for t, c in ((one, c1), (two, c2))]
+        return both, read
 
     def _read_made(self, index, recipe, z, rect, size):
         """_read, for a made channel. Of a reduced picture too, each pixel is what the full-resolution one in its place would be (the levels
@@ -398,11 +441,16 @@ class CziSlide:
             from PIL import Image
             a = self._read_made(index, recipe, z, (x, y, cols * step, rows * step), (cols, rows))
             return np.rint(np.asarray(Image.fromarray(a.astype(np.float32)).resize((sw, sh), Image.BOX))).astype(self.dtype)
-        shift = tuple(s / step for s in recipe["shift"])
-        px, py = (math.ceil(abs(s)) + 3 if any(shift) else 0 for s in shift)        # (the pixels around it that the shift brings in)
+        shift, grow = tuple(s / step for s in recipe["shift"]), recipe.get("grow", (0, 0))
+        tiles = self.places(index, self.own_channel(index, recipe["adjust"]), z) if any(grow) else ()
+        far = tile_match.reach(recipe["shift"], grow, tiles)
+        px, py = (math.ceil(s / step) + 3 if any(far) else 0 for s in far)          # (the pixels around it that the shift brings in)
         around = (x - px * step, y - py * step, w + 2 * px * step, h + 2 * py * step)
         base, adjust = ((self._read if type(c) is int else self._read_made)(index, c, z, around, (sw + 2 * px, sh + 2 * py))
                         for c in (recipe["base"], recipe["adjust"]))
+        if tiles:
+            return channel_subtract.subtract_in_tiles(base, adjust, recipe["amount"], recipe["background"], recipe["top"], recipe["shift"], grow, tiles,
+                                                      (x - px * step, y - py * step), step, (py, py + sh, px, px + sw), sh * sw > THREADED)
         out = channel_subtract.subtract_plane(base, adjust, recipe["amount"], recipe["background"], recipe["top"], shift,
                                               threads=base.size > THREADED)
         return out if not (px or py) else np.ascontiguousarray(out[py:py + sh, px:px + sw])

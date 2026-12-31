@@ -2261,7 +2261,9 @@ def _made_properties(entry):
     """The channels made in this viewer, for image_properties: [(title, [lines])]."""
     return [(f"Channel added in this viewer: {ch.name}", [f"{d['base']} minus {100 * d['amount']:g}% of {d['adjust']}"
                                                           + (f" above its background ({d['background']:g})" if d["background"] else "")
-                                                          + (f", shifted by {d['shift'][0]:g}, {d['shift'][1]:g} px (x, y)" if any(d["shift"]) else ""),
+                                                          + (f", shifted by {d['shift'][0]:g}, {d['shift'][1]:g} px (x, y)" if any(d["shift"]) else "")
+                                                          + (f" at the center of each of the camera's tiles, {channel_subtract.scaling(*channel_subtract.grow_of(ch))}"
+                                                             if any(channel_subtract.grow_of(ch)) else ""),
                                                           f"Made {d['date']}"])
             for ch, d in ((c, c.derived) for c in entry.channels) if d is not None]
 
@@ -7743,7 +7745,7 @@ class XlefViewer:
         self.subtract_dialog = channel_subtract.SubtractDialog(self, entry, others, self._make_jpx if entry.jpx else self._make_subtracted, i)
         return self.subtract_dialog
 
-    def _make_jpx(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None, had=0):
+    def _make_jpx(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None, had=0, grows=None):
         """The channel picked in the dialog (as for _make_subtracted), for a .jpx's sections (`entries`: all of them): ask whether it is one
         more or takes the base channel's place, and where to; then write the new .jpx in the background, and offer to open it."""
         path, title = entries[0].vsi[0], "Save as a new .jpx"
@@ -7849,12 +7851,15 @@ class XlefViewer:
         poll()
 
     def _make_subtracted(self, entries, base, adjust, amount, name, black, white, backgrounds, by_hand=False, edit=None, shifts=None,
-                         had=0):
+                         had=0, grows=None):
         """Make the channel picked in the dialog, for each of `entries`, in the background, with a window showing how far it has got. black,
         white: its contrast (None: each section's own for the base channel). backgrounds: the adjustment channel's in each of the
-        entries (None: estimated when its turn comes); by_hand: picked or typed. edit: the added channel it replaces.
+        entries (None: estimated when its turn comes); by_hand: picked or typed. edit: the added channel it replaces (None in the list: it is
+        added to that section).
         base, adjust, edit: the channels' numbers in each of the entries. had: how many sections were left out, as they have such a channel.
-        shifts: the (x, y) pixels the adjustment channel is moved by in each of the entries (None: not moved)."""
+        shifts: the (x, y) pixels the adjustment channel is moved by in each of the entries (None: not moved). grows: how that changes within each tile
+        (a .czi's only: see tile_match)."""
+        grows = {id(e): g for e, g in zip(entries, grows or [])}
         shifts = {id(e): s for e, s in zip(entries, shifts or [])}
         backgrounds = {id(e): b for e, b in zip(entries, backgrounds)}
         title = "Subtract channels"
@@ -7871,6 +7876,8 @@ class XlefViewer:
             if ask_choice(self.root, title, f"The channel can't be made in {len(skipped)} of the {len(entries)} sections:\n\n{lines}\n\n"
                           f"Add it to the other {len(ready)}?", [(f"Add it to {len(ready)}", "go"), ("Cancel", None)]) != "go":
                 return
+        if edit is not None and all(numbers[id(e)][2] is None for e in ready):
+            edit = None
         copied = self._copy_beside(ready[0]) if edit is not None else None
         if copied and ask_choice(self.root, title, f"If {os.path.basename(copied)}, the copy with pyramids beside this experiment, was made "
                                  "after the channel, it uses the files that are about to be replaced, and can then no longer show the "
@@ -7887,9 +7894,10 @@ class XlefViewer:
             return
         me = sys.modules[__name__]
         try:
-            tasks = [(channel_subtract.Recipe if e.czi else channel_subtract.Task)(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)))
+            tasks = [(channel_subtract.Recipe if e.czi else channel_subtract.Task)(me, e, *numbers[id(e)][:2], amount, backgrounds[id(e)], by_hand, numbers[id(e)][2], shifts.get(id(e), (0, 0)),
+                                                                                        **({"grow": grows.get(id(e), (0, 0))} if e.czi else {}))
                      for e in ready]
-            old_files = {} if edit is None else {id(t): self._derived_files(t.entry, t.entry.channels[t.replace]) for t in tasks}
+            old_files = {} if edit is None else {id(t): self._derived_files(t.entry, t.entry.channels[t.replace]) for t in tasks if t.replace is not None}
         except OSError as err:
             messagebox.showerror(title, f"The channel could not be made: {err}", parent=self.root)
             return
@@ -7900,8 +7908,9 @@ class XlefViewer:
         def finished():
             seconds = int(time.monotonic() - started)
             self.subtract_job = self.subtract_thread = None
-            n = len(job.kept)
-            self.status.config(text=(f"{'Added' if edit is None else 'Replaced'} \"{name}\" {'to' if edit is None else 'in'} {n} section{'s' * (n != 1)} in {seconds // 60}:{seconds % 60:02d}" if n else
+            n, new = len(job.kept), sum(t.replace is None for t in job.kept)
+            did = " and ".join(f"{word} {k} section{'s' * (k != 1)}" for word, k in (("replaced in", n - new), ("added to", new)) if k)
+            self.status.config(text=(f"\"{name}\" {did} in {seconds // 60}:{seconds % 60:02d}" if n else
                                      "No channel added" if edit is None else "The channel was not replaced") + (" (stopped)" if job.cancel.is_set() else "")
                                     + (f"; {had} skipped (already had a channel with this name)" if had else ""))
             if job.failed:

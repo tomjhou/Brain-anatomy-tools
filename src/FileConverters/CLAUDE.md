@@ -340,6 +340,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   [Piece copies]). Step 6: atlas_view3d.pieces_out_of_date compares pieces_changed_at with each section's transform file
   and the folder's _points.csv dates -> GET /transforms and the 'transforms' event carry `pieces` -> #piecesNote and red
   slider ticks (scene3d.setStaleSections); StackInAtlas._refresh re-sends a section's picture 0.4 s after its pieces change.
+  Autosave (2026-12-30): the project file is made on the Tk thread but written by a thread (section_project.FileWrite, one write, in order);
+  every other save, load, rename waits for it. Written by json.dump on the Tk thread (~130 small writes), 1 MB froze Step 4 for most of a
+  minute while the server was busy. Never write to a project's folder from a timer on the Tk thread.
   Aligner undo steps: [(frame, Edit), ...] (placement), ("outline", frame, points), ("order", [sections], cur frame,
   deleted count) pushed by move_to and OrderDialog.apply (undo brings back what Thumbnails took out, drops its new
   placeholders). Delete stays permanent: it strips its section from every step. show_again (back from step 3) drops the

@@ -857,6 +857,7 @@ class Aligner:
         self.check_incomplete = False     # the check ended with some positions still unchecked (it could not run): export asks instead of waiting
         self.reuse_info = None            # what section_project.reuse_order needs to tell whether this window can stand for the project again
         self.timer_ids = {}         # the repeating timers (poll, autosave), to cancel when the window closes
+        self.saving = None          # (the project file being written by autosave: (FileWrite, the stack_signature it has))
         sp.open_windows.add(self)   # (told when a project is renamed: project_renamed)
         self.project_path = ""      # the section project the stack came from (its edits are saved into it as you work), if it did
         self.project_obj = None
@@ -1434,9 +1435,38 @@ class Aligner:
         finally:
             self.committing_spacing = False
 
-    def save_project_state(self, force=False):
+    def end_saving(self, wait):
+        """The autosave's write in the background, once it is done (waited for, or not): noted as saved, or why not said (it is tried again
+        at the next autosave). False if it is still going on."""
+        if self.saving is None:
+            return True
+        write, sig = self.saving
+        if not wait and not write.done:
+            return False
+        write.wait()
+        self.saving = None
+        if write.error is not None:
+            self.save_failed(write.error)
+        elif write.path == self.project_path:
+            self.saved_sig = sig
+        return True
+
+    def save_failed(self, e):
+        self.var_status.set(f"Couldn't save the project file: {e}")
+        if _crash_file is not None:     # (caught, so not recorded by itself: kept, to tell later what went wrong)
+            try:
+                import traceback
+                _crash_file.write(f"--- {time.strftime('%H:%M:%S')} couldn't save the project file {self.project_path} ---\n"
+                                  + "".join(traceback.format_exception(e)))
+            except Exception:
+                pass
+
+    def save_project_state(self, force=False, background=False):
         """Write the stack's alignment into the project file it came from (nothing if it did not come from one). True if the file
-        holds the current state afterwards."""
+        holds the current state afterwards. background (autosave): the file is written by a thread, and this returns at once: on a busy
+        server the window was frozen for most of a minute (user, 2026-12-30)."""
+        if not self.end_saving(wait=not background):
+            return False
         if not self.project_path or self.stack is None:
             return True
         sig = self.stack_signature()
@@ -1461,19 +1491,15 @@ class Aligner:
                 proj.z_spacing_um = self.stack.z_spacing_um          # (entered here, or in step 3)
             proj.alignment = ns.stack_json(ns.full_resolution(self.stack), self.project_path)      # (the JPX may be at half resolution)
             proj.alignment_key = proj.fingerprint()
-            proj.save(self.project_path)
+            write = proj.save(self.project_path, background=background)
             self.project_obj = proj
+            if background:
+                self.saving = (write, sig)
+                return False
             self.saved_sig = sig
             return True
         except Exception as e:
-            self.var_status.set(f"Couldn't save the project file: {e}")
-            if _crash_file is not None:     # (caught, so not recorded by itself: kept, to tell later what went wrong)
-                try:
-                    import traceback
-                    _crash_file.write(f"--- {time.strftime('%H:%M:%S')} couldn't save the project file {self.project_path} ---\n"
-                                      + traceback.format_exc())
-                except Exception:
-                    pass
+            self.save_failed(e)
             return False
 
     def project_renamed(self, old, new):
@@ -1487,7 +1513,7 @@ class Aligner:
 
     def autosave_tick(self):
         if not self.busy and not self.opening and not self.hidden:
-            self.save_project_state()
+            self.save_project_state(background=True)
         self.timer("autosave", 2000, self.autosave_tick)
 
     def timer(self, name, ms, fn):

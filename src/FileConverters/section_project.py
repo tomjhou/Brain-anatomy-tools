@@ -7,6 +7,7 @@ import math
 import os
 import re
 import struct
+import threading
 import weakref
 from dataclasses import dataclass, field
 
@@ -80,6 +81,7 @@ def jpx_frame_count(jpx_path):
 def record_jpx_sections(project_path, count):
     """Put the number of sections into a JPX project's file, if it has none yet, changing nothing else in it (the file is only read and
     written again: it is not made from a project, so nothing the program does not know about is lost)."""
+    wait_for_writes()
     with open(project_path, encoding="utf-8") as f:
         doc = json.load(f)
     if doc.get("jpx_sections"):
@@ -261,6 +263,7 @@ def project_ending(path):
 def rename_project(path, stem):
     """Rename a project file in its folder to `stem` + its ending; the recent lists and the windows that have it open follow.
     Returns the new path. ValueError / OSError say why not (nothing is changed then)."""
+    wait_for_writes()
     path = os.path.abspath(path)
     new = os.path.join(os.path.dirname(path), stem + project_ending(path))
     if not os.path.isfile(path):
@@ -301,6 +304,45 @@ def _relative(path, folder):
     except ValueError:
         rel = os.path.abspath(path)
     return rel.replace("\\", "/")
+
+
+class FileWrite:
+    """A project file being written by a thread of its own, after any write before it. `done`, then `error` (None if it went well)."""
+    last = None                    # the latest write begun: the next one, and whoever needs the file as it will be, waits for it
+
+    def __init__(self, path, text):
+        self.path, self.text, self.error = path, text, None
+        self.before, FileWrite.last = FileWrite.last, self
+        self.thread = threading.Thread(target=self._run, daemon=True, name="project-save")
+        self.thread.start()
+
+    def _run(self):
+        try:
+            if self.before is not None:
+                self.before.wait()
+                self.before = None
+            tmp = self.path + ".partial"
+            with open(tmp, "wb", buffering=0) as f:           # (in one piece: see Project.save)
+                data = memoryview(self.text.encode("utf-8"))
+                while len(data):
+                    data = data[f.write(data):]
+            os.replace(tmp, self.path)
+        except Exception as e:
+            self.error = e
+        self.text = None
+
+    @property
+    def done(self):
+        return not self.thread.is_alive()
+
+    def wait(self):
+        self.thread.join()
+
+
+def wait_for_writes():
+    """Until a project file being written in the background (if any) is."""
+    if FileWrite.last is not None:
+        FileWrite.last.wait()
 
 
 def is_project_path(path):
@@ -914,7 +956,9 @@ class Project:
         """Slide by slide, each in reading order (the order the outlines were found in)."""
         return [(i, j) for i, s in enumerate(self.slides) for j in range(len(s.polygons))]
 
-    def save(self, path=None):
+    def save(self, path=None, background=False):
+        """Write the project file. background: only put in order here, and written by a thread, so that a slow or busy server does not hold
+        up the window; returns the FileWrite then (Aligner.autosave_tick). Any other save, or a load, waits for that one first."""
         path = path or self.path
         if not path:
             raise ValueError("no project file name")
@@ -936,11 +980,14 @@ class Project:
                "shared": self.shared, "numbering": self.numbering, "alignment": alignment, "alignment_key": self.alignment_key,
                "jpx_order": self.jpx_order, "jpx_sections": self.jpx_sections,
                "planned_jpx": _relative(self.planned_jpx, folder) if self.planned_jpx else "", "uid": self.uid}
-        tmp = path + ".partial"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(doc, f, separators=(",", ":"))
-        os.replace(tmp, path)
+        text = json.dumps(doc, separators=(",", ":"))         # (not json.dump: that writes it in small pieces, each a trip to the server)
+        write = FileWrite(path, text)
+        if not background:
+            write.wait()
+            if write.error is not None:
+                raise write.error
         self.path = path
+        return write
 
     def folder(self):
         """The folder the project lives in: its file's, or (not saved yet) its first image's; "" if there is neither. (A Leica image's:
@@ -962,6 +1009,7 @@ class Project:
 
     @staticmethod
     def load(path):
+        wait_for_writes()
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
         if doc.get("format") != PROJECT_FORMAT or doc.get("version", 0) > PROJECT_VERSION:

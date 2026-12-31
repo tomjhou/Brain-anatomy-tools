@@ -33,6 +33,7 @@ from tkinter import ttk
 
 import neuroinfo_stack as ns
 import outline_split
+import step4_redraw
 from tooltip import Tooltip
 
 PIECE_COLOR = "#ff9a2e"          # (orange, as Step 6's anchors: "this moves on its own")
@@ -168,6 +169,10 @@ class PiecesTool:
                              "close it. Backspace takes the last point off, Esc stops.", wraplength=320)
         self.b_split = ttk.Button(f, text="Split outline", command=self.split_outline)
         self.b_split.pack(fill=tk.X, pady=(4, 0))
+        self.b_redraw = ttk.Button(f, text="Redraw outline...", command=lambda: step4_redraw.open_redraw_window(self.app))
+        self.b_redraw.pack(fill=tk.X, pady=(4, 0))
+        Tooltip(self.b_redraw, "Finds this section's outline again from scratch, with a brightness threshold of its own (as step 2 does, "
+                               "but for this section only). Its place, the order and the other sections stay as they are.", wraplength=320)
         Tooltip(self.b_split, "Two different things in one outline (debris, a detached hemisphere or cortex): cut it in two at its "
                               "narrowest point.\n\nEdit pieces off: click either part; Remove part (or the Delete key) takes it out "
                               "of the outline, and clicking its red outline lets you edit its points. The parts stay apart (Undo or Unsplit joins them); turn Edit pieces on to move them. The image is not changed (but the export of a .czi or brightfield section is, as always, "
@@ -232,6 +237,7 @@ class PiecesTool:
 
     def update_box(self):
         s = self.section()
+        self.b_redraw.state(["!disabled"] if s is not None and not step4_redraw.why_not(self.app) else ["disabled"])
         on = self.var_on.get() and s is not None
         ok = on and self.usable(s)
         p = self.piece()
@@ -393,6 +399,8 @@ class PiecesTool:
         `shrink` is the 3x3 map from the preview's pixels to the layer's, Aligner.shrink_map)."""
         app = self.app
         if not sec.pieces or sec.frame in app.frame_previews or app.view is None:
+            return out
+        if app.redrawing(sec):                           # (the tissue where it was: what the new outline is found on)
             return out
         pv = app.previews.get(sec.frame)
         if pv is None:

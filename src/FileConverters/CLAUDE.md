@@ -354,6 +354,11 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   = the parts joined, outline_split.join: along shared cuts, else by a bridge of no width), split again or taken out (remove_part). A split
   is never only a view: that lost it whenever something else was done (user, three times on 2026-12-30). "pieces" undo steps hold case_points too.
   Redo: do_undo keeps the opposite of each step it applies (Aligner.opposite); valid while undo's newest step is redo_mark.
+  Redraw outline... (2026-12-31; step4_redraw.py, Aligner.redraw_window): the current section's outline found again with a threshold of its
+  own, traced on the aligner's preview (up to 4x finer than step 2's overview, its brightness fitted to that one's so the threshold numbers
+  agree; the overview itself if the fit fails) with up to 600 points (step 2: 80); settings start as the slide's; only its scene (.czi) or the whole image, with
+  the other sections' outlines blanked. Regions on the present outline are taken, a click on the picture toggles one; Apply = one undo step
+  (outline, or pieces too, asked first). A threshold in step 2 replaces the outlines of the whole slide, and resets step 3's order.
   Autosave (2026-12-30): the project file is made on the Tk thread but written by a thread (section_project.FileWrite, one write, in order);
   every other save, load, rename waits for it. Written by json.dump on the Tk thread (~130 small writes), 1 MB froze Step 4 for most of a
   minute while the server was busy. Never write to a project's folder from a timer on the Tk thread.

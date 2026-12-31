@@ -829,6 +829,8 @@ class Aligner:
         self.canvas_cursor_now = None
         self.opening = False        # a stack is being opened
         self.loading_previews = False   # section images are still being loaded in the background
+        self.redraw_window = None   # "Redraw outline..." (step4_redraw.RedrawWindow), while open
+        self.redraw_settings = {}   # (section frame: the settings its outline was last redrawn with)
         self.level_window = None    # "Level the sections..." (step4_level.LevelWindow), while open
         self.level_preview = None   # {frame: its correction row}: sections drawn as the leveling's Apply would place them
         self.levels = []            # per channel [lo, hi] (display only)
@@ -1312,6 +1314,8 @@ class Aligner:
         outline, a hand (a vertex) or a plus (a line, where a double-click adds a vertex)."""
         if getattr(self, "midline_pick", False):
             return "sb_h_double_arrow"  # (Edit > Shift all sections across: a click picks the midline)
+        if self.redrawing() and not self.mod_shift and not self.mod_ctrl:
+            return "hand2"
         if self.pieces.active():
             return CURSOR_PAN if self.mod_ctrl else self.pieces.cursor()
         if self.mod_shift:
@@ -1344,6 +1348,8 @@ class Aligner:
         """What the pointer is over on the image and what can be done there ("" when not over the image or no stack)."""
         if not self.stack or not self.pointer_in_canvas or self.busy:
             return ""
+        if self.redrawing():
+            return "Click a region to take it into the new outline, or leave it out  ·  Drag: pans  ·  Esc: cancel"
         if self.pieces.active():
             return self.pieces.hint()
         if self.pieces.parts() is not None and not (self.mod_shift or self.mod_ctrl or self.sel_outline or self.hover is not None):
@@ -2605,6 +2611,11 @@ class Aligner:
             return True
         return False
 
+    def redrawing(self, sec=None):
+        """Whether the picture shows the Redraw outline window's work (on section `sec`, if given)."""
+        w = self.redraw_window
+        return w is not None and w.active() and (sec is None or w.sec is sec)
+
     def editable(self):
         if not self.stack or self.busy or self.stack.read_only:
             return None
@@ -3104,7 +3115,7 @@ class Aligner:
         if d and d.get("add") is not None:
             self.toggle_selected(d["add"])
         if d and d.get("part") is not None:
-            self.pieces.part_clicked(*d["part"])                    # (no drag: a part of the outline selected)
+            (self.redraw_window.clicked if self.redrawing() else self.pieces.part_clicked)(*d["part"])     # (no drag: a part of the outline selected)
         if d and "edit" in d:
             s = self.stack.sections[self.cur]
             if s.edit.same_as(d["edit"]):
@@ -3128,6 +3139,10 @@ class Aligner:
         k = event.keysym
         if k == "Escape" and getattr(self, "midline_pick", False):
             self.end_midline_pick("Shift all sections across: canceled.")
+            return "break"
+        if self.redrawing() and k in ("Escape", "Delete"):
+            if k == "Escape":
+                self.redraw_window.close()
             return "break"
         if self.pieces.active() and self.pieces.on_key(event) == "break":
             return "break"
@@ -3578,13 +3593,17 @@ class Aligner:
         cur_color = shade("#ffe000", alpha if ref is not None else 1.0)
         if ref is not None:
             self.draw_outline(ref, shade("#00e5ff", 1 - alpha), dash=(5, 3))
-        self.draw_outline(cur, cur_color)
+        if self.redrawing():
+            self.redraw_window.draw(cur_color)
+        else:
+            self.draw_outline(cur, cur_color)
         shown = self.shown(cur)
         px, py = self.um_to_view(cur.center + [shown.edit.dx_um, shown.edit.dy_um])
         c.create_line(px - 8, py, px + 8, py, fill=cur_color, tags="overlay")
         c.create_line(px, py - 8, px, py + 8, fill=cur_color, tags="overlay")
         self.draw_vertex_marks()
-        self.pieces.draw_overlay(cur)
+        if not self.redrawing():
+            self.pieces.draw_overlay(cur)
         if cur.frame not in self.previews and self.loading_previews:
             box = c.create_text(vw / 2, vh / 2, text="Loading preview...", fill="white", font=("Segoe UI", max(10, min(28, int((vw - 80) / 11))), "bold"), tags="overlay")
             x0, y0, x1, y1 = c.bbox(box)
@@ -3782,6 +3801,10 @@ class Aligner:
             return
         self.mod_shift, self.mod_ctrl = bool(event.state & 0x1), bool(event.state & 0x4)
         self.pointer_in_canvas = True
+        if self.redrawing():
+            self.hover = None
+            self.refresh_canvas_cursor()
+            return
         if self.pieces.active():
             self.pieces.on_hover(event)
             self.refresh_canvas_cursor()
@@ -3840,6 +3863,12 @@ class Aligner:
         if getattr(self, "midline_pick", False):
             self.finish_midline_pick(event)
             return "break"
+        if self.redrawing() and not event.state & 0x5:
+            self.press(event, "pan")
+            self.drag["part"] = (event.x, event.y)               # (a click, not a drag: a region taken in or left out)
+            return
+        if self.redrawing():
+            return self.press(event, "rotate" if event.state & 0x1 else "pan")
         if self.pieces.active():
             return self.pieces.on_press(event)
         mode = "rotate" if event.state & 0x1 else "pan" if event.state & 0x4 else "move"
@@ -3883,6 +3912,8 @@ class Aligner:
 
     def on_double_click(self, event):
         """Double-click on a line of the current outline: add a vertex there."""
+        if self.redrawing():
+            return self.on_left_press(event)
         if self.pieces.active():
             return self.pieces.on_double(event)
         if not self.stack or not self.view or event.state & 0x5:
@@ -3954,6 +3985,8 @@ class Aligner:
     def on_right_press(self, event):
         """A right press on a selected vertex of the outline opens a menu to delete it (as in NeuroInfo); anywhere else it
         starts a rotation, as before."""
+        if self.redrawing():
+            return self.press(event, "rotate")
         if self.pieces.active():
             return self.pieces.on_press(event, right=True)
         if self.stack and self.view and self.sel_outline and self.sel_vertices and not self.odrag and not self.drag:
@@ -5566,6 +5599,8 @@ class Aligner:
             return
         if not self.save_project_state(force=True):
             return
+        if self.redraw_window is not None:
+            self.redraw_window.close()
         self.back_to_ordering = True
         self.hidden = True
         self.root.withdraw()       # (the window is only hidden, with its pictures, edits and view; what is still loading carries on)

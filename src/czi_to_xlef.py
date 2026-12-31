@@ -1,4 +1,4 @@
-"""A Zeiss .czi (or a .jpx stack of sections) saved as an .xlef experiment (File > Save as .xlef), so that what works only on LAS X's files (new channels made by
+"""A Zeiss .czi (or a .jpx stack of sections) saved as an .xlef experiment (right-click > Save as .xlef), so that what works only on LAS X's files (new channels made by
 subtraction, ...) works on it. The .czi is only read.
 
 Laid out as lif_to_xlef lays out a .lif's copy (see its notes), with each scene an image of the experiment:

@@ -5906,22 +5906,13 @@ class XlefViewer:
 
     def _build(self):
         menu = tk.Menu(self.root)
-        fm = tk.Menu(menu, tearoff=0, postcommand=self._update_file_menu)
+        fm = tk.Menu(menu, tearoff=0)
         self.file_menu = fm
+        # (what is for one project or section is in the list's right-click menu instead, where it is plain which one is meant: see _item_menu)
         fm.add_command(label="Open (recent or browse)...", accelerator="Ctrl+O", command=self.ask_open)
-        fm.add_command(label="Load ImageJ ROIs (.roi, .zip)...", command=self.ask_rois)
-        fm.add_command(label="Save annotations as ImageJ ROIs (.zip)...", command=self.save_rois)
         fm.add_command(label="Export image (PNG, JPEG, TIFF, SVG)...", command=self.export_image)
         fm.add_command(label="Save view as PNG (as on screen)...", command=self.save_view)
         fm.add_command(label="Subtract channels (new channel)...", command=self.subtract_channels)
-        fm.add_command(label=PYRAMID_MENU, command=self.make_pyramids_command)
-        self.pyramid_menu_index = fm.index("end")
-        fm.add_command(label=CHECK_MENU, command=lambda: self.check_pyramids(self._pyramid_project()))
-        self.check_menu_index = fm.index("end")
-        fm.add_command(label=CONVERT_MENU, command=self.convert_channels)
-        self.convert_menu_index = fm.index("end")
-        fm.add_command(label=SAVE_XLEF_MENU, command=self.save_as_xlef_command)
-        self.xlef_menu_index = fm.index("end")
         fm.add_command(label="Test drive speed...", command=self.test_drive_speed)
         fm.add_separator()
         fm.add_command(label="Quit", command=self.quit)
@@ -6694,7 +6685,7 @@ class XlefViewer:
             n = len(imagej_tiff.rois_beside(self.projects[pid]["path"]))
             if n:
                 note = " ".join(filter(None, [note, f"Its folder has {n} ROI or .zip file{'s' * (n != 1)}: drag the ones you want onto the "
-                                                    "image, or File > Load ImageJ ROIs."]))
+                                                    "image, or right-click it > Load ImageJ ROIs."]))
         if note:
             self._say_when_shown(entry, f"{self.projects[pid]['name']}: {note}")
 
@@ -6718,7 +6709,7 @@ class XlefViewer:
         return True
 
     def ask_rois(self, entry=None):
-        """File > Load ImageJ ROIs (or an image's right-click menu): pick one or more ROI files; the dialog starts in the image's folder."""
+        """An image's right-click menu > Load ImageJ ROIs (entry None: of the one on show): pick one or more ROI files; the dialog starts in the image's folder."""
         entry = entry or (self.img.entry if self.img is not None else None)
         if not self._rois_fit(entry):
             return
@@ -6729,7 +6720,7 @@ class XlefViewer:
             self.load_rois(list(files), entry)
 
     def save_rois(self, entry=None):
-        """File > Save annotations as ImageJ ROIs (or an image's right-click menu): its annotations as they are now, into a .zip that
+        """An image's right-click menu > Save annotations as ImageJ ROIs (entry None: of the one on show): its annotations as they are now, into a .zip that
         ImageJ's ROI Manager opens (and this viewer loads). Any image's, a LAS X one's too. It is a copy: Save all still keeps the
         annotations with the image."""
         entry = entry or (self.img.entry if self.img is not None else None)
@@ -7298,57 +7289,13 @@ class XlefViewer:
             self.make_pyramids(pid, offered=True)
 
     def _pyramid_project(self):
-        """The experiment File > Make pyramids is for: that of the selected row (an image, folder or the experiment itself), else the only
+        """The experiment meant when none is named: that of the selected row (an image, folder or the experiment itself), else the only
         experiment open; None if neither (several are open and nothing is selected)."""
         selected = self._main_selected()
         pid = self._project_of(selected) if selected else None
         if pid is None and len(self.projects) == 1:
             pid = next(iter(self.projects))
         return pid if pid is not None and "root" in self.projects[pid] else None
-
-    def _update_file_menu(self):
-        """As the File menu opens: its pyramids entry names the experiment it is for. Dimmed if there is none, if none of its images needs
-        a pyramid made (they have them, or cannot get them), or while pyramids are being made."""
-        pid = self._pyramid_project()
-        name = self.projects[pid]["name"] if pid is not None else None
-        if name is None:
-            label, usable = PYRAMID_MENU, False
-        elif self.pyramid_job is not None:
-            label, usable = f"Make pyramids for \"{name}\"... (being made)", False
-        elif not self._pyramid_candidates(pid)[0]:
-            label, usable = f"Make pyramids for \"{name}\" (none needed)", False
-        else:
-            label, usable = f"Make pyramids for \"{name}\"...", True
-        menu_entry(self.file_menu, self.pyramid_menu_index, usable, self.make_pyramids_command, label=label)
-        menu_entry(self.file_menu, self.check_menu_index, name is not None and self.check_job is None and bool(self._checkable(pid)),
-                   lambda: self.check_pyramids(self._pyramid_project()),
-                   label=CHECK_MENU if name is None else f"Check pyramids of \"{name}\"..." + (" (being done)" if self.check_job else ""))
-        written = len(self._written_channels(pid))
-        menu_entry(self.file_menu, self.convert_menu_index, bool(written) and self.subtract_job is None, self.convert_channels,
-                   label=f"Free disk space from added channels of \"{name}\"..." if written else CONVERT_MENU)
-        if pid is not None and self._is_xlef_project(pid):
-            label, usable = f"Save \"{name}\" as...", self.xlef_job is None
-        elif pid is None or self._xlef_source(pid) is None:
-            label, usable = SAVE_XLEF_MENU, False
-        elif self.xlef_job is not None:
-            label, usable = "Save as .xlef (being saved)...", False
-        else:
-            label, usable = SAVE_XLEF_LABELS[self._xlef_source(pid)], True
-        menu_entry(self.file_menu, self.xlef_menu_index, usable, self.save_as_xlef_command, label=label)
-
-    def make_pyramids_command(self):
-        """File > Make pyramids for "name"...: for the experiment of the selected row, or the only one open."""
-        pid = self._pyramid_project()
-        if pid is None:
-            messagebox.showinfo("Make pyramids", "Open an experiment, and select it or one of its images, first.", parent=self.root)
-            return
-        can, cannot = self._pyramid_candidates(pid)
-        if not can:
-            why = "\n".join(f"  {name}: {reason}" for name, reason in cannot[:12])
-            messagebox.showinfo("Make pyramids", "None of this experiment's images needs a pyramid made."
-                                + (f"\n\n{why}" + ("\n  ..." if len(cannot) > 12 else "") if why else ""), parent=self.root)
-            return
-        self.make_pyramids(pid)
 
     def make_pyramids(self, pid, offered=False):
         """Ask, then make the pyramids of experiment `pid` in a new project beside it (see xlef_pyramids), in the background, with a
@@ -7402,7 +7349,7 @@ class XlefViewer:
         if pick == "never":
             self.settings.setdefault("pyramid_declined", []).append(os.path.normcase(path))
             self._save_settings()
-            self.status.config(text="Pyramids can still be made later: File > Make pyramids for this experiment")
+            self.status.config(text="Pyramids can still be made later: right-click the project in the list > Make pyramids")
         if pick != "make":
             return
         if unsaved:
@@ -8410,11 +8357,11 @@ class XlefViewer:
         return [(e, i) for e in entries if channel_subtract.why_not(e) is None
                 for i, c in enumerate(e.channels) if c.derived is not None and c.derived["frames"]]
 
-    def convert_channels(self):
-        """File > Free disk space from added channels: those of the selected project that were written out as files (by versions before 2027)
+    def convert_channels(self, pid=None):
+        """A project's right-click menu > Free disk space from added channels: those of project `pid` (None: the selected one's) that were written out as files (by versions before 2027)
         are from now on worked out from the original channels, as new ones are. Each is first checked to come out the same, every pixel;
         then its files are deleted."""
-        title, pid = "Free disk space", self._pyramid_project()
+        title, pid = "Free disk space", pid or self._pyramid_project()
         todo = self._written_channels(pid)
         if not todo or self._save_running(title):
             return
@@ -8540,17 +8487,6 @@ class XlefViewer:
         if project.get("root") is None:
             return None
         return ".czi" if czi_reader.is_czi(project["path"]) else ".jpx" if jpx_reader.is_jpx(project["path"]) else None
-
-    def save_as_xlef_command(self):
-        """File > Save as .xlef...: for the .lif, .czi or .jpx of the selected row, or the only experiment open. For an .xlef: Save as (a copy)."""
-        pid = self._pyramid_project()
-        if pid is not None and self._is_xlef_project(pid):
-            self.save_project_as(pid)
-            return
-        if pid is None or self._xlef_source(pid) is None:
-            messagebox.showinfo("Save as .xlef", "Open a .lif, .czi or .jpx file, and select it or one of its images, first.", parent=self.root)
-            return
-        self.save_as_xlef(pid)
 
     def _viewing_edits(self, pid):
         """The images of .lif project `pid` changed while it was viewed (annotations, color maps, contrast, flips: kept only for
@@ -15017,17 +14953,19 @@ class XlefViewer:
             self._item_menu(item, event.x_root, y)
 
     def _project_menu(self, menu, pid):
+        """The right-click menu's commands for the whole project (without its name, which is in the list and the window's title)."""
         if pid in self.projects:
             if "root" in self.projects[pid] and self.pyramid_job is None and self._pyramid_candidates(pid)[0]:
-                menu.add_command(label=f"Make pyramids for {self.projects[pid]['name']}...",
-                                 command=lambda: self.make_pyramids(pid))
+                menu.add_command(label="Make pyramids...", command=lambda: self.make_pyramids(pid))
             if self.check_job is None and self._checkable(pid):
-                menu.add_command(label=f"Check pyramids of {self.projects[pid]['name']}...", command=lambda: self.check_pyramids(pid))
+                menu.add_command(label="Check pyramids...", command=lambda: self.check_pyramids(pid))
+            if self.subtract_job is None and self._written_channels(pid):
+                menu.add_command(label="Free disk space from added channels...", command=lambda: self.convert_channels(pid))
             if self._is_xlef_project(pid) and self.xlef_job is None:
-                menu.add_command(label=f"Save project {self.projects[pid]['name']} as...", command=lambda: self.save_project_as(pid))
-            add_menu_entry(menu, f"Save project {self.projects[pid]['name']}", lambda: self.save_annotations([pid], behind=True),
+                menu.add_command(label="Save as...", command=lambda: self.save_project_as(pid))
+            add_menu_entry(menu, "Save", lambda: self.save_annotations([pid], behind=True),
                            bool(self._unsaved_names(pid)))
-            menu.add_command(label=f"Close project {self.projects[pid]['name']}", command=lambda: self.close_project(pid))
+            menu.add_command(label="Close project", command=lambda: self.close_project(pid))
             if len(self.projects) > 1:
                 menu.add_command(label=f"Close all {len(self.projects)} projects", command=self.close_all)
 
@@ -15231,7 +15169,7 @@ class XlefViewer:
         obj = self.entries.get(item) or self.folders.get(item)
         if obj is not None and obj.read_only and getattr(obj, "sidecar", None) is None:
             self.status.config(text=f"{obj.name} is in a .lif file, which this viewer only reads: it can't be renamed here "
-                                    "(File > Save as .xlef makes a copy that can be edited)")
+                                    "(right-click > Save as .xlef makes a copy that can be edited)")
             return
         box = self.tree.bbox(item)
         if obj is None or not box:
@@ -15360,7 +15298,7 @@ class XlefViewer:
         if entry is not None and entry.vsi:
             messagebox.showinfo("Can't delete", f"This is a {'section' if entry.jpx else 'scanned region'} of {'an' if entry.whole_blocks else 'a'} {entry.slide_kind} file, which this "
                                                 "viewer never changes."
-                                                + ("\n\nFile > Save as .xlef makes a copy that can be edited." if entry.czi or entry.jpx else ""),
+                                                + ("\n\nRight-click it in the list > Save as .xlef makes a copy that can be edited." if entry.czi or entry.jpx else ""),
                                 parent=self.root)
             return
         if entry is not None and entry.tiff:
@@ -15369,7 +15307,7 @@ class XlefViewer:
             return
         if entry is not None and entry.read_only:
             messagebox.showinfo("Can't delete", "This image is in a .lif file, which this viewer only reads.\n\n"
-                                                "File > Save as .xlef makes a copy that can be edited.", parent=self.root)
+                                                "Right-click it in the list > Save as .xlef makes a copy that can be edited.", parent=self.root)
             return
         if entry is None or container is None or container.path is None:
             messagebox.showerror("Can't delete", "The file that lists this image is unreadable, so it can't be deleted here.",
@@ -16798,14 +16736,10 @@ class LutChooser:
         self.win.destroy()
 
 
-PYRAMID_MENU = "Make pyramids for the selected experiment..."
-CONVERT_MENU = "Free disk space from added channels (none stored as files)"
-CHECK_MENU = "Check pyramids of the selected experiment..."
-SAVE_XLEF_MENU = "Save as .xlef..."
 SAVE_XLEF_LABELS = {".lif": "Save as .xlef (for faster editing)...", ".czi": "Save as .xlef...", ".jpx": "Save as .xlef..."}
 XLEF_COPY_RATE = 100e6      # bytes/s copying a .lif to an .xlef beside it, for the estimate (measured 2026-11: ~110 MB/s on one hard disk)
 PYRAMID_LATER_TIP = ("If this button is clicked, this experiment won't be offered pyramids again when opened. You can still make them later by "
-                     "right-clicking the experiment in the list, or from the File > Make pyramids menu.")
+                     "right-clicking the experiment in the list.")
 
 
 class JpxChannelDialog:

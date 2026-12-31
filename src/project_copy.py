@@ -1,4 +1,4 @@
-"""Copying sections of a LAS X experiment (.xlef), files and all: a whole experiment into a new folder (the viewer's File > Save as), or sections
+"""Copying sections of a LAS X experiment (.xlef), files and all: a whole experiment into a new folder (the viewer's right-click > Save as), or sections
 dragged into another project (its Save, when they are to be copied rather than moved). No user interface here.
 
 What belongs to an experiment is read from its references (.xlef -> .xlcf -> .xlif -> TIFFs, reduced copies, channels made in the viewer, ...), not

@@ -40,6 +40,7 @@ from dataclasses import dataclass, asdict
 import numpy as np
 
 STRIP_ROWS = 2048           # rows per strip (plus margins)
+BLANK_LEVEL = 0.02          # the black outside a section's outline: under this share of the picture's median (signal_image)
 FILL_SMOOTH_UM = 2.0        # the blur (Gaussian sigma) before dark gaps are filled (Params.fill_um)
 
 
@@ -102,6 +103,18 @@ def _strips(height, margin):
         yield r0, r1, max(0, r0 - margin), min(height, r1 + margin)
 
 
+def _blank(small, black, disk):
+    """Where a picture is black over more than `disk` (what is outside the section's outline; not a narrow dark gap in the tissue), with
+    the pixels along its edge; None if nowhere."""
+    import cv2
+    dark = (small <= black).view(np.uint8)
+    wide = cv2.erode(dark, disk, borderType=cv2.BORDER_REPLICATE)
+    if not wide.any():
+        return None
+    wide = cv2.dilate(cv2.dilate(wide, disk), disk) & dark               # (into its corners, where the disk does not fit)
+    return cv2.dilate(wide, np.ones((3, 3), np.uint8)) > 0
+
+
 def signal_image(channel, px_um, p):
     """uint16 H x W: the channel smoothed (smooth_um) minus its surroundings, 0 where darker than them.
 
@@ -112,7 +125,10 @@ def signal_image(channel, px_um, p):
 
     Where dark gaps are so close together that no disk fits between them (e.g. a channel another one was subtracted from, which took
     out its vessels), the opening falls to the gaps' level and the tissue between them reads as bright patches. fill_um > 0: gaps
-    narrower than that are first filled to the level of the tissue beside them (a morphological closing), for the surroundings only."""
+    narrower than that are first filled to the level of the tissue beside them (a morphological closing), for the surroundings only.
+
+    The black outside a section's outline (or its scan) has no say in the surroundings: the blur below would mix it in, and plain
+    tissue all along the edge then read as cells (a row of them along a rectangular outline, 2027-01-01)."""
     import cv2
     h, w = channel.shape
     bg_px = max(2.0, p.background_um / px_um)
@@ -127,15 +143,32 @@ def signal_image(channel, px_um, p):
         fill_disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(fill_px / f)) | 1),) * 2)
     k = max(3, int(round(bg_px / f)) | 1)
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    some = channel[::16, ::16]
+    some = some[some > 0]
+    black = BLANK_LEVEL * float(np.median(some)) if some.size else 0.0
     out = np.empty((h, w), np.uint16)
     for r0, r1, a, b in _strips(h, margin):
         crop = channel[a:b].astype(np.float32)
         small = cv2.resize(crop, (max(1, w // f), max(1, (b - a) // f)), interpolation=cv2.INTER_AREA) if f > 1 else crop.copy()
+        blank = _blank(small, black, disk)
+        if blank is not None:
+            small[blank] = 0                         # (the pixels across the edge too)
         if fill_px:                                  # (smoothed first: a closing follows the brightest pixels, so noise would lift it)
-            small = cv2.GaussianBlur(small, (0, 0), max(0.5, FILL_SMOOTH_UM / px_um / f), borderType=cv2.BORDER_REPLICATE)
+            sigma = max(0.5, FILL_SMOOTH_UM / px_um / f)
+            small = cv2.GaussianBlur(small, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
+            if blank is not None:                    # (the black outside not mixed in here either)
+                share = cv2.GaussianBlur((~blank).astype(np.float32), (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
+                small = np.where(blank, 0, small / np.maximum(share, 1e-6)).astype(np.float32)
             small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, fill_disk, borderType=cv2.BORDER_REPLICATE)
         small = cv2.morphologyEx(small, cv2.MORPH_OPEN, disk, borderType=cv2.BORDER_REPLICATE)
-        small = cv2.GaussianBlur(small, (0, 0), max(0.5, k / 8))          # (no blocky steps when enlarged)
+        opened, sigma = small, max(0.5, k / 8)
+        small = cv2.GaussianBlur(opened, (0, 0), sigma)                   # (no blocky steps when enlarged)
+        if blank is not None:                        # (near the black: the mean of the tissue's own level. In a corner too tight for the
+            near = cv2.dilate(blank.view(np.uint8), disk) > 0             # disk the opening is black as well: the level beside it)
+            use = (~(blank | near & (opened <= black))).astype(np.float32)
+            share = cv2.GaussianBlur(use, (0, 0), sigma)
+            mean = cv2.GaussianBlur(opened * use, (0, 0), sigma) / np.maximum(share, 1e-6)
+            small = np.where((share < 0.999) & (share > 0.001), mean, small)
         bg = cv2.resize(small, (w, b - a), interpolation=cv2.INTER_LINEAR) if f > 1 else small
         if sm_px >= 0.3:
             crop = cv2.GaussianBlur(crop, (0, 0), sm_px, borderType=cv2.BORDER_REFLECT)

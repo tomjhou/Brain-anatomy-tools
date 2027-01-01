@@ -35,7 +35,7 @@ const keptCells = new Map();
 const keptOf = mid => { if (!keptCells.has(mid)) keptCells.set(mid, new Map()); return keptCells.get(mid); };
 const hiddenMarkers = new Set();
 // While C is open, the markers other than its own are hidden too, unless its "Show other markers" is ticked (those hidden in D
-// stay hidden). hiddenMarkers is what the user hid: only those are left out of "Export shown markers"
+// stay hidden). hiddenMarkers is what the user hid: only those are left out of an export of the shown markers (Save keeps all)
 const hiddenByC = mid => $('detectBox').open && !$('dOthers').checked && !!dstate && mid !== dstate.active && !hiddenMarkers.has(mid);
 const isHidden = mid => hiddenMarkers.has(mid) || hiddenByC(mid);
 // D's Add: the marker that a click on the section in 2D adds a point to (a missed cell, an injection site...), or null.
@@ -264,7 +264,7 @@ function showMarkers(st) {
     for (const m of ms) {
       const r = document.createElement('div');
       r.className = 'mrow' + (m.id === st.active ? ' active' : ''); r.dataset.id = m.id;
-      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of Export shown markers."${isHidden(m.id) ? '' : ' checked'}>` +
+      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out when only the shown markers are exported (Save as keeps them all)."${isHidden(m.id) ? '' : ' checked'}>` +
         `<input type="color" value="${m.color.toLowerCase()}" title="Its colour: the circles in 2D, the dots in 3D, and in NeuroInfo">` +
         `<select title="Its symbol in NeuroInfo">${st.symbols.map(s => `<option${s === m.symbol ? ' selected' : ''}>${s}</option>`).join('')}</select>` +
         `<input class="mname" type="text" value="${escHtml(m.name)}" title="Its name: NeuroInfo's marker name, and the .csv's first column">` +
@@ -356,8 +356,8 @@ $('dCancel').addEventListener('click', () => post({ op: 'cancel' }));
 // Export: the Section Assembler asks where (a Save dialog in its window, the name filled in: export_ask), then writes there.
 // The dialog asks about writing over the chosen file; for NeuroInfo's three, the others there already are asked about here.
 let exporting = false, saving = false;   // (saving: the files are being written)
-let exportSkip = [];                      // (the markers left out: the hidden ones, with Export shown markers; else none)
-async function exportCells(op) {
+let exportSkip = [];                      // (the markers left out: the hidden ones, with Shown markers; else none)
+async function exportCells(op, aside = false) {
   if (exporting) return;
   exporting = true;
   const ss = $('dSaveStatus');
@@ -365,18 +365,19 @@ async function exportCells(op) {
     ss.textContent = 'Choose where to save, in the Section Assembler\u2019s window\u2026'; ss.className = 'astatus'; ss.title = '';
     const asked = await post({ op: 'export_ask', kind: op === 'export_xml' ? 'xml' : 'csv' });
     if (!asked || asked.error || !asked.chosen) {
-      ss.textContent = asked && asked.error ? asked.error : 'Not saved.'; ss.className = asked && asked.error ? 'astatus bad' : 'astatus';
+      ss.textContent = asked && asked.error ? asked.error : 'Not exported.'; ss.className = asked && asked.error ? 'astatus bad' : 'astatus';
       if (asked) show(asked);
       return;
     }
     // (red: closing the Section Assembler now would stop the files half-written)
-    ss.textContent = 'Saving\u2026 don\u2019t close the Section Assembler until this says Saved.'; ss.className = 'astatus bad';
+    ss.textContent = 'Exporting\u2026 don\u2019t close the Section Assembler until this says Exported.'; ss.className = 'astatus bad';
     saving = true;                       // (show() leaves the note be till then: no older "Saved:" over it)
-    await exportTo(op, asked.chosen);
+    await exportTo(op, asked.chosen, aside);
   } finally { exporting = saving = false; }
 }
-async function exportTo(op, path) {
-  const body = { op, path, confirmed: true, skip: exportSkip,             // (Export shown markers: the hidden ones are left out)
+// (aside: every marker's cells put away before others replace them: loading transforms that come with cells)
+async function exportTo(op, path, aside) {
+  const body = { op, path, confirmed: true, aside, skip: aside ? [] : exportSkip,             // (Shown markers: the hidden ones are left out)
                  summary: localStorage.getItem(EXPORT_SUMMARY_KEY) === '1' };
   let st = await post(body);
   if (st && st.exists) {
@@ -390,14 +391,15 @@ async function exportTo(op, path) {
         `${body.summary ? ' and _summary.csv' : ''}. Replace ${there.length > 1 ? 'these' : 'it'}?`
       : `${st.exists}\n\n${many ? 'These files exist' : 'This file exists'} already. Replace ${many ? 'them' : 'it'}?`;
     if (confirm(ask)) st = await post(Object.assign(body, { overwrite: true }));
-    else { $('dSaveStatus').textContent = 'Not saved.'; $('dSaveStatus').className = 'astatus'; }
+    else { $('dSaveStatus').textContent = 'Not exported.'; $('dSaveStatus').className = 'astatus'; }
   }
   saving = false;
   if (!st) { $('dSaveStatus').textContent = 'The Section Assembler did not answer: the files may not be saved.'; return; }
   if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; }
   show(st);
+  window.dispatchEvent(new Event('exported'));
 }
-// (Export markers: a dialog picks all markers or the shown ones, then .xml for NeuroInfo + .csv (the .xml export writes the
+// (Export: a dialog picks all markers or the shown ones, then .xml for NeuroInfo + .csv (the .xml export writes the
 // .csv too) or .csv only; the last choices are remembered)
 const EXPORT_KIND_KEY = 'atlas3d.exportKind', EXPORT_SUMMARY_KEY = 'atlas3d.exportSummary', EXPORT_WHICH_KEY = 'atlas3d.exportWhich';
 $('dSave').addEventListener('click', () => {
@@ -408,8 +410,8 @@ $('dSave').addEventListener('click', () => {
   const withCells = markerList().filter(m => m.sections), shown = withCells.filter(m => !hiddenMarkers.has(m.id));
   const n = ms => { const k = ms.length, p = ms.reduce((t, m) => t + m.cells, 0);
                     return `${k} marker type${k === 1 ? '' : 's'}, ${fmtN(p)} point${p === 1 ? '' : 's'}`; };
-  $('exportAllText').textContent = `Export all markers (${n(withCells)})`;
-  $('exportShownText').textContent = `Export shown markers (${n(shown)})`;
+  $('exportAllText').textContent = `All markers (${n(withCells)})`;
+  $('exportShownText').textContent = `Shown markers (${n(shown)})`;
   $('exportShown').disabled = !shown.length;
   const which = localStorage.getItem(EXPORT_WHICH_KEY) === 'shown' && shown.length ? 'shown' : 'all';
   $(which === 'shown' ? 'exportShown' : 'exportAll').checked = true;
@@ -622,7 +624,8 @@ function show(st) {
   $('dMixed').textContent = mixed.map(m =>
     `Note: ${m.name}\u2019s ${m.sections} kept sections were found with ${m.by_params.length} different settings.`).join(' ');
   window.dispatchEvent(new Event('celledits'));        // (edit.js: the cells' Undo / Redo, while C or D is open)
-  if (st.saved_to && !saving) { $('dSaveStatus').textContent = (st.saved_loaded ? 'As loaded from: ' : 'Saved: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
+  window.dispatchEvent(new CustomEvent('cellssaved', { detail: !!st.unsaved }));      // (edit.js: what is not saved yet)
+  if (st.saved_to && !saving) { $('dSaveStatus').textContent = ({ load: 'As loaded from: ', save: 'Saved: ' }[st.saved_kind] || 'Exported: ') + st.saved_to.split(/[\\/]/).pop(); $('dSaveStatus').title = st.saved_to;
                      $('dSaveStatus').className = 'astatus';
     const mv = st.saved_moved || [];                   // (the cells went along; the file did not)
     if (mv.length) {
@@ -696,7 +699,7 @@ export async function startDetect() {
 
 // ---- the cells that came with the transforms folder (its <name>_points.csv): loaded with it ------------------------
 // Once per folder (the Section Assembler remembers: a reloaded page doesn't load them again). They take the place of
-// every marker there; cells changed since they were last exported (or never exported) are asked about first: replace
+// every marker there; cells not saved as they are (Save as, or an export of every marker for NeuroInfo) are asked about first: replace
 // them, export them first (then replace), or keep them (the folder's are not loaded; yours follow the new transforms).
 let folderCellsBusy = false;
 export async function folderCells() {
@@ -718,10 +721,10 @@ export async function folderCells() {
     }
     for (;;) {
       const mine = markerList().filter(m => m.cells), n = mine.reduce((k, m) => k + m.cells, 0);
-      if (!mine.length || dstate.saved_to) break;          // (none, or all of them exported as they are: replaced)
+      if (!mine.length || !dstate.unsaved) break;          // (none, or all of them saved as they are: replaced)
       const a = await askFolderCells(fc, n, mine.length);
       if (a === 'replace') break;
-      if (a === 'export') { await exportCells('export_xml'); continue; }   // (exported: replaced; else asked again)
+      if (a === 'export') { await exportCells('export_xml', true); continue; }   // (exported: replaced; else asked again)
       show(await post({ op: 'folder_cells_skip' }));
       ks.textContent = `Kept your cells: ${fc.name}, which came with these transforms, was not loaded (Load .csv… loads it).`;
       return;
@@ -739,8 +742,8 @@ export async function folderCells() {
 function askFolderCells(fc, n, markers) {
   const dlg = $('cellsAsk');
   $('cellsAskText').textContent =
-    `${fc.name}. You have ${fmtN(n)} cells (${markers} marker${markers > 1 ? 's' : ''}) that have changed since they ` +
-    'were last exported. Loading the folder\u2019s cells replaces yours.\n\nYour cells stay ' +
+    `${fc.name}. You have ${fmtN(n)} cells (${markers} marker${markers > 1 ? 's' : ''}) that are ` +
+    'not saved as they are now. Loading the folder\u2019s cells replaces yours.\n\nYour cells stay ' +
     'correct either way: they are placed in the atlas by whichever transforms are shown.';
   return new Promise(resolve => {
     dlg.returnValue = '';
@@ -1819,7 +1822,9 @@ async function placeOnSectionsNow(name, sets, opts = {}) {
   let fileSp = Infinity;
   { const all = [...new Set(sets.flatMap(s => s.g.img.map(p => p[2])))].sort((a, b) => a - b);
     for (let i = 1; i < all.length; i++) { const g = all[i] - all[i - 1]; if (g > 1e-6) fileSp = Math.min(fileSp, g); } }
-  const zk = (sp > 0 && Number.isFinite(fileSp) && Math.abs(fileSp / sp - 1) > 0.005) ? sp / fileSp : 1;
+  // (but not if every z is a section's as it is: cells on sections 3 and 5 only have a step of two sections, not another distance)
+  const fits = sets.every(s => s.g.img.every(p => { const k = (p[2] - z0) / sp; return Math.abs(k - Math.round(k)) * sp <= Math.max(0.6, sp * 0.005); }));
+  const zk = (sp > 0 && !fits && Number.isFinite(fileSp) && Math.abs(fileSp / sp - 1) > 0.005) ? sp / fileSp : 1;
   const sx = 1 / (f.pixel_um * f.w), sy = 1 / (f.pixel_um * f.h);
   const r2 = v => Math.round(v * 100) / 100;
   let placed = 0, none = 0;
@@ -1860,7 +1865,7 @@ async function placeOnSectionsNow(name, sets, opts = {}) {
     groups.push({ name: mname, replace, sections: set.secs });
   }
   $('dKeptStatus').textContent = `Adding ${fmtN(placed)} cells from ${name} as markers…`;
-  const st = await post({ op: 'import', file: name, groups, replace_all: !!opts.replaceAll, folder: !!opts.folder,
+  const st = await post({ op: 'import', file: name, groups, replace_all: !!opts.replaceAll, folder: !!opts.folder, off: none,
                           sha256: opts.sha256 });
   if (!st || st.error) {                              // (kept as a drawn set, as without a session)
     for (const set of sets) set.g = set.secs = null;

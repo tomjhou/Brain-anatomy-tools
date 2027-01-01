@@ -1030,6 +1030,7 @@ class StackInAtlas:
         frame = np.asarray(self.view._scene["frame"]["m"]).reshape(4, 4)
         self.editor = atlas_edit.RegistrationEditor(self.reg, pivots, frame, stack_jpx(self.stack), base_folder,
                                                     CACHE_DIR, on_saved=on_saved, extents=extents)
+        self.editor.cells = lambda: getattr(self, "detector", None)      # (Save writes the cells found with the transforms)
         if restore and self.editor.pending_restore and self.editor.pending_kept:    # (left by a crash: the page asks instead)
             when = self.editor.pending_restore
             self.editor.apply({"op": "restore"})

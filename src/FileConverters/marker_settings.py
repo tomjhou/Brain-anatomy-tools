@@ -146,12 +146,12 @@ def beside(points_csv):
     return p.with_name(p.name[:-4].removesuffix("_points") + SUFFIX)
 
 
-def doc(points_name, points_sha, groups, channels):
-    """The settings file's contents, None if no marker's settings are known. groups: [(marker, its settings [(params, sections)],
+def doc(points_name, points_sha, groups, channels, always=False):
+    """The settings file's contents, None if no marker's settings are known (always: also then, for the names and colours). groups: [(marker, its settings [(params, sections)],
     its cells)]."""
-    ms = [{"name": m["name"], "cells": int(n), "settings": [{"sections": k, **_with_name(q, channels)} for q, k in found]}
+    ms = [{"name": m["name"], "color": m.get("color"), "symbol": m.get("symbol"), "cells": int(n), "settings": [{"sections": k, **_with_name(q, channels)} for q, k in found]}
           for m, found, n in groups]
-    if not any(m["settings"] for m in ms):
+    if not always and not any(m["settings"] for m in ms):
         return None
     return {"what": "The cell detection settings of the Section Assembler (Step 6) that found the cells in the file named here",
             "points_file": points_name, "points_sha256": points_sha, "markers": ms}
@@ -168,7 +168,8 @@ def _name_key(name):
 
 
 def of_file(points_name, points_sha, folders, channels):
-    """look(marker name) -> the settings most of its cells in this _points.csv were found with, or None. Looked for here, then
+    """(look, marker): look(marker name) -> the settings most of its cells in this _points.csv were found with, or None;
+    marker(name) -> {"name" (as it was typed: the .csv's is latin-1), "color", "symbol"} or None. Looked for here, then
     beside it: the page knows only the file's name, so in the folders it is likely in."""
     d = _read_store()["exports"].get(points_sha)
     for f in dict.fromkeys(map(Path, folders)) if not isinstance(d, dict) else ():
@@ -179,12 +180,13 @@ def of_file(points_name, points_sha, folders, channels):
         if isinstance(got, dict) and got.get("points_sha256") == points_sha:
             d = got
             break
-    known = {}
+    known, looks = {}, {}
     for m in d.get("markers") or [] if isinstance(d, dict) else []:
         try:
             best = max(m["settings"], key=lambda s: s.get("sections", 0), default=None)
             k = _name_key(m["name"])
         except (KeyError, TypeError, AttributeError):
             continue
+        looks[k] = None if k in known else {"name": str(m["name"]), "color": m.get("color"), "symbol": m.get("symbol")}
         known[k] = None if k in known or not best else _params(best, channels)      # (two names alike by now: neither)
-    return lambda name: known.get(_name_key(name))
+    return lambda name: known.get(_name_key(name)), lambda name: looks.get(_name_key(name))

@@ -250,14 +250,14 @@ class SectionLoader:
         assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def quit(self):
-        ok = getattr(self, "ok_to_quit", None)       # (SerialAssembler: Step 6, open behind this window, finding cells or with
-        if ok is not None and not ok():              # cells not exported: asked first, as it closes with the program)
+        ok = getattr(self, "ok_to_quit", None)       # (SerialAssembler: Step 6, open behind this window, finding cells:
+        if ok is not None and not ok():              # asked first, as it closes with the program)
             return
         if self.project.slides and not messagebox.askyesno("Quit", "Close without handing the sections to the alignment tool?\n"
                                                            "Your work is saved in the project file.",
                                                            parent=self.root):
             return
-        ok = getattr(self, "ok_to_leave_edits", None)       # (Step 6's atlas edits not saved: last, as Discard can't be taken back)
+        ok = getattr(self, "ok_to_leave_edits", None)       # (Step 6's transforms or cells not saved: last, as Discard can't be taken back)
         if ok is not None and not ok():
             return
         try:

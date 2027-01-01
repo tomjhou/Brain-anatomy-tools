@@ -79,7 +79,7 @@ window.addEventListener('keydown', e => {
   }
   if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.target.type !== 'range') return;
   if (e.target.tagName === 'SELECT') return;
-  if (e.target.closest && e.target.closest('dialog')) return;        // (Save transforms as…: its keys are its own)
+  if (e.target.closest && e.target.closest('dialog')) return;        // (Save as…: its keys are its own)
   const k = e.key.toLowerCase();
   // (C or D open: Undo and Redo are the cells', and Delete removes the selected cells: detect.js)
   const can = state.editOK || cellsMode();

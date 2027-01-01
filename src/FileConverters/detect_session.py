@@ -121,8 +121,14 @@ class DetectionSession:
         return self.sia.reg
 
     def _new_registration(self, reg):
-        """Other transforms were loaded: the cells found so far are placed in the atlas by them (the page asks for them again)."""
+        """Other transforms were loaded: the cells found so far are placed in the atlas by them (the page asks for them again).
+        The folder's own cells are offered again, also if it was shown before, unless they are the ones here."""
+        folder, points = self._folder_points()
         with self.lock:
+            self._folder_cells_seen = None
+            self.folder_cells_done = None
+            if points is not None and self.saved_to and _norm(points) == _norm(self.saved_to) and not self.unsaved:
+                self._folder_cells_handled()
             for sid, cells in ((sid, c) for res in self.results.values() for sid, c in res.items()):
                 n = self.sections[sid][1]
                 u, v = cells["u"] + 0.5, cells["v"] + 0.5
@@ -140,9 +146,10 @@ class DetectionSession:
                 for res in self.results.values() for sid, r in res.items() if len(r["u"])}
 
     def moved_since_saved(self):
-        """(lock held) Numbers of the sections with cells that Step 6 moved since the cells were exported (or loaded): that
-        file's atlas positions and regions are the old ones. Empty when the cells themselves are not saved."""
-        if not self.saved_to or self.saved_places is None:
+        """(lock held) Numbers of the sections with cells that Step 6 moved since the cells were exported: that file's atlas
+        positions and regions are the old ones. Empty when the cells changed too, or are not exported (what Save wrote, or the
+        folder's own cells: Save as writes them again with the transforms moved)."""
+        if not self.saved_to or self.saved_kind != "export" or self.saved_places is None:
             return []
         return sorted(n for n, M in self._places().items()
                       if n not in self.saved_places or not np.allclose(M, self.saved_places[n], rtol=0, atol=1e-6))
@@ -217,12 +224,17 @@ class DetectionSession:
         self.cell_cache = OrderedDict()        # (id, settings key) -> cells, oldest first (CELL_CACHE_MAX)
         self.cancel_flag = threading.Event()
         self.saved_to = ""
-        self.saved_loaded = False
+        # Saved: in a set that opens again with its transforms (<name>_transforms and <name>_points.csv: Save as, or an export of
+        # every marker for NeuroInfo). saved_to is the last file they were written to or loaded from, as they are ("" once changed)
+        self.saved_kind = ""               # (what saved_to is: "export", "save" or "load")
+        self.unsaved = False               # (the cells differ from the set's: the page's "not saved")
+        self.unexported_before_run = False # (as unexported, but for what a run under way found)
+        self.homes = {}                    # (the sets' _points.csv loaded or written here: normalized path -> its cells on no section)
         # (cells found or changed here since the last export to .csv/.xml, or the last load of a file: closing would lose them.
         # A .csv loaded leaves it as it was, its cells being in that file)
         self.saved_places = None        # (where the sections were when saved_to was written or loaded: moved_since_saved)
         self._moved_told = []
-        self.unexported = False
+        self.unexported = False            # (cells found or changed since: closing would lose them. Those of a loaded .csv are in it)
         self.change_gen = 0              # (counts the changes: an export under way checks it)
         self.export_folder = Path(self.jpx).parent         # (where the Save dialog starts: the JPX's, then the last one chosen)
         self.last_export = {}                              # "csv" / "xml" -> the name last exported as (offered again)
@@ -366,7 +378,8 @@ class DetectionSession:
                 "cached_sections": [k[0] for k in self.frames if k[1] == pv["skip"]],
                 "saved_to": self.saved_to,
                 "saved_moved": self.moved_since_saved(),    # (sections moved since: their atlas places in that file are old)
-                "saved_loaded": self.saved_loaded,          # (saved_to is the file they were loaded from, not an export)
+                "saved_kind": self.saved_kind,              # ("export", "save", or "load": the file they were loaded from)
+                "unsaved": self._unsaved_now(),             # (not in a set that opens again: Save as)
                 "folder_cells": self.folder_cells(),
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
@@ -492,21 +505,24 @@ class DetectionSession:
             if not groups:
                 return "No cells of this file are on this JPX's sections."
             names = [" ".join(str(g.get("name") or "").split()) or os.path.splitext(src)[0] for g in groups]
+            settings, look = self._settings_of_file(src, data)
+            looks = [look(name) for name in names]
+            # (the names as they were typed, if the file's export said: the .csv's own are latin-1, cut at a comma)
+            names = [k["name"] if k else name for name, k in zip(names, looks)]
             if data.get("replace_all"):              # (the file's cells instead of every marker's there)
                 # (a marker of a name in the file stays for its cells, and an empty one for its settings; the others go)
                 self.markers = [m for m in self.markers if m["name"] in names or (not self.results[m["id"]] and m["params"])]
                 self.results = {m["id"]: {} for m in self.markers}
                 self.result_params = {m["id"]: {} for m in self.markers}
                 self.cell_undo, self.cell_redo = [], []
-                self.unexported = False
+                self.unexported = self.unsaved = False
             # (a marker never used gives way first, so the file's take the first colours and symbols; a name of the file's
             # that is one of them gets a marker again, below)
             for m in [m for m in self.markers if not self.results[m["id"]] and m["params"] is None]:
                 self.markers.remove(m)
                 del self.results[m["id"]], self.result_params[m["id"]]
             first = None
-            settings = self._settings_of_file(src, data)
-            for g, name in zip(groups, names):
+            for g, name, kept in zip(groups, names, looks):
                 found = settings(name)               # (what its cells were found with, if the file's export said)
                 m = self._marker_named(name)
                 if m is not None and (g.get("replace") or not self.results[m["id"]]):
@@ -519,6 +535,8 @@ class DetectionSession:
                         name = f"{name} ({k})"
                     mid = self._new_marker(name)
                     m = self._marker(mid)
+                    if kept and _is_color(str(kept["color"])) and kept["symbol"] in MARKER_SYMBOLS:
+                        m["color"], m["symbol"] = kept["color"], kept["symbol"]
                 res = {}
                 for sid, c in (g.get("sections") or {}).items():
                     if sid not in self.sections:
@@ -545,10 +563,14 @@ class DetectionSession:
             if self._marker(self.active) is None:
                 self.active = first
             self.saved_to = ""
+            self.unsaved = True                      # (in their .csv, but not in the set)
+            self.change_gen += 1
             if data.get("folder"):                   # (the folder's own: loaded as saved, and not offered again)
                 self._folder_cells_handled()
                 _, points = self._folder_points()
-                self.saved_to, self.saved_loaded = str(points or ""), True
+                self.saved_to, self.saved_kind, self.unsaved = str(points or ""), "load", False
+                if points is not None:
+                    self.homes[_norm(points)] = int(data.get("off") or 0)
                 # (the folder's own places, not those of edits put back since it was read)
                 own = getattr(getattr(self.sia, "editor", None), "original", None)
                 self.saved_places = {n: s.matrix() for n, s in own.items()} if own else self._places()
@@ -562,14 +584,115 @@ class DetectionSession:
         digest = str(data.get("sha256") or "")
         if data.get("folder") and self._folder_sha is not None:
             folders, digest = [Path(self._folder_sha[0]).parent], self._folder_sha[1]
-        return marker_settings.of_file(name, digest, folders, self._channel_names()) if digest else lambda name: None
+        return marker_settings.of_file(name, digest, folders, self._channel_names()) if digest else (lambda name: None, lambda name: None)
 
-    def unexported_cells(self):
-        """How many kept cells closing would lose (found or changed since the last export or load), 0: none."""
+    def _cells_changed(self):
+        """(lock held) Cells were found, edited, or went: no file holds them as they are now."""
+        self.saved_to = ""
+        self.unsaved = self.unexported = True
+        if self.run["running"]:
+            self.unexported_before_run = True        # (another marker's, edited meanwhile)
+        self.change_gen += 1             # (a save or export under way leaves them unsaved)
+
+    def _count(self, but=None):
+        """(lock held) How many cells are kept, all markers' (but one's)."""
+        return int(sum(len(r["u"]) for mid, res in self.results.items() if mid != but for r in res.values()))
+
+    def _unsaved_now(self):
+        """(lock held) Whether Save as would change anything about the cells (none left: only if a set has them)."""
+        return bool(self.unsaved and (self._count() or any(os.path.isfile(p) for p in self.homes)))
+
+    def cells_at_risk(self):
+        """What closing would lose: (how many kept cells, whether they are changes at all: all deleted since saved counts too).
+        While a run is going its marker's are left out: the run is asked about on its own."""
         with self.lock:
-            if not self.unexported:
-                return 0
-            return int(sum(len(r["u"]) for res in self.results.values() for r in res.values()))
+            running = self.run["running"]
+            if not (self.unexported_before_run if running else self.unexported):
+                return 0, False
+            n = self._count(self.run.get("marker") if running else None)
+            return n, bool(n or (not running and self._unsaved_now()))
+
+    # ---- Save as: the cells beside their transforms (atlas_edit.RegistrationEditor.save) ------------------------------
+    def save_check(self, points):
+        """What saving the cells as `points` (a set's <name>_points.csv) would do: {"action": "write", "remove" (none are kept now:
+        the file of a set loaded or saved here goes), "keep" (none are kept, and the file's were never loaded here) or "",
+        "exists" (something is replaced or removed), "error", "note", "writes" (in words)}."""
+        points = Path(points)
+        with self.lock:
+            n, home = self._count(), _norm(points) in self.homes
+            off = self.homes.get(_norm(points), 0)
+        out = {"action": "write" if n else "", "exists": False, "error": "", "note": "",
+               "writes": f"{points.name} ({n:,} cell{'s' * (n != 1)}, with their detection settings)" if n else ""}
+        stem = points.name[:-len("_points.csv")]
+        xml, summary = points.with_name(stem + ".xml"), points.with_name(stem + "_summary.csv")
+        foreign = _foreign_neuroinfo(xml, points.with_name(stem + "_transforms"))
+        notes = []
+        if points.is_file():
+            if not n and not home:
+                out["action"] = "keep"
+                notes.append(f"{points.name} there has cells that are not loaded here: it stays as it is.")
+            elif foreign and not marker_settings.beside(points).is_file():
+                out["error"] = f"{points.name} there is NeuroInfo's own: it is never written over. Choose another name."
+                return out
+            else:
+                out["exists"] = True
+                if not n:
+                    out["action"] = "remove"
+                    notes.append(f"You have no cells now: the {_count_in(points)} saved there are removed.")
+                elif not home:
+                    notes.append(f"The {_count_in(points)} in {points.name} there, not loaded here, are replaced by yours.")
+                elif off:
+                    notes.append(f"{off:,} of the cells there are on no section of this JPX: those are not saved again.")
+        if out["action"] in ("write", "remove") and not foreign:
+            old = [p.name for p in (xml, summary) if p.is_file()]
+            if old:
+                notes.append(f"{' and '.join(old)} stay{'s' * (len(old) == 1)} as exported: export again to update "
+                             f"{'it' if len(old) == 1 else 'them'}.")
+        out["note"] = " ".join(notes)
+        return out
+
+    def save_prepare(self, points, reg):
+        """The cells as they are now, at their places by `reg`, ready to be written as `points` (save_write); None: nothing to do.
+        Raises before anything is written: the file is NeuroInfo's own, or open in another program."""
+        points, check = Path(points), self.save_check(points)
+        if check["error"]:
+            raise ValueError(check["error"])
+        if check["action"] in ("write", "remove"):
+            _check_not_open([points])
+        with self.lock:
+            job = {"points": points, "action": check["action"], "gen": self.change_gen, "groups": [], "text": "",
+                   "places": {n: reg.matrix(n).copy() for n in reg.sections}}
+        if check["action"] == "write":
+            job["groups"], job["gen"] = self._export_groups(reg)
+            job["text"] = points_csv(job["groups"], self.sections, reg, self.stack)
+        return job
+
+    def save_write(self, job):
+        """Writes (or removes) what save_prepare made ready, its transforms folder being written already."""
+        points = job["points"]
+        if job["action"] == "write":
+            self._write_settings(points, job["text"], job["groups"], always=True)
+            _write_replacing(points, job["text"])
+        elif job["action"] == "remove":
+            points.unlink(missing_ok=True)
+            marker_settings.beside(points).unlink(missing_ok=True)
+        self._in_set(points, job["gen"], job["places"], "save", wrote=job["action"] != "keep")
+
+    def _in_set(self, points, gen, places, kind, path=None, wrote=True):
+        """(after the files are written) The cells are in the set of `points`, as they were at change `gen`."""
+        folder, _ = self._folder_points()
+        with self.lock:
+            if wrote:
+                self.homes[_norm(points)] = 0
+            if self.change_gen == gen:
+                self.unsaved = self.unexported = self.unexported_before_run = False     # (a run's next section sets them again)
+                # (an export stays the file named in D, for its note that sections moved since: Save did not change it)
+                if kind == "export" or not self.saved_to or self.saved_kind != "export":
+                    self.saved_to, self.saved_kind, self.saved_places = str(path or points) if self._count() else "", kind, places
+            self._moved_told = self.moved_since_saved()
+            if wrote and folder is not None and _norm(folder) == _norm(points.with_name(points.name[:-len("_points.csv")] + "_transforms")):
+                self._folder_cells_handled()           # (the shown folder's own cells now: not offered back)
+        self._tell()
 
     # ---- kept cells edited by hand (the 2D view, while C or D is open) ------------------------------------------------
     def _forget_cell_edits(self, mid, sid=None):
@@ -653,9 +776,7 @@ class DetectionSession:
                 self._apply_cell_edit(e, forward=True)
                 self.cell_undo.append(e)
                 self.cell_redo = []
-            self.saved_to = ""
-            self.unexported = True
-            self.change_gen += 1             # (an export under way leaves it unexported: export)
+            self._cells_changed()
             mid, sid = e["mid"], e["sid"]
             # (edited by hand: a run finds this section again, rather than keeping it as found with the same settings)
             q = self.result_params[mid].get(sid)
@@ -722,8 +843,10 @@ class DetectionSession:
             m = self._marker(str(data.get("id")))
             if m is None:
                 return "No such marker."
+            has_cells = any(len(r["u"]) for r in self.results[m["id"]].values())
             if op == "marker_select":
                 self.active = m["id"]
+                return ""
             elif op == "marker_edit":
                 if "name" in data:
                     name = " ".join(str(data["name"]).split())
@@ -731,6 +854,8 @@ class DetectionSession:
                         return "A marker needs a name."
                     if any(o["name"] == name for o in self.markers if o is not m):
                         return f"Another marker is called {name} already."
+                    if has_cells and name != m["name"]:
+                        self._cells_changed()        # (the file has them under the old one)
                     m["name"] = name
                 if "color" in data:
                     c = str(data["color"]).strip()
@@ -749,6 +874,8 @@ class DetectionSession:
                 self.markers.remove(m)
                 del self.results[m["id"]], self.result_params[m["id"]]
                 self._forget_cell_edits(m["id"])
+                if has_cells:
+                    self._cells_changed()
                 if self.active == m["id"]:
                     self.active = self.markers[0]["id"]
             self.saved_to = ""
@@ -849,7 +976,7 @@ class DetectionSession:
                 return dict(self.state(), error="No Save dialog here: export from the Step 6 opened in the start window.")
             stem = Path(self.jpx).stem
             name = self.last_export.get("xml" if xml else "csv") or (f"{stem} cells.xml" if xml else f"{stem} cells_points.csv")
-            path = self.ask_save("Export .xml for NeuroInfo + .csv" if xml else "Export .csv only", str(self.export_folder),
+            path = self.ask_save("Export for NeuroInfo (.xml + .csv)" if xml else "Export .csv only", str(self.export_folder),
                                  name, [("NeuroInfo data file", "*.xml")] if xml else [("Points (.csv)", "*.csv")],
                                  ".xml" if xml else ".csv")
             return dict(self.state(), chosen=str(path)) if path else dict(self.state(), cancelled=True)
@@ -862,7 +989,7 @@ class DetectionSession:
                 # (the Save dialog asked already about writing over the chosen file itself)
                 overwrite = bool(data.get("overwrite")) or (bool(data.get("confirmed")) and path.exists())
                 f(path.name, overwrite=overwrite, skip=data.get("skip") or (), folder=path.parent,
-                  summary=bool(data.get("summary")))
+                  summary=bool(data.get("summary")), **({"aside": bool(data.get("aside"))} if op == "export_xml" else {}))
                 self.export_folder = path.parent
                 self.last_export["csv" if op == "export" else "xml"] = path.name
             except FileExistsError as e:
@@ -1449,9 +1576,7 @@ class DetectionSession:
             self.results[mid][sid] = cells
             self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
-            self.saved_to = ""
-            self.unexported = True
-            self.change_gen += 1             # (an export under way leaves it unexported: export)
+            self._cells_changed()
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                               "cells": self._cells_message(cells, n)})
         self._tell()
@@ -1477,9 +1602,8 @@ class DetectionSession:
             for sid in set(res) - set(keep):
                 self._forget_cell_edits(mid, sid)
             todo = [sid for sid in self.order if sid not in keep]
-            self.saved_to = ""
-            self.unexported = True
-            self.change_gen += 1             # (an export under way leaves it unexported: export)
+            self.unexported_before_run = self.unexported
+            self._cells_changed()
             self.run = {"running": True, "done": len(keep), "total": len(self.order), "reused": len(keep),
                         "cells": int(sum(len(r["u"]) for r in self.results[mid].values())), "started": time.time(),
                         "error": "", "params": q, "finished": False, "eta": None, "marker": mid}
@@ -1549,6 +1673,8 @@ class DetectionSession:
                         with self.lock:
                             if mid in self.results:               # (not if the marker was deleted meanwhile)
                                 self.results[mid][sid] = cells
+                                self.unsaved = self.unexported = True      # (also after a save while it runs)
+                                self.change_gen += 1
                                 self._forget_cell_edits(mid, sid)
                                 self.result_params[mid][sid] = p.as_dict()
                         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
@@ -1604,12 +1730,12 @@ class DetectionSession:
             raise ValueError("no cells to export: no shown marker has kept cells")
         return groups, gen
 
-    def _write_settings(self, csv_path, csv_text, groups):
+    def _write_settings(self, csv_path, csv_text, groups, always=False):
         """The settings the exported cells were found with, beside their _points.csv (and here, by its contents): loading it brings them
         back. None known: no such file, and an older export's under this name goes."""
         path = marker_settings.beside(csv_path)
         d = marker_settings.doc(Path(csv_path).name, marker_settings.sha(csv_text.encode("latin-1", "replace")),
-                                [(m, m["found"], sum(len(r["u"]) for _sid, r in items)) for m, items in groups], self._channel_names())
+                                [(m, m["found"], sum(len(r["u"]) for _sid, r in items)) for m, items in groups], self._channel_names(), always)
         if d is None:
             path.unlink(missing_ok=True)
             return
@@ -1617,14 +1743,12 @@ class DetectionSession:
         marker_settings.remember_export(d)
 
     def _export_done(self, path, gen, reg):
-        """(after the files are written) Saved; the cells count as exported only if none changed while it wrote (else
-        closing still asks about them)."""
+        """(after the files are written) The file D names. A .csv alone, or only some of the markers, doesn't count as saved."""
         with self.lock:
-            self.saved_to, self.saved_loaded = str(path), False
-            self.saved_places = {n: reg.matrix(n).copy() for n in reg.sections}
-            self._moved_told = self.moved_since_saved()
             if self.change_gen == gen:
-                self.unexported = False
+                self.saved_to, self.saved_kind = str(path), "export"
+                self.saved_places = {n: reg.matrix(n).copy() for n in reg.sections}
+            self._moved_told = self.moved_since_saved()
 
     def export(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
         """The cells as a _points.csv; summary: and <stem>_summary.csv beside it (cells per region: summary_csv)."""
@@ -1649,12 +1773,13 @@ class DetectionSession:
         _write_replacing(path, text)
         self._export_done(path, gen, reg)
 
-    def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None, summary=False):
+    def export_neuroinfo(self, file_name, overwrite=False, skip=(), folder=None, summary=False, aside=False):
         """A NeuroInfo data file of the run's cells, as NeuroInfo's own detection saves them, beside the JPX:
         '<name>.xml' (the JPX named in its images, a marker of points each: experiment um, d = strength), '<name>_transforms'
         (the transforms now shown, named after the JPX, as NeuroInfo keeps them beside a data file) and '<name>_points.csv';
         summary: and '<name>_summary.csv' (cells per region, as NeuroInfo's Map Experiment to Atlas: summary_csv).
-        Returns the XML's path."""
+        With every marker it is a whole set, as Save as writes, so the cells and the transforms count as saved. aside: the cells
+        only are put away, before another folder's replace them (the transforms shown aren't this set's). Returns the XML's path."""
         name = os.path.basename(str(file_name).strip())
         for ext in (".xml", ".csv"):
             if name.lower().endswith(ext):
@@ -1677,7 +1802,11 @@ class DetectionSession:
         jpx = Path(self.jpx)
         # (nothing is written while one of them is open in another program: NeuroInfo has its data file open)
         _check_not_open([p for p in (xml_path, csv_path, sum_path) if p is not None] + [tf_folder / f"{jpx.stem}s{n:08d}.txt" for n in self.reg.sections])
-        reg = self.reg_now()                 # (one state of the sections for all the files)
+        editor = getattr(self.sia, "editor", None)
+        snap = editor.snapshot_now() if editor is not None else None
+        reg = snap["reg"] if snap is not None else self.reg_now()      # (one state of the sections for all the files)
+        with self.lock:
+            whole = not any(len(r["u"]) for mid in set(skip) & set(self.results) for r in self.results[mid].values())
         groups, gen = self._export_groups(reg, skip)
         xml = neuroinfo_xml(groups, self.sections, reg, self.stack, jpx.name, len(self.boxes))
         csv_text = points_csv(groups, self.sections, reg, self.stack)
@@ -1687,18 +1816,22 @@ class DetectionSession:
         aa.write_transforms(reg, tf_folder, stack_name=jpx.stem)
         # (the anchors as Step 6 has them now, so that Step 6 opening this folder shows them; none: no file, and one an
         # earlier export left there goes)
-        editor = getattr(self.sia, "editor", None)
         anchors_file = tf_folder / ae.ANCHOR_FILE
         if editor is not None and editor.anchors:
             anchors_file.write_text(editor.anchor_doc(jpx.stem), encoding="utf-8")
         elif anchors_file.is_file():
             anchors_file.unlink()
         ae._add_saved_folder(tf_folder)       # (ours from now on: a later export under this name may write over it)
-        self._write_settings(csv_path, csv_text, groups)
+        self._write_settings(csv_path, csv_text, groups, always=True)
         for path, text in ((sum_path, sum_text), (csv_path, csv_text), (xml_path, xml)):   # (the XML last: NeuroInfo opens it)
             if path is not None:
                 _write_replacing(path, text)
-        self._export_done(xml_path, gen, reg)
+        if whole:
+            self._in_set(csv_path, gen, {n: reg.matrix(n).copy() for n in reg.sections}, "export", path=xml_path)
+            if snap is not None and not aside:
+                editor.mark_saved(tf_folder, snap)
+        else:
+            self._export_done(xml_path, gen, reg)
         return xml_path
 
 
@@ -1736,6 +1869,20 @@ def _check_not_open(paths):
                 pass
         except PermissionError:
             raise OSError(_open_elsewhere_message(p)) from None
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _count_in(points):
+    """'1,234 cells', those of a _points.csv."""
+    import transform_chooser
+    try:
+        n = sum(transform_chooser.count_points(points).values())
+    except OSError:
+        return "cells"
+    return f"{n:,} cell{'s' * (n != 1)}"
 
 
 def _write_replacing(path, text):

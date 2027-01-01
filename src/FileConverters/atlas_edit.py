@@ -58,12 +58,13 @@ are listed in ANCHOR_FILE in the same folder (NeuroInfo leaves other files alone
 
 Undo: a snapshot before each gesture (a whole drag is one) or each typed value. Work in progress is saved every second
 or so to the picture cache (atlas_edits_<key>.json) and offered back when the stack is opened again with the same
-transforms; saving the transforms removes it. Closing with edits not saved asks (atlas_step5.ok_to_leave_edits), and so does loading other transforms: save
+transforms; saving the transforms removes it. Save writes the cells found beside them too (<name>_points.csv: detect_session.save_prepare). Closing with edits not saved asks (atlas_step5.ok_to_leave_edits), and so does loading other transforms: save
 them or discard them (discard_edits removes the file). So a file is left only by a crash (or a program ended some other way), or
 when Step 6 is closed by an export or a changed project: it is offered back, on the page (Restore them / Discard), never put back
 by itself (user, 2026-12-08), except one marked "kept" by Keep for later, a choice at the close until 2026-12-30. Edits offered back but not restored (yet) are moved aside to
 atlas_edits_<key>_earlier.json before this session's own are kept, so working on without restoring never writes over
 them; unsaved_edits() lists them all, for the transforms chooser to point at (the page doesn't: only the loaded transforms' edits)."""
+import copy
 import hashlib
 import os
 import json
@@ -81,6 +82,12 @@ import atlas_alignment as aa
 UNDO_MAX = 200
 SUFFIX = "_transforms"          # (a saved folder's name ends so: atlas_view3d.find_transform_folders looks for such folders)
 BAD_NAME_CHARS = set('\\/:*?"<>|')
+
+
+def points_path(folder):
+    """The cells' _points.csv that goes with a transforms folder (transform_chooser.points_file_of)."""
+    folder = Path(folder)
+    return folder.with_name(folder.name[:-len(SUFFIX)] + "_points.csv")
 
 
 def saved_folders():
@@ -260,7 +267,10 @@ class RegistrationEditor:
         self.undo_count = 0            # (undo steps taken minus undone, never trimmed: the page orders its own Undo by it)
         self.dirty = False
         self.version = 0               # (counts changes: an estimate made on one state is not applied to another)
-        self.saved_to = ""
+        self.saved_to = ""             # (the folder that holds them as they are: a Save, or an export of everything)
+        self.save_folder = ""          # (where Save put them last: the name it offers again)
+        self.saved_state = None        # (the sections, AP shift and spacing in saved_to: what dirty compares with; None: as loaded)
+        self.cells = None              # (a function giving the session's DetectionSession, or None: Save writes its cells too)
         key = autosave_key(self.jpx_path, self.base_folder)
         self.autosave_path = Path(cache_dir) / f"atlas_edits_{key}.json"
         self.earlier_path = Path(cache_dir) / f"atlas_edits_{key}_earlier.json"
@@ -785,6 +795,8 @@ class RegistrationEditor:
                 self.tz0[n] -= base
                 if n in self.original:
                     fit(n, self.original[n])
+                if self.saved_state is not None and n in self.saved_state[0]:
+                    fit(n, self.saved_state[0][n])           # (and those saved: on disk respace_step6_work changes them too)
                 if self.pivots.get(n) is not None:
                     p = np.asarray(self.pivots[n], float).copy()
                     p[2] += D(n)
@@ -1051,12 +1063,17 @@ class RegistrationEditor:
         self.version += 1
         self.same_scale = self.same_scale and not self._differ(self.anchor_scale, 1.0)      # (unchecked by itself once they differ)
         self.same_angle = self.same_angle and not self._differ(self.anchor_angle, 0.0)
-        self.dirty = (any(not self._same_all(n) for n in self.reg.sections) or self.ap_shift != 0 or self.spacing != self.spacing0
-                      or self.anchors != self.original_anchors or self.anchors_hold != self.original_hold)
+        self.dirty = self._differs()
         self._schedule_autosave()
 
-    def _same_all(self, n):
-        a, b = self.reg.sections[n], self.original[n]
+    def _differs(self):
+        """(lock held) Whether anything differs from what was saved last (or loaded)."""
+        sections, ap_shift, spacing = self.saved_state or (self.original, 0, self.spacing0)
+        return (any(not self._same_all(n, sections) for n in self.reg.sections) or self.ap_shift != ap_shift or self.spacing != spacing
+                or self.anchors != self.original_anchors or self.anchors_hold != self.original_hold)
+
+    def _same_all(self, n, sections):
+        a, b = self.reg.sections[n], sections[n]
         return (np.allclose(a.versor, b.versor, atol=1e-12) and np.allclose(a.shift, b.shift, atol=1e-9)
                 and np.allclose(a.scale, b.scale, atol=1e-12))
 
@@ -1171,16 +1188,16 @@ class RegistrationEditor:
         return jpx.parent / f"{self.reg.stack_name or jpx.stem}_edited_transforms"
 
     def default_save_name(self):
-        """The Save transforms as dialog's name (without SUFFIX): where these were saved last, or the folder they came from if
+        """The Save as dialog's name (without SUFFIX): where these were saved last, or the folder they came from if
         Step 6 saved it; from scratch, the stack's name; else '<stack>_edited'."""
-        for folder in (self.saved_to, self.base_folder):
+        for folder in (self.save_folder, self.base_folder):
             if folder and is_ours(folder) and Path(folder).name.endswith(SUFFIX):
                 return Path(folder).name[:-len(SUFFIX)]
         if self.from_scratch:   # (the stack's name, not '<stack>_edited', which may hold edits of NeuroInfo's registration;
             if getattr(self, "_scratch_name", None) is None:            # if that is one of NeuroInfo's folders, '<stack> 2', ...;
                 stem = self.reg.stack_name or Path(self.jpx_path).stem  # looked for once: every state() asks)
                 self._scratch_name = next((m for m in [stem] + [f"{stem} {i}" for i in range(2, 100)]
-                                           if not self.save_check(m)["error"]), stem)
+                                           if not self._folder_check(m)["error"]), stem)
             return self._scratch_name
         return self.output_folder().name[:-len(SUFFIX)]
 
@@ -1195,14 +1212,29 @@ class RegistrationEditor:
         if name.lower().endswith(SUFFIX):
             name = name[:-len(SUFFIX)]
         if not name:
-            raise ValueError("Type a name for the folder.")
+            raise ValueError("Type a name.")
         bad = sorted(set(name) & BAD_NAME_CHARS)
         if bad or name.endswith(".") or name.endswith(" "):
-            raise ValueError("A folder name cannot contain " + " ".join(bad) if bad else "A folder name cannot end with a dot or a space.")
+            raise ValueError("A name cannot contain " + " ".join(bad) if bad else "A name cannot end with a dot or a space.")
         return Path(self.jpx_path).parent / (name + SUFFIX)
 
     def save_check(self, name):
-        """What saving under `name` would do: {"folder", "exists" (it holds transforms already), "ours", "error"}."""
+        """What saving under `name` would do: {"folder", "exists" (something there is replaced or removed), "ours", "error",
+        "note" (what to know before replacing), "writes" (the files, in words)}: the transforms, and the cells with them
+        (detect_session.save_check). Both Save as dialogs show these (the page's, and atlas_step5.save_as_from_window)."""
+        check = dict(self._folder_check(name), note="", writes="")
+        if check["error"]:
+            return check
+        folder = Path(check["folder"])
+        det = self.cells() if self.cells is not None else None
+        cells = det.save_check(points_path(folder)) if det is not None else {"exists": False, "error": "", "note": "", "writes": ""}
+        check["exists"] = check["exists"] or cells["exists"]
+        check["error"] = cells["error"]
+        check["note"] = " ".join(t for t in ("This name was saved before: saving replaces it." if check["exists"] else "", cells["note"]) if t)
+        check["writes"] = f"{folder.name} (the transforms, one file per section)" + (f" and {cells['writes']}" if cells["writes"] else "")
+        return check
+
+    def _folder_check(self, name):
         try:
             folder = self.save_target(name)
         except ValueError as e:
@@ -1226,7 +1258,7 @@ class RegistrationEditor:
 
     def save(self, name=None, overwrite=False):
         """Writes every section's ITK file into the output folder (eight at a time: a network drive costs a request per
-        file): the default '<stack>_edited_transforms', or `name` + SUFFIX, beside the JPX. NeuroInfo's own folders are never
+        file), and the kept cells beside it (detect_session.save_prepare: <name>_points.csv, which opens with the folder): the default '<stack>_edited_transforms', or `name` + SUFFIX, beside the JPX. NeuroInfo's own folders are never
         written to; one saved before is written over only with overwrite. Returns the folder."""
         if name is not None:
             check = self.save_check(name)
@@ -1234,29 +1266,44 @@ class RegistrationEditor:
                 raise ValueError(check["error"])
             if check["exists"] and not overwrite:
                 raise ValueError(f"{Path(check['folder']).name} exists already.")
-        with self.lock:
-            folder = self.output_folder() if name is None else self.save_target(name)
-            folder.mkdir(parents=True, exist_ok=True)
-            name = self.reg.stack_name
-            items = sorted(self.reg.sections.items())
-            texts = [(folder / f"{name}s{n:08d}.txt", aa.transform_text(s)) for n, s in items]
-            anchors, hold = list(self.anchors), self.anchors_hold
-            anchor_doc = self.anchor_doc(name)
+        folder = self.output_folder() if name is None else self.save_target(name)
+        snap = self.snapshot_now()
+        name = snap["reg"].stack_name
+        texts = [(folder / f"{name}s{n:08d}.txt", aa.transform_text(s)) for n, s in sorted(snap["reg"].sections.items())]
+        det = self.cells() if self.cells is not None else None
+        job = det.save_prepare(points_path(folder), snap["reg"]) if det is not None else None     # (refused: before anything is written)
+        folder.mkdir(parents=True, exist_ok=True)
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda pt: pt[0].write_text(pt[1], encoding="latin-1", newline="\r\n"), texts))
-        (folder / ANCHOR_FILE).write_text(anchor_doc, encoding="utf-8")
+        (folder / ANCHOR_FILE).write_text(snap["anchor_doc"], encoding="utf-8")
+        if job is not None:
+            det.save_write(job)
+        self.save_folder = str(folder)
+        self.mark_saved(folder, snap)
+        return str(folder)
+
+    def snapshot_now(self):
+        """The transforms as they are now, all of one moment, to write and then mark_saved."""
+        with self.lock:
+            return {"reg": copy.deepcopy(self.reg), "anchors": list(self.anchors), "hold": self.anchors_hold, "ap_shift": self.ap_shift,
+                    "spacing": self.spacing, "anchor_doc": self.anchor_doc(self.reg.stack_name)}
+
+    def mark_saved(self, folder, snap):
+        """`folder` holds the transforms as they were at `snap` (written by save, or by an export of everything): they count as
+        saved, unless edited since, and the stack opens with that folder next time."""
         with self.lock:
             self.saved_to = str(folder)
-            self.original_anchors, self.original_hold = anchors, hold
-            self.dirty = False
-            if self._autosave_timer is not None:
-                self._autosave_timer.cancel()
-            self._set_aside()                  # (edits still offered back are other edits: they stay offered)
-            self._remove_autosave()
+            self.saved_state = ({n: _copy(s) for n, s in snap["reg"].sections.items()}, snap["ap_shift"], snap["spacing"])
+            self.original_anchors, self.original_hold = snap["anchors"], snap["hold"]
+            self.dirty = self._differs()
+            if not self.dirty:
+                if self._autosave_timer is not None:
+                    self._autosave_timer.cancel()
+                self._set_aside()                  # (edits still offered back are other edits: they stay offered)
+                self._remove_autosave()
         _add_saved_folder(folder)
         if self.on_saved is not None:
             try:
                 self.on_saved(folder)
             except Exception:
                 pass
-        return str(folder)

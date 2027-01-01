@@ -46,7 +46,6 @@ body.split #view { right: var(--twod); }
            border-radius: 8px; box-shadow: 0 2px 12px rgba(0,0,0,.4); }
 body.split #editBar { right: calc(var(--twod) + 12px); }
 #editBar .row { margin-top: 2px; justify-content: flex-end; flex-wrap: nowrap; align-items: stretch; }   /* (the buttons all as tall as the tallest) */
-#editBar #saveBtn { white-space: nowrap; }   /* (two lines, as broken in the page: Save / transforms as) */
 #editBar .astatus { text-align: right; }
 /* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
 #editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
@@ -63,8 +62,7 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 #saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
 #saveDlg input[type=text] { flex: 1; min-width: 0; background: #12141a; color: var(--text); border: 1px solid var(--line);
                             border-radius: 4px; padding: 4px 6px; font: inherit; }
-#saveDlg #saveSuffix { color: var(--muted); }
-#saveDlg #saveWhere { margin-top: 6px; font-size: 12px; word-break: break-all; }
+#saveDlg #saveWhere, #saveDlg #saveWrites { margin-top: 6px; font-size: 12px; overflow-wrap: anywhere; }
 #saveDlg #saveMsg { margin-top: 8px; min-height: 1.2em; font-size: 12px; }
 #saveDlg #saveMsg.bad { color: #ff8a80; }
 #saveDlg #saveMsg.warn { color: var(--accent); }

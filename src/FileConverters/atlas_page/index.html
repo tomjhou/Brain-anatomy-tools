@@ -120,7 +120,7 @@
       <div class="row"><button id="dMarkNew" title="A new marker for points placed by hand (an injection site, a second kind of cell…): it starts with + Add point(s) on, so each click on the section places one. Rename it, and choose its colour and symbol, in its row. C's marker (the one Keep and Find cells fill) stays as it was.">+ New marker type</button></div>
       <div id="dMarkStatus" class="astatus bad"></div>
         <div id="dExport">
-          <div id="dSaveRow" class="row" title="Nothing to export yet: find the cells first (&quot;Find cells in all sections&quot;), or load a .csv."><button id="dSave" disabled>Export markers</button></div>
+          <div id="dSaveRow" class="row" title="Nothing to export yet: find the cells first (&quot;Find cells in all sections&quot;), or load a .csv."><button id="dSave" disabled>Export for other programs…</button></div>
           <div id="dMixed" class="astatus" hidden></div>
           <div id="dSaveStatus" class="astatus"></div>
         </div>
@@ -138,7 +138,7 @@
 </div>
 <!-- the atlas edits' Undo and Save, at hand whatever is folded (top right of the 3D view) -->
 <div id="editBar">
-  <div class="row"><button id="levelBtn" class="toggle" title="Level the sections: turn each one, and centre it left-right, so that it is mirror-symmetric about the atlas's midline (an estimate along the stack, strip charts, Apply). While it is open, a drag in the 2D view moves only that section, anchors too. Any time: before the anchors, or to touch up after them.">Level sections…</button><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Write NeuroInfo's transform files, one per section, into a folder beside the JPX whose name you choose (for NeuroInfo's transform import); NeuroInfo's own folders are never changed">Save<br>transforms as</button><button id="closeBtn" hidden title="Close the Section Assembler's Step 6 window, as its own Close button does: with edits not saved yet, it asks first (in its window)">Close</button></div>
+  <div class="row"><button id="levelBtn" class="toggle" title="Level the sections: turn each one, and centre it left-right, so that it is mirror-symmetric about the atlas's midline (an estimate along the stack, strip charts, Apply). While it is open, a drag in the 2D view moves only that section, anchors too. Any time: before the anchors, or to touch up after them.">Level sections…</button><button id="loadTfBtn" hidden title="Show other atlas transforms of this stack (NeuroInfo's, or ones saved here before): the sections move to where they say, without reading the pictures again">Load transforms…</button><button id="saveBtn" title="Save your work: the transforms, and the cells of every marker with their detection settings, under a name you choose, beside the JPX. Load transforms… (or opening Step 6) brings them all back. NeuroInfo can import the transforms; its own files are never changed. For a NeuroInfo .xml: Export, in D">Save as…</button><button id="closeBtn" hidden title="Close the Section Assembler's Step 6 window, as its own Close button does: with transforms or cells not saved yet, it asks first (in its window)">Close</button></div>
   <div id="tfFolder" class="astatus muted"></div>
   <div id="piecesNote" class="astatus bad" hidden></div>
   <div id="alignStatus" class="astatus"></div>
@@ -195,16 +195,17 @@
   </form>
 </dialog>
 <!-- Set distance between sections (stage B; edit.js): the JPX's distance changed in place, every section staying where it is -->
-<!-- D's Export markers: which markers, and what to write (the Save dialog then comes up in the Section Assembler's window). detect.js -->
+<!-- D's Export: which markers, and what to write (the Save dialog then comes up in the Section Assembler's window). detect.js -->
 <dialog id="exportDlg">
   <form method="dialog" id="exportForm">
-    <div class="dlgTitle">Export markers</div>
-    <label class="exportOpt"><input type="radio" name="exportWhich" value="all" id="exportAll"> <span id="exportAllText">Export all markers</span></label>
-    <label class="exportOpt" title="The markers whose checkbox is ticked in D (shown in 2D and 3D)"><input type="radio" name="exportWhich" value="shown" id="exportShown"> <span id="exportShownText">Export shown markers</span></label>
+    <div class="dlgTitle">Export for other programs</div>
+    <div class="dim exportNote" style="margin-left:0">To keep your work and carry on here later, use Save as… (top right of the 3D view).</div>
+    <label class="exportOpt"><input type="radio" name="exportWhich" value="all" id="exportAll"> <span id="exportAllText">All markers</span></label>
+    <label class="exportOpt" title="The markers whose checkbox is ticked in D (shown in 2D and 3D)"><input type="radio" name="exportWhich" value="shown" id="exportShown"> <span id="exportShownText">Shown markers</span></label>
     <hr class="exportSep">
     <label class="exportOpt"><input type="radio" name="exportKind" value="export_xml" id="exportXml"> <b>.xml for NeuroInfo + .csv</b></label>
     <div class="dim exportNote">name.xml (opens in NeuroInfo with the JPX), and beside it name_points.csv and name_transforms
-      (the transforms now shown)</div>
+      (the transforms now shown). With all markers, your work counts as saved too</div>
     <label class="exportOpt"><input type="radio" name="exportKind" value="export" id="exportCsv"> <b>.csv only</b></label>
     <div class="dim exportNote">name_points.csv: the cells, NeuroInfo-style (Load cells from a .csv… reads it back)</div>
     <div class="dim exportNote">Either way, name_detection_settings.json goes beside the .csv: loading the .csv brings back the settings its cells were found with</div>
@@ -224,13 +225,14 @@
     <div class="row dlgButtons"><button type="button" id="respaceCancel">Cancel</button><button type="submit" id="respaceOk">Change it</button></div>
   </form>
 </dialog>
-<!-- Save transforms as…: the folder's name (beside the JPX; it always ends in _transforms, so that it is found again) -->
+<!-- Save as…: the name of what is written beside the JPX (<name>_transforms, and <name>_points.csv with the cells) -->
 <dialog id="saveDlg">
   <form method="dialog" id="saveForm">
-    <div class="dlgTitle">Save transforms as</div>
-    <label for="saveName">Folder name</label>
-    <div class="nameRow"><input id="saveName" type="text" spellcheck="false" autocomplete="off"><span id="saveSuffix">_transforms</span></div>
+    <div class="dlgTitle">Save transforms and cells as</div>
+    <label for="saveName">Name</label>
+    <div class="nameRow"><input id="saveName" type="text" spellcheck="false" autocomplete="off"></div>
     <div id="saveWhere" class="dim"></div>
+    <div id="saveWrites" class="dim"></div>
     <div id="saveMsg"></div>
     <div class="row dlgButtons"><button type="button" id="saveCancel">Cancel</button><button type="submit" id="saveOk">Save</button></div>
   </form>

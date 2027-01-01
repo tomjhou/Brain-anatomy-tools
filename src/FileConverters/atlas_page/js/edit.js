@@ -260,6 +260,23 @@ const redoNow = () => {
   updateRedo();
 };
 
+// what is saved and what isn't: the transforms (the edit state) and the cells (detect.js: 'cellssaved'), which Save writes together
+let cellsUnsaved = false;
+function showSaveStatus() {
+  const st = editState, status = $('alignStatus');
+  if (!st) return;
+  const say = (text, changed, title = '') => { status.textContent = text; status.className = changed ? 'astatus changed' : 'astatus'; status.title = title; };
+  if (st.dirty || cellsUnsaved) say(`Not saved yet: ${[st.dirty && 'transforms', cellsUnsaved && 'cells'].filter(Boolean).join(' and ')}`, true);
+  else if (st.saved_to) say('Saved as ' + st.saved_to.split(/[\\/]/).pop().replace(/_transforms$/i, ''), false, st.saved_to);
+  else if (st.from_scratch) say('Started from scratch: nothing saved yet', true);
+  else say("The registration as loaded, unchanged", false);
+}
+window.addEventListener('cellssaved', e => {
+  if (cellsUnsaved === e.detail) return;
+  cellsUnsaved = e.detail;
+  if (!editBusy) showSaveStatus();                // (a save under way: its answer shows it)
+});
+window.addEventListener('exported', () => askState());      // (an export of everything counts as saved)
 function showEditState(st, forId) {
   if (forId !== state.selected) st = Object.assign({}, st, { section: editState && editState.section });  // (an answer about a section left since)
   editState = st;
@@ -276,11 +293,7 @@ function showEditState(st, forId) {
   }
   if (!cellsMode()) $('undoBtn').disabled = !st.can_undo && !levelTweaked();
   updateRedo();
-  const status = $('alignStatus');
-  if (st.dirty) { status.textContent = 'Changed: not saved yet'; status.className = 'astatus changed'; status.title = ''; }
-  else if (st.saved_to) { status.textContent = 'Saved to ' + st.saved_to.split(/[\\/]/).pop(); status.className = 'astatus'; status.title = st.saved_to; }
-  else if (st.from_scratch) { status.textContent = 'Started from scratch: nothing saved yet'; status.className = 'astatus changed'; status.title = ''; }
-  else { status.textContent = "NeuroInfo's registration, unchanged"; status.className = 'astatus'; status.title = ''; }
+  showSaveStatus();
   $('secReset').title = st.from_scratch ? 'Back to where this section started (square to the atlas, centred)' : "Back to NeuroInfo's registration for this section";
   // (the edits not saved last time, put back by themselves when their transforms were chosen: said until the next edit)
   const restoredNow = !!st.auto_restored && st.undo_count === st.auto_restored_undo;
@@ -554,12 +567,12 @@ $('loadTfBtn').addEventListener('click', async () => {        // (edits not save
   $('alignStatus').textContent = "Choose the transforms in the Section Assembler's window…"; $('alignStatus').className = 'astatus';
   try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; }
 });
-// ---- Close: the Section Assembler's Step 6 window closes as its own X does (asking there first about unsaved edits); once
+// ---- Close: the Section Assembler's Step 6 window closes as its own X does (asking there first about unsaved work); once
 // it has, main.js's banner says so ---------------------------------------------------------------------------------------
 $('closeBtn').addEventListener('click', async () => {
   state.closingOnPurpose = true;
-  $('alignStatus').textContent = editState && editState.dirty
-    ? 'Closing: your edits are not saved, so the Section Assembler asks first, in its window.' : 'Closing…';
+  $('alignStatus').textContent = (editState && editState.dirty) || cellsUnsaved
+    ? 'Closing: your work is not saved, so the Section Assembler asks first, in its window.' : 'Closing…';
   $('alignStatus').className = 'astatus changed';
   try { await fetch('close', { method: 'POST', body: '{}' }); } catch (e) {}
   setTimeout(() => { state.closingOnPurpose = false; }, 60000);     // (answered Cancel: a later loss is not this close)
@@ -574,7 +587,7 @@ export function onTransforms(msg) {            // (the sections' new places came
   } else if (msg.message) { $('alignStatus').textContent = msg.message; $('alignStatus').className = 'astatus changed'; }
   askState();
 }
-// ---- Save transforms as…: a folder beside the JPX, its name chosen here (the Section Assembler checks it as it is typed) ----
+// ---- Save as…: the transforms (a folder) and the cells (a .csv) beside the JPX, their name chosen here (the Section Assembler checks it as it is typed) ----
 let saveReplaces = null;                          // (the name for which the button says Replace)
 let saveCheck = null, saveCheckN = 0, saveTimer = 0;
 async function checkSaveName() {
@@ -589,8 +602,8 @@ async function checkSaveName() {
   saveCheck = c || null;
   if (!c) { msg.textContent = st && st.error ? st.error : 'Not connected to the Section Assembler.'; msg.className = 'bad'; }
   else if (c.error) { msg.textContent = c.error; msg.className = 'bad'; }
-  else if (c.exists) { msg.textContent = 'This folder exists (saved here before): saving replaces its transform files.'; msg.className = 'warn'; }
-  else { msg.textContent = ''; msg.className = ''; }
+  else { msg.textContent = c.note || ''; msg.className = c.note ? 'warn' : ''; }
+  $('saveWrites').textContent = c && c.writes ? c.writes : '';
   $('saveOk').textContent = c && c.exists && !c.error ? 'Replace' : 'Save';
   $('saveOk').disabled = !c || !!c.error;
   saveReplaces = c && c.exists && !c.error ? name : null;
@@ -599,9 +612,8 @@ async function checkSaveName() {
 $('saveBtn').addEventListener('click', () => {
   const st = editState || {};
   $('saveName').value = st.save_name || '';
-  $('saveSuffix').textContent = st.save_suffix || '_transforms';
   $('saveWhere').textContent = st.save_dir ? 'In ' + st.save_dir : '';
-  $('saveMsg').textContent = ''; $('saveMsg').className = '';
+  $('saveMsg').textContent = ''; $('saveMsg').className = ''; $('saveWrites').textContent = '';
   $('saveDlg').showModal();
   $('saveName').select();
   checkSaveName();
@@ -614,7 +626,7 @@ $('saveForm').addEventListener('submit', async e => {
   const told = saveReplaces === $('saveName').value, c = await checkSaveName();
   if (!c || c.error || (c.exists && !told)) return;   // (Enter before the button said Replace: it says so now, and waits)
   $('saveDlg').close();
-  $('alignStatus').textContent = 'Saving the transforms (one file per section)…'; $('alignStatus').className = 'astatus';
+  $('alignStatus').textContent = 'Saving…'; $('alignStatus').className = 'astatus';
   sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });
 });
 // Set distance between sections (atlas_step5.attach_respace): the JPX's distance changed in place, every section staying where it

@@ -182,7 +182,7 @@ def load_other_transforms(root, call, status, sia, stack):
             status("Your atlas edits are not saved: save or discard them (in the Section Assembler's window)...", False)
             _bring_forward(root)                            # (reading may have taken a while: back in the browser by now)
             name = "a start from scratch" if is_scratch(folder) else Path(folder).name
-            if not ok_to_leave_edits(root, sia, f"throws them away for good, and loads {name}."):
+            if not ok_to_leave_edits(root, sia, f"throws the transforms away for good, and loads {name}.", cells=False):
                 finish("")
                 return
             same = lambda p: os.path.normcase(os.path.abspath(p))
@@ -367,6 +367,50 @@ def step6_work_of(jpx_path):
     return folders, saves
 
 
+def _refit_points(folder, change):
+    """The cells saved beside a transforms folder of Step 6's (<name>_points.csv, with our settings file), after the stack's canvas
+    or its distance between sections changed: change(x, y, z) -> the Experiment um they are at now (their atlas places stay).
+    Returns [what was done, ...], and says which other exports of the set are not changed."""
+    import hashlib
+    import json
+    import atlas_edit as ae
+    import detect_session
+    import marker_settings
+    points = ae.points_path(folder)
+    side = marker_settings.beside(points)
+    done = []
+    if points.is_file() and side.is_file():
+        try:
+            raw = points.read_bytes()
+            doc = json.loads(side.read_text(encoding="utf-8"))
+            if doc.get("points_sha256") != hashlib.sha256(raw).hexdigest():
+                raise ValueError("it was changed since it was saved")
+            lines = raw.decode("latin-1").split("\r\n")
+            at = lines[1].split(",").index("x")              # (a marker's name with a comma is in quotes: counted from there)
+            for i in range(2, len(lines)):
+                if not lines[i]:
+                    continue
+                cut = lines[i].index('"', 1) + 1 if lines[i].startswith('"') else lines[i].index(",")
+                while lines[i][cut:cut + 1] == '"':          # ("" in it: a quote)
+                    cut = lines[i].index('"', cut + 1) + 1
+                f = lines[i][cut:].split(",")
+                f[at:at + 3] = [f"{v:.6g}" for v in change(*map(float, f[at:at + 3]))]
+                lines[i] = lines[i][:cut] + ",".join(f)
+            text = "\r\n".join(lines)
+            doc["points_sha256"] = marker_settings.sha(text.encode("latin-1"))
+            detect_session._check_not_open([points])
+            detect_session._write_replacing(points, text)
+            side.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+            marker_settings.remember_export(doc)
+            done.append(f"{points.name}: its cells too")
+        except (OSError, ValueError, IndexError) as e:
+            done.append(f"{points.name}: NOT changed ({e})")
+    xml = points.with_name(points.name.replace("_points.csv", ".xml"))
+    if xml.is_file():
+        done.append(f"{xml.name}: not changed (open the set in Step 6 and export it again)")
+    return done
+
+
 def shift_step6_work(jpx_path, d_um, dc_um=(0.0, 0.0)):
     """The export fitted the canvas to the sections: every section moved by d_um (stack um, x right, y up) on the new canvas, and
     the canvas's centre by dc_um. Step 6's work for the stack (step6_work_of) was made on the old canvas, so it is moved back
@@ -387,6 +431,7 @@ def shift_step6_work(jpx_path, d_um, dc_um=(0.0, 0.0)):
                 s.shift = np.asarray(s.shift, float) - s.in_plane_matrix @ d
             aa.write_transforms(reg, f)
             done.append(f"{f.name}: moved to fit the exported canvas")
+            done += _refit_points(f, lambda x, y, z: (x + d[0], y + d[1], z))
         except (OSError, ValueError) as e:
             done.append(f"{f.name}: not moved ({e})")
     for p in saves:
@@ -427,6 +472,7 @@ def respace_step6_work(jpx_path, old_um, new_um):
                 s.shift[2] -= dz(n)
             aa.write_transforms(reg, f)
             done.append(f"{f.name}: changed to fit")
+            done += _refit_points(f, lambda x, y, z: (x, y, z - (new - old) * round(abs(z) / old)))
         except (OSError, ValueError) as e:
             done.append(f"{f.name}: NOT changed ({e})")
     for p in saves:
@@ -716,6 +762,7 @@ def rename_step6_work(old_jpx, new_jpx):
     remembered as used last for the old JPX is remembered for the new one. Returns [what was done or skipped, ...]."""
     import atlas_edit as ae
     import json
+    import marker_settings
     import shutil
     old, new = Path(old_jpx), Path(new_jpx)
     folders, saves = step6_work_of(old_jpx)
@@ -737,6 +784,10 @@ def rename_step6_work(old_jpx, new_jpx):
                 anchors.write_text(json.dumps(doc, indent=1), encoding="utf-8")
             if os.path.normcase(str(target)) != os.path.normcase(str(d)):
                 shutil.move(str(d), str(target))
+                for p, t in ((ae.points_path(d), ae.points_path(target)),                # (the cells saved with them)
+                             (marker_settings.beside(ae.points_path(d)), marker_settings.beside(ae.points_path(target)))):
+                    if p.is_file() and not t.exists():
+                        shutil.move(str(p), str(t))
             moved[os.path.normcase(str(d))] = target
             done.append(f"{d.name} → {target.name}")
         except (OSError, ValueError) as e:
@@ -1104,25 +1155,21 @@ def _bring_forward(root):
         pass
 
 
-def ask_unsaved_on_close(root, editor, discard="closes and throws them away for good."):
-    """(Tk thread) Closing (or loading other transforms: `discard` says what Discard edits does) with atlas edits
-    not saved: "save" (Save transforms as..., then go on), "discard" (go on; they are thrown away), or None (stay). Discard is carried out here (editor.discard_edits), before the close's own flush_edits. (There was
-    a Keep for later too: dropped, one more thing to decide later, perhaps by somebody else; user, 2026-12-30.)"""
+def ask_unsaved_on_close(root, editor, what, text, discard="Discard"):
+    """(Tk thread) Something in Step 6 is not saved (`what`, in words; `text`: what follows): "save" (Save as..., then go on),
+    "discard" (go on; the caller throws it away), or None (stay). (There was a Keep for later too: dropped, one more thing to
+    decide later, perhaps by somebody else; user, 2026-12-30.)"""
     import tkinter as tk
     from tkinter import ttk
     dlg = tk.Toplevel(root)
     dlg.withdraw()
-    dlg.title("Step 6: atlas edits not saved")
+    dlg.title("Step 6: not saved")
     dlg.transient(root)
     dlg.resizable(False, False)
     f = ttk.Frame(dlg, padding=16)
     f.pack(fill=tk.BOTH)
-    ttk.Label(f, wraplength=440, justify="left", font=("Segoe UI", 10, "bold"),
-              text="Your atlas edits are not saved.").pack(anchor="w")
-    ttk.Label(f, wraplength=440, justify="left",
-              text="No transform files have been written for them yet. Save transforms as... writes them into a new folder "
-                   "beside the JPX (for NeuroInfo), as the page's button does.\n\n"
-                   f"Discard edits {discard}").pack(anchor="w", pady=(6, 0))
+    ttk.Label(f, wraplength=440, justify="left", font=("Segoe UI", 10, "bold"), text=what).pack(anchor="w")
+    ttk.Label(f, wraplength=440, justify="left", text=text).pack(anchor="w", pady=(6, 0))
     answer = {"choice": None}
 
     def done(choice):
@@ -1131,8 +1178,8 @@ def ask_unsaved_on_close(root, editor, discard="closes and throws them away for 
     row = ttk.Frame(f)
     row.pack(fill=tk.X, pady=(14, 0))
     ttk.Button(row, text="Cancel", command=lambda: done(None)).pack(side=tk.RIGHT)
-    ttk.Button(row, text="Discard edits", command=lambda: done("discard")).pack(side=tk.RIGHT, padx=(0, 6))
-    save = ttk.Button(row, text="Save transforms as...", command=lambda: done("save"), default="active")
+    ttk.Button(row, text=discard, command=lambda: done("discard")).pack(side=tk.RIGHT, padx=(0, 6))
+    save = ttk.Button(row, text="Save as...", command=lambda: done("save"), default="active")
     save.pack(side=tk.RIGHT, padx=(0, 6))
     dlg.bind("<Return>", lambda e: done("save"))
     dlg.bind("<Escape>", lambda e: done(None))
@@ -1148,8 +1195,6 @@ def ask_unsaved_on_close(root, editor, discard="closes and throws them away for 
     save.focus_set()
     hold_input(dlg)
     dlg.wait_window()
-    if answer["choice"] == "discard":
-        editor.discard_edits()
     return answer["choice"]
 
 
@@ -1166,29 +1211,28 @@ SAVE_CHECK_MS = 200             # (the name is checked this long after the last 
 
 
 def save_as_from_window(root, editor):
-    """(Tk thread) Save transforms as..., asked in this window (the page may be closed already): the page's own dialog (#saveDlg,
+    """(Tk thread) Save as..., asked in this window (the page may be closed already): the page's own dialog (#saveDlg,
     edit.js checkSaveName), as close as Tk gets, so that both ask the same way: the name is checked as it is typed, and the
     button says Replace for a folder saved before (user, 2026-12-30). True once saved; False if cancelled."""
     import queue
     import tkinter as tk
     from tkinter import ttk
-    import atlas_edit
     dlg = tk.Toplevel(root)
     dlg.withdraw()
-    dlg.title("Step 6: save transforms as")
+    dlg.title("Step 6: save as")
     dlg.transient(root)
     dlg.resizable(False, False)
     f = ttk.Frame(dlg, padding=16)
     f.pack(fill=tk.BOTH)
-    ttk.Label(f, text="Save transforms as", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    ttk.Label(f, text="Folder name").pack(anchor="w", pady=(8, 2))
+    ttk.Label(f, text="Save transforms and cells as", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    ttk.Label(f, text="Name").pack(anchor="w", pady=(8, 2))
     line = ttk.Frame(f)
     line.pack(fill=tk.X)
     var = tk.StringVar(master=dlg, value=editor.default_save_name())
     entry = ttk.Entry(line, textvariable=var, width=52)
     entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-    ttk.Label(line, text=atlas_edit.SUFFIX).pack(side=tk.LEFT, padx=(4, 0))
-    ttk.Label(f, text=f"In {Path(editor.jpx_path).parent}", foreground="gray40", wraplength=440, justify="left").pack(anchor="w", pady=(4, 0))
+    where = ttk.Label(f, text=f"In {Path(editor.jpx_path).parent}", foreground="gray40", wraplength=440, justify="left")
+    where.pack(anchor="w", pady=(4, 0))
     msg = ttk.Label(f, text="", wraplength=440, justify="left")
     msg.pack(anchor="w", pady=(8, 0))
     row = ttk.Frame(f)
@@ -1225,7 +1269,8 @@ def save_as_from_window(root, editor):
     def show(check):
         st["check"] = check
         there = check["exists"] and not check["error"]
-        say(check["error"] or ("This folder exists (saved here before): saving replaces its transform files." if there else ""),
+        where.config(text=f"In {Path(editor.jpx_path).parent}" + (f":\n{check['writes']}" if check.get("writes") else ""))
+        say(check["error"] or check.get("note", ""),
             "#b00020" if check["error"] else "#8a5a00")
         ok.config(text="Replace" if there else "Save", state="disabled" if check["error"] else "normal")
         if st["enter"]:                                   # (Enter pressed before the check was in: goes on, but never replaces unasked)
@@ -1240,14 +1285,14 @@ def save_as_from_window(root, editor):
             return
         if check["error"]:
             return
-        say("Saving the transforms (one file per section)...", "gray30")
+        say("Saving...", "gray30")
         ok.config(state="disabled")
         try:
             dlg.config(cursor="watch")
             dlg.update_idletasks()
             st["folder"] = editor.save(var.get(), overwrite=check["exists"])
         except (OSError, ValueError) as e:
-            say(f"Couldn't save the transforms: {e}")
+            say(f"Couldn't save: {e}")
             ok.config(state="normal")
             return
         finally:
@@ -1284,20 +1329,68 @@ def save_as_from_window(root, editor):
     dlg.wait_window()
     if st["folder"] is None:
         return False
-    messagebox.showinfo("Step 6: saved", f"The transforms are saved in\n{st['folder']}", parent=root)
+    messagebox.showinfo("Step 6: saved", f"Saved as {Path(st['folder']).name.removesuffix('_transforms')}, in\n{Path(st['folder']).parent}", parent=root)
     return True
 
 
-def ok_to_leave_edits(root, sia, discard="closes and throws them away for good."):
-    """(Tk thread) Step 6 is to be closed, or to load other transforms: with atlas edits not saved, asks first (Save transforms as..., Discard edits or Cancel).
-    True: go on; the edits are saved or thrown away. The last question before the close: Discard can't be taken back."""
+def unsaved_work(sia):
+    """What of Step 6 is not saved: {"transforms": whether, "cells": how many kept cells (found or changed since), "changed":
+    whether the cells changed at all (all deleted since counts, with 0)}."""
+    editor, det = getattr(sia, "editor", None), getattr(sia, "detector", None)
+    n, changed = 0, False
+    if det is not None and not getattr(det, "closed", False):
+        n, changed = det.cells_at_risk()
+    return {"transforms": bool(editor is not None and editor.dirty), "cells": n, "changed": changed}
+
+
+def asks_to_leave(sia):
+    """Whether ok_to_leave_edits would ask anything (the window is brought up for it)."""
+    work = unsaved_work(sia)
+    return work["transforms"] or work["changed"] or bool(outdated_export(sia))
+
+
+def ok_to_leave_edits(root, sia, discard=None, transforms=True, cells=True):
+    """(Tk thread) Step 6 is to be closed: with transforms or cells not saved, asks first, once for both (Save as..., Discard or
+    Cancel); else, if sections moved since the cells were exported, whether to go on with that file as it is. True: go on; the
+    work is saved or thrown away. The last question before the close: Discard can't be taken back.
+    discard: what Discard does, in words (else: closes). cells False: only the transforms are at stake (loading others: the
+    cells stay, placed by those). transforms False: only the cells (an export from Step 4, which keeps the edits itself)."""
     editor = getattr(sia, "editor", None) if sia is not None else None
-    if editor is None or not editor.dirty:
+    if editor is None:
         return True
-    choice = ask_unsaved_on_close(root, editor, discard)
-    if choice == "save" and save_as_from_window(root, editor):
-        return ok_to_leave_edits(root, sia, discard)        # (an edit made on the page since the save: asked about too)
-    return choice == "discard"
+    asked = False
+    while True:
+        work = unsaved_work(sia)
+        tf, n, changed = work["transforms"] and transforms, work["cells"], work["changed"] and cells
+        outdated = outdated_export(sia) if cells else ""
+        if not tf and not changed:
+            break
+        cell_words = f"{n:,} cell{'s' * (n != 1)}"
+        what = ("Your transforms are not saved." if not changed else
+                (f"Your transforms and {cell_words} are not saved." if tf else
+                 f"{cell_words} {'is' if n == 1 else 'are'} not saved.") if n else
+                f"{'Your transforms, and deleting all the cells, are' if tf else 'Deleting all the cells is'} not saved.")
+        text = ("Save as... writes the transforms and the cells under one name beside the JPX, as the page's button does.\n\n"
+                f"Discard {discard or 'closes and throws them away for good.'}")
+        if outdated:
+            text += f"\n\n(Sections moved since the export {outdated}, too: export again to update it.)"
+        asked = True
+        choice = ask_unsaved_on_close(root, editor, what, text)
+        if choice == "save" and save_as_from_window(root, editor):
+            continue                                        # (something changed on the page since the save: asked about too)
+        if choice != "discard":
+            return False
+        if tf:
+            editor.discard_edits()
+        return True
+    if asked or not outdated:
+        return True
+    _bring_forward(root)
+    return messagebox.askyesno(
+        "Sections moved since the cells were exported",
+        f"Sections were moved in Step 6 after their cells were exported to {outdated}. The cells are still right, but their "
+        "atlas positions and regions in that file are the old ones. Export the cells again to update it.\n\nClose anyway?",
+        icon="warning", default=messagebox.NO, parent=root)
 
 
 def close_atlas_view(app):
@@ -1363,57 +1456,29 @@ def _some(numbers, most=12):
 def outdated_export(sia):
     """The name of the file this session's cells were exported to, if Step 6 moved their sections since; else ""."""
     det = getattr(sia, "detector", None) if sia is not None else None
-    if det is None or getattr(det, "closed", False) or not hasattr(det, "moved_since_saved"):
+    if det is None or getattr(det, "closed", False):
         return ""
     with det.lock:
-        return os.path.basename(det.saved_to) if not det.saved_loaded and det.moved_since_saved() else ""
+        return os.path.basename(det.saved_to) if det.moved_since_saved() else ""
 
 
-def unexported_cells(sia):
-    """How many of this view's kept cells are not in a .csv/.xml export (or the file they were loaded from); 0: none."""
-    det = getattr(sia, "detector", None) if sia is not None else None
-    if det is None or getattr(det, "closed", False) or not hasattr(det, "unexported_cells"):
-        return 0
-    try:
-        return det.unexported_cells()
-    except Exception:
-        return 0
-
-
-def ok_to_stop_detection(root, sia):
-    """Closing Step 6 while it is finding cells, or with cells not exported to .csv/.xml: asked first (the window brought up
-    over the browser), as closing stops the run and the cells are only in memory. True: close."""
+def ok_to_stop_detection(root, sia, cells=False):
+    """Closing Step 6 while it is finding cells: asked first (the window brought up over the browser), as closing stops the run
+    and the cells are only in memory. True: close. Cells not saved are asked about by ok_to_leave_edits, with the transforms;
+    here too with `cells` (Step 4's export, which closes Step 6 once written but keeps the transforms' edits)."""
     run = detection_running(sia)
-    lost = 0 if run is not None else unexported_cells(sia)
-    outdated = "" if run is not None or lost else outdated_export(sia)
-    if run is None and not lost and not outdated:
-        return True
-    try:
-        if root.state() == "iconic":
-            root.deiconify()
-        root.lift()
-        root.attributes("-topmost", True)                   # (over the browser, which has the focus)
-        root.after(300, lambda: root.attributes("-topmost", False))
-        root.focus_force()
-    except Exception:
-        pass
-    if outdated:
-        return messagebox.askyesno(
-            "Sections moved since the cells were exported",
-            f"Sections were moved in Step 6 after their cells were exported to {outdated}. The cells are still right, but their "
-            "atlas positions and regions in that file are the old ones. Export the cells again to update it.\n\nClose anyway?",
-            icon="warning", default=messagebox.NO, parent=root)
-    if run is None:
-        return messagebox.askyesno(
-            "Cells not exported",
-            f"{lost:,} cell{'s' if lost != 1 else ''} found in Step 6 {'are' if lost != 1 else 'is'} not exported to a .csv "
-            "or NeuroInfo .xml yet. Closing loses them.\n\nClose anyway?",
-            icon="warning", default=messagebox.NO, parent=root)
-    done, total = run
-    return messagebox.askyesno(
-        "Cells are being found",
-        f"Step 6 is finding cells ({done} of {total} sections done). Closing it stops that, and the cells found in this run "
-        "are lost.\n\nClose Step 6 anyway?", icon="warning", default=messagebox.NO, parent=root)
+    if run is not None:
+        _bring_forward(root)
+        done, total = run
+        if not messagebox.askyesno(
+                "Cells are being found",
+                f"Step 6 is finding cells ({done} of {total} sections done). Closing it stops that, and the cells found in this run "
+                "are lost.\n\nClose Step 6 anyway?", icon="warning", default=messagebox.NO, parent=root):
+            return False
+    if cells and sia is not None and (unsaved_work(sia)["changed"] or outdated_export(sia)):
+        _bring_forward(root)
+        return ok_to_leave_edits(root, sia, "goes on without saving them: they are lost when the export closes Step 6.", transforms=False)
+    return True
 
 
 def _close_from_page(app, sia):
@@ -1424,8 +1489,7 @@ def _close_from_page(app, sia):
         return                                              # (closed already, or another view since)
     if not ok_to_stop_detection(app.root, sia):
         return
-    editor = getattr(sia, "editor", None)
-    if editor is not None and editor.dirty:
+    if asks_to_leave(sia):
         root = app.root
         _bring_forward(root)
         if not ok_to_leave_edits(root, sia):
@@ -1890,11 +1954,10 @@ class StandaloneAtlasView:
         assembler_settings.settings_dialog(self.root, assembler_settings.updater())
 
     def ask_close(self):
-        """The Close button and the window's X: with cells being found, or atlas edits not saved yet, asks first."""
+        """The Close button and the window's X: with cells being found, or transforms or cells not saved yet, asks first."""
         if not ok_to_stop_detection(self.root, self.sia):
             return
-        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
-        if editor is not None and editor.dirty:
+        if self.sia is not None and asks_to_leave(self.sia):
             self.root.deiconify()               # (the window is minimized once the page is open: the question comes up with it)
             if not ok_to_leave_edits(self.root, self.sia):
                 return
@@ -1935,7 +1998,7 @@ class StandaloneAtlasView:
         return out.get("path") or None
 
     def close_from_page(self):
-        """The page's Close button: as the window's X. If it asks about unsaved edits, the window comes up in front to ask
+        """The page's Close button: as the window's X. If it asks about unsaved work, the window comes up in front to ask
         (it is minimized while the page is open) and goes back down if the answer is Cancel."""
         if self.closed:
             return
@@ -1943,8 +2006,7 @@ class StandaloneAtlasView:
             was_down = self.root.state() == "iconic"
         except Exception:
             was_down = False
-        editor = getattr(self.sia, "editor", None) if self.sia is not None else None
-        if editor is not None and editor.dirty:
+        if self.sia is not None and asks_to_leave(self.sia):
             self.root.deiconify()
             self.root.lift()
             self.root.attributes("-topmost", True)            # (over the browser, which has the focus)

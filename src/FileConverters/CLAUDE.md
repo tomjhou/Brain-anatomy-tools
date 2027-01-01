@@ -271,7 +271,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Three r160 GLSL3: declare `out`/`in` and the fragment output yourself (no gl_FragColor / varying).
 - `atlas_edit.py`: editing NeuroInfo's registration from the page (POST /edit -> StackInAtlas.edit -> RegistrationEditor).
   Only the ITK transforms change, never the JPX; saved to a NEW folder `<stack>_edited_transforms` beside the JPX (NeuroInfo's
-  folders are never written), remembered as the stack's transforms. Page: Save transforms as… dialog (name; `_transforms` fixed, so
+  folders are never written), remembered as the stack's transforms. Page: Save as… dialog (name; `_transforms` added, so
   find_transform_folders finds it; op save_check as typed, then save {name, replace}); folders Step 6 saved are listed in settings
   `atlas_saved_folders` (`atlas_edit.is_ours`: may be replaced, shown as "Step 6 (your edits)" in the chooser); others refused. Shared: altitude/azimuth (vx = sin(-alt/2)), scale x/y,
   AP shift and spacing (both written into each section's t_z; the middle section keeps its place). Per section: in-plane
@@ -640,10 +640,14 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   cells load and placeOnSections.
   D has one Export… (#dSave): #exportDlg picks ".xml for NeuroInfo + .csv" (op export_xml, which writes the csv too) or
   ".csv only" (op export); last choice in localStorage atlas3d.exportKind (default the .xml).
-  Closing with cells at stake: atlas_step5.ok_to_stop_detection(root, sia) asks (default No) when a run is going, or when
-  DetectionSession.unexported (set by runs, Keep, hand edits; cleared by a .csv/.xml export or a replace-all load; a plain
-  .csv load leaves it) has cells. Asked from the page's Close, Step 6's own window, the aligner's quit, Step 4's export
-  (it closes Step 6) and the loader's quit (SerialAssembler sets loader.ok_to_quit while an aligner exists).
+  Save against Export (user, 2027-01-01): Save as… writes the whole set, `<name>_transforms` + `<name>_points.csv` (every marker, hidden
+  too) + `<name>_detection_settings.json` (names as typed, colours, symbols), which opens again together (folder_cells). Editor.save ->
+  detect_session save_check / save_prepare (refuses before anything is written) / save_write. Export is for other programs; only an .xml
+  export of every marker counts as saved (_in_set, editor.mark_saved), a .csv or some markers don't. DetectionSession.unsaved: differs
+  from the set (the page's status, #alignStatus); .unexported: closing would lose it (not for cells of a loaded .csv); .homes: sets
+  loaded or written here (a save over another set's cells, or with none left, warns with the count; cells never loaded here are kept).
+  Closing asks once for transforms and cells: atlas_step5.ok_to_leave_edits; ok_to_stop_detection asks only about a run (and, for
+  Step 4's export, cells). When the JPX's canvas, distance or name changes, the set's cells go along (_refit_points, rename_step6_work).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names
   the decoded frame; optional &lo&hi = the page's own black / white levels, else the section's automatic ones; GET

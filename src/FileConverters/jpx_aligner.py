@@ -4161,8 +4161,8 @@ class Aligner:
     def export_dialog(self):
         if not self.stack or self.busy or self.refuse_read_only("export"):
             return
-        # (Step 6 closes once the export is written: cells being found there, or not exported, asked about first)
-        if not atlas_step5.ok_to_stop_detection(self.root, (getattr(self, "atlas", None) or {}).get("sia")):
+        # (Step 6 closes once the export is written: cells being found there, or not saved, asked about first)
+        if not atlas_step5.ok_to_stop_detection(self.root, (getattr(self, "atlas", None) or {}).get("sia"), cells=True):
             return
         stop_check = False      # (the check of the positions is stopped for the export, once the file is chosen)
         unchecked = [s for s in self.stack.sections if s.czi_assumed]
@@ -5740,7 +5740,7 @@ class Aligner:
                 return
         elif not self.confirm_discard():
             return
-        if not atlas_step5.ok_to_leave_edits(self.root, sia):       # (Step 6's atlas edits not saved: last, as Discard can't be taken back)
+        if not atlas_step5.ok_to_leave_edits(self.root, sia):       # (Step 6's transforms or cells not saved: last, as Discard can't be taken back)
             return
         if self.busy:
             self.stop_event.set()

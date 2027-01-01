@@ -19,7 +19,7 @@ const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, 
 // Detection modes (cell_detect Params.mode): nuclear and both need a cell's pixels connected above the threshold (two blobs
 // with a dark gap between are two cells); cytoplasmic does not (a cell body labelled around an unlabelled nucleus comes in
 // pieces). Choosing one sets its cell diameters, which can then be changed.
-const MODES = { nuclear: { min_um: 7, max_um: 20 }, cytoplasmic: { min_um: 15, max_um: 30 }, both: { min_um: 15, max_um: 30 } };
+const MODES = { nuclear: { min_um: 7, max_um: 20 }, cytoplasmic: { min_um: 9, max_um: 30 }, both: { min_um: 15, max_um: 30 } };
 const modeOf = q => (q && MODES[q.mode]) ? q.mode : 'nuclear';
 let params = Object.assign({}, DEFAULTS);
 try { Object.assign(params, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) {}

@@ -532,7 +532,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   alike, so a smallest-diameter change costs a find_peaks + regroup, ~2 s, not a prepare; checked 2026-12-06 against
   per-size basins: within 1 % at 6 um, at 8-10 um differing only in how process tangles are cut). Detection mode
   (Params.mode; Step 6's Detection mode select, detect.js MODES, which also sets the diameters): nuclear (7-20 um) and
-  both (15-30 um) need a cell's pixels connected above the threshold, cytoplasmic (15-30 um) does not. Connected:
+  both (15-30 um) need a cell's pixels connected above the threshold, cytoplasmic (9-30 um) does not. Connected:
   unit_edges gives each pair of touching base units its saddle (the most of min(signal) over touching pixel pairs: they
   touch above t iff saddle > t), merge_tree joins units within a regrouped group brightest-link-first (Kruskal; binary
   lifting tables), and cells_at takes each unit's highest tree ancestor above the threshold as its cell (_units_at), so a

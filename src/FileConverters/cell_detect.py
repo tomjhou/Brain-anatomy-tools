@@ -26,7 +26,7 @@ processes were cut up (2026-12-06). A smaller smallest cell than BASE_MIN_UM is 
 Steps 1 and 2 do not depend on the threshold or the sizes: a preview prepares them once (with a floor below the
 threshold) and then finds the cells for any threshold or size in milliseconds.
 
-Each cell: its centre in the frame's full-size pixels (u, v), diameter (um), strength (its peak signal) and the mean of
+Each cell: its centre in the frame's full-size pixels (u, v), diameter (um), strength (its peak signal; mean_signal: the mean) and the mean of
 every channel over its pixels (as NeuroInfo's _points.csv lists them).
 
 A full-size frame is large (G3: 15780 x 11488 x 3 channels = 1.1 GB as 16-bit numbers), so the work goes in strips of
@@ -353,7 +353,7 @@ def cells_at(B, px_um, p, img=None, scale=1.0):
     keep = np.flatnonzero((cnt >= min_area) & (cnt <= max_area) & (cnt > 0))
     nch = 0 if img is None else (1 if img.ndim == 2 else img.shape[2])
     if not len(keep):
-        out = {k: np.zeros(0) for k in ("u", "v", "diameter_um", "area_um2", "strength")}
+        out = {k: np.zeros(0) for k in ("u", "v", "diameter_um", "area_um2", "strength", "mean_signal")}
         if nch:
             out["channels"] = np.zeros((0, nch))
         return out
@@ -362,7 +362,7 @@ def cells_at(B, px_um, p, img=None, scale=1.0):
     cells = {"u": (np.bincount(b, weights=x, minlength=n)[keep] / c + 0.5) * scale - 0.5,
              "v": (np.bincount(b, weights=y, minlength=n)[keep] / c + 0.5) * scale - 0.5,
              "diameter_um": 2 * np.sqrt(c / math.pi) * px_um, "area_um2": c * px_um ** 2,
-             "strength": peak_s[keep]}
+             "strength": peak_s[keep], "mean_signal": np.bincount(b, weights=B.pix_v[m], minlength=n)[keep] / c}
     if nch:
         xi, yi = B.pix_x[m].astype(np.intp), B.pix_y[m].astype(np.intp)
         block = img if img.ndim == 3 else img[..., None]

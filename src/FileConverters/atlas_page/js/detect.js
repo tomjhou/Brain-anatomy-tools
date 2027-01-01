@@ -1291,11 +1291,13 @@ function pvHoverAt(e) {                            // (e null: none)
   const i = e ? pvCellAt(e) : -1;
   if (i !== pvHover) { pvHover = i; drawCut(); }
   if (i < 0) { pvTip.hidden = true; return; }
-  const [, , d, strength] = pvCells.get(state.selected).st[i];
+  const [, , d, peak, mean] = pvCells.get(state.selected).st[i];
   const big = d > params.max_um ? ' (over the largest)' : d < params.min_um ? ' (under the smallest)' : '';
-  pvTip.textContent = `Ø ${d.toFixed(1)} µm${big}` + (strength != null ? ` · ${fmtN(Math.round(strength))} above surroundings` : '');
-  pvTip.style.left = `${e.clientX + 14}px`; pvTip.style.top = `${e.clientY + 16}px`;
+  pvTip.textContent = `Ø ${d.toFixed(1)} µm${big}` + (peak != null ? ` · above surround: peak ${fmtN(Math.round(peak))}` +
+    (mean != null ? `, average ${fmtN(Math.round(mean))}` : '') : '');
   pvTip.hidden = false;
+  const w = pvTip.offsetWidth, x = e.clientX + 14;               // (left of the pointer where it would run off the window)
+  pvTip.style.left = `${x + w > window.innerWidth - 4 ? Math.max(4, e.clientX - 10 - w) : x}px`; pvTip.style.top = `${e.clientY + 16}px`;
 }
 export const cellDragging = () => cellDrag !== null;
 export function cellDown(e) {                      // true: a left press while C or D is open (a cell, or a rectangle)

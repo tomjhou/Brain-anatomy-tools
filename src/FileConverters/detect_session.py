@@ -1070,9 +1070,9 @@ class DetectionSession:
         self._tell()
 
     def _cells_message(self, cells, n):
-        """[[s, t, diameter um, strength], ...] in the section's texture units, and their atlas positions (rounded)."""
+        """[[s, t, diameter um, strength, mean signal (if known)], ...] in the section's texture units, and their atlas positions (rounded)."""
         u, v = cells["u"] + 0.5, cells["v"] + 0.5
-        st = np.column_stack([u / self.W, v / self.H, cells["diameter_um"], cells["strength"]])
+        st = np.column_stack([u / self.W, v / self.H, cells["diameter_um"], cells["strength"]] + ([cells["mean_signal"]] if "mean_signal" in cells else []))
         atlas = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         return {"st": np.round(st, 6).tolist(), "atlas": np.round(atlas, 1).tolist()}
 

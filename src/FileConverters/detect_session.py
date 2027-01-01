@@ -23,6 +23,7 @@ frames_stale() (set by the host) names the sections Step 4 has changed since: th
                             {"op": "marker_add", "params"}          a new marker (with these settings), selected ("restore": the one left gets back
                                                     the settings its cells were found with)
                             {"op": "settings", "marker", "params"}  a marker's settings changed in C without a preview
+                              (this and preview: "by_hand": the user changed them, "before": from these; see tuned_unused)
                             {"op": "marker_select", "id"}           the marker that preview, Keep and the run work for
                             {"op": "marker_edit", "id", "name" | "color" | "symbol"}
                             {"op": "marker_delete", "id"}           it and its kept cells (not the last one, nor while it runs)
@@ -206,6 +207,7 @@ class DetectionSession:
         # kept cells moved or deleted by hand (cell_edit): what Undo and Redo put back, newest last
         self.cell_undo, self.cell_redo = [], []
         self.result_params = {"m1": {}}        # marker id -> section id -> the settings its cells were found with
+        self.tuned = {}                        # marker id -> its settings before the user changed them in C, until a run or Keep uses them
         # (as they were when this JPX was last in Step 6, without cells: marker_settings)
         known, last = marker_settings.remembered(self.jpx, self._channel_names())
         for k, m in enumerate(known):
@@ -479,6 +481,27 @@ class DetectionSession:
                 groups.setdefault(_pkey(q), [q, 0])[1] += 1
         return sorted(((q, k) for q, k in groups.values()), key=lambda g: -g[1])
 
+    def _changed_by_hand(self, m, data):
+        """(lock held, before the marker has its new settings) The user changed them in C: what they were is noted."""
+        if data.get("by_hand"):
+            self.tuned.setdefault(m["id"], m["params"] or cd.Params.from_dict(data.get("before")).as_dict())
+
+    def tuned_unused(self):
+        """The markers whose settings the user changed without finding cells with them since, in a run or by Keep (closing asks: the
+        run is easily forgotten): [(name, how many cells it has, from before)]. Not if they were put back, or if its cells were found
+        with such settings; another channel alone doesn't count (that is often only a look at it)."""
+        key = lambda q: _pkey({k: v for k, v in q.items() if k != "channel"})        # noqa: E731
+        with self.lock:
+            out = []
+            for m in self.markers:
+                before, now = self.tuned.get(m["id"]), m["params"]
+                if before is None or not now or key(now) == key(before):
+                    continue
+                if any(_pkey(q) == _pkey(now) for q, _ in self._found_with(m["id"])):
+                    continue
+                out.append((m["name"], int(sum(len(r["u"]) for r in self.results[m["id"]].values()))))
+            return out
+
     def _new_marker(self, name, params=None):
         """(lock held) A marker added at the end, in the next colour and symbol not used yet; its id."""
         self.marker_count += 1
@@ -559,6 +582,7 @@ class DetectionSession:
                 m["imported"], m["file_params"] = src, found
                 if found:
                     m["params"] = dict(found)
+                self.tuned.pop(mid, None)
                 first = first or mid
             if self._marker(self.active) is None:
                 self.active = first
@@ -837,6 +861,8 @@ class DetectionSession:
                 if data.get("restore"):               # (the marker left keeps the settings its cells were found with, not the new one's)
                     self._restore_params(self.active)
                 mid = self._new_marker(f"Marker {k}", cd.Params.from_dict(params).as_dict() if params else None)
+                if params and self.active in self.tuned:          # (the settings just tuned are the new marker's now)
+                    self.tuned[mid] = self.tuned.pop(self.active)
                 if data.get("select", True):          # (D's + New marker: for points by hand; C's marker stays as it was)
                     self.active = mid
                 return ""
@@ -923,6 +949,7 @@ class DetectionSession:
             if err:
                 return dict(self.state(), error=err)
             with self.lock:
+                self._changed_by_hand(self._marker(self.active), data)
                 self.pv_request = (sid, self.params_of(data, clamp=False))
                 self._marker(self.active)["params"] = self.pv_request[1].as_dict()    # (the marker's settings now)
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
@@ -932,6 +959,7 @@ class DetectionSession:
             with self.lock:
                 m = self._marker(str(data.get("marker")))
                 if m is not None:
+                    self._changed_by_hand(m, data)
                     m["params"] = self.params_of(data, clamp=False).as_dict()
             self._remember()
         elif op == "histogram":
@@ -1576,6 +1604,7 @@ class DetectionSession:
             self.results[mid][sid] = cells
             self._forget_cell_edits(mid, sid)
             self.result_params[mid][sid] = p.as_dict()
+            self.tuned.pop(mid, None)
             self._cells_changed()
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
                               "cells": self._cells_message(cells, n)})
@@ -1593,6 +1622,7 @@ class DetectionSession:
             self.cancel_flag.clear()
             mid = self.active
             self._marker(mid)["params"] = q
+            self.tuned.pop(mid, None)
             res, rq = self.results[mid], self.result_params[mid]
             # (a run erases the marker's cells, hand-placed points and hand edits too (user, 2026-12-07): only sections found
             # with exactly these settings and not edited by hand since are kept, as finding them again gives the same cells)

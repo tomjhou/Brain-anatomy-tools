@@ -52,16 +52,17 @@ async function post(body) {
   return r.json();
 }
 function saveParams() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(params)); } catch (e) {} }
-function preview() {
+function preview(byHand = {}) {
   if (!pvActive || state.selected === null || !dstate) return;
-  post({ op: 'preview', id: state.selected, params }).then(st => st && (st.error ? showError(st.error) : show(st)));
+  post({ op: 'preview', id: state.selected, params, ...byHand }).then(st => st && (st.error ? showError(st.error) : show(st)));
 }
-// C's settings changed: previewed, or (no preview now) told all the same, so that the marker has them the next time
+// C's settings changed by the user (before: what they were): previewed, or (no preview now) told all the same, so that the marker
+// has them the next time. by_hand: closing Step 6 then asks, if no cells were found with them (detect_session.tuned_unused)
 let settingsSent = Promise.resolve();                // (one after the other: a dragged slider's last must be the last in)
-function settingsChanged() {
-  if (pvActive && state.selected !== null) preview();
+function settingsChanged(before) {
+  if (pvActive && state.selected !== null) preview({ by_hand: true, before });
   else if (dstate && dstate.available) {
-    const body = { op: 'settings', marker: dstate.active, params: Object.assign({}, params) };
+    const body = { op: 'settings', marker: dstate.active, params: Object.assign({}, params), by_hand: true, before };
     settingsSent = settingsSent.then(() => post(body)).catch(() => {});
   }
 }
@@ -109,9 +110,10 @@ $('dAllowLow').addEventListener('change', () => {
 function setParam(key, value) {
   if (!Number.isFinite(value)) return;
   if (key === 'threshold' && dstate?.min_known !== false) value = Math.max(lowestThreshold(), value);   // (see lowestThreshold)
+  const before = Object.assign({}, params);
   params[key] = value; saveParams(); fillControls();
   if (key === 'threshold' && hist && hist.kind === 'signal') drawHist();     // (its line on the histogram)
-  settingsChanged();
+  settingsChanged(before);
 }
 let thrTimer = null;                  // (dragging the threshold: at most ten previews a second; the newest wins)
 $('dThr').addEventListener('input', () => {
@@ -128,10 +130,10 @@ $('dPk').addEventListener('input', () => {
 $('dPk').addEventListener('change', () => { clearTimeout(pkTimer); pkTimer = null; setParam('min_peak', pkFromSlider(+$('dPk').value)); });
 $('dPkN').addEventListener('change', () => setParam('min_peak', Math.max(0, +$('dPkN').value)));
 $('dMode').addEventListener('change', () => {
-  const mode = modeOf({ mode: $('dMode').value });
+  const mode = modeOf({ mode: $('dMode').value }), before = Object.assign({}, params);
   Object.assign(params, { mode }, MODES[mode]);
   saveParams(); fillControls();
-  settingsChanged();
+  settingsChanged(before);
 });
 $('dMin').addEventListener('change', () => setParam('min_um', +$('dMin').value));
 $('dMax').addEventListener('change', () => setParam('max_um', +$('dMax').value));

@@ -651,7 +651,7 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   export of every marker counts as saved (_in_set, editor.mark_saved), a .csv or some markers don't. DetectionSession.unsaved: differs
   from the set (the page's status, #alignStatus); .unexported: closing would lose it (not for cells of a loaded .csv); .homes: sets
   loaded or written here (a save over another set's cells, or with none left, warns with the count; cells never loaded here are kept).
-  Closing asks once for transforms and cells: atlas_step5.ok_to_leave_edits; ok_to_stop_detection asks only about a run (and, for
+  Closing asks once for transforms and cells: atlas_step5.ok_to_leave_edits; ok_to_stop_detection asks only about a run, or settings tuned by hand and not used by a run or Keep since (detect_session.tuned_unused) (and, for
   Step 4's export, cells). When the JPX's canvas, distance or name changes, the set's cells go along (_refit_points, rename_step6_work).
   Routes on `view.routes` (POST /detect ops state/preview/run/cancel/export; GET /detect/tile?id&gen&channel&level&x&y:
   a TILE (512) px tile of the previewed channel at level L = frame shrunk 2**L, PNG, kept in TILE_CACHE; `gen` names

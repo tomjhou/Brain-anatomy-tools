@@ -1462,9 +1462,21 @@ def outdated_export(sia):
         return os.path.basename(det.saved_to) if det.moved_since_saved() else ""
 
 
+def tuned_text(tuned):
+    """The closing question's words about detection settings changed but not used. tuned: DetectionSession.tuned_unused()."""
+    names = [name for name, _ in tuned]
+    whose = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    n = tuned[0][1] if len(tuned) == 1 else 0
+    return (f"You changed the detection settings of {whose}, but haven't found cells with them since."
+            + (f" The {n:,} cell{'s' * (n != 1)} it has {'is' if n == 1 else 'are'} from before." if n else "")
+            + "\n\nTo find them, choose No, then click \"Find cells in all sections\" in C. The settings are remembered either way."
+            "\n\nClose Step 6 without finding them?")
+
+
 def ok_to_stop_detection(root, sia, cells=False):
     """Closing Step 6 while it is finding cells: asked first (the window brought up over the browser), as closing stops the run
-    and the cells are only in memory. True: close. Cells not saved are asked about by ok_to_leave_edits, with the transforms;
+    and the cells are only in memory. Or with detection settings changed and not used since: the run is easily forgotten (user,
+    2027-01-01). True: close. Cells not saved are asked about by ok_to_leave_edits, with the transforms;
     here too with `cells` (Step 4's export, which closes Step 6 once written but keeps the transforms' edits)."""
     run = detection_running(sia)
     if run is not None:
@@ -1474,6 +1486,12 @@ def ok_to_stop_detection(root, sia, cells=False):
                 "Cells are being found",
                 f"Step 6 is finding cells ({done} of {total} sections done). Closing it stops that, and the cells found in this run "
                 "are lost.\n\nClose Step 6 anyway?", icon="warning", default=messagebox.NO, parent=root):
+            return False
+    det = getattr(sia, "detector", None) if sia is not None else None
+    tuned = det.tuned_unused() if run is None and det is not None and not getattr(det, "closed", False) else []
+    if tuned:
+        _bring_forward(root)
+        if not messagebox.askyesno("Cells not found with the new settings", tuned_text(tuned), icon="warning", default=messagebox.NO, parent=root):
             return False
     if cells and sia is not None and (unsaved_work(sia)["changed"] or outdated_export(sia)):
         _bring_forward(root)

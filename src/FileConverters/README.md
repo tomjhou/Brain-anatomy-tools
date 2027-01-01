@@ -48,6 +48,7 @@ Double-click `run-assembler.bat` for the start window. The workflow proceeds in 
 5. **Export .jpx**: When you are satisfied with the alignment, you can export a new .jpx image stack that
    NeuroInfo can read. For a large project (>200 images) this might take almost an hour, even on a fast machine,
    so it is best to wait until you are truly satisfied with the outlines and alignment.
+   You are asked which channels to export: those shown on the screen are ticked to start with.
 
 All edits are saved into the project file, so you can always close and reopen the app and continue where you
 left off, or edit previous edits.

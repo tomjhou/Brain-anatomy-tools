@@ -271,12 +271,15 @@ def preview(xlif, max_px):
     return img, e.width / pw, e.height / ph
 
 
-def read_image(xlif):
-    """A Leica image whole, at full resolution: H x W x C in its own sample type (the export renders sections from it)."""
+def read_image(xlif, channels=()):
+    """A Leica image whole, at full resolution: H x W x C in its own sample type (the export renders sections from it). channels: only those
+    (their numbers); (): all."""
     e = image(xlif)
     xv = _xv()
     dt = native_dtype(e)
-    planes = [np.asarray(xv.read_plane_whole(e, 0, c)) for c in range(len(e.channels))]
+    if channels and max(channels) >= len(e.channels):
+        raise ValueError(f"{display_name(xlif)} has {len(e.channels)} channel(s) now; the stack needs channel {max(channels) + 1}.")
+    planes = [np.asarray(xv.read_plane_whole(e, 0, c)) for c in (channels or range(len(e.channels)))]
     h = min(p.shape[0] for p in planes)
     w = min(p.shape[1] for p in planes)
     out = np.empty((h, w, len(planes)), dt)

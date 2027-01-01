@@ -234,7 +234,8 @@ LEICA_EXTENSIONS = (".xlif",)   # a Leica LAS X image (its own .xlif: leica_imag
 ALIGNER_UUID = bytes.fromhex("4a686f754c61624a5058416c69676e31")  # "JhouLabJPXAlign1"
 SPACING_ROOM = 8          # (spaces before a missing distance (0) in the aligner data: room for one put in later, in place)
 JSON_FORMAT = "jhoulab-jpx-aligner"
-JSON_VERSION = 4   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces; 4: a reduced resolution)
+JSON_VERSION = 5   # the newest alignment data this version can read (2: edited outlines, with a fixed edit pivot; 3: pieces; 4: a reduced resolution; 5: some of the
+                   # source images' channels only)
 
 
 class UserCanceled(Exception):
@@ -662,6 +663,9 @@ class Stack:
     unsaved: bool = False            # made in memory from slide scans (no JPX behind it yet): everything is still to be exported
     bit_depth: int = 16              # bits per pixel value of the JPX's pictures (from its first codestream: 8 or 16 mostly); the brightness range is 0 .. 2**bits - 1
     source_reduction: int = 1        # exported at a lower resolution (half_resolution): its pixels are this many of the source images' across
+    source_channels: tuple = ()      # exported with some of the channels only (with_channels): which of the source images' its channels are; (): all
+    source_channel_count: int = 0    # (then: how many channels the source images have)
+    frame_channels: tuple = ()       # (only in the copy being exported: which of the opened JPX's own channels are written; (): all)
     read_only: bool = False          # a JPX with no alignment data (no reconstruction file, no alignment of this tool's): to look at, not to edit or export
 
     def apply_pixel_size(self, new_um):
@@ -1138,7 +1142,9 @@ def stack_from_json(doc, folder, jpx_path=""):
     stack = Stack(jpx_path, doc["canvas"][0], doc["canvas"][1], doc["channels"], doc["pixel_um"],
                   origin=doc.get("origin", ""), from_aligner=True, source_pixel_um=float(doc.get("source_pixel_um", 0.0)),
                   z_spacing_um=float(doc.get("z_spacing_um", 0.0)), unsaved=not jpx_path,
-                  source_reduction=max(int(doc.get("source_reduction", 1) or 1), 1))
+                  source_reduction=max(int(doc.get("source_reduction", 1) or 1), 1),
+                  source_channels=tuple(int(c) for c in doc.get("source_channels") or ()),
+                  source_channel_count=int(doc.get("source_channel_count", 0) or 0))
     for i, d in enumerate(doc["sections"]):
         e = Edit(**d["edit"])
         stack.sections.append(Section(
@@ -1178,6 +1184,12 @@ def open_stack(path, locate=None, alignment=None, read_only=False):
         n_frames = len([b for b in read_boxes(path) if b.kind == b"jp2c"])
         if any(s.frame >= n_frames and not is_new_placeholder(s) for s in stack.sections):
             raise ValueError("The project's alignment is of another JPX (it names frames this one doesn't have).")
+        # (which channels the JPX holds is the JPX's to say: a project keeps its alignment as of all of them)
+        own = find_aligner_json(path) or {}
+        if own:
+            stack.channels = int(own["channels"])
+            stack.source_channels = tuple(int(c) for c in own.get("source_channels") or ())
+            stack.source_channel_count = int(own.get("source_channel_count", 0) or 0)
     else:
         doc = find_aligner_json(path)
         if doc:
@@ -1238,12 +1250,14 @@ def stack_json(stack, out_path):
     # (version 3 only with pieces: an older version refuses the file rather than losing them unseen)
     # (version 4 only at a reduced resolution: an older one would place the source images at half their size)
     reduced = {"source_reduction": stack.source_reduction} if stack.source_reduction > 1 else {}
+    # (version 5 only with some of the channels: an older one would render an edited section with all of them)
+    some = {"source_channels": list(stack.source_channels), "source_channel_count": stack.source_channel_count} if stack.source_channels else {}
     return {
         "format": JSON_FORMAT,
-        "version": 4 if reduced else 3 if any(s.pieces or s.pieces_changed_at for s in stack.sections) else 2 if needs_v2 else 1,
+        "version": 5 if some else 4 if reduced else 3 if any(s.pieces or s.pieces_changed_at for s in stack.sections) else 2 if needs_v2 else 1,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "origin": stack.origin, "pixel_um": stack.pixel_um, "z_spacing_um": stack.z_spacing_um,
-        "source_pixel_um": stack.source_pixel_um, **reduced,
+        "source_pixel_um": stack.source_pixel_um, **reduced, **some,
         "canvas": [stack.canvas_w, stack.canvas_h], "channels": stack.channels,
         "sections": secs,
     }
@@ -1254,6 +1268,34 @@ def stack_json(stack, out_path):
 #    Rendering
 #
 ##################################################
+
+def pick_channels(image, stack):
+    """Of a source image (H x W x C), the channels that are the stack's (Stack.source_channels); all of them for most stacks."""
+    keep = stack.source_channels
+    if not keep:
+        return image
+    if image.ndim != 3 or image.shape[2] <= max(keep):
+        n = image.shape[2] if image.ndim == 3 else 1
+        raise ValueError(f"A source image has {n} channel(s) now, but this stack was exported with channel(s) "
+                         f"{', '.join(str(c + 1) for c in keep)} of {stack.source_channel_count or max(keep) + 1}.")
+    return image[..., list(keep)]
+
+
+def with_channels(stack, keep):
+    """A copy of the stack to export with only its channels number `keep` (in their order); itself if that is all of them."""
+    keep = tuple(sorted(set(keep)))
+    if not keep or keep[0] < 0 or keep[-1] >= stack.channels:
+        raise ValueError("No such channels in this stack.")
+    if len(keep) == stack.channels:
+        return stack
+    out = copy.copy(stack)
+    out.channels = len(keep)
+    out.channel_info = [stack.channel_info[c] for c in keep if c < len(stack.channel_info)]
+    out.source_channels = tuple(stack.source_channels[c] for c in keep) if stack.source_channels else keep
+    out.source_channel_count = stack.source_channel_count or stack.channels
+    out.frame_channels = keep if stack.jpx_path else ()
+    return out
+
 
 def canvas_to_source_matrix(R, t, pixel_um):
     """2x3 affine M with [col, row] = M @ [u, v, 1]: stack canvas pixel ->
@@ -1771,7 +1813,7 @@ def czi_candidates(stack, czi_path, section, frame, coarse=None, hint=None, pre_
             if coarse is not None and key in coarse:
                 arr = coarse[key]
             else:
-                arr = czi_read(czi_path, i, level).astype(np.float32).mean(2)
+                arr = pick_channels(czi_read(czi_path, i, level), stack).astype(np.float32).mean(2)
                 if coarse is not None:
                     coarse[key] = arr
             img = _crop_zero(arr, -pw, -ph, arr.shape[1] + pw, arr.shape[0] + ph)
@@ -1793,8 +1835,8 @@ def czi_candidates(stack, czi_path, section, frame, coarse=None, hint=None, pre_
             if arr is not None:
                 img = _crop_zero(arr, left, top, left + tmpl.shape[1] + 2 * wx, top + tmpl.shape[0] + 2 * wy)
             else:   # (only the tiles under the window are read, not the scene)
-                img = czi_read_level_window(czi_path, i, level, left, top, tmpl.shape[1] + 2 * wx, tmpl.shape[0] + 2 * wy
-                                            ).astype(np.float32).mean(2)
+                img = pick_channels(czi_read_level_window(czi_path, i, level, left, top, tmpl.shape[1] + 2 * wx, tmpl.shape[0] + 2 * wy),
+                                    stack).astype(np.float32).mean(2)
         score, (fx, fy) = _best_match(img, tmpl)
         found.append((score, i, x0 + S * (fx + left) - box[0], y0 + S * (fy + top) - box[1]))
     return sorted(found, reverse=True)
@@ -1817,9 +1859,10 @@ def czi_refine(stack, czi_path, section, frame, scene, X0, Y0, steps=((2, 16, No
         ex, ey = (X0 + b[0] - x0) / S, (Y0 + b[1] - y0) / S      # expected position of the template in the scene array
         ax0, ay0 = int(round(ex)) - window, int(round(ey)) - window
         if level == 0:   # (only the tiles under the window are read)
-            img = czi_read_region(czi_path, scene, x0 + ax0, y0 + ay0, tw + 2 * window, th + 2 * window).astype(np.float32).mean(2)
+            img = pick_channels(czi_read_region(czi_path, scene, x0 + ax0, y0 + ay0, tw + 2 * window, th + 2 * window),
+                                stack).astype(np.float32).mean(2)
         else:
-            arr = czi_read(czi_path, scene, level)
+            arr = pick_channels(czi_read(czi_path, scene, level), stack)
             img = _crop_zero(arr, ax0, ay0, ax0 + tw + 2 * window, ay0 + th + 2 * window).astype(np.float32).mean(2)
             del arr
         score, (fx, fy) = _best_match(img, tmpl)
@@ -2003,11 +2046,12 @@ def _window_template(region, win, M, sbox):
                           flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
 
-def _match_window(czi_path, scene, tmpl, sbox, X0e, Y0e, margin=40):
+def _match_window(czi_path, scene, tmpl, sbox, X0e, Y0e, margin=40, stack=None):
     """(X0, Y0, score): the template matched against the full-resolution scan around where X0e, Y0e put it."""
     rx, ry = int(round(X0e + sbox[0])) - margin, int(round(Y0e + sbox[1])) - margin
     th, tw = tmpl.shape
-    reg = czi_read_region(czi_path, scene, rx, ry, tw + 2 * margin, th + 2 * margin).astype(np.float32).mean(2)
+    reg = czi_read_region(czi_path, scene, rx, ry, tw + 2 * margin, th + 2 * margin)
+    reg = (pick_channels(reg, stack) if stack is not None else reg).astype(np.float32).mean(2)
     score, (fx, fy) = _best_match(reg, tmpl)
     return rx + fx - sbox[0], ry + fy - sbox[1], score
 
@@ -2025,11 +2069,11 @@ def _scene_at(czi_path, section, stack, X0, Y0):
 FINE_MARGINS = (160, 400)   # how far (px) around the expected place the full-resolution match looks, tried in turn
 
 
-def _fine_match(czi_path, scene, tmpl, sbox, X0, Y0, margins=FINE_MARGINS):
+def _fine_match(czi_path, scene, tmpl, sbox, X0, Y0, margins=FINE_MARGINS, stack=None):
     """The best of _match_window over growing margins (stopping as soon as one matches well)."""
     best = None
     for m in margins:
-        x, y, score = _match_window(czi_path, scene, tmpl, sbox, X0, Y0, m)
+        x, y, score = _match_window(czi_path, scene, tmpl, sbox, X0, Y0, m, stack)
         if best is None or score > best[2]:
             best = (x, y, score)
         if score >= GOOD_MATCH:
@@ -2086,7 +2130,7 @@ def czi_locate_fast(stack, czi_path, section, frame, coarse, guesses=(), candida
             wt = window_template(size, scene, X0, Y0)
             if wt is None:
                 break
-            x, y, score = _fine_match(czi_path, scene, wt[1], wt[0], X0, Y0, margins)
+            x, y, score = _fine_match(czi_path, scene, wt[1], wt[0], X0, Y0, margins, stack)
             if best is None or score > best[2]:
                 best = (x, y, score)
             if score >= GOOD_MATCH or score < 0.5:   # (a larger window cannot rescue a match that is not there at all)
@@ -2549,6 +2593,7 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
     t_start = time.time()
     offset = (0.0, 0.0)
     low_tiff = section.source_path.lower().endswith(TIFF_EXTENSIONS)
+    picked = False           # (the source holds the stack's channels only already)
     if low_tiff:
         import tiff_images
     if source is None:
@@ -2560,7 +2605,8 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
             offset = section_source_offset(section, stack)
         elif section.source_path.lower().endswith(LEICA_EXTENSIONS):
             import leica_images
-            source = leica_images.read_image(section.source_path)
+            source = leica_images.read_image(section.source_path, stack.source_channels)      # (only the stack's channels are read)
+            picked = True
         else:
             source = read_section_image(section.source_path) if stack.source_reduction <= 1 or not low_tiff else \
                 tiff_images.read_image(section.source_path, stack.source_reduction)      # (reduced as it is read: less memory)
@@ -2568,9 +2614,21 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
             source = reduce_image(source, stack.source_reduction)
     if source.ndim == 2:
         source = source[..., None]
-    if low_tiff and source.shape[2] != stack.channels:
-        raise ValueError(f"{section.name} now has {source.shape[2]} channel(s), but the stack has {stack.channels}: has one of its channels' "
+    expected = stack.source_channel_count or stack.channels
+    if low_tiff and source.shape[2] != expected:
+        raise ValueError(f"{section.name} now has {source.shape[2]} channel(s), but the stack was made with {expected}: has one of its channels' "
                          "TIFF files (--C00.tif, --C01.tif, ...) been added, moved or renamed?")
+    src = section.source_path.lower()
+    masked = src.endswith(".czi")
+    if src.endswith(LEICA_EXTENSIONS):          # (a brightfield Leica scan: its white background and the stitching's corners go)
+        import leica_images
+        masked = leica_images.is_brightfield(leica_images.image(section.source_path))
+    elif src.endswith(IMAGE_EXTENSIONS):        # (a brightfield JPEG or PNG likewise: its light background would frame the section)
+        masked = is_brightfield_picture(source)
+    elif src.endswith(TIFF_EXTENSIONS):         # (and a brightfield TIFF; not one of several fluorescence channels)
+        masked = tiff_images.may_be_brightfield(section.source_path) and is_brightfield_picture(source)
+    if not picked:
+        source = pick_channels(source, stack)   # (told from all its channels, above, whether it is brightfield)
     t_read = time.time()
     R, t = section.effective() if use_edit else (section.R, section.t)
     M = canvas_to_source_matrix(R, t, stack.pixel_um)
@@ -2581,15 +2639,6 @@ def render_section(section, stack, source=None, interpolation=cv2.INTER_LINEAR, 
                                      flags=interpolation | cv2.WARP_INVERSE_MAP,
                                      borderMode=cv2.BORDER_CONSTANT, borderValue=0)
     t_warp = time.time()
-    src = section.source_path.lower()
-    masked = src.endswith(".czi")
-    if src.endswith(LEICA_EXTENSIONS):          # (a brightfield Leica scan: its white background and the stitching's corners go)
-        import leica_images
-        masked = leica_images.is_brightfield(leica_images.image(section.source_path))
-    elif src.endswith(IMAGE_EXTENSIONS):        # (a brightfield JPEG or PNG likewise: its light background would frame the section)
-        masked = is_brightfield_picture(source)
-    elif src.endswith(TIFF_EXTENSIONS):         # (and a brightfield TIFF; not one of several fluorescence channels)
-        masked = tiff_images.may_be_brightfield(section.source_path) and is_brightfield_picture(source)
     if masked and len(section.case_points) >= 3:
         # A slide scan holds more than one section (and debris); NeuroInfo's frames keep only what is inside the section's
         # outline, so everything outside the (possibly edited) outline is blanked here too. (So is a brightfield scan's white
@@ -2791,6 +2840,13 @@ def patch_xmp_frames(payload, n_frames):
     return payload[:16] + (text[:last.end()] + more + text[last.end():]).encode("utf-8")
 
 
+def other_boxes(jpx_path):
+    """The payloads of a JPX's uuid boxes that are neither NeuroInfo's XMP nor this tool's alignment."""
+    with open(jpx_path, "rb") as f:
+        found = [read_payload(f, b) for b in read_boxes(jpx_path) if b.kind == b"uuid"]
+    return [d for d in found if d[:16] not in (XMP_UUID, ALIGNER_UUID)]
+
+
 def write_jpx_like(template_path, codestreams, out_path, extra_payloads=(), pixel_um=None, z_spacing_um=None):
     """Copy template_path's boxes verbatim, replacing its jp2c codestreams in
     order with `codestreams` (bytes, or callables returning bytes), dropping
@@ -2859,15 +2915,18 @@ def _online_only(path):
         return False
 
 
-def section_source_files(section):
-    """The files a section's full-resolution render reads: a Leica image's channel TIFFs, a TIFF's (one per channel, or itself), else its source file."""
+def section_source_files(section, channels=()):
+    """The files a section's full-resolution render reads (channels: of those channels only, for a Leica image; (): all): a Leica image's channel TIFFs, a TIFF's (one per channel, or itself), else its source file."""
     p = section.source_path or ""
     if not p:
         return []
     if p.lower().endswith(LEICA_EXTENSIONS):
         try:
             import leica_images
-            return sorted({f for (z, c), f in leica_images.image(p).files.items() if z == 0})   # (read_image reads plane 0)
+            e = leica_images.image(p)                                                            # (read_image reads plane 0)
+            if channels:
+                return sorted({f for c in channels for f in e.plane_files(0, c)})
+            return sorted({f for (z, c), f in e.files.items() if z == 0})
         except Exception:
             return []
     if p.lower().endswith(TIFF_EXTENSIONS):
@@ -2884,7 +2943,8 @@ class SourcePrefetcher:
     begins (they begin in order); close() stops it (a read under way stops at its next chunk)."""
     CHUNK = 16 << 20
 
-    def __init__(self, sections, ahead, threads=2, log=None, describe=None):
+    def __init__(self, sections, ahead, threads=2, log=None, describe=None, channels=()):
+        self.channels = channels
         self.sections, self.ahead, self.log, self.describe = list(sections), max(1, ahead), log, describe
         self.cond = threading.Condition()
         self.n_started, self.closed = 0, False
@@ -2918,7 +2978,7 @@ class SourcePrefetcher:
                     return
                 sec = self.sections[nxt]
                 nxt += 1
-            files = [f for f in section_source_files(sec) if os.path.normcase(f) not in self.seen and _online_only(f)]
+            files = [f for f in section_source_files(sec, self.channels) if os.path.normcase(f) not in self.seen and _online_only(f)]
             self.seen.update(os.path.normcase(f) for f in files)
             if files:
                 try:
@@ -3074,11 +3134,14 @@ def half_resolution(stack):
 
 
 def full_resolution(stack):
-    """The stack in its source images' own pixels (itself, unless it is a reduced one): what a section project keeps."""
+    """The stack in its source images' own pixels, with all their channels (itself, unless it was exported reduced or with fewer): what a
+    section project keeps."""
     n = stack.source_reduction
-    if n <= 1:
+    if n <= 1 and not stack.source_channels:
         return stack
     out = copy.copy(stack)
+    if stack.source_channels:
+        out.channels, out.source_channels, out.source_channel_count = stack.source_channel_count, (), 0
     out.canvas_w, out.canvas_h, out.pixel_um, out.source_reduction = stack.canvas_w * n, stack.canvas_h * n, stack.pixel_um / n, 1
     return out
 
@@ -3086,7 +3149,8 @@ def full_resolution(stack):
 def export_workers(stack, n_sections, parallel=None):
     """How many sections to render at once: `parallel` (the Settings' choice; EXPORT_PARALLEL if None), fewer if memory is short
     (EXPORT_CANVASES canvases of the stack each, plus the scene it is cut from); 1 if the free memory cannot be told."""
-    need = stack.canvas_w * stack.canvas_h * max(stack.channels, 1) * 2 * EXPORT_CANVASES + max(2e9, _tiff_source_bytes(stack))
+    n = max(stack.channels, stack.source_channel_count, 1)          # (all of a frame's or image's channels are read, whichever are written)
+    need = stack.canvas_w * stack.canvas_h * n * 2 * EXPORT_CANVASES + max(2e9, _tiff_source_bytes(stack))
     avail = available_memory()
     if avail is None:
         return 1
@@ -3096,7 +3160,8 @@ def export_workers(stack, n_sections, parallel=None):
 def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=False,
                  log=print, progress=None, stop_event=None, parallel=None, finished=None):
     """Write `stack` with its edits to out_path. `parallel`: how many sections to render at once (see export_workers). Sections whose edit matches
-    the opened file are copied unchanged unless rerender_all (a stack made in memory from slide scans has no file to copy from:
+    the opened file are copied unchanged unless rerender_all (with fewer channels than the opened file, see with_channels, their frames are
+    decoded and written again with those) (a stack made in memory from slide scans has no file to copy from:
     every section is rendered, and the JPX is written from scratch).
     progress(i, n, text) is called before each section, finished(i) when section i's frame is ready (re-rendered or copied): with
     several rendered at once, the sections started are not the ones done."""
@@ -3110,6 +3175,8 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         raise FileNotFoundError("Source images not found: " + ", ".join(missing))
     if fresh and len(todo) + sum(1 for s in stack.sections if s.placeholder) != len(stack.sections):
         raise ValueError("Some sections can't be rendered from their source images.")
+    # (written with fewer channels than the opened file: its unchanged frames can't be copied as they are)
+    recode = [s for s in stack.sections if stack.frame_channels and not any(s is x for x in todo) and not is_new_placeholder(s)]
     if todo:                           # (a 20x ImageJ composite can be too big: said now, not after the first one was rendered)
         size = frame_bytes(stack)
         if size >= ENCODE_LIMIT:
@@ -3128,19 +3195,19 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             scene = None
         return f"section {sec.index + 1} of {len(stack.sections)} ({sec.name}" + (f", scene {scene + 1}" if scene is not None else "") + ")"
 
-    workers = export_workers(stack, len(todo), parallel)
+    workers = export_workers(stack, len(todo) + len(recode), parallel)
     threads = max(2, (os.cpu_count() or 4) // workers)   # (each encode gets its share of the processors)
-    if todo:
+    if todo or recode:
         avail = available_memory()
         log(f"  {workers} section{'s' if workers > 1 else ''} at a time, {threads} encoder threads each"
             + (f" ({avail / 1e9:.0f} GB of memory free)" if avail else " (free memory unknown: one at a time)")
             + (f"; {parallel} chosen in Settings, fewer for lack of memory"
-               if avail and parallel and workers < min(parallel, len(todo)) else ""))
+               if avail and parallel and workers < min(parallel, len(todo) + len(recode)) else ""))
 
     # The encoding is done in helper processes, one per section at once (encode_pool.py: in threads of this process the encodes slow
     # each other down several times over); where they can't be started, here as before.
     pool = None
-    if todo:
+    if todo or recode:
         try:
             import encode_pool
             pool = encode_pool.EncodePool(workers)
@@ -3148,6 +3215,7 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         except Exception as e:
             log(f"  encoding in this process ({type(e).__name__}: {e})")
     pool_lock = threading.Lock()
+    todo_ids = {id(s) for s in todo}
 
     def encode(img):
         nonlocal pool
@@ -3170,18 +3238,25 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
         overlap with the encoding of another)."""
         if stop_event is not None and stop_event.is_set():
             raise UserCanceled
-        if source_prefetch is not None:
+        if source_prefetch is not None and id(s) in todo_ids:
             source_prefetch.started()
         if progress is not None:
             progress(s.index, len(stack.sections), s.name)
         t0 = time.time()
         timings = {}
-        img = render_section(s, stack, timings=timings)
+        again = id(s) not in todo_ids       # (unchanged, but with fewer channels: its frame, not its source image)
+        if again:
+            with open(stack.jpx_path, "rb") as f:
+                img = imagecodecs.jpeg2k_decode(read_payload(f, frames[s.frame]), numthreads=threads)
+            img = np.ascontiguousarray((img[..., None] if img.ndim == 2 else img)[..., list(stack.frame_channels)])
+            timings["read"] = time.time() - t0
+        else:
+            img = render_section(s, stack, timings=timings)
         t_enc = time.time()
         cs = encode(img)
         shape = img.shape
         del img
-        log(f"  {describe(s)}: re-rendered ({len(cs) / 1e6:.1f} MB, {time.time() - t0:.0f} s: reading the source {timings.get('read', 0):.1f} s, "
+        log(f"  {describe(s)}: {'its frame written again with fewer channels' if again else 're-rendered'} ({len(cs) / 1e6:.1f} MB, {time.time() - t0:.0f} s: reading the source {timings.get('read', 0):.1f} s, "
             f"placing it {timings.get('warp', 0):.1f} s, blanking outside the outline {timings.get('mask', 0):.1f} s, "
             f"encoding the {shape[1]} x {shape[0]} px canvas {time.time() - t_enc:.1f} s; {time.time() - t_export:.0f} s since the start)")
         if finished is not None:
@@ -3191,7 +3266,6 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
     # The frames that are copied unchanged are not read one after another here: they are read several at a time, ahead of the writing, and
     # each is taken as the file is written (a read of a file on a network share is slow, and held in memory for the whole stack they
     # would take as much as the file does).
-    todo_ids = {id(s) for s in todo}
     # A placeholder made here (or in a stack made from scans) has no frame to copy: a blank one is written, made once for all of them.
     blank_ids = {id(s) for s in stack.sections if s.placeholder and (fresh or is_new_placeholder(s))}
     blank = {}
@@ -3208,7 +3282,9 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
                 log(f"  blank frame for the placeholder(s): {len(blank['cs']) / 1e3:.0f} KB, {time.time() - t_blank:.1f} s")
             return blank["cs"]
 
-    copied = [s for s in stack.sections if id(s) not in todo_ids and id(s) not in blank_ids]
+    encoded = todo + recode
+    encoded_ids = {id(s) for s in encoded}
+    copied = [s for s in stack.sections if id(s) not in encoded_ids and id(s) not in blank_ids]
     copy_position = {id(s): k for k, s in enumerate(copied)}
     prefetch = FramePrefetcher(stack.jpx_path, [frames[s.frame] for s in copied]) if copied else None
 
@@ -3230,13 +3306,13 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
 
     # (the sources of the sections after those being rendered, fetched from OneDrive meanwhile: SourcePrefetcher)
     source_prefetch = None
-    if todo and any(_online_only(f) for s in todo for f in section_source_files(s)):
-        source_prefetch = SourcePrefetcher(todo, ahead=workers, threads=2, log=log, describe=describe)
+    if todo and any(_online_only(f) for s in todo for f in section_source_files(s, stack.source_channels)):
+        source_prefetch = SourcePrefetcher(todo, ahead=workers, threads=2, log=log, describe=describe, channels=stack.source_channels)
         log(f"  fetching the source images of up to {workers} sections ahead from OneDrive")
     ok = False
     try:
         with ThreadPoolExecutor(max_workers=workers) as threads_pool:
-            jobs = {id(s): threads_pool.submit(render, s) for s in todo}
+            jobs = {id(s): threads_pool.submit(render, s) for s in stack.sections if id(s) in encoded_ids}
             try:
                 for s in stack.sections:
                     if stop_event is not None and stop_event.is_set():
@@ -3244,11 +3320,11 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
                     if id(s) in blank_ids:
                         codestreams.append(blank_codestream)
                         continue
-                    if id(s) not in todo_ids:
+                    if id(s) not in encoded_ids:
                         codestreams.append(copy_lazily(s))
                         continue
                     codestreams.append(jobs[id(s)].result())
-                    n_render += 1
+                    n_render += id(s) in todo_ids
             except BaseException:
                 for j in jobs.values():
                     j.cancel()
@@ -3265,7 +3341,9 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             # SizeZ "0.000000" has room for up to 9999.999 µm as it is)
             text = re.sub(r'"z_spacing_um":0(\.0)?(?=[,}])', '"z_spacing_um":' + " " * SPACING_ROOM + "0.0", text, count=1)
         extra = [ALIGNER_UUID + text.encode("utf-8")]
-        if fresh:
+        if stack.frame_channels:           # (the opened file's metadata lists all its channels: written anew, its other boxes kept)
+            extra = other_boxes(stack.jpx_path) + extra
+        if fresh or stack.frame_channels:
             write_jpx_new(codestreams, out_path, stack.canvas_w, stack.canvas_h, stack.channel_info, stack.pixel_um, extra_payloads=extra,
                           z_spacing_um=stack.z_spacing_um or 0.0)
         else:
@@ -3280,7 +3358,7 @@ def export_stack(stack, out_path, quality_db=DEFAULT_QUALITY_DB, rerender_all=Fa
             pool.close(cancel=not ok)
     elapsed = time.time() - t_export
     log(f"Wrote {out_path} ({os.path.getsize(out_path) / 1e6:.0f} MB; {n_render} re-rendered, "
-        f"{len(stack.sections) - n_render} copied)")
+        f"{len(stack.sections) - n_render} " + ("with fewer channels)" if recode else "copied)"))
     log(f"Export took {elapsed:.1f} s in total" + (f" ({elapsed / n_render:.1f} s per re-rendered section)" if n_render else "") + ".")
     return n_render
 

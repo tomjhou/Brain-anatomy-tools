@@ -457,11 +457,11 @@ def export_weights(stack, rerender_all):
     """{section index: its share of an export's work}, for the estimate of the time left: a section re-rendered costs a fixed part
     (reading, placing, and encoding the canvas, mostly empty) and a part that grows with the tissue in it (measured 2026-12-03 on
     sox-98D: 14 s for the smallest sections, 20 s for the largest, roughly 70% fixed); one copied unchanged costs almost nothing; a
-    placeholder nothing."""
+    placeholder nothing. (With fewer channels than the opened file, every frame is encoded again.)"""
     fresh = not stack.jpx_path
     areas = {}
     for s in stack.sections:
-        if not s.placeholder and s.renderable and (fresh or rerender_all or s.dirty):
+        if not s.placeholder and (s.renderable and (fresh or rerender_all or s.dirty) or stack.frame_channels):
             areas[s.index] = polygon_area(s.case_points) if len(s.case_points) >= 3 else 0.0
     mean = (sum(areas.values()) / len(areas)) if areas else 0.0
     weights = {}
@@ -1920,6 +1920,8 @@ class Aligner:
 
         def post(s, pv, is_frame):
             """Hand a section's picture to the window (once), which shows it and un-greys the section."""
+            if not is_frame:
+                pv = (ns.pick_channels(pv[0], stack), pv[1], pv[2])      # (its source image can have more channels than the stack)
             with lock:
                 if s.frame in posted:
                     return
@@ -4103,6 +4105,59 @@ class Aligner:
                 spread = d if spread is None else max(spread, d)
         return spread
 
+    def ask_channels(self):
+        """Which channels to export: a window with a box for each, those shown on the screen now ticked (user, 2026-12-31). Their numbers;
+        None: canceled. A stack of one channel isn't asked about."""
+        n = self.stack.channels
+        shown = [bool(vis.get()) for vis, _lo, _hi in self.chan_vars][:n]
+        shown += [True] * (n - len(shown))
+        if n < 2:
+            return tuple(range(n))
+        dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
+        dlg.title("Export JPX")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        body = ttk.Frame(dlg, padding=16)
+        body.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(body, text="Channels to export").pack(anchor=tk.W, pady=(0, 6))
+        boxes, answer = [], [None]
+
+        def changed():
+            go.configure(state="normal" if any(v.get() for v in boxes) else "disabled")
+        for c in range(n):
+            ch = self.stack.channel_info[c] if c < len(self.stack.channel_info) else ns.ChannelInfo(f"channel {c}", (255, 255, 255))
+            row = ttk.Frame(body)
+            row.pack(anchor=tk.W, pady=1)
+            boxes.append(tk.BooleanVar(dlg, shown[c]))
+            ttk.Checkbutton(row, variable=boxes[c], command=changed).pack(side=tk.LEFT)
+            tk.Frame(row, width=14, height=14, bg="#%02x%02x%02x" % tuple(ch.color[:3]), highlightthickness=1,
+                     highlightbackground="gray40").pack(side=tk.LEFT, padx=(0, 6))
+            name = ttk.Label(row, text=ch.name)
+            name.pack(side=tk.LEFT)
+            name.bind("<Button-1>", lambda e, v=boxes[c]: (v.set(not v.get()), changed()))
+        ttk.Label(body, text="Those shown on the screen are ticked. The pixel values are\nwritten as they are, whatever the brightness sliders say.",
+                  foreground="gray30", justify=tk.LEFT).pack(anchor=tk.W, pady=(8, 0))
+        bar = ttk.Frame(body)
+        bar.pack(fill=tk.X, pady=(12, 0))
+
+        def done():
+            if any(v.get() for v in boxes):
+                answer[0] = tuple(c for c, v in enumerate(boxes) if v.get())
+                dlg.destroy()
+        ttk.Button(bar, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
+        go = ttk.Button(bar, text="Continue...", command=done)
+        go.pack(side=tk.RIGHT, padx=8)
+        changed()
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.bind("<Return>", lambda e: done())
+        dlg.geometry(f"+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 60}")      # (on the window's own monitor)
+        dlg.deiconify()
+        hold_input(dlg)
+        go.focus_set()
+        self.root.wait_window(dlg)
+        return answer[0]
+
     def export_dialog(self):
         if not self.stack or self.busy or self.refuse_read_only("export"):
             return
@@ -4158,6 +4213,10 @@ class Aligner:
                 return
         if spacing > 0:
             st.z_spacing_um = spacing
+        keep = self.ask_channels()
+        if keep is None:
+            return
+        self.export_keep = keep if len(keep) < st.channels else None
         exp = st      # (the stack to export: with the canvas fitted to the sections, a copy of it, when that is asked for)
         if not st.jpx_path and self.var_fit.get():
             try:
@@ -4169,10 +4228,11 @@ class Aligner:
                 return
             exp, note = ns.fitted_copy(st, margin)
             print(note, flush=True)
+        exp_all, exp = exp, ns.with_channels(exp, keep)
         # (how the fitting moved the sections and the canvas's centre, stack um: Step 6's work made before the export is moved by
         # it afterwards, export_finished; zero when the canvas is kept)
         moved = next(((e.t - s.t) for e, s in zip(exp.sections, st.sections) if not s.placeholder), np.zeros(2)) \
-            if exp is not st else np.zeros(2)
+            if exp_all is not st else np.zeros(2)
         self.export_shift = (np.asarray(moved, float),
                              np.array([(exp.canvas_w - st.canvas_w) / 2 * st.pixel_um, -(exp.canvas_h - st.canvas_h) / 2 * st.pixel_um]))
         self.export_reduction = 1
@@ -4198,7 +4258,7 @@ class Aligner:
                 print(f"at half resolution: {exp.canvas_w} x {exp.canvas_h} px, {exp.pixel_um:g} um per pixel", flush=True)
         rerender_all = self.var_rerender.get() or not st.jpx_path   # (a stack made from slide scans has no frames to copy)
         todo = [s for s in st.sections if s.renderable and (rerender_all or s.dirty)]   # (others: frames copied as they are)
-        if not st.changed:   # (also when "re-render unchanged sections too" would still write every image)
+        if not st.changed and self.export_keep is None:   # (also when "re-render unchanged sections too" would still write every image)
             same = ("every image would be re-rendered, but with the same placement as before" if rerender_all
                     else "the images would be copied unchanged")
             from_neuroinfo = bool(getattr(st, "case_file", ""))
@@ -4254,6 +4314,12 @@ class Aligner:
             tidy()          # (canceled, or put elsewhere: the folder made for the dialog goes again if it is still empty)
         if not out:
             return
+        if self.export_keep is not None and st.jpx_path and os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(st.jpx_path)):
+            gone = ", ".join(ch.name for c, ch in enumerate(st.channel_info) if c not in keep)
+            if not messagebox.askyesno("Channels will be lost", f"This replaces {os.path.basename(out)}, the file that is open, with one that "
+                                       f"doesn't have: {gone}.\n\nExport under another name to keep them.\n\nReplace it?", icon="warning",
+                                       default=messagebox.NO, parent=self.root):
+                return
         cells = atlas_step5.cells_outdated_by_export(self, out)
         if cells and not messagebox.askyesno("Detected cells will not fit", cells, icon="warning", default=messagebox.NO,
                                              parent=self.root):
@@ -4289,7 +4355,9 @@ class Aligner:
             t0 = time.time()
             log, close_log = open_export_log(
                 f"Export to {out}: {len(exp.sections)} sections, "
-                + ("every one re-rendered" if rerender_all else "only the edited ones re-rendered, the rest copied"))
+                + (f"channels {', '.join(ch.name for ch in exp.channel_info)} only, " if self.export_keep is not None else "")
+                + ("every one re-rendered" if rerender_all else "only the edited ones re-rendered, the rest "
+                   + ("written again with fewer channels" if exp.frame_channels else "copied")))
             try:
                 ns.export_stack(exp, out, quality_db=quality, rerender_all=rerender_all,
                                 log=log, progress=progress,
@@ -4429,7 +4497,16 @@ class Aligner:
         except Exception as e:
             messagebox.showwarning("Exported", f"Exported, but couldn't reopen it: {e}", parent=self.root)
             return
+        keep, self.export_keep = getattr(self, "export_keep", None), None
+        if keep is not None:              # (exported with some of the channels: the window goes on with those, as bright and as visible as they were)
+            keep_previews = {f: (pv[0][..., list(keep)], *pv[1:]) for f, pv in keep_previews.items()}
+            look = [[v.get() for v in self.chan_vars[c]] for c in keep]
+            self.levels = [[lo, hi] for _vis, lo, hi in look]
         self.stack = stack
+        if keep is not None:
+            self.build_channel_controls()
+            for (vis, _lo, _hi), (on, *_rest) in zip(self.chan_vars, look):
+                vis.set(on)
         self.previews, self.frame_previews, self.view, self.cur = keep_previews, keep_frames, keep_view, cur
         self.__dict__.pop("display_cache", None)
         self.undo, self.redo = [], []

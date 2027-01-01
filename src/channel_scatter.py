@@ -2,6 +2,9 @@
 channel's, in a window that floats beside it, with the line that the amount on the slider stands for. If the dots bend away from
 any straight line, no single amount fits both the dim and the bright pixels.
 
+Lines can be drawn on it (drag), to mark where the dots of one feature lie and compare those of other parts of the image, and the axes
+locked at what they show. Both stay until the viewer is closed, for the channels they were made with.
+
 The dots are single full-resolution pixels of the part in view in the preview (never averages or the pyramid's: a mean of pixels hides a bend,
 and the preview's small copy has fewer gray levels), with the adjustment channel shifted as it will be in the new channel. Of a
 large view only some patches are read: half of them spread evenly over it, half picked for the adjustment channel's brightness, since
@@ -23,6 +26,9 @@ DOT = 2                     # screen pixels: a dot's side
 LEFT, BOTTOM, TOP, RIGHT = 62, 44, 10, 14          # the margins around the plot
 DOTS = {"light": (32, 96, 176), "dark": (110, 168, 255)}
 POINTED = {"light": "#c000a0", "dark": "#ffe040"}       # the mark for the pixel under the mouse in the preview
+DRAG = 4                    # screen pixels: a shorter drag is a click, and draws nothing
+NEAR = 6                    # screen pixels: a right-click this close to a drawn line removes it
+NO_RANGE = (0.0, 1.0, 0.0, 1.0)
 LINE, TREND = "#ff6a3d", {"light": "#208030", "dark": "#7fe08a"}
 
 
@@ -117,12 +123,17 @@ class ScatterWindow:
         self.x = self.y = np.zeros(0, np.float32)
         self.curve = []
         self.sharp = True
-        self.auto = self.view = (0.0, 1.0, 0.0, 1.0)         # (x from, to, y from, to): of all the dots, and as shown
+        self.auto = self.view = NO_RANGE         # (x from, to, y from, to): of all the dots, and as shown
         self.zoomed = False                 # (with the wheel, since)
         # (axis, 0: x, 1: y; its channel's name) -> (from, to), where a fixed range was chosen: kept until the viewer is closed, so that sections can be compared
         if not hasattr(dialog.v, "scatter_ranges"):
             dialog.v.scatter_ranges = {}
         self.fixed = dialog.v.scatter_ranges
+        # (x channel's name, y channel's name) -> the lines drawn on that plot, [(x0, y0, x1, y1)] in pixel values: kept as the ranges are
+        if not hasattr(dialog.v, "scatter_marks"):
+            dialog.v.scatter_marks = {}
+        self.all_marks = dialog.v.scatter_marks
+        self.drawing = None                 # the line being drawn: [x0, y0, x1, y1] in pixel values, and where the button went down
         self.counts = self.photo = None
         self.closed = False
         self.jobs = {}
@@ -133,6 +144,18 @@ class ScatterWindow:
         body.pack(fill=tk.BOTH, expand=True)
         self.note = ttk.Label(body, text="", style="Muted.TLabel", justify=tk.LEFT, wraplength=520)
         self.note.pack(side=tk.BOTTOM, anchor=tk.W, pady=(4, 0))
+        row = ttk.Frame(body)
+        row.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        self.locked = tk.BooleanVar(win, False)
+        box = ttk.Checkbutton(row, text="Lock axes", variable=self.locked, command=self._lock_clicked)
+        box.pack(side=tk.LEFT)
+        dialog.xv.Tooltip(box, "Keep both axes at the ranges shown now, whatever part of the image is in view: the same as setting a fixed range for "
+                               "each. They stay for these channels, in other sections too, until you untick this or close the viewer. "
+                               "Unticked: both fit all the dots again.")
+        ttk.Button(row, text="Reset zoom", command=self._reset_zoom).pack(side=tk.RIGHT)
+        self.clear = ttk.Button(row, text="Clear lines", command=self._clear_marks)
+        self.clear.pack(side=tk.RIGHT, padx=(0, 6))
+        dialog.xv.Tooltip(self.clear, "Remove the lines drawn on the plot. To remove one, right-click it.")
         row = ttk.Frame(body)
         row.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
         ttk.Label(row, text="Dot opacity").pack(side=tk.LEFT)
@@ -146,7 +169,6 @@ class ScatterWindow:
         dialog.xv.Tooltip(box, "The green curve is the median of the base channel at each brightness of the adjustment channel. Where it bends "
                                "away from a straight line, the two channels aren't in proportion, or the dots are of several kinds, each "
                                "with a line of its own (e.g. labelled cells and glowing tissue): zoom the preview in on one kind to see it alone.")
-        ttk.Button(row, text="Reset zoom", command=self._reset_zoom).pack(side=tk.RIGHT)
         self.canvas = tk.Canvas(body, width=520, height=420, highlightthickness=0, background=self._color("field"))
         self.canvas.pack(fill=tk.BOTH, expand=True)
         c = self.canvas
@@ -156,8 +178,12 @@ class ScatterWindow:
         c.bind("<Button-5>", lambda e: self._zoom(1 / 1.25, e.x, e.y))
         c.bind("<Double-Button-1>", lambda e: self._reset_zoom() if self._axis_at(e.x, e.y) is None else None)
         c.bind("<Button-1>", lambda e: self._clicked(e.x, e.y))
-        c.bind("<Motion>", lambda e: c.configure(cursor="" if self._axis_at(e.x, e.y) is None else "hand2"))
-        win.bind("<Escape>", lambda e: (self.close(), "break")[1])
+        c.bind("<B1-Motion>", lambda e: self._dragged(e.x, e.y))
+        c.bind("<ButtonRelease-1>", lambda e: self._released(e.x, e.y))
+        for button in ("<Button-2>", "<Button-3>"):             # (a Mac's right button is 2)
+            c.bind(button, lambda e: self._remove_mark(e.x, e.y))
+        c.bind("<Motion>", lambda e: c.configure(cursor="hand2" if self._axis_at(e.x, e.y) is not None else "crosshair" if self._in_plot(e.x, e.y) else ""))
+        win.bind("<Escape>", lambda e: (self._escape(), "break")[1])
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.minsize(360, 320)
         win.geometry(f"+{dialog.win.winfo_rootx() + dialog.win.winfo_width() + 12}+{dialog.win.winfo_rooty()}")
@@ -296,7 +322,7 @@ class ScatterWindow:
         if len(self.x):
             self.auto = tuple(float(v) for a in (self.x, self.y) for v in self._range(a))
             text = f"{len(self.x):,} pixels of the part in view in the preview" + (
-                f", from {len(self.pieces)} patches (half of them chosen to include bright cells)." if len(self.pieces) > 1 else ".") + " Click an axis to set its range."
+                f", from {len(self.pieces)} patches (half of them chosen to include bright cells)." if len(self.pieces) > 1 else ".") + " Click an axis to set its range. Drag in the plot to draw a line; right-click a line to remove it."
             self.note.configure(text=self.problem or text)
         elif self.pieces or self.asked is None:
             self.note.configure(text=(self.pieces and self.problem) or "")
@@ -333,8 +359,14 @@ class ScatterWindow:
 
     def _clicked(self, x, y):
         axis = self._axis_at(x, y)
-        if axis is not None and self.d.img is not None:
+        self.drawing = None
+        if self.d.img is None:
+            return
+        if axis is not None:
             self.ask_range(axis)
+        elif self._in_plot(x, y):
+            at = self._to_data(x, y)
+            self.drawing = [*at, *at], (x, y)
 
     def set_range(self, axis, limits):
         """limits: (from, to), or None: of all the dots, whatever they are."""
@@ -343,6 +375,81 @@ class ScatterWindow:
         else:
             self.fixed[(axis, self._name(axis))] = limits
         self._reset_zoom()
+
+    def _lock_clicked(self):
+        """Lock axes: both fixed at what is shown, or both automatic again."""
+        lock = self.locked.get()
+        if self.d.img is None or lock and self.auto == NO_RANGE:          # (nothing is shown yet)
+            self.locked.set(False)
+            return
+        for axis in (0, 1):
+            key = axis, self._name(axis)
+            if lock:                        # (to a tenth: the numbers can be seen and changed by a click on the axis)
+                lo, hi = self.view[2 * axis:2 * axis + 2]
+                self.fixed[key] = (round(lo, 1), round(hi, 1)) if hi - lo >= 5 else (lo, hi)
+            else:
+                self.fixed.pop(key, None)
+        self._reset_zoom()
+
+    # --- lines drawn by hand
+
+    def _in_plot(self, x, y):
+        left, top, w, h = self._plot()
+        return left <= x <= left + w and top <= y <= top + h
+
+    def _to_data(self, x, y):
+        """The pixel values at a place of the canvas (or at the plot's edge, if it is outside)."""
+        left, top, w, h = self._plot()
+        xa, xb, ya, yb = self.view
+        return xa + min(max((x - left) / w, 0), 1) * (xb - xa), ya + min(max((top + h - y) / h, 0), 1) * (yb - ya)
+
+    @property
+    def marks(self):
+        """The lines drawn on the plot of these two channels."""
+        return [] if self.d.img is None else self.all_marks.setdefault((self._name(0), self._name(1)), [])
+
+    def _dragged(self, x, y):
+        if self.drawing is not None:
+            self.drawing[0][2:] = self._to_data(x, y)
+            self._draw_marks()
+
+    def _released(self, x, y):
+        if self.drawing is None:
+            return
+        line, (x0, y0) = self.drawing
+        self.drawing = None
+        if np.hypot(x - x0, y - y0) >= DRAG:
+            self.marks.append((*line[:2], *self._to_data(x, y)))
+        self._draw_marks()
+
+    def _remove_mark(self, x, y):
+        """A right-click: the drawn line nearest to it goes, if one is close."""
+        def away(mark):
+            p, a, b = np.array((x, y), float), np.array(self._to_canvas(*mark[:2])), np.array(self._to_canvas(*mark[2:]))
+            t = min(max(np.dot(p - a, b - a) / max(np.dot(b - a, b - a), 1e-9), 0), 1)
+            return np.hypot(*(p - a - t * (b - a)))
+        if self.marks and self._in_plot(x, y):
+            far, k = min((away(m), k) for k, m in enumerate(self.marks))
+            if far <= NEAR:
+                del self.marks[k]
+                self._draw_marks()
+
+    def _clear_marks(self):
+        self.marks.clear()
+        self._draw_marks()
+
+    def _escape(self):
+        if self.drawing is not None:        # (a line being drawn: that is given up, not the window)
+            self.drawing = None
+            self._draw_marks()
+        else:
+            self.close()
+
+    def _draw_marks(self):
+        self.canvas.delete("marks")
+        for x0, y0, x1, y1 in self.marks + ([self.drawing[0]] if self.drawing else []):
+            self._line([(x0, y0), (x1, y1)], self._color("fg"), 2, "marks")
+        self.clear.state(["!disabled" if self.marks else "disabled"])
 
     def ask_range(self, axis):
         """A click on an axis: automatic, or a range to be typed."""
@@ -442,6 +549,8 @@ class ScatterWindow:
                 self._set_opacity(good_opacity(self.counts))
             self._paint()
         self._draw_lines()
+        self._draw_marks()
+        self.locked.set(self.d.img is not None and all(self._fixed(axis) for axis in (0, 1)))         # (also if set by clicks on the axes)
 
     @property
     def opacity(self):
@@ -509,7 +618,7 @@ class ScatterWindow:
                                                                            if across > 1 else "")
                       + ("" if inside else "\n(outside the plot)"))
 
-    def _line(self, points, color, width):
+    def _line(self, points, color, width, tag="lines"):
         """A line through data points, cut at the plot's edge."""
         left, top, w, h = self._plot()
         for (x0, y0), (x1, y1) in zip(points, points[1:]):
@@ -524,7 +633,7 @@ class ScatterWindow:
                 t0, t1 = max(t0, a), min(t1, b)
             if t1 > t0:
                 self.canvas.create_line(ax + t0 * (bx - ax), ay + t0 * (by - ay), ax + t1 * (bx - ax), ay + t1 * (by - ay), fill=color,
-                                        width=width, tags="lines")
+                                        width=width, tags=tag)
 
     def _zoom(self, factor, x, y):
         left, top, w, h = self._plot()
@@ -555,6 +664,6 @@ class ScatterWindow:
         for job in self.jobs.values():
             self.win.after_cancel(job)
         self.win.destroy()
-        self.place = self.with_trend = self.photo = None        # (let go in Tk's own thread: see SubtractDialog.close)
+        self.place = self.with_trend = self.locked = self.photo = None        # (let go in Tk's own thread: see SubtractDialog.close)
         self.pieces = []
         self.d.scatter = None

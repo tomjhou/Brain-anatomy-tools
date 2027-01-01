@@ -63,6 +63,7 @@ import os
 import queue
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -343,6 +344,7 @@ class DetectionSession:
                             "stage": pv["stage"] if pv["busy"] else None,       # (what it is doing, for how long so far)
                             "stage_s": round(time.time() - pv["stage_t"], 1) if pv["busy"] and pv["stage"] else 0,
                             "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"],
+                            "dim": len((pv["cells"] or {}).get("dim") or ()),      # (left out for their peak: Params.min_peak)
                             "gen": pv["gen"], "dims": pv["dims"], "tile": TILE,
                             "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
                             "filled": bool(pv["sig"] is not None and pv.get("filled")),    # (the filled gaps' tiles: show=fill)
@@ -958,7 +960,7 @@ class DetectionSession:
         if early is not None:
             self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(early, n),
                                   "params": {"channel": q.channel, "threshold": q.threshold, "min_um": q.min_um, "max_um": q.max_um,
-                                             "mode": q.mode}})
+                                             "mode": q.mode, "min_peak": q.min_peak}})
         size = "full" if p.skip == 0 else "half"
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             self._stash_frame()
@@ -1054,7 +1056,13 @@ class DetectionSession:
                 self.gen_count += 1
                 pv.update(basins=Bm, basins_um=p.min_um, basins_src=B, bgen=self.gen_count)
         B = pv["basins"]
-        cells = cd.cells_at(B, px, p, scale=2 ** p.skip)     # (milliseconds: any threshold or size above the floor)
+        # (milliseconds: any threshold or size above the floor. Those too dim at their brightest (min_peak) are shown in grey)
+        cells = cd.cells_at(B, px, replace(p, min_peak=0.0), scale=2 ** p.skip)
+        if p.min_peak > 0:
+            ok, rows = cells["strength"] >= p.min_peak, _per_cell(cells)
+            dim = {k: cells[k][~ok] for k in rows}
+            cells = {k: cells[k][ok] for k in rows}
+            cells["dim"] = self._st(dim)
         if self._superseded():                            # (outdated already: a low threshold's many cells are not sent)
             return
         with self.lock:
@@ -1068,15 +1076,23 @@ class DetectionSession:
                 self.cell_cache.popitem(last=False)
         self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(cells, n),
                               "params": {"channel": p.channel, "threshold": p.threshold, "min_um": p.min_um, "max_um": p.max_um,
-                                         "mode": p.mode}})
+                                         "mode": p.mode, "min_peak": p.min_peak}})
         self._tell()
 
+    def _st(self, cells):
+        """[[s, t, diameter um, strength, mean signal (if known)], ...] in the section's texture units."""
+        st = np.column_stack([(cells["u"] + 0.5) / self.W, (cells["v"] + 0.5) / self.H, cells["diameter_um"], cells["strength"]] +
+                             ([cells["mean_signal"]] if "mean_signal" in cells else []))
+        return np.round(st, 6).tolist()
+
     def _cells_message(self, cells, n):
-        """[[s, t, diameter um, strength, mean signal (if known)], ...] in the section's texture units, and their atlas positions (rounded)."""
+        """st: the cells (_st); atlas: their atlas positions; dim: a preview's cells left out for their peak (Params.min_peak), as st."""
         u, v = cells["u"] + 0.5, cells["v"] + 0.5
-        st = np.column_stack([u / self.W, v / self.H, cells["diameter_um"], cells["strength"]] + ([cells["mean_signal"]] if "mean_signal" in cells else []))
         atlas = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
-        return {"st": np.round(st, 6).tolist(), "atlas": np.round(atlas, 1).tolist()}
+        out = {"st": self._st(cells), "atlas": np.round(atlas, 1).tolist()}
+        if cells.get("dim"):
+            out["dim"] = cells["dim"]
+        return out
 
     def _outside(self, pv):
         """The black outside the section's outline, 1 of every OUTSIDE_STEP pixels of the decoded frame (bool): black in

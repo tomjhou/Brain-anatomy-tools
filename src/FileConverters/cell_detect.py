@@ -15,7 +15,7 @@ How a cell is found, in the frame decoded at full size (0.65 um/px for G3) or ha
      between them, as a watershed parts them; densely labelled regions are mostly touching cells.
   3. a peak's pixels whose signal is above `threshold` (the channel's own units, e.g. 0..65535 for 16 bits) are its cell
      (cells_at), kept when its size, as the diameter of a circle of the same area, is between min_um and max_um: smaller
-     ones are speckles, larger ones blood vessels or bright tissue.
+     ones are speckles, larger ones blood vessels or bright tissue; and when its brightest pixel reaches min_peak.
 
 Step 2 is done with the peaks of a BASE_MIN_UM (5 um) smallest cell, whatever the size asked for; a larger smallest
 cell then regroups those peaks' pixels to its own peaks (regroup: each base peak's pixels to the nearest), so lumps
@@ -54,6 +54,8 @@ class Params:
     channel: int = 1            # which channel (0-based)
     skip: int = 0               # 0: full size, 1: half size (the decoder skips the finest 2**skip)
     threshold: float = 5000.0   # signal (brightness above the surroundings, channel units) a cell pixel must exceed
+    min_peak: float = 0.0       # the signal a cell's brightest pixel must reach (0: no such limit): with a threshold low enough to
+                                # take in a cell's dim parts, what tells it from evenly dim tissue
     min_um: float = 6.0         # smallest cell kept (diameter of a circle of the same area, um)
     max_um: float = 30.0        # largest cell kept
     background_um: float = 40.0 # the surroundings: rolling-ball (opening) disk this wide (um); wider than the largest cell
@@ -350,7 +352,7 @@ def cells_at(B, px_um, p, img=None, scale=1.0):
     cnt = np.bincount(b, minlength=n).astype(np.float64)
     min_area = math.pi * (p.min_um / px_um / 2) ** 2
     max_area = math.pi * (p.max_um / px_um / 2) ** 2
-    keep = np.flatnonzero((cnt >= min_area) & (cnt <= max_area) & (cnt > 0))
+    keep = np.flatnonzero((cnt >= min_area) & (cnt <= max_area) & (cnt > 0) & (peak_s >= p.min_peak))
     nch = 0 if img is None else (1 if img.ndim == 2 else img.shape[2])
     if not len(keep):
         out = {k: np.zeros(0) for k in ("u", "v", "diameter_um", "area_um2", "strength", "mean_signal")}

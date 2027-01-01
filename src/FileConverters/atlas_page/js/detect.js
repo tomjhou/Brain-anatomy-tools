@@ -15,7 +15,7 @@ import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPictur
 import { soleShownChannel } from './channels.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
-const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, fill_um: 0, mode: 'nuclear' };
+const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, fill_um: 0, min_peak: 0, mode: 'nuclear' };
 // Detection modes (cell_detect Params.mode): nuclear and both need a cell's pixels connected above the threshold (two blobs
 // with a dark gap between are two cells); cytoplasmic does not (a cell body labelled around an unlabelled nucleus comes in
 // pieces). Choosing one sets its cell diameters, which can then be changed.
@@ -74,7 +74,11 @@ const SQ = 1000;
 let thrLo = 1000, thrHi = 20000, thrStep = 50;
 const thrToSlider = v => Math.round(SQ * Math.sqrt(Math.min(1, Math.max(0, (v - thrLo) / (thrHi - thrLo)))));
 const thrFromSlider = k => Math.min(thrHi, thrLo + Math.round((thrHi - thrLo) * (k / SQ) ** 2 / thrStep) * thrStep);
+// the minimum peak's slider: the same, from 0 (off)
+const pkToSlider = v => Math.round(SQ * Math.sqrt(Math.min(1, Math.max(0, v / thrHi))));
+const pkFromSlider = k => Math.min(thrHi, Math.round(thrHi * (k / SQ) ** 2 / thrStep) * thrStep);
 function fillControls() {
+  $('dPk').value = pkToSlider(params.min_peak); $('dPkN').value = params.min_peak;
   $('dThr').value = thrToSlider(params.threshold); $('dThrN').value = params.threshold;
   $('dMode').value = modeOf(params);
   $('dMin').value = params.min_um; $('dMax').value = params.max_um;
@@ -112,6 +116,13 @@ $('dThr').addEventListener('input', () => {
 });
 $('dThr').addEventListener('change', () => { clearTimeout(thrTimer); thrTimer = null; setParam('threshold', thrFromSlider(+$('dThr').value)); });
 $('dThrN').addEventListener('change', () => setParam('threshold', +$('dThrN').value));
+let pkTimer = null;
+$('dPk').addEventListener('input', () => {
+  $('dPkN').value = pkFromSlider(+$('dPk').value);
+  if (!pkTimer) pkTimer = setTimeout(() => { pkTimer = null; setParam('min_peak', pkFromSlider(+$('dPk').value)); }, 100);
+});
+$('dPk').addEventListener('change', () => { clearTimeout(pkTimer); pkTimer = null; setParam('min_peak', pkFromSlider(+$('dPk').value)); });
+$('dPkN').addEventListener('change', () => setParam('min_peak', Math.max(0, +$('dPkN').value)));
 $('dMode').addEventListener('change', () => {
   const mode = modeOf({ mode: $('dMode').value });
   Object.assign(params, { mode }, MODES[mode]);
@@ -182,10 +193,10 @@ for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener
 $('dShowFill').addEventListener('change', () => drawCut());
 $('dSignal').addEventListener('change', () => { showSignalKey(); pictureChanged(); drawCut(); });
 // settings the server would treat as the same (its threshold no lower than the floor)
-const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'fill_um', 'mode'];
+const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'fill_um', 'min_peak', 'mode'];
 function sameParams(a, b) {
   const thr = x => Math.max(minThreshold(), +x.threshold);
-  return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : k === 'mode' ? modeOf(a) === modeOf(b) : +a[k] === +b[k]);
+  return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : k === 'mode' ? modeOf(a) === modeOf(b) : +(a[k] ?? DEFAULTS[k]) === +(b[k] ?? DEFAULTS[k]));
 }
 // ---- markers: C's picker (each marker's own settings), D's rows (name, colour, symbol, shown, delete) ----------------
 async function markerOp(body) {
@@ -532,7 +543,7 @@ function show(st) {
   else if (pv.error) { pvs.textContent = pv.error; pvs.className = 'astatus bad'; }
   else if (pv.cells !== null) {
     const label = sections.get(pv.id)?.label || pv.id;
-    pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells`;
+    pvs.textContent = `Section ${label.split(':')[0]}: ${fmtN(pv.cells)} cells` + (pv.dim ? ` (and ${fmtN(pv.dim)} under the minimum peak, in grey)` : '');
   }
   showSignalKey();
   // the slider's bottom: lowestThreshold (finer steps once a frame shows 12-bit values)
@@ -561,7 +572,7 @@ function show(st) {
   }
   if (pv.levels && pv.levels.signal_max) {
     const top = Math.max(1000, Math.ceil(pv.levels.signal_max / 500) * 500);
-    if (thrHi !== top) { thrHi = top; $('dThr').value = thrToSlider(params.threshold); }
+    if (thrHi !== top) { thrHi = top; $('dThr').value = thrToSlider(params.threshold); $('dPk').value = pkToSlider(params.min_peak); }
     // a stack of fewer bits (Leica: 12-bit values in 16) with a threshold beyond its slider (the default 5000, or one
     // brought from a 16-bit stack): scaled down as the floor was (5000 -> 312), within the slider; then previewed again
     if (st.min_threshold < 1000 && params.threshold > top) {
@@ -634,7 +645,7 @@ export function onDetectEvent(msg) {
     if (msg.preview && !pvActive) return;     // (an answer that arrived after the preview was turned off)
     const q = msg.params;                     // (an answer for settings the slider has already left: not drawn)
     if (msg.preview && q && (q.threshold !== params.threshold || q.channel !== params.channel ||
-                             q.min_um !== params.min_um || q.max_um !== params.max_um || modeOf(q) !== modeOf(params))) return;
+                             q.min_um !== params.min_um || q.max_um !== params.max_um || q.min_peak !== params.min_peak || modeOf(q) !== modeOf(params))) return;
     (msg.preview ? pvCells : keptOf(msg.marker || 'm1')).set(String(msg.id), msg.cells);
     if (!msg.preview) showSectionKept();
     if (!msg.preview && msg.edit !== 'move' && String(msg.id) === String(state.selected)) forgetCellSelection(msg.marker || 'm1');
@@ -1153,6 +1164,7 @@ export function drawDetectLayer(ctx, s, v) {
     const c = keptOf(m.id).get(id);
     if (c && c.st.length) sets.push([c.st, m.color, symbolOf(m)]);
   }
+  if (pvc && pvc.dim) sets.push([pvc.dim, '#a8a8a8', 'OpenCircle', true]);          // (under the minimum peak: not cells)
   if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066', 'OpenCircle', true]);   // (true: at the size found, see below)
   if (sets.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
@@ -1171,8 +1183,8 @@ export function drawDetectLayer(ctx, s, v) {
       ctx.stroke();
     }
     // (the preview cell under the pointer: a white ring; its size in the label beside the pointer, pvHoverAt)
-    if (pvc && pvHover >= 0 && pvc.st[pvHover]) {
-      const [cs, ct, d] = pvc.st[pvHover];
+    if (pvc && pvHover >= 0 && pvOne(pvc, pvHover)) {
+      const [cs, ct, d] = pvOne(pvc, pvHover);
       ctx.beginPath(); ctx.ellipse(cs, ct, Math.max(d / 2 / us, pxS), Math.max(d / 2 / ut, pxT), 0, 0, 2 * Math.PI);
       ctx.lineWidth = 3 / (v.k * Math.sqrt(det)); ctx.strokeStyle = '#ffffff'; ctx.stroke();
     }
@@ -1299,18 +1311,19 @@ function askValue() {
 // The preview cell under the pointer (its circle as drawn, at least PV_HIT_PX across): ringed white, and a label beside
 // the pointer with its size and brightness, to set the size limits and the threshold by
 const PV_HIT_PX = 5;
-let pvHover = -1;
+let pvHover = -1;                     // (its place among the preview's cells, those under the minimum peak after them: pvOne)
+const pvOne = (c, i) => c.st[i] || (c.dim && c.dim[i - c.st.length]);
 const pvTip = document.createElement('div');
 pvTip.id = 'pvCellTip'; pvTip.hidden = true;
 document.body.appendChild(pvTip);
 function pvCellAt(e) {
   const id = state.selected, s = id !== null && sections.get(id), c = pvActive && s && pvCells.get(id);
-  if (!c || !c.st.length) return -1;
+  if (!c || !pvOne(c, 0)) return -1;
   const T = displayTransform(s, id), [ps, pt] = texAt(e, T), [us, ut] = sectionUm(s), v = viewNow();
   const minR = PV_HIT_PX * us / (v.k * Math.hypot(T[0], T[1]));
   let best = -1, bd = Infinity;
-  for (let i = 0; i < c.st.length; i++) {
-    const dx = (ps - c.st[i][0]) * us, dy = (pt - c.st[i][1]) * ut, q = dx * dx + dy * dy, r = Math.max(c.st[i][2] / 2, minR);
+  for (let i = 0, one; (one = pvOne(c, i)); i++) {
+    const dx = (ps - one[0]) * us, dy = (pt - one[1]) * ut, q = dx * dx + dy * dy, r = Math.max(one[2] / 2, minR);
     if (q <= r * r && q < bd) { bd = q; best = i; }
   }
   return best;
@@ -1319,9 +1332,9 @@ function pvHoverAt(e) {                            // (e null: none)
   const i = e ? pvCellAt(e) : -1;
   if (i !== pvHover) { pvHover = i; drawCut(); }
   if (i < 0) { pvTip.hidden = true; return; }
-  const [, , d, peak, mean] = pvCells.get(state.selected).st[i];
+  const c = pvCells.get(state.selected), [, , d, peak, mean] = pvOne(c, i);
   const big = d > params.max_um ? ' (over the largest)' : d < params.min_um ? ' (under the smallest)' : '';
-  pvTip.textContent = `Ø ${d.toFixed(1)} µm${big}` + (peak != null ? ` · above surround: peak ${fmtN(Math.round(peak))}` +
+  pvTip.textContent = `Ø ${d.toFixed(1)} µm${big}` + (peak != null ? ` · above surround: peak ${fmtN(Math.round(peak))}${i >= c.st.length ? ' (under the minimum)' : ''}` +
     (mean != null ? `, average ${fmtN(Math.round(mean))}` : '') : '');
   pvTip.hidden = false;
   const w = pvTip.offsetWidth, x = e.clientX + 14;               // (left of the pointer where it would run off the window)

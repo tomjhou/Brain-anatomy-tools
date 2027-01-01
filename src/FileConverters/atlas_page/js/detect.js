@@ -665,7 +665,7 @@ export function onDetectEvent(msg) {
     if (!msg.preview) showSectionKept();
     if (!msg.preview && msg.edit !== 'move' && String(msg.id) === String(state.selected)) forgetCellSelection(msg.marker || 'm1');
     if (msg.preview) for (const k of [...pvCells.keys()]) if (k !== String(msg.id)) pvCells.delete(k);
-    redrawSoon(String(msg.id) === state.selected);
+    redrawSoon(state.sagittal || String(msg.id) === state.selected);
   } else if (msg.kind === 'detect_clear') {            // (a run starts: the sections it reuses keep their cells)
     const keep = new Set((msg.keep || []).map(String)), kc = keptOf(msg.marker || 'm1');
     for (const k of [...kc.keys()]) if (!keep.has(k)) kc.delete(k);
@@ -1198,6 +1198,43 @@ function askOutlines(id, base, settings, [x0, y0, x1, y1], W, H) {
     .finally(() => { outlineBusy = false; drawCut(); });
 }
 
+// The sagittal view (sagittal.js): one ribbon's cells, those kept whose middles are in its strip, of the shown markers. ctx: in
+// the view's own um (z, y), cut to the ribbon; T: the section's picture (s, t) -> there; off = [per s, per t, at 0]: how far
+// left-right a place of the picture is from the cut, um; half: the ribbon's half width; ys: the heights in view; k: screen
+// pixels per um. Zoomed out, where the symbols would be too small to tell apart, each cell is a dot.
+const RIBBON_DOT_PX = 1.25, RIBBON_SYMBOL_PX = 3.5;              // (radii on the screen: of a dot at least; from which symbols are drawn)
+export function drawRibbonCells(ctx, id, s, T, off, half, ys, k) {
+  const sets = [];
+  for (const l of loaded) if (l.show && !l.pending && l.bySection && l.bySection[id]) sets.push([l.bySection[id], l.css, 'OpenCircle']);
+  for (const m of markerList()) {
+    const c = !isHidden(m.id) && keptOf(m.id).get(String(id));
+    if (c && c.st.length) sets.push([c.st, m.color, symbolOf(m)]);
+  }
+  if (!sets.length) return;
+  const um = Math.hypot(off[0], T[1]) / sectionUm(s)[0];         // (the atlas's um per um of the section)
+  const least = cell2dUm / 2 * um, dots = least * k < RIBBON_SYMBOL_PX, minR = Math.max(least, RIBBON_DOT_PX / k);
+  ctx.save();
+  ctx.lineWidth = 1.5 / k;
+  for (const [st, color, sym] of sets) {
+    ctx.beginPath();
+    for (let i = 0; i < st.length; i++) {
+      const c = st[i], cs = c[0], ct = c[1];
+      if (Math.abs(off[0] * cs + off[1] * ct + off[2]) > half) continue;
+      const r = Math.max(c[2] / 2 * um, minR), y = T[1] * cs + T[3] * ct + T[5];
+      if (y < ys[0] - r || y > ys[1] + r) continue;
+      const x = T[0] * cs + T[2] * ct + T[4];
+      if (dots) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 2 * Math.PI); } else symbolPath(ctx, sym, x, y, r, r);
+    }
+    ctx.fillStyle = ctx.strokeStyle = color;
+    if (dots) ctx.fill();
+    else {
+      if (FILLED.has(sym)) { ctx.globalAlpha = 0.55; ctx.fill(); ctx.globalAlpha = 1; }
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = channelOnly() || $('dSignal').checked;
@@ -1517,6 +1554,7 @@ for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () 
 
 // ---- D's Add: points placed by hand ---------------------------------------------------------------------------------
 function setAdding(mid) {
+  if (mid !== null && state.sagittal) $('viewCoronal').click();       // (points are placed on a section)
   addingTo = mid;
   if (mid !== null && isHidden(mid)) {    // (adding to a hidden marker: it is shown, so the points can be seen)
     hiddenMarkers.delete(mid); rebuildPoints();

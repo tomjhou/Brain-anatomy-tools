@@ -582,8 +582,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   middle line being the cut; atlas borders are the true sagittal plane's (gpucut.drawGpuPlane), so they fit a ribbon only at
   that line. Width: #sagWidth, a share of the median section spacing (a missing section stays a wide gap). No blending between
   sections (user's choice). #sagSlider replaces #secSlider (25 um steps, labelled from detect_session's MIDLINE_UM); arrows /
-  PgUp / PgDn / the bar's ◄ ► move the cut; a click on a ribbon selects its section; view only (nothing is edited). C, D or
-  leveling opened go back to Coronal. Drawn from the 3D view's pictures (TEXTURE_MAX_PX); zoomed in, `ribbons.js` + `ribbon_tiles.py` add
+  PgUp / PgDn / the bar's ◄ ► move the cut; a click on a ribbon selects its section; view only (nothing is edited). C or
+  leveling opened go back to Coronal; D stays open (which markers show; its Add goes back to Coronal). The shown markers' kept cells
+  are drawn in the ribbons (detect.js drawRibbonCells, 2027-01-01): those whose middles are in the strip, dots until the symbols are
+  large enough; every cell is looked at each time (300 000: about 5 ms), so nothing is sorted or cached. Drawn from the 3D view's pictures (TEXTURE_MAX_PX); zoomed in, `ribbons.js` + `ribbon_tiles.py` add
   the JPX's own frames (only where frame_tiles runs): the page posts the bands in view at the screen's level once it rests, zoomed in 1.8x or more
   (/ribbon/want, those with nothing sharp yet first, then middle first, replacing the list before), the server decodes 3 frames at a time, keeps a band around the cut
   (MARGIN_UM; at most 6 GB in all, or a quarter of the free memory) and says ribbon_ready; Step 5's JPX has no packet index, so each frame is read whole; a band is shrunk from a finer one in hand where

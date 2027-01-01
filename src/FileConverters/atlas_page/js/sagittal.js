@@ -7,16 +7,20 @@
 //   WITHIN a ribbon, across is left-right instead (atlas x, as the coronal view shows it), at the same scale; its middle line
 //   is the cut itself, where the atlas's borders (cut along the sagittal plane) belong to it exactly.
 //
+// The shown markers' kept cells are drawn in the ribbons, each where it is on the section's picture (detect.js drawRibbonCells).
+// D stays open here, to show and hide markers; cells are edited in the coronal view.
+//
 // The sections stay as the registration places them (nothing is edited here). The section bar's slider is the cut's place,
 // smooth; the 3D view shows the plane, with the atlas's borders on it.
 import * as THREE from 'three';
-import { $, state, cellsMode, levelOpen } from './state.js';
+import { $, state, levelOpen } from './state.js';
 import { scene, sections, sliderSteps, brainBox, applyVisibility, updateSectionBar, select, draw, isAnchorId } from './scene3d.js';
 import { gpu, drawGpuPlane, regionAtlas, placeGpuBorders, hideGpuCut } from './gpucut.js';
 import { drawCut, refreshCut, layout, showWhere } from './view2d.js';
 import { setScaleBar } from './scalebar.js';
 import { outlineDark } from './tone.js';
 import { hasFrameTiles } from './tiles.js';
+import { drawRibbonCells, stopAdding, forgetCellSelection } from './detect.js';
 import { ribbonLevel, overviewLevel, drawRibbonTiles, wantRibbons, newDrawing } from './ribbons.js';
 
 const MIDLINE = 5700;                            // (um: as detect_session.MIDLINE_UM; atlas x above it is the left hemisphere)
@@ -34,7 +38,8 @@ export function setSagittal(on) {
   if (on === state.sagittal) return;
   if (on) {                                      // (finding cells and leveling work on the coronal picture: closed)
     if (levelOpen()) $('lcClose').click();
-    $('detectBox').open = $('cellsBox').open = false;
+    $('detectBox').open = false;
+    stopAdding(); forgetCellSelection();         // (D stays open: which markers show)
   }
   state.sagittal = on;
   document.body.classList.toggle('sagittal', on);
@@ -59,8 +64,8 @@ $('viewCoronal').addEventListener('click', () => {
   if (ids.length) select(ids[ids.length >> 1], true);
 });
 $('viewSagittal').addEventListener('click', () => setSagittal(true));
-// (C, D or leveling opened: back to the sections, which they work on)
-for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () => { if (state.sagittal && cellsMode()) setSagittal(false); });
+// (C or leveling opened: back to the sections, which they work on. D: its cells show in the ribbons too)
+$('detectBox').addEventListener('toggle', () => { if (state.sagittal && $('detectBox').open) setSagittal(false); });
 $('levelBtn').addEventListener('click', () => setTimeout(() => { if (state.sagittal && levelOpen()) setSagittal(false); }, 0));
 
 // ---- the cut's place
@@ -214,6 +219,10 @@ function paint() {
                     missing: drawRibbonTiles(ctx, r.id, r.s, level, part, [0.5 / (view.k * dpr * Math.hypot(...a)), 0.5 / (view.k * dpr * Math.hypot(...b))]) });
     }
     ctx.restore();
+    ctx.save();
+    trace(r, y0, y1); ctx.clip();
+    drawRibbonCells(ctx, r.id, r.s, T, [a[0], b[0], o[0] - x], r.half, [top, bottom], view.k);
+    ctx.restore();
   }
   // (those with little or nothing sharp yet first, then those that lack an edge, after a pan up or down; the middle of the view first)
   const bare = p => p.missing.share > 0.5 ? 0 : 1;
@@ -232,7 +241,8 @@ function paint() {
   const s = sections.get(state.selected);
   $('twodName').textContent = `Sagittal: ${cutText()}` + (s ? `   (section ${s.label} framed)` : '');
   setScaleBar($('scale2d'), 1 / view.k);
-  const t = 'Click a ribbon to select its section · drag pans · wheel zooms · arrows move the cut 25 µm (Shift: 250)';
+  const t = ($('cellsBox').open ? 'Cells are edited in the coronal view · ' : '') +
+    'Click a ribbon to select its section · drag pans · wheel zooms · arrows move the cut 25 µm (Shift: 250)';
   if ($('status2d').textContent !== t) $('status2d').textContent = $('status2d').title = t;
 }
 export function unfitSagittal() { view.fitted = false; }

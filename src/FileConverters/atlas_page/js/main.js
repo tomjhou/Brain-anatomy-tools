@@ -48,7 +48,7 @@ function cellsPanelToggled(box, other) {
     $('alignBox').open = false;                    // (C and D edit cells, not the alignment: B, and leveling, close)
     if (levelOpen()) $('lcClose').click();
     if (fillBeforeCells === null) { fillBeforeCells = $('fill').checked; setFill(false); }
-    if (state.selected === null) {
+    if (state.selected === null && !state.sagittal) {
       const ids = sliderSteps().filter(id => sections.has(id));             // (in stack order; those that are in)
       if (ids.length) select(ids[Math.floor((ids.length - 1) / 2)], true);
     }

@@ -673,8 +673,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   second; its status shows "Finding…" only after 0.3 s). Outdated work stops: prepare_basins(should_stop=) raises
   Stopped when a newer request waits, an outdated answer is not sent, and the page drops answers whose `params` are not
   its current ones (and states older than one it has shown: each state carries seq + boot, as a request's "busy" reply can
-  arrive after the worker's own "done") and redraws once per frame; the run is read -> decode -> FINDERS find
-  threads. Kept cells: `results` + `result_params` (id -> Params.as_dict). op keep (no longer a button in Step 6, since 2026-12-06) stores
+  arrive after the worker's own "done") and redraws once per frame; the run is detect_pool.FindPool's helper processes, a whole section each
+  (pool_size: cores // 2, and memory), same cells as in threads; frozen .exe, little memory or a dead helper: _run_here's read -> decode ->
+  FINDERS find threads. Kept cells: `results` + `result_params` (id -> Params.as_dict). op keep (no longer a button in Step 6, since 2026-12-06) stores
   the preview's cells as shown (pv cells_p, cells_at with img for channel means, atlas). A run keeps the sections whose
   result_params equal its own and finds only the rest (run.reused; detect_clear carries `keep`); sections kept with other
   settings are dropped. The page warns when kept sections mix settings (results.by_params, #dMixed). Caches: `frames`

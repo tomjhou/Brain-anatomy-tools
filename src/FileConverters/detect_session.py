@@ -52,8 +52,9 @@ and surroundings, its peaks and their pixels (cell_detect.prepare_basins) once, 
 regroups them to its own peaks in about 2 s, cd.regroup; a smaller one is its own base), for thresholds
 down to the one that FLOOR_TISSUE_PCT % of the tissue's pixels pass (lower than any real cell's), or to the one asked
 for if lower still; a threshold or size change then takes milliseconds (cells_at). A threshold below that floor prepares
-again. The run reads, decodes and finds in three threads, a section in each, so it goes at the pace of
-the slowest step rather than their sum (FINDERS sections are searched at once: that step is the slowest).
+again. The run finds the cells of several sections at once, each in a helper process (detect_pool: as many as the cores and the free
+memory allow, pool_size). Where those can't be used it reads, decodes and finds in threads, a section in each, so it goes at the pace
+of the slowest step rather than their sum (FINDERS sections are searched at once: that step is the slowest).
 """
 import copy
 import csv
@@ -103,7 +104,11 @@ FRAME_CACHE_RESERVE = 0.10
 FRAME_CACHE_RESERVE_MIN = 4.0e9
 FRAME_CACHE_UNKNOWN = 4       # (the most kept when free memory cannot be told)
 CELL_CACHE_MAX = 64           # (section, settings) -> cells: a section shown again with the same settings has them at once
-FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
+FINDERS = 2                  # sections being searched at once in a run without helper processes (each holds its decoded frame: 1.1 GB at full size for G3)
+HELPER_THREADS = 2           # cores for each helper process of a run (most of its work is on one: pool_size)
+HELPER_FRAMES = 3.0          # the most memory one takes: this many decoded frames, and HELPER_BASE bytes (measured on G3: 4.3 GB with a
+HELPER_BASE = 1.5e9          # 1.1 GB frame, 1.9 GB with a quarter of it)
+POOL_SPEEDUP = 0.11          # how much faster a run goes with helpers than FINDERS threads: 1 + this for each helper over one (measured: 8: 1.7, 10: 2.0)
 REMEMBER_DELAY_S = 1.0       # the markers' settings are written this long after the last change
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
@@ -182,6 +187,7 @@ class DetectionSession:
         self.lock = threading.RLock()
         self.closed = False                    # (the view was closed: close())
         sia.registration_listeners.append(self._new_registration)
+        self.pace = {}                         # size (skip) -> seconds per section of the last run with helper processes
         self.times = {0: {}, 1: {}}            # measured seconds per section: read / decode / find
         # preview
         self.pv = {"id": None, "skip": None, "img": None, "key_sig": None, "sig": None, "key_pk": None, "peaks": None,
@@ -330,6 +336,11 @@ class DetectionSession:
             d["read"] = reads[0]
         n = len(self.order)
         pace = max(d["read"], d["decode"], d["find"] / FINDERS)
+        helpers = self.pool_size(skip)
+        if self.pace.get(skip):                 # (measured by a run)
+            pace = self.pace[skip]
+        elif helpers > 1:
+            pace = max(d["read"], d["find"] / FINDERS / (1 + POOL_SPEEDUP * (helpers - 1)))
         return round(n * pace + d["read"] + d["decode"] + d["find"])
 
     def state(self):
@@ -1642,7 +1653,129 @@ class DetectionSession:
         threading.Thread(target=self._run, args=(p, todo, mid), daemon=True, name="detect-run").start()
         self._tell()
 
+    def pool_size(self, skip, n=None):
+        """How many helper processes a run of n sections may use: HELPER_THREADS cores each, and what fits in the free memory, leaving
+        the preview's reserve (_trim_frames). 1 or less: none."""
+        import sys
+        import neuroinfo_stack as ns
+        if getattr(sys, "frozen", False):
+            return 0
+        k = min((os.cpu_count() or 1) // HELPER_THREADS, len(self.order) if n is None else n)
+        avail, total = ns.available_memory(), ns.total_memory()
+        if avail is None:
+            return min(k, 2)
+        st = self.stack
+        frame = st.canvas_w * st.canvas_h * max(1, int(st.channels)) * (2 if st.bit_depth > 8 else 1) / 4 ** skip
+        reserve = max(FRAME_CACHE_RESERVE_MIN, FRAME_CACHE_RESERVE * total) if total else FRAME_CACHE_RESERVE_MIN
+        with self.lock:                         # (the preview's decoded frames go when a run starts: clear_frames)
+            kept = sum(f["img"].nbytes for f in self.frames.values() if f.get("img") is not None)
+        return min(k, int((avail + kept - reserve) // (HELPER_FRAMES * frame + HELPER_BASE)))
+
     def _run(self, p, todo, mid):
+        """(worker) The run: in helper processes, and what they could not do (or all, without them) in this one."""
+        errors, failed = [], False
+        try:
+            left = self._run_helpers(p, todo, mid, errors)
+            if left and not self.cancel_flag.is_set():
+                self._run_here(p, left, mid, errors)
+        except Exception as e:                  # (never left as running: the page would wait for it for good)
+            failed = True
+            with self.lock:
+                self.run["error"] = f"The run stopped: {type(e).__name__}: {e}"
+            raise
+        finally:
+            with self.lock:
+                self.run.update(running=False, finished=not failed and not self.cancel_flag.is_set(), eta=None)
+            self._tell()
+
+    def _run_helpers(self, p, todo, mid, errors):
+        """The sections' cells found in helper processes (detect_pool). Returns the sections still to do: all of them if there can be no
+        helpers, those under way if the helpers die, and those a helper had too little memory for."""
+        workers = self.pool_size(p.skip, len(todo))
+        if workers < 2:
+            return todo
+        try:
+            import detect_pool
+            pool = detect_pool.FindPool(workers, HELPER_THREADS)
+        except Exception as e:
+            print(f"Finding cells in this process ({type(e).__name__}: {e})", flush=True)
+            return todo
+        from concurrent.futures import FIRST_COMPLETED, wait
+        from concurrent.futures.process import BrokenProcessPool
+        started, going, rest, left, done = time.time(), {}, list(todo), [], 0
+        try:
+            while (rest or going) and not self.cancel_flag.is_set():
+                # (one more than there are helpers: read already when one of them is free)
+                if rest and len(going) <= workers:
+                    sid = rest.pop(0)
+                    try:
+                        stream, _ = cd.read_stream(self.jpx, self.boxes[self.sections[sid][0].frame], p.skip)
+                        going[pool.submit(stream, p.as_dict(), self.px)] = sid
+                        del stream
+                    except BrokenProcessPool:
+                        left.append(sid)
+                        raise
+                    except Exception as e:
+                        self._section_done(mid, sid, errors, e)
+                    ready = wait(going, timeout=0).done if going else ()
+                else:
+                    ready = wait(going, timeout=0.2, return_when=FIRST_COMPLETED).done
+                for f in ready:
+                    sid = going.pop(f)
+                    try:
+                        cells = f.result()[0]
+                    except BrokenProcessPool:
+                        left.append(sid)
+                        raise
+                    except MemoryError:
+                        left.append(sid)                  # (again by itself, with more memory free)
+                        continue
+                    except Exception as e:
+                        self._section_done(mid, sid, errors, e)
+                        continue
+                    done += 1
+                    try:
+                        self._section_found(p, mid, sid, cells)
+                        self._section_done(mid, sid, errors)
+                    except Exception as e:
+                        self._section_done(mid, sid, errors, e)
+            if done >= workers and not left and not self.cancel_flag.is_set():
+                self.pace[p.skip] = (time.time() - started) / done
+        except BrokenProcessPool as e:
+            if not self.cancel_flag.is_set():
+                print(f"A helper process ended ({e}): the other sections are searched in this process", flush=True)
+            left += list(going.values()) + rest
+        finally:
+            pool.close(cancel=self.cancel_flag.is_set() or bool(left))
+        return sorted(left, key=todo.index)
+
+    def _section_found(self, p, mid, sid, cells):
+        """A section's cells from the run: placed in the atlas, kept, and told to the page."""
+        n = self.sections[sid][1]
+        u, v = cells["u"] + 0.5, cells["v"] + 0.5
+        cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
+        with self.lock:
+            if mid in self.results:               # (not if the marker was deleted meanwhile)
+                self.results[mid][sid] = cells
+                self.unsaved = self.unexported = True      # (also after a save while it runs)
+                self.change_gen += 1
+                self._forget_cell_edits(mid, sid)
+                self.result_params[mid][sid] = p.as_dict()
+        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
+                              "cells": self._cells_message(cells, n)})
+
+    def _section_done(self, mid, sid, errors, err=None):
+        sec, n = self.sections[sid]
+        with self.lock:
+            if err is not None:
+                errors.append(f"section {n} ({sec.name}): {err}")
+            self.run["done"] += 1
+            self.run["cells"] = int(sum(len(r["u"]) for r in self.results.get(mid, {}).values()))
+            self.run["error"] = (f"{len(errors)} section(s) failed; first: {errors[0]}" if errors else "")
+        self._tell()
+
+    def _run_here(self, p, todo, mid, errors):
+        """The run in this process's threads: where helper processes can't be used, or failed."""
         q_read, q_dec = queue.Queue(maxsize=1), queue.Queue(maxsize=1)
         stop = object()
         timing = {"read": [], "decode": [], "find": []}
@@ -1680,7 +1813,6 @@ class DetectionSession:
                 q_dec.put(stop)
 
         px = self.px * 2 ** p.skip
-        errors = []
 
         def finder():
             while True:
@@ -1690,37 +1822,20 @@ class DetectionSession:
                 if self.cancel_flag.is_set():
                     continue                              # (let the other threads finish their item and stop)
                 sid, img, err = item
-                sec, n = self.sections[sid]
                 if err is None:
                     try:
                         t = time.time()
                         sig = cd.signal_image(cd.channel_of(img, p.channel), px, p)
                         cells = cd.find_cells(sig, px, p, img=img, scale=2 ** p.skip)
                         del sig
-                        u, v = cells["u"] + 0.5, cells["v"] + 0.5
-                        cells["atlas"] = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
                         timing["find"].append(time.time() - t)
-                        with self.lock:
-                            if mid in self.results:               # (not if the marker was deleted meanwhile)
-                                self.results[mid][sid] = cells
-                                self.unsaved = self.unexported = True      # (also after a save while it runs)
-                                self.change_gen += 1
-                                self._forget_cell_edits(mid, sid)
-                                self.result_params[mid][sid] = p.as_dict()
-                        self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": False, "marker": mid,
-                                              "cells": self._cells_message(cells, n)})
+                        self._section_found(p, mid, sid, cells)
                     except MemoryError:
                         err = MemoryError("not enough memory")
                     except Exception as e:
                         err = e
                 del img
-                with self.lock:
-                    if err is not None:
-                        errors.append(f"section {sec.label or n}: {err}")
-                    self.run["done"] += 1
-                    self.run["cells"] = int(sum(len(r["u"]) for r in self.results.get(mid, {}).values()))
-                    self.run["error"] = (f"{len(errors)} section(s) failed; first: {errors[0]}" if errors else "")
-                self._tell()
+                self._section_done(mid, sid, errors, err)
 
         # read -> decode -> find: one thread each for reading and decoding (the decoder uses every core itself), FINDERS
         # for finding (it uses one core for much of its work); each passes on one section at a time
@@ -1735,8 +1850,6 @@ class DetectionSession:
             for k in ("read", "decode", "find"):
                 if timing[k]:
                     self.times[p.skip][k] = float(np.median(timing[k]))
-            self.run.update(running=False, finished=not self.cancel_flag.is_set(), eta=None)
-        self._tell()
 
     # ---- export: NeuroInfo's _points.csv -------------------------------------------------------------------------------
     def _export_groups(self, reg, skip=()):

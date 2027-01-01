@@ -1393,14 +1393,19 @@ def ok_to_leave_edits(root, sia, discard=None, transforms=True, cells=True):
         icon="warning", default=messagebox.NO, parent=root)
 
 
+def close_parts(sia):
+    """Step 6 closes: cell detection (a run stops, its memory goes) and the sharp tiles' reader end."""
+    for part in ("detector", "frame_tiles"):
+        obj = getattr(sia, part, None)
+        if obj is not None:
+            obj.close()
+
+
 def close_atlas_view(app):
     state = getattr(app, "atlas", None)
     if state and state.get("sia") is not None:
         flush_edits(state["sia"])
-        for part in ("detector", "frame_tiles"):
-            obj = getattr(state["sia"], part, None)
-            if obj is not None:
-                obj.close()
+        close_parts(state["sia"])
         state["sia"].view.stop()
     app.atlas = None
 
@@ -1897,10 +1902,11 @@ class StandaloneAtlasView:
         self.sia.on_close_request = lambda: self.put("call", self.close_from_page)
         if self.boxes:                  # (cell detection searches the JPX's own frames: only here, where they are what is shown)
             import detect_session
-            self.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
-            self.detector.ask_save = self.ask_save_from_page
+            # (on sia, as in _start_detection: Save as, the closing questions and close_parts look for them there)
+            self.sia.detector = detect_session.DetectionSession(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
+            self.sia.detector.ask_save = self.ask_save_from_page
             import frame_tiles          # (the 2D view sharpening as it zooms in: the frames read on demand)
-            self.frame_tiles = frame_tiles.FrameTiles(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
+            self.sia.frame_tiles = frame_tiles.FrameTiles(self.sia, [b for b in self.boxes if b.kind == b"jp2c"])
         problems = self.sia.mismatch()
         if abs(px - stack.pixel_um) > 1e-6:
             problems.append(f"{source} says {px} um per pixel, the JPX {stack.pixel_um}")
@@ -1949,7 +1955,7 @@ class StandaloneAtlasView:
                         import channel_levels
                         channel_levels.ChannelLevels(sia, remembered_levels(stack.jpx_path, pv[0].shape[2])
                                                      or auto_levels(pv[0], 2 ** stack.bit_depth - 1),
-                                                     tiles_of=lambda: getattr(self, "frame_tiles", None))
+                                                     tiles_of=lambda: getattr(sia, "frame_tiles", None))
                     sia.previews[sec.frame] = pv
                     sia.frame_previews.add(sec.frame)
                     sia.add([sec])
@@ -2045,6 +2051,7 @@ class StandaloneAtlasView:
         except Exception:
             pass
         if self.sia is not None:
+            close_parts(self.sia)
             self.sia.view.stop()
         try:
             self.root.destroy()

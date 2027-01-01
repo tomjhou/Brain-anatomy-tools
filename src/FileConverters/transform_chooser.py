@@ -5,8 +5,8 @@
 
 folders are atlas_view3d.find_transform_folders' (folder, number of section files, date of its newest section file).
 Returns the folder (a Path), SCRATCH ("Start from scratch": no transforms; Step 6 makes a plain registration to align
-with anchors, atlas_alignment.scratch_registration), or None when cancelled. With no folder found, the list says so and offers
-Another folder... and Start from scratch. Otherwise a list, always, even for a single folder (so that Start from scratch,
+with anchors, atlas_alignment.scratch_registration), or None when cancelled. With nothing found, a few words instead of a
+list, and Start from scratch is the button to go on with (_ask_first_time). Otherwise a list, always, even for a single folder (so that Start from scratch,
 Show in Explorer and Rename are always there): newest first by default (a heading sorts by that column; clicked again, the
 other way), the folder used last time (else the first) selected, Enter or a double-click uses it. The list comes to the front
 (it may be asked for from the browser, with this program's window behind it).
@@ -371,7 +371,87 @@ def choose_transform_folder(parent, jpx_path, folders, remembered=None, open_fol
     # (asked even for a single folder: once it was used without asking, and starting from scratch then meant loading it
     # first and Load transforms... after)
     folders = _with_remembered(folders, remembered)
-    return _ask(parent, jpx_path, folders, remembered, _unsaved(jpx_path), open_folder)
+    unsaved = _unsaved(jpx_path)
+    if not folders and _scratch_work(unsaved) is None:
+        return _ask_first_time(parent, jpx_path)
+    return _ask(parent, jpx_path, folders, remembered, unsaved, open_folder)
+
+
+def _scratch_button(parent, command, **options):
+    """The Start from scratch button, with its hint."""
+    b = ttk.Button(parent, text="Start from scratch", command=command, **options)
+    try:
+        from tooltip import Tooltip
+        b._tip = Tooltip(b, "No transforms: every section square to the atlas (no tilt, 100% scale), centred on it and "
+                            "spread along anterior-posterior at the stack's spacing. Then place anchors, and set the "
+                            "cutting angle and scale. Saved as NeuroInfo's files, like any edits. A fresh start: "
+                            f"to carry on with unsaved work from scratch, choose \"{SCRATCH_ROW}\" in the list instead."
+                            if options.get("default") != "active" else
+                            "Every section square to the atlas (no tilt, 100% scale), centred on it and spread along "
+                            "anterior-posterior at the stack's spacing. Then place anchors, and set the cutting angle and scale.")
+    except Exception:
+        pass
+    return b
+
+
+def _ask_first_time(parent, jpx_path):
+    """Nothing to list (the first time in Step 6, mostly): no empty table, and Start from scratch is the button to go on with (user,
+    2026-12-31: with the table, that it was what to choose was not obvious)."""
+    dlg = tk.Toplevel(parent)
+    dlg.withdraw()
+    dlg.title("Step 6: align to the atlas")
+    dlg.transient(parent)
+    dlg.resizable(False, False)
+    f = ttk.Frame(dlg, padding=16)
+    f.pack(fill=tk.BOTH, expand=True)
+    ttk.Label(f, text=f"No atlas alignment of {Path(jpx_path).name} was found beside it.", wraplength=460, justify="left").pack(anchor="w")
+    ttk.Label(f, text="If this is the first time you align it, start from scratch. If it was aligned before (here or in NeuroInfo), click "
+                      "Another folder... and choose the folder its atlas transforms are in.",
+              wraplength=460, justify="left").pack(anchor="w", pady=(8, 0))
+    result = {"folder": None}
+
+    def scratch(event=None):
+        result["folder"] = SCRATCH
+        dlg.destroy()
+
+    def browse():
+        folder = _browse(dlg, jpx_path)
+        if folder:
+            result["folder"] = folder
+            dlg.destroy()
+
+    buttons = ttk.Frame(f)
+    buttons.pack(fill=tk.X, pady=(16, 0))
+    ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
+    start = _scratch_button(buttons, scratch, default="active")
+    start.pack(side=tk.RIGHT, padx=(0, 6))
+    other = ttk.Button(buttons, text="Another folder...", command=browse)
+    other.pack(side=tk.LEFT, padx=(0, 24))
+    _enter_presses(buttons)
+    dlg.bind("<Return>", scratch)
+    _show(dlg, parent, start)
+    return result["folder"]
+
+
+def _enter_presses(buttons):
+    """Enter on a button reached with Tab presses that one, not the dialog's main button."""
+    for b in buttons.winfo_children():
+        b.bind("<Return>", lambda e: (e.widget.invoke(), "break")[1])
+
+
+def _show(dlg, parent, focus):
+    """Show the dialog on its parent's monitor, and wait until it is closed."""
+    dlg.bind("<Escape>", lambda e: dlg.destroy())
+    dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+    place_on_parent_monitor(dlg, parent)
+    dlg.deiconify()
+    dlg.lift()
+    dlg.attributes("-topmost", True)                     # (in front of the browser, if that is where it was asked for)
+    dlg.after(300, lambda: dlg.winfo_exists() and dlg.attributes("-topmost", False))
+    dlg.focus_force()
+    focus.focus_set()
+    hold_input(dlg)
+    dlg.wait_window()
 
 
 def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
@@ -385,9 +465,9 @@ def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
     if folders:
         heading = ((f"{len(folders)} folders hold" if len(folders) > 1 else "One folder holds")
                    + f" atlas transforms of {Path(jpx_path).name}. Which one should be shown?")
-    else:
-        heading = (f"No atlas transforms of {Path(jpx_path).name} were found beside it. Choose the folder they are in "
-                   "(Another folder...), or Start from scratch.")
+    else:                      # (without unsaved work from scratch either: _ask_first_time)
+        heading = (f"No folder of atlas transforms of {Path(jpx_path).name} was found beside it, but there is unsaved work on it, which Use "
+                   "carries on with.")
     ttk.Label(f, text=heading, wraplength=760, justify="left").pack(anchor="w")
     ttk.Label(f, foreground="gray30", wraplength=760, justify="left",
               text="Newest first (by the date of the newest section file inside). Click a heading to sort by it, again for the "
@@ -535,17 +615,8 @@ def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
     ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side=tk.RIGHT)
     ttk.Button(buttons, text="Use", command=use, default="active", state="normal" if rows else "disabled").pack(
         side=tk.RIGHT, padx=(0, 6))
+    _scratch_button(buttons, scratch).pack(side=tk.RIGHT, padx=(0, 6))
     ttk.Button(buttons, text="Another folder...", command=browse).pack(side=tk.LEFT)
-    start = ttk.Button(buttons, text="Start from scratch", command=scratch)
-    start.pack(side=tk.LEFT, padx=(6, 0))
-    try:
-        from tooltip import Tooltip
-        start._tip = Tooltip(start, "No transforms: every section square to the atlas (no tilt, 100% scale), centred on it and "
-                                   "spread along anterior-posterior at the stack's spacing. Then place anchors, and set the "
-                                   "cutting angle and scale. Saved as NeuroInfo's files, like any edits. A fresh start: "
-                                   f"to carry on with unsaved work from scratch, choose \"{SCRATCH_ROW}\" in the list instead.")
-    except Exception:
-        pass
     tree.bind("<Double-1>", lambda e: use() if tree.identify_row(e.y) else None)
 
     # right-click: Show in Explorer, Rename... (not the folder Step 6 has open: its saves and unsaved edits go to it)
@@ -587,17 +658,7 @@ def _ask(parent, jpx_path, folders, remembered, unsaved, open_folder=None):
         tree.bind("<Button-2>", popup)
         tree.bind("<Control-Button-1>", popup)
     dlg.bind("<Return>", use)
-    dlg.bind("<Escape>", lambda e: dlg.destroy())
-    dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
-
-    place_on_parent_monitor(dlg, parent)
-    dlg.deiconify()
-    dlg.lift()
-    dlg.attributes("-topmost", True)                     # (in front of the browser, if that is where it was asked for)
-    dlg.after(300, lambda: dlg.winfo_exists() and dlg.attributes("-topmost", False))
-    dlg.focus_force()
-    tree.focus_set()
-    hold_input(dlg)
-    dlg.wait_window()
+    _enter_presses(buttons)
+    _show(dlg, parent, tree)
     stop.set()                                           # (the counting stops after the file it is on; its count is cached)
     return result["folder"]

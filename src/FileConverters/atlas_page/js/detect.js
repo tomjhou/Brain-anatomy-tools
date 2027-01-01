@@ -52,6 +52,15 @@ function preview() {
   if (!pvActive || state.selected === null || !dstate) return;
   post({ op: 'preview', id: state.selected, params }).then(st => st && (st.error ? showError(st.error) : show(st)));
 }
+// C's settings changed: previewed, or (no preview now) told all the same, so that the marker has them the next time
+let settingsSent = Promise.resolve();                // (one after the other: a dragged slider's last must be the last in)
+function settingsChanged() {
+  if (pvActive && state.selected !== null) preview();
+  else if (dstate && dstate.available) {
+    const body = { op: 'settings', marker: dstate.active, params: Object.assign({}, params) };
+    settingsSent = settingsSent.then(() => post(body)).catch(() => {});
+  }
+}
 function showError(text) { $('dPvStatus').textContent = text; $('dPvStatus').className = 'astatus bad'; }
 
 // ---- the panel ---------------------------------------------------------------------------------------------------
@@ -94,7 +103,7 @@ function setParam(key, value) {
   if (key === 'threshold' && dstate?.min_known !== false) value = Math.max(lowestThreshold(), value);   // (see lowestThreshold)
   params[key] = value; saveParams(); fillControls();
   if (key === 'threshold' && hist && hist.kind === 'signal') drawHist();     // (its line on the histogram)
-  if (pvActive) preview();
+  settingsChanged();
 }
 let thrTimer = null;                  // (dragging the threshold: at most ten previews a second; the newest wins)
 $('dThr').addEventListener('input', () => {
@@ -107,7 +116,7 @@ $('dMode').addEventListener('change', () => {
   const mode = modeOf({ mode: $('dMode').value });
   Object.assign(params, { mode }, MODES[mode]);
   saveParams(); fillControls();
-  if (pvActive) preview();
+  settingsChanged();
 });
 $('dMin').addEventListener('change', () => setParam('min_um', +$('dMin').value));
 $('dMax').addEventListener('change', () => setParam('max_um', +$('dMax').value));
@@ -179,6 +188,7 @@ function sameParams(a, b) {
 }
 // ---- markers: C's picker (each marker's own settings), D's rows (name, colour, symbol, shown, delete) ----------------
 async function markerOp(body) {
+  await settingsSent;
   const st = await post(body);
   if (!st) return null;
   $('dMarkStatus').textContent = st.error || '';
@@ -291,12 +301,14 @@ $('dRun').addEventListener('click', () => {
   // marker, unless its cells were found in this same channel (then the settings were only adjusted)
   const found = (dstate.results.by_params || []).filter(g => Number.isFinite(g.params.channel) && g.cells > 0);
   const chans = [...new Set(found.map(g => g.params.channel))], name = c => (dstate.channels[c] || {}).name || `channel ${c + 1}`;
+  if (m && m.file_params && (dstate.results.by_params || []).some(g => g.params.imported) && !chans.includes(m.file_params.channel))
+    chans.push(m.file_params.channel);              // (loaded with its settings)
   const again = chans.length === 1 && chans[0] === params.channel;
   const loadedFrom = ((dstate.results.by_params || []).find(g => g.params.imported) || { params: {} }).params.imported;
   const all = Math.round(size.estimate_s);
   $('runAskTitle').textContent = `${mname} already has ${fmtN(dstate.results.cells)} cell${dstate.results.cells === 1 ? '' : 's'}`;
   $('runAskText').textContent =
-    (loadedFrom ? `They were loaded from ${loadedFrom}.` : chans.length ? `They were found in ${chans.map(name).join(', ')}.` : 'They were placed or edited by hand.') +
+    (loadedFrom ? `They were loaded from ${loadedFrom}${chans.length ? ` (found in ${chans.map(name).join(', ')})` : ''}.` : chans.length ? `They were found in ${chans.map(name).join(', ')}.` : 'They were placed or edited by hand.') +
     ` This search is in ${name(params.channel)}, at ${size.label.toLowerCase()}.` +
     `\n\nNew marker: ${mname} stays as it is, and the cells found go in a marker of their own (about ${fmtDur(all)}).` +
     `\n\nReplace: ${fmtN(erased)} of ${mname}\u2019s cells are erased first, including any placed or edited by hand (about ${fmtDur(est)}).` +
@@ -1588,7 +1600,11 @@ $('d3d').addEventListener('change', showPoints);
 $('dLoad').addEventListener('click', () => $('dLoadFile').click());
 $('dLoadFile').addEventListener('change', async () => {
   for (const file of $('dLoadFile').files) {
-    try { await addCsv(file.name, await file.text()); }
+    try {
+      const data = await file.arrayBuffer();
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))].map(b => b.toString(16).padStart(2, '0')).join('');
+      await addCsv(file.name, new TextDecoder().decode(data), { sha256 });      // (by it its detection settings are found)
+    }
     catch (e) { alert(`${file.name}: ${e.message}`); }
   }
   $('dLoadFile').value = '';
@@ -1635,7 +1651,7 @@ function addCsv(name, text, opts = {}) {
   listLoaded(); showPoints();
   if (opts.folder) return ex >= 0 ? placeOnSections(name, added, opts) : post({ op: 'folder_cells_skip' }).then(show);
   // then each cell on its section (after the 3D dots are drawn: the placement waits a frame, so they show first)
-  if (ex >= 0) setTimeout(() => placeOnSections(name, added).catch(e => alert(`${name}: ${e.message}`)), 50);
+  if (ex >= 0) setTimeout(() => placeOnSections(name, added, opts).catch(e => alert(`${name}: ${e.message}`)), 50);
 }
 // Each loaded cell on the section whose z is nearest its Experiment z (within half the sections' smallest spacing; else
 // it is on none: another JPX's), at s = x / (px W), t = -y / (px H) (as points_csv writes them). With a detection session
@@ -1706,7 +1722,8 @@ async function placeOnSectionsNow(name, sets, opts = {}) {
     groups.push({ name: mname, replace, sections: set.secs });
   }
   $('dKeptStatus').textContent = `Adding ${fmtN(placed)} cells from ${name} as markers…`;
-  const st = await post({ op: 'import', file: name, groups, replace_all: !!opts.replaceAll, folder: !!opts.folder });
+  const st = await post({ op: 'import', file: name, groups, replace_all: !!opts.replaceAll, folder: !!opts.folder,
+                          sha256: opts.sha256 });
   if (!st || st.error) {                              // (kept as a drawn set, as without a session)
     for (const set of sets) set.g = set.secs = null;
     drawCut();
@@ -1714,7 +1731,10 @@ async function placeOnSectionsNow(name, sets, opts = {}) {
     if (st) show(st);
     return;
   }
+  shownActive = null;                                 // (C shows the selected marker's settings again: they can be the file's now)
   show(st);
+  const got = st.markers.filter(m => m.imported === name && m.file_params).map(m => m.name);
+  $('dMarkStatus').textContent = got.length ? `The detection settings of ${got.join(', ')} came with the file: C has them.` : '';
   if (opts.replaceAll) {                              // (every marker went: so do the sets loaded before, and the selection)
     forgetCellSelection();
     for (const s of loaded.filter(s => !sets.includes(s))) {

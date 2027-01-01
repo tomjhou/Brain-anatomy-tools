@@ -36,6 +36,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
+import marker_settings
 from open_file_dialog import place_on_parent_monitor, sort_key
 from modal import hold_input
 
@@ -136,11 +137,11 @@ def show_in_explorer(path):
 def set_of(folder):
     """[(path, new-name maker)] of what is renamed with a <name>_transforms folder: itself, and the <name>.xml (a NeuroInfo
     data file: NeuroInfo pairs it with the folder by name), <name>_points.csv, <name>_summary.csv and <name>_output.xml
-    (NeuroInfo's Map Experiment to Atlas writes the last two) beside it, those that are there."""
+    (NeuroInfo's Map Experiment to Atlas writes the last two) and our detection settings beside it, those that are there."""
     folder = Path(folder)
     stem = folder.name[:-len(TRANSFORMS_SUFFIX)]
     out = [(folder, lambda s: s + TRANSFORMS_SUFFIX)]
-    for tail in (".xml", POINTS_SUFFIX, "_summary.csv", "_output.xml"):
+    for tail in (".xml", POINTS_SUFFIX, "_summary.csv", "_output.xml", marker_settings.SUFFIX):
         p = folder.with_name(stem + tail)
         if p.is_file():
             out.append((p, lambda s, tail=tail: s + tail))

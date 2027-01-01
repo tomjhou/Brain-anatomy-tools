@@ -22,6 +22,7 @@ frames_stale() (set by the host) names the sections Step 4 has changed since: th
                                                                     its name, colour, symbol), <name>_transforms, <name>_points.csv
                             {"op": "marker_add", "params"}          a new marker (with these settings), selected ("restore": the one left gets back
                                                     the settings its cells were found with)
+                            {"op": "settings", "marker", "params"}  a marker's settings changed in C without a preview
                             {"op": "marker_select", "id"}           the marker that preview, Keep and the run work for
                             {"op": "marker_edit", "id", "name" | "color" | "symbol"}
                             {"op": "marker_delete", "id"}           it and its kept cells (not the last one, nor while it runs)
@@ -41,7 +42,8 @@ frames_stale() (set by the host) names the sections Step 4 has changed since: th
                             [x, y, z]; {"kind": "detect_clear", "marker", "keep"}: a run starts (its marker's others go)
 
 Markers: the kept cells are a marker's (NeuroInfo's word: one kind of cell, e.g. one channel's, or later one size or shape
-on the same channel). Each has its own detection settings (the last previewed or run with it), a name, a colour (2D, 3D
+on the same channel). Each has its own detection settings (as last shown in C: remembered per JPX, and written beside an
+export for the file to bring back: marker_settings), a name, a colour (2D, 3D
 and the export) and a NeuroInfo symbol; one is selected (active), and Keep and the run fill it, leaving the others be.
 
 Preview: the section is read and decoded once per size (kept: about 1.1 GB at full size), its signal once per channel
@@ -55,6 +57,7 @@ the slowest step rather than their sum (FINDERS sections are searched at once: t
 import copy
 import csv
 import io
+import json
 import math
 import os
 import queue
@@ -65,6 +68,7 @@ from pathlib import Path
 import numpy as np
 
 import cell_detect as cd
+import marker_settings
 
 from collections import OrderedDict
 
@@ -93,6 +97,7 @@ FRAME_CACHE_RESERVE_MIN = 4.0e9
 FRAME_CACHE_UNKNOWN = 4       # (the most kept when free memory cannot be told)
 CELL_CACHE_MAX = 64           # (section, settings) -> cells: a section shown again with the same settings has them at once
 FINDERS = 2                  # sections being searched at once in a run (each holds its decoded frame: 1.1 GB at full size for G3)
+REMEMBER_DELAY_S = 1.0       # the markers' settings are written this long after the last change
 MIDLINE_UM = 5700.0          # NeuroInfo's _points.csv: atlas x above this is the left hemisphere (checked on G3's files)
 # seconds per section by size (0 full, 1 half) for estimates before anything was measured (G3 over the lab's network drive)
 # (both sizes read the whole frame: the read is the same; only decoding and finding are quicker at half size)
@@ -188,6 +193,20 @@ class DetectionSession:
         # kept cells moved or deleted by hand (cell_edit): what Undo and Redo put back, newest last
         self.cell_undo, self.cell_redo = [], []
         self.result_params = {"m1": {}}        # marker id -> section id -> the settings its cells were found with
+        # (as they were when this JPX was last in Step 6, without cells: marker_settings)
+        known, last = marker_settings.remembered(self.jpx, self._channel_names())
+        for k, m in enumerate(known):
+            mid = f"m{k + 1}"
+            if k == 0:
+                self.markers.clear()
+            self.markers.append({"id": mid, "name": m["name"], "params": m["params"],
+                                 "color": m["color"] if _is_color(m["color"]) else MARKER_COLORS[k % len(MARKER_COLORS)],
+                                 "symbol": m["symbol"] if m["symbol"] in MARKER_SYMBOLS else MARKER_SYMBOLS[k % len(MARKER_SYMBOLS)]})
+            self.results[mid], self.result_params[mid] = {}, {}
+            self.active, self.marker_count = f"m{last + 1}", k + 1
+        self._remembered = marker_settings.snapshot(self.markers, self.active, self._channel_names())     # (as written)
+        self._remember_timer = None
+        self._folder_sha = None                # (the transforms folder's own _points.csv as the page was given it: path, SHA-256)
         self.frames = OrderedDict()            # (id, skip) -> a previewed section's pv fields, oldest first (FRAME_CACHE_*)
         self.cell_cache = OrderedDict()        # (id, settings key) -> cells, oldest first (CELL_CACHE_MAX)
         self.cancel_flag = threading.Event()
@@ -220,12 +239,37 @@ class DetectionSession:
         memory (decoded frames: a GB or so) goes, and the preview's thread ends."""
         self.closed = True
         self.cancel_flag.set()
+        self._remember_now()
         with self.lock:
             self.frames.clear()
             self.cell_cache.clear()
             self.tile_cache.clear()
             self.pv.update(img=None, sig=None, peaks=None, basins=None, basins0=None, peaks_m=None, cells=None)
         self.pv_event.set()
+
+    # ---- settings kept for the next time (marker_settings) -----------------------------------------------------------
+    def _channel_names(self):
+        return [c.name for c in self.stack.channel_info] or [f"channel {i + 1}" for i in range(int(self.stack.channels))]
+
+    def _remember(self):
+        """The markers' settings written for this JPX, a second after the last change (a dragged threshold sends many)."""
+        with self.lock:
+            if self._remember_timer is not None:
+                self._remember_timer.cancel()
+            self._remember_timer = threading.Timer(REMEMBER_DELAY_S, self._remember_now)
+            self._remember_timer.daemon = True
+            self._remember_timer.start()
+
+    def _remember_now(self):
+        with self.lock:
+            if self._remember_timer is not None:
+                self._remember_timer.cancel()
+                self._remember_timer = None
+            snap = marker_settings.snapshot(self.markers, self.active, self._channel_names())
+            if snap == self._remembered:
+                return
+            self._remembered = snap
+            marker_settings.remember(self.jpx, snap)
 
     def stale(self):
         """{"all", "sections"}: what Step 4 changed since the frames were exported (nothing when it is not open)."""
@@ -365,7 +409,9 @@ class DetectionSession:
         try:
             if points.stat().st_size > self.FOLDER_CELLS_MAX:
                 return b"too large", "text/plain", 413
-            return points.read_bytes(), "text/csv; charset=latin-1", 200
+            text = points.read_bytes()
+            self._folder_sha = (str(points), marker_settings.sha(text))
+            return text, "text/csv; charset=latin-1", 200
         except OSError as e:
             return str(e).encode(), "text/plain", 500
 
@@ -394,13 +440,20 @@ class DetectionSession:
     def _restore_params(self, mid):
         """(lock held) A marker's settings put back to those most of its sections' cells were found with (if any were found):
         a preview with other settings, e.g. another channel, had changed them."""
-        groups = {}
+        found = self._found_with(mid)
+        if found:
+            self._marker(mid)["params"] = dict(found[0][0])
+
+    def _found_with(self, mid):
+        """(lock held) [(settings, sections)] a marker's cells were found with, the most used first: here, or (loaded) as their file
+        said (file_params). None for points placed by hand, or a file without settings."""
+        groups, loaded = {}, self._marker(mid).get("file_params")
         for q in self.result_params[mid].values():
-            if "channel" in q:                       # (not: placed by hand, or imported)
+            q = loaded if "imported" in q else q
+            if q and "channel" in q:
                 q = cd.Params.from_dict(q).as_dict()
                 groups.setdefault(_pkey(q), [q, 0])[1] += 1
-        if groups:
-            self._marker(mid)["params"] = max(groups.values(), key=lambda g: g[1])[0]
+        return sorted(((q, k) for q, k in groups.values()), key=lambda g: -g[1])
 
     def _new_marker(self, name, params=None):
         """(lock held) A marker added at the end, in the next colour and symbol not used yet; its id."""
@@ -427,10 +480,13 @@ class DetectionSession:
             groups = [g for g in data.get("groups") or [] if any(sid in self.sections for sid in g.get("sections") or {})]
             if not groups:
                 return "No cells of this file are on this JPX's sections."
-            if data.get("replace_all"):              # (the file's cells instead of every marker there: they all go)
-                self.markers, self.results, self.result_params = [], {}, {}
+            names = [" ".join(str(g.get("name") or "").split()) or os.path.splitext(src)[0] for g in groups]
+            if data.get("replace_all"):              # (the file's cells instead of every marker's there)
+                # (a marker of a name in the file stays for its cells, and an empty one for its settings; the others go)
+                self.markers = [m for m in self.markers if m["name"] in names or (not self.results[m["id"]] and m["params"])]
+                self.results = {m["id"]: {} for m in self.markers}
+                self.result_params = {m["id"]: {} for m in self.markers}
                 self.cell_undo, self.cell_redo = [], []
-                self.active = None
                 self.unexported = False
             # (a marker never used gives way first, so the file's take the first colours and symbols; a name of the file's
             # that is one of them gets a marker again, below)
@@ -438,8 +494,9 @@ class DetectionSession:
                 self.markers.remove(m)
                 del self.results[m["id"]], self.result_params[m["id"]]
             first = None
-            for g in groups:
-                name = " ".join(str(g.get("name") or "").split()) or os.path.splitext(src)[0]
+            settings = self._settings_of_file(src, data)
+            for g, name in zip(groups, names):
+                found = settings(name)               # (what its cells were found with, if the file's export said)
                 m = self._marker_named(name)
                 if m is not None and (g.get("replace") or not self.results[m["id"]]):
                     mid = m["id"]
@@ -470,7 +527,9 @@ class DetectionSession:
                 self.results[mid] = res
                 self._forget_cell_edits(mid)
                 self.result_params[mid] = {sid: {"imported": src} for sid in res}
-                m["imported"] = src
+                m["imported"], m["file_params"] = src, found
+                if found:
+                    m["params"] = dict(found)
                 first = first or mid
             if self._marker(self.active) is None:
                 self.active = first
@@ -483,6 +542,16 @@ class DetectionSession:
                 own = getattr(getattr(self.sia, "editor", None), "original", None)
                 self.saved_places = {n: s.matrix() for n, s in own.items()} if own else self._places()
         return ""
+
+    def _settings_of_file(self, name, data):
+        """(lock held) marker_settings.of_file for the _points.csv being loaded: the page sends its SHA-256 (the transforms folder's own
+        was given to it here)."""
+        folder = getattr(self.sia, "transforms_folder", None)
+        folders = [Path(self.jpx).parent, self.export_folder] + ([Path(folder).parent] if folder is not None else [])
+        digest = str(data.get("sha256") or "")
+        if data.get("folder") and self._folder_sha is not None:
+            folders, digest = [Path(self._folder_sha[0]).parent], self._folder_sha[1]
+        return marker_settings.of_file(name, digest, folders, self._channel_names()) if digest else lambda name: None
 
     def unexported_cells(self):
         """How many kept cells closing would lose (found or changed since the last export or load), 0: none."""
@@ -654,7 +723,7 @@ class DetectionSession:
                     m["name"] = name
                 if "color" in data:
                     c = str(data["color"]).strip()
-                    if not (len(c) == 7 and c[0] == "#" and all(ch in "0123456789abcdefABCDEF" for ch in c[1:])):
+                    if not _is_color(c):
                         return "A colour is #RRGGBB."
                     m["color"] = c.upper()
                 if "symbol" in data:
@@ -720,6 +789,13 @@ class DetectionSession:
                 self._marker(self.active)["params"] = self.pv_request[1].as_dict()    # (the marker's settings now)
                 self.pv.update(busy=True, error="")      # (said in this reply: the worker's own news may arrive before it)
             self.pv_event.set()
+            self._remember()
+        elif op == "settings":
+            with self.lock:
+                m = self._marker(str(data.get("marker")))
+                if m is not None:
+                    m["params"] = self.params_of(data, clamp=False).as_dict()
+            self._remember()
         elif op == "histogram":
             return self.histogram(data)
         elif op == "value":
@@ -729,6 +805,7 @@ class DetectionSession:
             if err:
                 return dict(self.state(), error=err)
             self.start_run(self.params_of(data))
+            self._remember()
         elif op == "cancel":
             self.cancel_flag.set()
         elif op == "keep":
@@ -737,6 +814,7 @@ class DetectionSession:
                 return dict(self.state(), error=err)
         elif op == "import":
             err = self.import_cells(data)
+            self._remember()
             self._tell()
             if err:
                 return dict(self.state(), error=err)
@@ -750,6 +828,7 @@ class DetectionSession:
                 return dict(self.state(), error=err)
         elif op.startswith("marker_"):
             err = self.marker_op(op, data)
+            self._remember()
             self._tell()
             if err:
                 return dict(self.state(), error=err)
@@ -1368,7 +1447,7 @@ class DetectionSession:
         in the markers' order. Their atlas places are those of `reg`: the sections may have been moved since the cells were found."""
         skip = set(skip)
         with self.lock:
-            groups = [(dict(m), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
+            groups = [(dict(m, found=self._found_with(m["id"])), [(sid, self.results[m["id"]][sid]) for sid in self.order if sid in self.results[m["id"]]])
                       for m in self.markers if m["id"] not in skip]
             # (copies, as they are now, so that a cell edited while the files are written can't change them half-way; and
             # the change count then: export_done)
@@ -1383,6 +1462,18 @@ class DetectionSession:
         if not groups:
             raise ValueError("no cells to export: no shown marker has kept cells")
         return groups, gen
+
+    def _write_settings(self, csv_path, csv_text, groups):
+        """The settings the exported cells were found with, beside their _points.csv (and here, by its contents): loading it brings them
+        back. None known: no such file, and an older export's under this name goes."""
+        path = marker_settings.beside(csv_path)
+        d = marker_settings.doc(Path(csv_path).name, marker_settings.sha(csv_text.encode("latin-1", "replace")),
+                                [(m, m["found"], sum(len(r["u"]) for _sid, r in items)) for m, items in groups], self._channel_names())
+        if d is None:
+            path.unlink(missing_ok=True)
+            return
+        _write_replacing(path, json.dumps(d, indent=1))
+        marker_settings.remember_export(d)
 
     def _export_done(self, path, gen, reg):
         """(after the files are written) Saved; the cells count as exported only if none changed while it wrote (else
@@ -1404,7 +1495,7 @@ class DetectionSession:
         path = Path(folder or self.export_folder) / name
         sum_path = path.with_name(name[:-4].removesuffix("_points") + "_summary.csv") if summary else None
         if not overwrite:
-            there = [p for p in (path, sum_path) if p is not None and p.exists()]
+            there = [p for p in (path, sum_path, marker_settings.beside(path)) if p is not None and p.exists()]
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
         _check_not_open([p for p in (path, sum_path) if p is not None])
@@ -1413,6 +1504,7 @@ class DetectionSession:
         text = points_csv(groups, self.sections, reg, self.stack)
         if sum_path is not None:
             _write_replacing(sum_path, summary_csv(groups, self.sections, reg, self.stack))
+        self._write_settings(path, text, groups)
         _write_replacing(path, text)
         self._export_done(path, gen, reg)
 
@@ -1438,7 +1530,7 @@ class DetectionSession:
         if foreign:
             raise ValueError(f"{foreign} is NeuroInfo's own, not an export from here: it is never written over. Choose another name.")
         if not overwrite:                    # (says each one there already, one per line: the page lists them)
-            there = [p for p in (xml_path, tf_folder, csv_path, sum_path) if p is not None and p.exists()]
+            there = [p for p in (xml_path, tf_folder, csv_path, sum_path, marker_settings.beside(csv_path)) if p is not None and p.exists()]
             if there:
                 raise FileExistsError("\n".join(str(p) for p in there))
         jpx = Path(self.jpx)
@@ -1461,6 +1553,7 @@ class DetectionSession:
         elif anchors_file.is_file():
             anchors_file.unlink()
         ae._add_saved_folder(tf_folder)       # (ours from now on: a later export under this name may write over it)
+        self._write_settings(csv_path, csv_text, groups)
         for path, text in ((sum_path, sum_text), (csv_path, csv_text), (xml_path, xml)):   # (the XML last: NeuroInfo opens it)
             if path is not None:
                 _write_replacing(path, text)
@@ -1469,6 +1562,10 @@ class DetectionSession:
 
 
 EXPORT_MARK = "Cells found by the Section Assembler (Step 6, cell detection)"      # (our XMLs' description)
+
+
+def _is_color(c):
+    return len(c) == 7 and c[0] == "#" and all(ch in "0123456789abcdefABCDEF" for ch in c[1:])
 
 
 def _open_elsewhere_message(path):

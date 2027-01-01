@@ -182,6 +182,14 @@
     <div class="row dlgButtons"><button value="keep">Keep mine</button><button value="export" title="Export the .xml for NeuroInfo + .csv first (a Save dialog in the Section Assembler's window), then load the folder's cells">Export mine first…</button><button value="replace">Replace mine</button></div>
   </form>
 </dialog>
+<!-- Find cells in all sections, for a marker that has cells already: a new marker, or these replaced (detect.js) -->
+<dialog id="runAsk">
+  <form method="dialog">
+    <div class="dlgTitle" id="runAskTitle"></div>
+    <div id="runAskText"></div>
+    <div class="row dlgButtons"><button value="">Cancel</button><button value="replace" id="runAskReplace"></button><button value="new" id="runAskNew">New marker</button></div>
+  </form>
+</dialog>
 <!-- Set distance between sections (stage B; edit.js): the JPX's distance changed in place, every section staying where it is -->
 <!-- D's Export markers: which markers, and what to write (the Save dialog then comes up in the Section Assembler's window). detect.js -->
 <dialog id="exportDlg">

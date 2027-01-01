@@ -48,12 +48,15 @@ body.split #editBar { right: calc(var(--twod) + 12px); }
 /* the page's Close (it closes the Section Assembler's Step 6): red, to stand apart from Save */
 #editBar #closeBtn { color: #ff6b6b; border-color: #e5484d; }
 #editBar #closeBtn:hover { background: #3a1517; }
-#levelAsk, #saveDlg, #cellsAsk, #respaceDlg, #exportDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+#levelAsk, #saveDlg, #cellsAsk, #runAsk, #respaceDlg, #exportDlg { background: #1c1f28; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
            width: min(520px, calc(100vw - 32px)); box-shadow: 0 6px 30px rgba(0,0,0,.6); }
-#levelAsk::backdrop, #saveDlg::backdrop, #cellsAsk::backdrop, #respaceDlg::backdrop, #exportDlg::backdrop { background: rgba(0,0,0,.45); }
-#levelAsk .dlgTitle, #saveDlg .dlgTitle, #cellsAsk .dlgTitle, #respaceDlg .dlgTitle, #exportDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
+#levelAsk::backdrop, #saveDlg::backdrop, #cellsAsk::backdrop, #runAsk::backdrop, #respaceDlg::backdrop, #exportDlg::backdrop { background: rgba(0,0,0,.45); }
+#levelAsk .dlgTitle, #saveDlg .dlgTitle, #cellsAsk .dlgTitle, #runAsk .dlgTitle, #respaceDlg .dlgTitle, #exportDlg .dlgTitle { font-weight: 600; margin-bottom: 4px; }
 #cellsAsk #cellsAskText { white-space: pre-line; }
-#levelAsk .dlgButtons, #cellsAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
+#runAsk { max-width: 460px; }
+#runAsk #runAskText { white-space: pre-line; overflow-wrap: anywhere; }
+#runAsk button.main { background: var(--accent); border-color: var(--accent); color: #1a1c22; }
+#levelAsk .dlgButtons, #cellsAsk .dlgButtons, #runAsk .dlgButtons { justify-content: flex-end; margin-top: 12px; }
 #saveDlg .nameRow { display: flex; align-items: center; gap: 2px; }
 #saveDlg input[type=text] { flex: 1; min-width: 0; background: #12141a; color: var(--text); border: 1px solid var(--line);
                             border-radius: 4px; padding: 4px 6px; font: inherit; }

@@ -279,18 +279,42 @@ function showMarkers(st) {
 $('dRun').addEventListener('click', () => {
   if (!dstate) return;
   const size = dstate.sizes.find(z => z.skip === params.skip);
-  const same = (dstate.results.by_params || []).filter(g => sameParams(g.params, params)).reduce((n, g) => n + g.sections, 0);
+  const keep = (dstate.results.by_params || []).filter(g => sameParams(g.params, params));       // (found with these settings: stay)
+  const same = keep.reduce((n, g) => n + g.sections, 0), erased = dstate.results.cells - keep.reduce((n, g) => n + g.cells, 0);
   const todo = dstate.sections - same;
   const est = Math.round(size.estimate_s * todo / Math.max(1, dstate.sections));
   if (!todo) { alert('Every section\u2019s cells are kept already with these settings: there is nothing to find.'); return; }
   const m = markerList().find(x => x.id === dstate.active), mname = (m || {}).name || 'this marker';
-  if (!confirm(`Find ${mname}’s cells in ${same ? `the other ${todo} of ` : 'all '}${dstate.sections} sections at ${size.label.toLowerCase()}, in ${dstate.channels[params.channel].name}?` +
-               `\n\nThis erases all of ${mname}\u2019s cells first, including points placed by hand and hand edits.` +
-               (same ? `\n\n(${same} section(s) found with exactly these settings and not edited since are kept: they would come out the same.)` : '') +
-               (m && m.imported && dstate.results.sections ? `\n\nIts cells loaded from ${m.imported} are replaced by the ones found.` : '') +
-               '\n\nThe other markers\u2019 cells stay as they are.' +
-               `\n\nThis takes about ${fmtDur(est)}. Keep the Step 6 window open while it runs.`)) return;
-  post({ op: 'run', params }).then(st => st && show(st));
+  const go = () => post({ op: 'run', params }).then(st => st && show(st));
+  if (!(erased > 0)) { go(); return; }               // (asked only when cells would be lost: user, 2027-01-01)
+  // the marker has cells already: a new marker for the ones found now, or these replaced. The main button (Enter) is the new
+  // marker, unless its cells were found in this same channel (then the settings were only adjusted)
+  const found = (dstate.results.by_params || []).filter(g => Number.isFinite(g.params.channel) && g.cells > 0);
+  const chans = [...new Set(found.map(g => g.params.channel))], name = c => (dstate.channels[c] || {}).name || `channel ${c + 1}`;
+  const again = chans.length === 1 && chans[0] === params.channel;
+  const loadedFrom = ((dstate.results.by_params || []).find(g => g.params.imported) || { params: {} }).params.imported;
+  const all = Math.round(size.estimate_s);
+  $('runAskTitle').textContent = `${mname} already has ${fmtN(dstate.results.cells)} cell${dstate.results.cells === 1 ? '' : 's'}`;
+  $('runAskText').textContent =
+    (loadedFrom ? `They were loaded from ${loadedFrom}.` : chans.length ? `They were found in ${chans.map(name).join(', ')}.` : 'They were placed or edited by hand.') +
+    ` This search is in ${name(params.channel)}, at ${size.label.toLowerCase()}.` +
+    `\n\nNew marker: ${mname} stays as it is, and the cells found go in a marker of their own (about ${fmtDur(all)}).` +
+    `\n\nReplace: ${fmtN(erased)} of ${mname}\u2019s cells are erased first, including any placed or edited by hand (about ${fmtDur(est)}).` +
+    (same ? ` Its cells in ${same} section${same === 1 ? '' : 's'} already searched with these settings are kept.` : '') +
+    '\n\nOther markers\u2019 cells stay as they are. Keep the Step 6 window open while it runs.';
+  $('runAskReplace').textContent = `Replace ${fmtN(erased)} cell${erased === 1 ? '' : 's'}`;
+  const main = $(again ? 'runAskReplace' : 'runAskNew');
+  for (const b of ['runAskReplace', 'runAskNew']) $(b).classList.toggle('main', $(b) === main);
+  const ask = $('runAsk'), wanted = Object.assign({}, params);
+  ask.returnValue = '';                              // (Esc leaves it: cancelled)
+  ask.onclose = async () => {
+    if (ask.returnValue === 'replace') go();
+    else if (ask.returnValue === 'new') {
+      const st = await markerOp({ op: 'marker_add', params: wanted, restore: true });
+      if (st && !st.error) go();                     // (C now shows the new marker, with these settings: adoptMarker)
+    }
+  };
+  ask.showModal(); main.focus();
 });
 $('dCancel').addEventListener('click', () => post({ op: 'cancel' }));
 // Export: the Section Assembler asks where (a Save dialog in its window, the name filled in: export_ask), then writes there.

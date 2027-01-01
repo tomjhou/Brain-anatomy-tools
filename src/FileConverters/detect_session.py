@@ -20,7 +20,8 @@ frames_stale() (set by the host) names the sections Step 4 has changed since: th
                                                                     JPX (the marker's name in the first column)
                             {"op": "export_xml", "file"}            ... as a NeuroInfo data file: <name>.xml (a <marker> each:
                                                                     its name, colour, symbol), <name>_transforms, <name>_points.csv
-                            {"op": "marker_add", "params"}          a new marker (with these settings), selected
+                            {"op": "marker_add", "params"}          a new marker (with these settings), selected ("restore": the one left gets back
+                                                    the settings its cells were found with)
                             {"op": "marker_select", "id"}           the marker that preview, Keep and the run work for
                             {"op": "marker_edit", "id", "name" | "color" | "symbol"}
                             {"op": "marker_delete", "id"}           it and its kept cells (not the last one, nor while it runs)
@@ -375,18 +376,31 @@ class DetectionSession:
                 "by_params": self._results_by_params(mid)}
 
     def _results_by_params(self, mid):
-        """[{"params", "sections"}]: the settings a marker's kept cells were found with (more than one: mixed)."""
+        """[{"params", "sections", "cells"}]: the settings a marker's kept cells were found with (more than one: mixed)."""
         groups = {}
         for sid in self.results[mid]:
             q = self.result_params[mid].get(sid) or {}
             if q.get("manual") or q.get("edited"):    # (points placed by hand, or edited: a run finds it again)
                 continue
-            groups.setdefault(_pkey(q), [q, 0])[1] += 1
-        return [{"params": q, "sections": k} for q, k in groups.values()]
+            g = groups.setdefault(_pkey(q), [q, 0, 0])
+            g[1] += 1
+            g[2] += len(self.results[mid][sid]["u"])
+        return [{"params": q, "sections": k, "cells": int(c)} for q, k, c in groups.values()]
 
     # ---- markers ----------------------------------------------------------------------------------------------------
     def _marker(self, mid):
         return next((m for m in self.markers if m["id"] == mid), None)
+
+    def _restore_params(self, mid):
+        """(lock held) A marker's settings put back to those most of its sections' cells were found with (if any were found):
+        a preview with other settings, e.g. another channel, had changed them."""
+        groups = {}
+        for q in self.result_params[mid].values():
+            if "channel" in q:                       # (not: placed by hand, or imported)
+                q = cd.Params.from_dict(q).as_dict()
+                groups.setdefault(_pkey(q), [q, 0])[1] += 1
+        if groups:
+            self._marker(mid)["params"] = max(groups.values(), key=lambda g: g[1])[0]
 
     def _new_marker(self, name, params=None):
         """(lock held) A marker added at the end, in the next colour and symbol not used yet; its id."""
@@ -619,6 +633,8 @@ class DetectionSession:
                 while f"Marker {k}" in used:
                     k += 1
                 params = data.get("params")
+                if data.get("restore"):               # (the marker left keeps the settings its cells were found with, not the new one's)
+                    self._restore_params(self.active)
                 mid = self._new_marker(f"Marker {k}", cd.Params.from_dict(params).as_dict() if params else None)
                 if data.get("select", True):          # (D's + New marker: for points by hand; C's marker stays as it was)
                     self.active = mid

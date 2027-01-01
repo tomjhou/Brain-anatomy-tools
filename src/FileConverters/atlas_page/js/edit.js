@@ -6,6 +6,7 @@
 // (Save, whether anything is unsaved, restoring autosaved edits) and the 2D bar's fields for the selected section; the mouse in the atlas-aligned 2D view: drag moves the section, Shift-drag
 // turns it about its centre (Ctrl- or right-drag pans: view2d.js).
 import { $, state, movesAlone, cellsMode } from './state.js';
+import { say, unsay } from './progress.js';
 import { aligned, inFrame, sectionMotion, viewPoint, cut, unfitViews, forgetServerCut, refreshCut, drawCut, overSection } from './view2d.js';
 import { select, sections, setHoverSection, setStaleSections } from './scene3d.js';
 import { levelRowToEdit, levelPivot, beginLevelTweak, tweakLevel, undoLevelTweak, redoLevelTweak, nextLevelTweak, levelTweaked } from './level.js';
@@ -68,16 +69,25 @@ function kickEdits() {
   fetch('edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(op) })
     .then(r => r.json().then(j => [r.status, j]))
     .then(([status, st]) => {
-      if (status === 503) { state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit', 'anchorGroup', 'undoGroup']) $(id).hidden = true; return; }
-      if (st.error) { $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad'; return; }
+      if (status === 503) { if (op.op === 'save') say('save', 'Not saved', { kind: 'bad', sub: st.error || '' }); state.editOK = false; for (const id of ['alignBox', 'editBar', 'secEdit', 'anchorGroup', 'undoGroup']) $(id).hidden = true; return; }
+      if (st.error) {
+        $('alignStatus').textContent = st.error; $('alignStatus').className = 'astatus bad';
+        if (op.op === 'save') say('save', 'Not saved', { kind: 'bad', sub: st.error });
+        return;
+      }
+      if (op.op === 'save') say('save', 'Saved', { kind: 'done', sub: saveWrites });
       showEditState(st, op.id);
     })
-    .catch(e => { $('alignStatus').textContent = 'Not connected: ' + e.message; })
+    .catch(e => {
+      $('alignStatus').textContent = 'Not connected: ' + e.message;
+      if (op.op === 'save') say('save', 'The Section Assembler did not answer: this may not be saved', { kind: 'bad', sub: e.message });
+    })
     .finally(() => {
       editBusy = false; kickEdits();
       if (!editBusy) for (const done of whenIdle.splice(0)) done();
     });
 }
+let saveWrites = '';                               // (what the save under way writes, in words: for "Saved")
 let whenIdle = [];                                 // (every edit sent and answered: editState is then what the server has)
 const editsIdle = () => editBusy || editQueue.length ? new Promise(done => whenIdle.push(done)) : Promise.resolve();
 export const sendOp = op => sendEdit(op);          // (another module's edit, e.g. level.js's Apply)
@@ -565,7 +575,8 @@ export async function startTransforms() {
 $('loadTfBtn').addEventListener('click', async () => {        // (edits not saved: that window asks to save or discard them, before loading)
   $('loadTfBtn').disabled = true;
   $('alignStatus').textContent = "Choose the transforms in the Section Assembler's window…"; $('alignStatus').className = 'astatus';
-  try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; }
+  say('transforms', 'Loading other transforms…', { sub: 'Choose them in the Section Assembler’s window' });
+  try { await fetch('transforms/load', { method: 'POST', body: '{}' }); } catch (e) { $('loadTfBtn').disabled = false; unsay('transforms'); }
 });
 // ---- Close: the Section Assembler's Step 6 window closes as its own X does (asking there first about unsaved work); once
 // it has, main.js's banner says so ---------------------------------------------------------------------------------------
@@ -578,7 +589,7 @@ $('closeBtn').addEventListener('click', async () => {
   setTimeout(() => { state.closingOnPurpose = false; }, 60000);     // (answered Cancel: a later loss is not this close)
 });
 export function onTransforms(msg) {            // (the sections' new places came just before, as 'matrices')
-  $('loadTfBtn').disabled = false;
+  $('loadTfBtn').disabled = false; unsay('transforms');
   if (msg.folder) {
     state.planeFrame = msg.frame;
     showTransformsFolder(msg.folder, msg.path);
@@ -627,6 +638,8 @@ $('saveForm').addEventListener('submit', async e => {
   if (!c || c.error || (c.exists && !told)) return;   // (Enter before the button said Replace: it says so now, and waits)
   $('saveDlg').close();
   $('alignStatus').textContent = 'Saving…'; $('alignStatus').className = 'astatus';
+  saveWrites = c.writes || '';
+  say('save', 'Saving…', { sub: 'Don’t close the Section Assembler until this says Saved.' });
   sendEdit({ op: 'save', name: $('saveName').value, replace: c.exists, id: state.selected });
 });
 // Set distance between sections (atlas_step5.attach_respace): the JPX's distance changed in place, every section staying where it

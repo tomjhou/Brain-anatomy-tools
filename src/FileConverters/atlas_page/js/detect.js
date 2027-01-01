@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { $, state, cellsMode } from './state.js';
 import { scene, sections, draw, neighbour } from './scene3d.js';
 import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
+import { say, unsay } from './progress.js';
 import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture, viewedPart } from './tiles.js';
 import { soleShownChannel } from './channels.js';
 
@@ -365,16 +366,22 @@ async function exportCells(op, aside = false) {
   const ss = $('dSaveStatus');
   try {
     ss.textContent = 'Choose where to save, in the Section Assembler\u2019s window\u2026'; ss.className = 'astatus'; ss.title = '';
+    say('export', 'Choose where to save', { sub: 'in the Section Assembler\u2019s window' });
     const asked = await post({ op: 'export_ask', kind: op === 'export_xml' ? 'xml' : 'csv' });
     if (!asked || asked.error || !asked.chosen) {
       ss.textContent = asked && asked.error ? asked.error : 'Not exported.'; ss.className = asked && asked.error ? 'astatus bad' : 'astatus';
+      if (asked && asked.error) say('export', asked.error, { kind: 'bad' }); else unsay('export');
       if (asked) show(asked);
       return;
     }
     // (red: closing the Section Assembler now would stop the files half-written)
     ss.textContent = 'Exporting\u2026 don\u2019t close the Section Assembler until this says Exported.'; ss.className = 'astatus bad';
+    say('export', 'Exporting\u2026', { sub: 'Don\u2019t close the Section Assembler until this says Exported.' });
     saving = true;                       // (show() leaves the note be till then: no older "Saved:" over it)
     await exportTo(op, asked.chosen, aside);
+  } catch (e) {
+    ss.textContent = `Not exported: ${e.message}`; ss.className = 'astatus bad';
+    say('export', ss.textContent, { kind: 'bad' });
   } finally { exporting = saving = false; }
 }
 // (aside: every marker's cells put away before others replace them: loading transforms that come with cells)
@@ -393,11 +400,15 @@ async function exportTo(op, path, aside) {
         `${body.summary ? ' and _summary.csv' : ''}. Replace ${there.length > 1 ? 'these' : 'it'}?`
       : `${st.exists}\n\n${many ? 'These files exist' : 'This file exists'} already. Replace ${many ? 'them' : 'it'}?`;
     if (confirm(ask)) st = await post(Object.assign(body, { overwrite: true }));
-    else { $('dSaveStatus').textContent = 'Not exported.'; $('dSaveStatus').className = 'astatus'; }
+    else { $('dSaveStatus').textContent = 'Not exported.'; $('dSaveStatus').className = 'astatus'; unsay('export'); show(st); return; }
   }
   saving = false;
-  if (!st) { $('dSaveStatus').textContent = 'The Section Assembler did not answer: the files may not be saved.'; return; }
-  if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; }
+  if (!st) {
+    $('dSaveStatus').textContent = 'The Section Assembler did not answer: the files may not be saved.';
+    say('export', $('dSaveStatus').textContent, { kind: 'bad' }); return;
+  }
+  if (st.error) { $('dSaveStatus').textContent = st.error; $('dSaveStatus').className = 'astatus bad'; say('export', 'Not exported', { kind: 'bad', sub: st.error }); }
+  else say('export', 'Exported', { kind: 'done', sub: path.split(/[\\/]/).pop() });
   show(st);
   window.dispatchEvent(new Event('exported'));
 }
@@ -510,6 +521,22 @@ function updateBanner(st) {
   if (!bannerTick) bannerTick = setInterval(drawBanner, 250);
 }
 
+// the run, in the middle of the 3D view too; its ✕ hides it until the next run
+let runShown = null, runHidden = false;            // (runShown: the run seen going, by its start)
+function showRun(run) {
+  if (run.running) {
+    if (runShown !== run.started) { runShown = run.started; runHidden = false; }
+    if (!runHidden) say('run', 'Finding cells in all sections\u2026', {
+      sub: `Section ${run.done} of ${run.total} · ${fmtN(run.cells)} cells` + (run.eta != null ? ` · about ${fmtDur(run.eta)} left` : ''),
+      share: run.done / Math.max(1, run.total), onHide: () => { runHidden = true; } });
+  } else if (runShown !== null) {                   // (not a run that ended before this page was opened)
+    runShown = null;
+    const found = `${fmtN(run.cells)} cells in ${run.finished ? run.total : `${run.done} of ${run.total}`} sections`;
+    if (run.error) say('run', 'Finding cells: there was a problem', { kind: 'bad', sub: `${found}. ${run.error}` });
+    else say('run', run.finished ? 'Cells found' : 'Stopped finding cells', { kind: 'done', sub: found });
+  }
+}
+
 let lastSeq = 0, lastBoot = null;                  // (the newest state shown: an older one arriving late is dropped)
 function show(st) {
   if (st.seq !== undefined) {
@@ -609,6 +636,7 @@ function show(st) {
   else if (run.total) rs.textContent = (run.finished ? `${fmtN(run.cells)} cells in ${run.total} sections.` :
                                         `Stopped after ${run.done} of ${run.total} sections: ${fmtN(run.cells)} cells.`);
   else rs.textContent = '';
+  showRun(run);
   if (run.total && run.reused) rs.textContent += ` (${run.reused} kept from before)`;
   if (run.error) rs.textContent += ' ' + run.error;
   // (greyed until a marker has cells: by a run, points added, or a loaded .csv; its dialog then picks all or the shown)
@@ -769,9 +797,9 @@ export async function reloadRunCells() {
 let cellsBusyN = 0;
 const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
 async function cellsBusy(fn) {
-  if (cellsBusyN++ === 0) { $('cellsBusy').hidden = false; await nextFrame(); }
+  if (cellsBusyN++ === 0) { say('cells', 'Drawing cells\u2026'); await nextFrame(); }
   try { return await fn(); }
-  finally { if (--cellsBusyN === 0) $('cellsBusy').hidden = true; }
+  finally { if (--cellsBusyN === 0) unsay('cells'); }
 }
 
 // ---- 2D: the channel in detail, the cells, the measuring cursor (view2d.js drawCut calls this after the picture) ----

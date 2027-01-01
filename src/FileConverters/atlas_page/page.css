@@ -133,14 +133,25 @@ body.split #status2d { display: block; }
 #secSliderLabel { color: var(--accent); white-space: nowrap; flex: none; width: 11.5em; text-align: right; overflow: hidden;
                   text-overflow: ellipsis; }
 #picked { color: var(--accent); margin-top: 10px; min-height: 1.4em; }
-/* "Drawing cells…": a banner across the middle of the 3D view (beside the 2D panel when it is open) */
-#cellsBusy { position: fixed; top: 45%; left: 0; right: 0; transform: translateY(-50%); z-index: 6; pointer-events: none;
+/* what is under way (saving, exporting, cells: progress.js): a banner across the middle of the 3D view (beside the 2D panel when it is open) */
+#cellsBusy { --right: 0px; position: fixed; top: 45%; right: var(--right);
+             left: clamp(0px, 100vw - var(--right) - 300px, 296px);          /* (clear of the A-D panel, unless the 3D view is too narrow for both) */
+             transform: translateY(-50%); z-index: 6; pointer-events: none;
              background: rgba(18, 21, 28, .88); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
-             padding: 18px 0; color: var(--text); font-size: 26px; font-weight: 600; letter-spacing: .02em;
-             display: flex; align-items: center; justify-content: center; gap: 16px; }
+             padding: 18px 16px; color: var(--text); display: flex; flex-direction: column; align-items: center; gap: 16px; }
+#cellsBusy .job { max-width: 100%; text-align: center; }
+#cellsBusy .jobHead { display: flex; align-items: center; justify-content: center; gap: 16px; font-size: 26px; font-weight: 600;
+                      letter-spacing: .02em; line-height: 1.25; overflow-wrap: anywhere; }
+#cellsBusy .jobSub { margin-top: 6px; font-size: 15px; overflow-wrap: anywhere; }
+#cellsBusy .jobTrack { width: 320px; max-width: 100%; height: 8px; margin: 10px auto 0; border-radius: 4px; background: #2c3242; overflow: hidden; }
+#cellsBusy .jobTrack div { height: 100%; width: 0; background: #0075ff; transition: width .25s linear; }
+#cellsBusy .jobHide { pointer-events: auto; flex: none; font-size: 14px; padding: 2px 8px; }
+#cellsBusy .job:not(.busy) .spin { display: none; }
+#cellsBusy .job.done .jobHead { color: #7ee29a; }
+#cellsBusy .job.bad .jobHead { color: #ff8a8a; font-size: 20px; }
 #cellsBusy[hidden] { display: none; }
-body.split #cellsBusy { right: var(--twod); }
-#cellsBusy .spin { width: 24px; height: 24px; border: 3px solid var(--accent); border-top-color: transparent; border-radius: 50%;
+body.split #cellsBusy { --right: var(--twod); }
+#cellsBusy .spin { flex: none; width: 24px; height: 24px; border: 3px solid var(--accent); border-top-color: transparent; border-radius: 50%;
                    animation: cellsSpin .8s linear infinite; }
 @keyframes cellsSpin { to { transform: rotate(360deg); } }
 #busy { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted);
@@ -181,8 +192,9 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 #viewCoronal.on, #viewSagittal.on, #viewHorizontal.on { background: var(--accent); color: #000; }
 body.ribbons :is(#secEdit, #anchorGroup, #prevGroup, #modeBadge, #posWin, #detectMsg, #stepNote, #atlasWin .radios) { display: none !important; }
 #cutGL { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-/* the cell preview at work (detect.js updateBanner): at the top of the 2D view, the step and a bar */
-#detectMsg { position: absolute; left: 50%; top: 12px; transform: translateX(-50%); width: 300px; padding: 8px 14px 10px;
+/* the cell preview at work (detect.js updateBanner): in the middle of the 2D view, the step and a bar (instead of "Loading…" there) */
+#cutHost:has(#detectMsg:not([hidden])) :is(#detailMsg, #cutMsg) { display: none; }
+#detectMsg { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 300px; padding: 8px 14px 10px;
              border-radius: 6px; background: rgba(18, 20, 26, 0.88); border: 1px solid var(--line); pointer-events: none; z-index: 3; }
 #detectMsg .dmTitle { font-weight: 600; color: var(--text); }
 #dmStep { color: var(--muted); font-size: 12px; margin: 2px 0 6px; }

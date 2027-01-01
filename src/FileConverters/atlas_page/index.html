@@ -18,8 +18,8 @@
 <body>
 <div id="view"></div>
 <div id="busy">Loading…</div>
-<!-- over the 3D view while the kept cells are fetched and placed (detect.js cellsBusy) -->
-<div id="cellsBusy" hidden><span class="spin"></span>Drawing cells…</div>
+<!-- across the middle of the 3D view: saving, exporting, finding or loading cells (progress.js) -->
+<div id="cellsBusy" role="status" hidden></div>
 <div id="panel">
   <h1 title="__TITLE__">__TITLE__</h1>
   <!-- (each section folds up on its own, and is remembered folded or open in this browser: main.js) -->

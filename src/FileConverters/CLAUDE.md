@@ -528,7 +528,9 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   frames, so cells do not fit: export_dialog asks (atlas_step5.cells_outdated_by_export).
 - `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
   smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
-  rims of dark holes into "cells"); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least
+  rims of dark holes into "cells"; fill_um > 0, default 0: dark gaps narrower than it closed first, for the background only, as
+  a subtracted channel's dark vessels otherwise make the tissue between them bright patches, 2027-01-01; the black outside an outline (_blank) is left out of the blurs,
+  or rows of cells appear along the edge); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least
   min_um/2 apart); basins are made for base_um(min_um) = min(BASE_MIN_UM = 5, min_um) and, for a larger min_um, each base
   peak's pixels go to the nearest min_um peak (regroup, nearest_peak: exact, numpy grid; basins_for; preview and run
   alike, so a smallest-diameter change costs a find_peaks + regroup, ~2 s, not a prepare; checked 2026-12-06 against
@@ -648,11 +650,12 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   pixels pass (levels.prepare_floor, from the measuring step's sample), or the threshold if lower. The page's threshold
   (slider, box, histogram line) stops at that level for the selected section (detect.js lowestThreshold; More settings
   "Allow thresholds below the 90th percentile", localStorage atlas3d.detectAllowLow, lets it go lower; its label and tip are set in show() from state floor_pct, min_threshold and pic_bits); a lower threshold
-  prepares again, never below MIN_THRESHOLD_16BIT = 1000, scaled to the bits the pictures use (the JPX's bit depth, or fewer
+  prepares again. Allowed lower, the limit is the lowest of: the level LOW_TISSUE_PCT = 25 % of the tissue pass (levels.low_floor; with
+  dark gaps filled both levels are often under 1000, 2027-01-01) and MIN_THRESHOLD_16BIT = 1000 (min_threshold), scaled to the bits the pictures use (the JPX's bit depth, or fewer
   once a decoded frame's brightest value shows them, with PEAK_SLACK for lossy overshoot: Leica's 12-bit values in 16 bits
   -> 62; peak_seen; a preview's threshold is held to it only after its frame is decoded, and the page raises a saved one only
-  once min_known, so a 12-bit stack's low saved threshold is not lost to the 16-bit floor at load), which the slider, the page and the
-  session all enforce): a threshold or size change is then milliseconds (the page sends the slider up to 10 times a
+  once min_known, so a 12-bit stack's low saved threshold is not lost to the 16-bit floor at load). The session itself only enforces
+  hard_min (HARD_MIN_16BIT = 50, scaled likewise), as does the page on a saved threshold: a threshold or size change is then milliseconds (the page sends the slider up to 10 times a
   second; its status shows "Finding…" only after 0.3 s). Outdated work stops: prepare_basins(should_stop=) raises
   Stopped when a newer request waits, an outdated answer is not sent, and the page drops answers whose `params` are not
   its current ones (and states older than one it has shown: each state carries seq + boot, as a request's "busy" reply can

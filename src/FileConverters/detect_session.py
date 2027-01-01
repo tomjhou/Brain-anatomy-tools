@@ -70,11 +70,16 @@ from collections import OrderedDict
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
 HIST_BINS = 128             # the black / white sliders' histogram: bars
-# the lowest threshold allowed, for 16-bit pictures (scaled to the bit depth the pictures use: 4 for 8 bits, 62 for a
+# how low a threshold is usually useful, for 16-bit pictures (scaled to the bit depth the pictures use: 4 for 8 bits, 62 for a
 # 12-bit camera's values held in 16 bits, as Leica's are: see min_threshold). Below it nearly all tissue
 # counts (G3 section 131 in EGFP: half the tissue is 474 above its surroundings; at 1000, 60 000 speckle "cells" and 19
 # M pixels to prepare; at 300, 83 M pixels, 40 s, 0.8 GB), while real cells take 3000 or more
 MIN_THRESHOLD_16BIT = 1000
+# Where the surroundings fit the tissue closely (dark gaps filled: Params.fill_um) far less of it is over 1000, and real cells can be
+# under it. So the page's limits are shares of the section's tissue: FLOOR_TISSUE_PCT, or with lower ones allowed LOW_TISSUE_PCT (or
+# the 1000, if lower). This is only the least that any request is held to, scaled as the 1000 is
+HARD_MIN_16BIT = 50
+LOW_TISSUE_PCT = 25.0
 PEAK_SLACK = 1.1             # a frame's brightest value may overshoot its bits' top by this much (lossy coding): 4104 is 12 bits
 # a preview prepares the cells of every threshold down to the one this % of the tissue's pixels pass (measured on the
 # signal: 5 % kept ~80-100 MB per full-size section and took ~15 s on Sox83A, 2026-12-06; 10 % (the 90th percentile) since
@@ -309,7 +314,7 @@ class DetectionSession:
                 "folder_cells": self.folder_cells(),
                 "times": {str(k): {s: round(v, 1) for s, v in t.items()} for k, t in self.times.items()},   # (seconds per step)
                 "default_file": f"{Path(self.jpx).stem} cells_points.csv",
-                "min_threshold": self.min_threshold(),
+                "min_threshold": self.min_threshold(), "hard_min": self.hard_min(),
                 "pic_bits": self.pic_bits(),                # (the bits min_threshold was scaled to: the allow-lower box's tip)
                 "floor_pct": FLOOR_TISSUE_PCT,              # (the threshold slider stops at levels.prepare_floor, unless allowed lower)
                 "min_known": self.peak_seen is not None,    # (until a frame is decoded the floor may still drop: 12-bit)
@@ -658,12 +663,16 @@ class DetectionSession:
 
     # ---- requests --------------------------------------------------------------------------------------------------
     def min_threshold(self):
-        """The lowest threshold allowed: MIN_THRESHOLD_16BIT scaled to the bits the pictures use. A JPX's own bit depth says
+        """The lowest threshold usually useful: MIN_THRESHOLD_16BIT scaled to the bits the pictures use. A JPX's own bit depth says
         16 for a 12-bit camera's values (Leica: up to 4095) held in 16 bits, and 1000 was then a quarter of their range; so once
         a frame has been decoded, the bits its brightest value needs count instead (4095 -> 12 bits -> 62; with PEAK_SLACK, as
         the JPX's lossy coding overshoots a little: sox-98H's 12-bit frames peak at 4104). (A 16-bit stack whose
         first frames are dim gets a lower floor until a brighter one comes: the floor only rises after that.)"""
         return max(1, round(MIN_THRESHOLD_16BIT * 2 ** (self.pic_bits() - 16)))
+
+    def hard_min(self):
+        """The least a threshold can be (HARD_MIN_16BIT, scaled likewise)."""
+        return max(1, round(HARD_MIN_16BIT * 2 ** (self.pic_bits() - 16)))
 
     def pic_bits(self):
         """The bits the pictures use: the JPX's bit depth, or once a frame is decoded the bits its brightest value needs
@@ -674,11 +683,11 @@ class DetectionSession:
         return bits
 
     def params_of(self, data, clamp=True):
-        """The page's settings, the threshold no lower than min_threshold (a preview's is held to it only once its frame is
+        """The page's settings, the threshold no lower than hard_min (a preview's is held to it only once its frame is
         decoded: before that the floor is the 16-bit one, which a 12-bit stack's lower threshold must not be raised to)."""
         p = cd.Params.from_dict(data.get("params"))
         if clamp:
-            p.threshold = max(float(self.min_threshold()), p.threshold)
+            p.threshold = max(float(self.hard_min()), p.threshold)
         return p
 
     def handle(self, query, data):
@@ -842,7 +851,7 @@ class DetectionSession:
         # cells found before with these settings: shown at once (the picture's detail follows when it is decoded)
         q = cd.Params.from_dict(p.as_dict())
         if self.peak_seen is not None:
-            q.threshold = max(float(self.min_threshold()), q.threshold)
+            q.threshold = max(float(self.hard_min()), q.threshold)
         early = self._cached_cells(sid, q)
         if early is not None:
             self.view._broadcast({"kind": "detect_cells", "id": sid, "preview": True, "cells": self._cells_message(early, n),
@@ -880,12 +889,12 @@ class DetectionSession:
             if self._superseded():
                 return
         img, px = pv["img"], self.px * 2 ** p.skip
-        p.threshold = max(float(self.min_threshold()), p.threshold)     # (the floor known now: a frame has been decoded)
-        key_sig = (p.channel, p.background_um, p.smooth_um)
+        p.threshold = max(float(self.hard_min()), p.threshold)     # (the floor known now: a frame has been decoded)
+        key_sig = (p.channel, p.background_um, p.smooth_um, p.fill_um)
         tf = time.time()
         if pv["key_sig"] != key_sig:
-            self._stage("Measuring each pixel against its surroundings (done again only when the channel, surroundings or "
-                        "smoothing change)")
+            self._stage("Measuring each pixel against its surroundings (done again only when the channel, surroundings, "
+                        "gaps filled or smoothing change)")
             ch = cd.channel_of(img, p.channel)
             sig = cd.signal_image(ch, px, p)
             tissue = ch[::8, ::8]
@@ -900,6 +909,7 @@ class DetectionSession:
                           sig_gen=self.gen_count,
                           levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0,
                                   "prepare_floor": float(np.percentile(in_tissue, 100 - FLOOR_TISSUE_PCT)) if in_tissue.size else 0.0,
+                                  "low_floor": float(np.percentile(in_tissue, 100 - LOW_TISSUE_PCT)) if in_tissue.size else 0.0,
                                   "signal_white": max(1.0, float(np.percentile(in_tissue, 99.5))) if in_tissue.size else 65535.0})
             if self._superseded():
                 return
@@ -907,7 +917,7 @@ class DetectionSession:
         # cell regrouped to its own peaks (peaks_m: about 2 s), never prepared again for it (cd.regroup)
         base = cd.base_um(p.min_um)
         if pv["key_pk"] != base:
-            self._stage("Finding the bright spots (done again only when the channel, surroundings or smoothing change)")
+            self._stage("Finding the bright spots (done again only when the channel, surroundings, gaps filled or smoothing change)")
             peaks = cd.find_peaks(pv["sig"], px, base)
             with self.lock:
                 pv.update(peaks=peaks, key_pk=base, basins=None, basins0=None)
@@ -922,7 +932,7 @@ class DetectionSession:
                 return
         B = pv.get("basins0")
         # (prepared once, for every threshold down to the floor: FLOOR_TISSUE_PCT % of the tissue, or this one if lower)
-        floor = max(float(self.min_threshold()), min(p.threshold, (pv["levels"] or {}).get("prepare_floor", p.threshold)))
+        floor = max(float(self.hard_min()), min(p.threshold, (pv["levels"] or {}).get("prepare_floor", p.threshold)))
         if B is None or p.threshold < B.floor:
             self._stage("Preparing the cells for this brightness and lower ones (after this, brightness and diameter "
                         "changes show at once)")

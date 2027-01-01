@@ -40,6 +40,7 @@ from dataclasses import dataclass, asdict
 import numpy as np
 
 STRIP_ROWS = 2048           # rows per strip (plus margins)
+FILL_SMOOTH_UM = 2.0        # the blur (Gaussian sigma) before dark gaps are filled (Params.fill_um)
 
 
 class Stopped(Exception):
@@ -55,6 +56,7 @@ class Params:
     max_um: float = 30.0        # largest cell kept
     background_um: float = 40.0 # the surroundings: rolling-ball (opening) disk this wide (um); wider than the largest cell
     smooth_um: float = 1.0      # noise smoothing before the threshold: Gaussian sigma (um)
+    fill_um: float = 0.0        # dark gaps up to this wide (um) are filled before the surroundings are measured; 0: none
     mode: str = "nuclear"       # nuclear / both: a cell's pixels must be connected (above the threshold); cytoplasmic: not
                                 # (a cell body labelled around an unlabelled nucleus is in pieces). See MODES, cells_at
 
@@ -106,20 +108,32 @@ def signal_image(channel, px_um, p):
     The surroundings are a rolling-ball background (a morphological opening): at every point, the brightest level that a
     disk background_um across fits under. It follows the tissue up to its edges and into dim areas, and leaves out only
     things narrower than the disk (cells). A plain blur would not: next to a dark hole (a vessel, a ventricle, the
-    section's edge) it comes out dark, and ordinary tissue at the rim would read as cells."""
+    section's edge) it comes out dark, and ordinary tissue at the rim would read as cells.
+
+    Where dark gaps are so close together that no disk fits between them (e.g. a channel another one was subtracted from, which took
+    out its vessels), the opening falls to the gaps' level and the tissue between them reads as bright patches. fill_um > 0: gaps
+    narrower than that are first filled to the level of the tissue beside them (a morphological closing), for the surroundings only."""
     import cv2
     h, w = channel.shape
     bg_px = max(2.0, p.background_um / px_um)
     sm_px = p.smooth_um / px_um
+    fill_px = max(0.0, p.fill_um) / px_um
     margin = int(math.ceil(bg_px)) + 4
     # (computed on a copy shrunk so the disk is about 16 pixels across: fast at any size)
     f = max(1, int(bg_px // 16))
+    if fill_px:                                      # (fine enough for the gaps too: about 8 pixels across)
+        f = max(1, min(f, int(fill_px // 8)))
+        margin += int(math.ceil(fill_px + 3 * FILL_SMOOTH_UM / px_um)) + 2 * f
+        fill_disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, int(round(fill_px / f)) | 1),) * 2)
     k = max(3, int(round(bg_px / f)) | 1)
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     out = np.empty((h, w), np.uint16)
     for r0, r1, a, b in _strips(h, margin):
         crop = channel[a:b].astype(np.float32)
         small = cv2.resize(crop, (max(1, w // f), max(1, (b - a) // f)), interpolation=cv2.INTER_AREA) if f > 1 else crop.copy()
+        if fill_px:                                  # (smoothed first: a closing follows the brightest pixels, so noise would lift it)
+            small = cv2.GaussianBlur(small, (0, 0), max(0.5, FILL_SMOOTH_UM / px_um / f), borderType=cv2.BORDER_REPLICATE)
+            small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, fill_disk, borderType=cv2.BORDER_REPLICATE)
         small = cv2.morphologyEx(small, cv2.MORPH_OPEN, disk, borderType=cv2.BORDER_REPLICATE)
         small = cv2.GaussianBlur(small, (0, 0), max(0.5, k / 8))          # (no blocky steps when enlarged)
         bg = cv2.resize(small, (w, b - a), interpolation=cv2.INTER_LINEAR) if f > 1 else small

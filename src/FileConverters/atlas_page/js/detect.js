@@ -15,7 +15,7 @@ import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPictur
 import { soleShownChannel } from './channels.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
-const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, mode: 'nuclear' };
+const DEFAULTS = { channel: 1, skip: 0, threshold: 5000, min_um: 7, max_um: 20, background_um: 40, smooth_um: 1, fill_um: 0, mode: 'nuclear' };
 // Detection modes (cell_detect Params.mode): nuclear and both need a cell's pixels connected above the threshold (two blobs
 // with a dark gap between are two cells); cytoplasmic does not (a cell body labelled around an unlabelled nucleus comes in
 // pieces). Choosing one sets its cell diameters, which can then be changed.
@@ -69,20 +69,21 @@ function fillControls() {
   $('dThr').value = thrToSlider(params.threshold); $('dThrN').value = params.threshold;
   $('dMode').value = modeOf(params);
   $('dMin').value = params.min_um; $('dMax').value = params.max_um;
-  $('dBg').value = params.background_um; $('dSm').value = params.smooth_um;
+  $('dBg').value = params.background_um; $('dSm').value = params.smooth_um; $('dFill').value = params.fill_um;
 }
 // The threshold's lowest: the one FLOOR_TISSUE_PCT (10) % of the selected section's tissue pixels pass (no real signal is that
 // common, and the preview has every threshold down to it prepared: moving the threshold never prepares again), unless More
-// settings allows lower (then down to min_threshold: each step below it prepares the section again). Only what is typed,
+// settings allows lower (then down to what LOW_TISSUE_PCT (25) % pass, or min_threshold if that is lower: each step below it prepares the section again). Only what is typed,
 // dragged or slid is held to it: a threshold already lower (saved, or from a section whose level is lower) stays as it is.
 const LOW_KEY = 'atlas3d.detectAllowLow';
 const ordinal = n => { n = Math.round(n); const t = n % 100, u = n % 10;
   return n + (t >= 11 && t <= 13 ? 'th' : u === 1 ? 'st' : u === 2 ? 'nd' : u === 3 ? 'rd' : 'th'); };
 $('dAllowLow').checked = localStorage.getItem(LOW_KEY) === '1';
 function lowestThreshold() {
-  const lo = minThreshold(), pv = dstate && dstate.preview, f = pv && pv.levels && pv.levels.prepare_floor;
-  if ($('dAllowLow').checked || !pv || pv.id !== state.selected || !Number.isFinite(f)) return lo;
-  return Math.max(lo, Math.ceil(f));
+  const pv = dstate && dstate.preview, lv = pv && pv.id === state.selected && pv.levels, usual = (dstate && dstate.min_threshold) || 1000;
+  if (!lv || !Number.isFinite(lv.prepare_floor)) return usual;       // (not measured yet)
+  const f = Math.max(minThreshold(), Math.ceil(lv.prepare_floor));
+  return $('dAllowLow').checked ? Math.max(minThreshold(), Math.min(f, usual, Math.ceil(lv.low_floor))) : f;
 }
 $('dAllowLow').addEventListener('change', () => {
   try { localStorage.setItem(LOW_KEY, $('dAllowLow').checked ? '1' : '0'); } catch (e) {}
@@ -112,6 +113,7 @@ $('dMin').addEventListener('change', () => setParam('min_um', +$('dMin').value))
 $('dMax').addEventListener('change', () => setParam('max_um', +$('dMax').value));
 $('dBg').addEventListener('change', () => setParam('background_um', +$('dBg').value));
 $('dSm').addEventListener('change', () => setParam('smooth_um', +$('dSm').value));
+$('dFill').addEventListener('change', () => setParam('fill_um', Math.max(0, +$('dFill').value)));
 $('dChannel').addEventListener('change', () => { setParam('channel', +$('dChannel').value); drawCut(); });
 // the channel picker shown in its place: each channel's display colour as a square before its name; it sets the hidden
 // select (#dChannel), whose change does the rest
@@ -170,7 +172,7 @@ for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener
 });
 $('dSignal').addEventListener('change', () => { showSignalKey(); pictureChanged(); drawCut(); });
 // settings the server would treat as the same (its threshold no lower than the floor)
-const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'mode'];
+const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'fill_um', 'mode'];
 function sameParams(a, b) {
   const thr = x => Math.max(minThreshold(), +x.threshold);
   return PKEYS.every(k => k === 'threshold' ? thr(a) === thr(b) : k === 'mode' ? modeOf(a) === modeOf(b) : +a[k] === +b[k]);
@@ -369,7 +371,7 @@ $('exportForm').addEventListener('submit', e => {
   exportCells(kind);
 });
 
-const minThreshold = () => (dstate && dstate.min_threshold) || 1000;
+const minThreshold = () => (dstate && dstate.hard_min) || 50;     // (the least the server takes; the page's own limit: lowestThreshold)
 let busyTimer = null;
 // the preview's slow steps (reading, decoding, preparing: the server says which), with their seconds counting up
 let stageStart = 0, stageTick = null;
@@ -499,25 +501,25 @@ function show(st) {
   // the slider's bottom: lowestThreshold (finer steps once a frame shows 12-bit values)
   const lowest = lowestThreshold();
   if (thrLo !== lowest) {
-    thrLo = lowest; thrStep = Math.max(1, Math.round(50 * st.min_threshold / 1000));
+    thrLo = lowest; thrStep = Math.max(1, Math.round(Math.min(50 * st.min_threshold / 1000, lowest / 10)));
     $('dThrN').min = thrLo; $('dThrN').step = thrStep; $('dThr').value = thrToSlider(params.threshold);
   }
-  $('dThrN').title = lowest > st.min_threshold ?
+  $('dThrN').title = !$('dAllowLow').checked && pv.levels ?
     `No lower than ${fmtN(lowest)}: the ${ordinal(100 - st.floor_pct)} percentile of this section's tissue pixels, by brightness above surround. ` +
     'Lower thresholds can be allowed in More settings.' : '';
   // (the allow-lower box: its tip and label from the session's floor percentile and the stack's lowest threshold)
   const pctl = ordinal(100 - st.floor_pct), bits = st.pic_bits;
   $('dAllowLowLabel').textContent = `Allow thresholds below the ${pctl} percentile`;
   $('dAllowLowRow').title = `Unchecked: the minimum detection threshold is at the ${pctl} percentile of pixel brightness above ` +
-    `surround for this section. Checked: it goes down to ${fmtN(st.min_threshold)}` +
-    (bits ? `, the lowest for this stack's ${bits}-bit pictures` : '') + (st.min_known === false ? ' (until a section is read)' : '') +
-    '; below that, nearly all tissue would count as cells. Going below the lowest threshold already prepared for a section ' +
+    `surround for this section. Checked: it can go lower, until about a quarter of the tissue is over it (or to ${fmtN(st.min_threshold)}` +
+    (bits ? `, for this stack's ${bits}-bit pictures` : '') + (st.min_known === false ? ', until a section is read' : '') +
+    ', if that is lower). Going below the lowest threshold already prepared for a section ' +
     'recalculates it, which is slower the lower it goes.';
   // (raised to the floor only once the floor is known: before a frame is decoded it is the 16-bit one, and a 12-bit stack's
   // saved lower threshold would be lost to it)
   // (the preview, asked with the lower one, answered for the floor and was set aside as outdated: asked again)
-  if (st.min_known !== false && params.threshold < st.min_threshold) {
-    params.threshold = st.min_threshold; fillControls();
+  if (st.min_known !== false && params.threshold < minThreshold()) {
+    params.threshold = minThreshold(); fillControls();
     if (pvActive) preview();
   }
   if (pv.levels && pv.levels.signal_max) {

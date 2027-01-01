@@ -68,6 +68,7 @@
       <div id="dStale" class="astatus bad" hidden></div>
       <label for="dMarkSel" title="The kind of cell being found: Keep and Find cells in all sections fill this marker, and leave the others as they are. Each marker keeps its own settings below (channel, threshold, sizes). Name, colour and NeuroInfo symbol: in D">Find cells for marker:</label>
       <div class="row" id="dMarkRow"><select id="dMarkSel"></select><button id="dMarkAdd" title="A new marker, starting from the settings now shown (e.g. another channel, or another size range on the same channel)">+ New marker type</button></div>
+      <div class="check" id="dOthersRow" hidden title="While C is open, the cells of the other markers are hidden in 2D and 3D. Tick to see them too, e.g. for double labels (those unticked in D stay hidden). Folding C, or opening D, shows them again."><input id="dOthers" type="checkbox"><label for="dOthers">Show other markers<span id="dOthersN" class="dim"></span></label></div>
       <label for="dChanBtn">Channel</label>
       <div id="dChanPick"><button id="dChanBtn" type="button" aria-haspopup="listbox"><span class="sw"></span><span class="nm"></span><span class="caret">▾</span></button><div id="dChanList" role="listbox" hidden></div></div>
       <select id="dChannel" hidden></select>

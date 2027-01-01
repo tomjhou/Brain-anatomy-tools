@@ -11,7 +11,7 @@ import * as THREE from 'three';
 import { $, state, cellsMode } from './state.js';
 import { scene, sections, draw, neighbour } from './scene3d.js';
 import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
-import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture } from './tiles.js';
+import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture, viewedPart } from './tiles.js';
 import { soleShownChannel } from './channels.js';
 
 const SETTINGS_KEY = 'atlas3d.detect';
@@ -34,6 +34,10 @@ const pvCells = new Map();            // section id -> its preview cells {st, at
 const keptCells = new Map();
 const keptOf = mid => { if (!keptCells.has(mid)) keptCells.set(mid, new Map()); return keptCells.get(mid); };
 const hiddenMarkers = new Set();
+// While C is open, the markers other than its own are hidden too, unless its "Show other markers" is ticked (those hidden in D
+// stay hidden). hiddenMarkers is what the user hid: only those are left out of "Export shown markers"
+const hiddenByC = mid => $('detectBox').open && !$('dOthers').checked && !!dstate && mid !== dstate.active && !hiddenMarkers.has(mid);
+const isHidden = mid => hiddenMarkers.has(mid) || hiddenByC(mid);
 // D's Add: the marker that a click on the section in 2D adds a point to (a missed cell, an injection site...), or null.
 // Placed points are kept cells like the others (move, delete, undo, export); the server keeps them through a run or Keep.
 let addingTo = null;
@@ -159,6 +163,8 @@ $('dChanList').addEventListener('click', e => {
 });
 document.addEventListener('click', e => { if (!e.target.closest('#dChanPick')) $('dChanList').hidden = true; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('dChanList').hidden = true; });
+function othersChanged() { if (dstate) { showMarkers(dstate); showPoints(); drawCut(); } }
+$('dOthers').addEventListener('change', othersChanged);
 function setPreview(on) {
   pvActive = on; pictureChanged();
   $('dPreview').classList.toggle('on', on);
@@ -179,6 +185,7 @@ $('detectBox').addEventListener('toggle', () => {
       $('dChannel').value = c; fillChannelPicker(dstate.channels);
     }
   }
+  othersChanged();                                // (the other markers hidden, or back: isHidden)
   if ($('detectBox').open !== pvActive) setPreview($('detectBox').open);
 });
 // what the 2D view shows (More settings): this channel as searched (the decoded tiles: half size when that is chosen), or all
@@ -257,7 +264,7 @@ function showMarkers(st) {
     for (const m of ms) {
       const r = document.createElement('div');
       r.className = 'mrow' + (m.id === st.active ? ' active' : ''); r.dataset.id = m.id;
-      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of Export shown markers."${hiddenMarkers.has(m.id) ? '' : ' checked'}>` +
+      r.innerHTML = `<input type="checkbox" title="Show this marker's cells (2D and 3D). A hidden marker is left out of Export shown markers."${isHidden(m.id) ? '' : ' checked'}>` +
         `<input type="color" value="${m.color.toLowerCase()}" title="Its colour: the circles in 2D, the dots in 3D, and in NeuroInfo">` +
         `<select title="Its symbol in NeuroInfo">${st.symbols.map(s => `<option${s === m.symbol ? ' selected' : ''}>${s}</option>`).join('')}</select>` +
         `<input class="mname" type="text" value="${escHtml(m.name)}" title="Its name: NeuroInfo's marker name, and the .csv's first column">` +
@@ -285,16 +292,21 @@ function showMarkers(st) {
   for (const m of ms) {
     const r = rows.querySelector(`.mrow[data-id="${m.id}"]`);
     if (!r) continue;
+    r.querySelector('input[type=checkbox]').checked = !isHidden(m.id);
     const el = r.querySelector('.mcount');
     el.textContent = m.cells ? fmtN(m.cells) : 'none';
     el.title = m.cells ? `${fmtN(m.cells)} cells kept in ${m.sections} of ${st.sections} sections` : 'No cells kept yet';
   }
+  const others = ms.filter(m => m.cells && m.id !== st.active && !hiddenMarkers.has(m.id)).length;       // (C's "Show other markers")
+  $('dOthersRow').hidden = !others;
+  $('dOthersN').textContent = $('dOthers').checked ? '' : ` (${others} hidden)`;
   // the 3D dots: one cloud per marker, in its colour (a deleted marker's goes)
   for (const [mid, p] of markerPoints) if (!ms.some(m => m.id === mid)) {
     scene.remove(p); p.geometry.dispose(); p.material.dispose(); markerPoints.delete(mid); keptCells.delete(mid);
   }
   for (const m of ms) {
-    const p = pointsOf(m.id);
+    const p = pointsOf(m.id), vis = $('d3d').checked && !isHidden(m.id);
+    if (p.visible !== vis) { p.visible = vis; draw(); }
     if (p.material.color.getHex() !== hex(m.color)) { p.material.color.setHex(hex(m.color)); draw(); }
   }
 }
@@ -1034,7 +1046,7 @@ function autoCellUm() {
   const us = f.w * f.pixel_um, ut = f.h * f.pixel_um;
   const bySection = new Map();
   for (const m of markerList()) {
-    if (hiddenMarkers.has(m.id)) continue;
+    if (isHidden(m.id)) continue;
     for (const [sid, c] of keptOf(m.id)) if (c.st.length) (bySection.get(sid) || bySection.set(sid, []).get(sid)).push(c.st);
   }
   let total = 0; for (const ls of bySection.values()) for (const l of ls) total += l.length;
@@ -1139,6 +1151,50 @@ export function smallPicture(s, id) {
   return e.failed ? undefined : e.img;
 }
 
+// The preview's cells outlined along their pixels (detect_session.outlines), instead of circles, once zoomed in to about the
+// picture's own pixels (not over the brightness above surround: its tiles have outlines). Asked for the part in view and as
+// much again around it; the last ones stay until the newest are in. false: none to draw (circles then)
+const CELL_COLOR = '#ffe066', DIM_COLOR = '#a8a8a8', OUTLINE_PX = 1.25, OUTLINE_ZOOM = 1.5, OUTLINE_MAX = 8192;
+let outline = null, outlineBusy = false;      // {base, settings, box, cells, dim (Path2D, in the frame's pixels)}
+function drawOutlines(ctx, s, v, T, pv, id) {
+  if (!pv || pv.id !== id || !pv.dims || !pv.gen || $('dSignal').checked) return false;
+  const [W, H] = pv.dims, dpr = window.devicePixelRatio || 1;
+  const perPx = Math.max(W / (Math.hypot(T[0], T[1]) * v.k * dpr), H / (Math.hypot(T[2], T[3]) * v.k * dpr));   // (frame pixels per screen pixel)
+  if (perPx > OUTLINE_ZOOM) return false;
+  const base = `${id}|${pv.gen}|${params.channel}`;
+  const thr = Math.max(params.threshold, minThreshold());
+  const settings = `bg=${pv.bgen}&thr=${thr}&mode=${modeOf(params)}&min=${params.min_um}&max=${params.max_um}&peak=${params.min_peak}`;
+  const [s0, t0, s1, t1] = viewedPart(s, v, T, W, H).rect, see = [s0 * W, t0 * H, s1 * W, t1 * H];
+  const covers = o => o.box[0] <= see[0] && o.box[1] <= see[1] && o.box[2] >= see[2] && o.box[3] >= see[3];
+  const mine = outline && outline.base === base ? outline : null;
+  if (pv.bgen && pv.basins_um === params.min_um && !outlineBusy && see[2] > see[0] && see[3] > see[1] &&
+      !(mine && mine.settings === settings && (covers(mine) || mine.failed)))
+    askOutlines(id, base, settings, see, W, H);
+  if (!mine || mine.failed || !covers(mine)) return false;
+  const det = Math.abs(T[0] * T[3] - T[1] * T[2]);
+  ctx.save(); ctx.transform(...T); ctx.scale(1 / W, 1 / H);
+  ctx.lineWidth = OUTLINE_PX * Math.sqrt(W * H) / (v.k * Math.sqrt(det)); ctx.lineCap = 'round';
+  ctx.strokeStyle = DIM_COLOR; ctx.stroke(mine.dim);
+  ctx.strokeStyle = CELL_COLOR; ctx.stroke(mine.cells);
+  ctx.restore();
+  return true;
+}
+function askOutlines(id, base, settings, [x0, y0, x1, y1], W, H) {
+  const mx = Math.max(0, Math.min((x1 - x0) / 2, (OUTLINE_MAX - (x1 - x0)) / 2 - 2)), my = Math.max(0, Math.min((y1 - y0) / 2, (OUTLINE_MAX - (y1 - y0)) / 2 - 2));
+  const box = [Math.max(0, Math.floor(x0 - mx)), Math.max(0, Math.floor(y0 - my)), Math.min(W, Math.ceil(x1 + mx)), Math.min(H, Math.ceil(y1 + my))];
+  const path = e => {
+    const p = new Path2D();
+    for (let i = 0; i < e.v.length; i += 3) { p.moveTo(e.v[i], e.v[i + 1]); p.lineTo(e.v[i], e.v[i + 2]); }
+    for (let i = 0; i < e.h.length; i += 3) { p.moveTo(e.h[i + 1], e.h[i]); p.lineTo(e.h[i + 2], e.h[i]); }
+    return p;
+  };
+  outlineBusy = true;
+  fetch(`detect/outlines?id=${id}&${settings}&x0=${box[0]}&y0=${box[1]}&x1=${box[2]}&y1=${box[3]}`)
+    .then(async r => { if (!r.ok) throw new Error(String(r.status)); const e = await r.json(); outline = { base, settings, box, cells: path(e.cells), dim: path(e.dim) }; })
+    .catch(() => { outline = { base, settings, box, failed: true }; })       // (circles; asked again at the next change)
+    .finally(() => { outlineBusy = false; drawCut(); });
+}
+
 export function drawDetectLayer(ctx, s, v) {
   const id = state.selected, T = displayTransform(s, id), pv = dstate && dstate.preview;      // (where the picture is drawn)
   const detail = channelOnly() || $('dSignal').checked;
@@ -1160,12 +1216,15 @@ export function drawDetectLayer(ctx, s, v) {
   // each shown marker's kept cells in its colour; the preview's (yellow) instead of the selected marker's
   const pvc = id !== null && pvCells.get(id);
   for (const m of markerList()) {
-    if (hiddenMarkers.has(m.id) || (pvc && m.id === dstate.active)) continue;
+    if (isHidden(m.id) || (pvc && m.id === dstate.active)) continue;
     const c = keptOf(m.id).get(id);
     if (c && c.st.length) sets.push([c.st, m.color, symbolOf(m)]);
   }
-  if (pvc && pvc.dim) sets.push([pvc.dim, '#a8a8a8', 'OpenCircle', true]);          // (under the minimum peak: not cells)
-  if (pvc && pvc.st.length) sets.push([pvc.st, '#ffe066', 'OpenCircle', true]);   // (true: at the size found, see below)
+  // (zoomed in: their own outlines, see drawOutlines; else circles)
+  if (pvc && !drawOutlines(ctx, s, v, T, pv, id)) {
+    if (pvc.dim) sets.push([pvc.dim, DIM_COLOR, 'OpenCircle', true]);          // (under the minimum peak: not cells)
+    if (pvc.st.length) sets.push([pvc.st, CELL_COLOR, 'OpenCircle', true]);   // (true: at the size found, see below)
+  }
   if (sets.length) {
     const [us, ut] = sectionUm(s), det = Math.abs(T[0] * T[3] - T[1] * T[2]);
     ctx.save(); ctx.transform(...T);
@@ -1193,7 +1252,7 @@ export function drawDetectLayer(ctx, s, v) {
       const px = 1 / (v.k * Math.sqrt(det));             // (one screen pixel, in the picture's units)
       const one = (mid, i, f) => {
         const c = keptOf(mid).get(id), m = markerList().find(x => x.id === mid);
-        if (!c || !m || hiddenMarkers.has(mid) || !c.st[i]) return;
+        if (!c || !m || isHidden(mid) || !c.st[i]) return;
         const [cs, ct, d] = c.st[i], rs = Math.max(d / 2 / us, minS), rt = Math.max(d / 2 / ut, minT);
         f(cs, ct, rs, rt, m.color, symbolOf(m));
       };
@@ -1245,7 +1304,7 @@ function editableCells(id) {                       // [{mid, c}]: the kept cells
   if (!dstate || !dstate.available || id === null || !cellsMode()) return [];
   const pvc = pvCells.get(id), out = [];
   for (const m of markerList()) {
-    if (hiddenMarkers.has(m.id) || (pvc && m.id === dstate.active)) continue;
+    if (isHidden(m.id) || (pvc && m.id === dstate.active)) continue;
     const c = keptOf(m.id).get(id);
     if (c && c.st.length) out.push({ mid: m.id, c });
   }
@@ -1456,7 +1515,7 @@ for (const id of ['detectBox', 'cellsBox']) $(id).addEventListener('toggle', () 
 // ---- D's Add: points placed by hand ---------------------------------------------------------------------------------
 function setAdding(mid) {
   addingTo = mid;
-  if (mid !== null && hiddenMarkers.has(mid)) {    // (adding to a hidden marker: it is shown, so the points can be seen)
+  if (mid !== null && isHidden(mid)) {    // (adding to a hidden marker: it is shown, so the points can be seen)
     hiddenMarkers.delete(mid); rebuildPoints();
     const box = document.querySelector(`#dMarkers .mrow[data-id="${mid}"] input[type=checkbox]`);
     if (box) box.checked = true;
@@ -1569,7 +1628,7 @@ function autoOpacity(renderer, _scene, camera, _geometry, material) {
 // the shown clouds' cells projected along each axis onto PROJ_BIN um squares; the density PROJ_TOP of the cells are at or above
 function measureProjection() {
   const arrays = [];
-  for (const [mid, p] of markerPoints) if (p.visible && !hiddenMarkers.has(mid)) arrays.push(p.geometry.attributes.position?.array);
+  for (const [mid, p] of markerPoints) if (p.visible && !isHidden(mid)) arrays.push(p.geometry.attributes.position?.array);
   for (const s of loaded) if (s.points.visible) arrays.push(s.points.geometry.attributes.position?.array);
   let n = 0, c = [0, 0, 0];
   for (const a of arrays) if (a) for (let i = 0; i < a.length; i += 3) { c[0] += a[i]; c[1] += a[i + 1]; c[2] += a[i + 2]; n++; }
@@ -1670,7 +1729,7 @@ const PALETTE = [0xff6b6b, 0x4dabf7, 0xffa94d, 0xda77f2, 0x69db7c, 0xf783ac, 0x6
 function showPoints() {
   const on = $('d3d').checked;
   pvPoints.visible = on;
-  for (const [mid, p] of markerPoints) p.visible = on && !hiddenMarkers.has(mid);
+  for (const [mid, p] of markerPoints) p.visible = on && !isHidden(mid);
   for (const s of loaded) s.points.visible = on && s.show && !s.pending;
   measureProjection(); measureCellSize();
   draw();

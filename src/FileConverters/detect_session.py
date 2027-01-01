@@ -77,6 +77,7 @@ TILE = 512                   # the 2D panel's detail tiles: pixels per side
 # a filled gap is drawn (show=fill) where the filling added this share of the level or more: faint at the first, full at the second.
 # (Ordinary tissue's own grain is lifted a little everywhere)
 FILL_SHOWN = (0.25, 0.45)
+OUTLINES_MAX = 8192          # the most pixels a side that cells are outlined for at once (outlines)
 OUTSIDE_STEP = 8             # the black outside a section is looked for in 1 of this many pixels each way (_outside)
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
 HIST_BINS = 128             # the black / white sliders' histogram: bars
@@ -236,6 +237,7 @@ class DetectionSession:
         self.frames_stale = None                           # () -> {"all": bool, "sections": [numbers]}, or None
         sia.view.routes[("POST", "/detect")] = self.handle
         sia.view.routes[("GET", "/detect/tile")] = self.tile_png
+        sia.view.routes[("GET", "/detect/outlines")] = self.outlines
         sia.view.routes[("GET", "/detect/small")] = self.small_png
         self.small_gain = {}                   # channel -> the full picture's levels over the small one's, for small_png
         sia.view.routes[("GET", "/detect/results.json")] = self.results_json
@@ -1232,8 +1234,8 @@ class DetectionSession:
 
     def _pieces(self, pv, thr, mode, min_um, max_um):
         """The previewed section's pixels over threshold thr (row order: linear indices in the decoded frame) and, for
-        each, its piece (a cell candidate: as cells_at makes them, per `mode`) and whether that piece passed the size
-        limits. The last one asked for is kept (the over-threshold tiles of one view all ask the same)."""
+        each, its piece (a cell candidate: as cells_at makes them, per `mode`); by piece, whether it passed the size
+        limits, and its brightest pixel. The last one asked for is kept (the over-threshold tiles of one view all ask the same)."""
         key = (pv["id"], pv.get("bgen"), thr, mode, min_um, max_um)
         got = getattr(self, "_pieces_cache", None)
         if got is not None and got[0] == key:
@@ -1249,8 +1251,50 @@ class DetectionSession:
         px = self.px * 2 ** (pv["skip"] or 0)
         ok = (cnt >= math.pi * (min_um / px / 2) ** 2) & (cnt <= math.pi * (max_um / px / 2) ** 2)
         lin = B.pix_y[m].astype(np.int64) * B.shape[1] + B.pix_x[m]
-        out = (lin, lab, ok)
+        peak = np.zeros(n, B.pix_v.dtype)
+        np.maximum.at(peak, lab, B.pix_v[m])
+        out = (lin, lab, ok, peak)
         self._pieces_cache = (key, out)
+        return out
+
+    def outlines(self, query, data):
+        """The preview's cells outlined along their pixels' edges, in the part x0..x1, y0..y1 of the decoded frame (at most
+        OUTLINES_MAX pixels a side), for the preview's basins (bg = their bgen) and the page's settings, as the over-threshold
+        tiles': {"cells": {"v": [x, y0, y1, ...], "h": [y, x0, x1, ...]}, "dim": the same for those under the minimum peak}."""
+        with self.lock:
+            pv = dict(self.pv)
+        try:
+            bg, x0, y0, x1, y1 = (int(query[k]) for k in ("bg", "x0", "y0", "x1", "y1"))
+            thr, least = int(math.floor(float(query["thr"]))), float(query.get("peak", 0))
+            min_um, max_um, mode = float(query["min"]), float(query["max"]), query.get("mode", "nuclear")
+        except (KeyError, TypeError, ValueError):
+            return b"", "text/plain", 400
+        B = pv["basins"]
+        if B is None or pv["id"] != query.get("id") or bg != pv.get("bgen") or pv.get("basins_um") != min_um or thr < B.floor:
+            return b"", "text/plain", 404
+        h, w = B.shape
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if not (0 < x1 - x0 <= OUTLINES_MAX and 0 < y1 - y0 <= OUTLINES_MAX):
+            return b"", "text/plain", 400
+        lin, lab, ok, peak = self._pieces(pv, thr, mode, min_um, max_um)
+        # (each pixel's cell, with a pixel more on every side: an edge is where it changes; -1: none)
+        a, b = np.searchsorted(lin, max(0, y0 - 1) * w), np.searchsorted(lin, min(h, y1 + 1) * w)
+        py, px = np.divmod(lin[a:b], w)
+        in_ = (px >= x0 - 1) & (px <= x1) & ok[lab[a:b]]
+        L = np.full((y1 - y0 + 2, x1 - x0 + 2), -1, np.int64)
+        L[py[in_] - y0 + 1, px[in_] - x0 + 1] = lab[a:b][in_]
+        kind = np.where(L < 0, 0, np.where(peak[L] >= least, 2, 1))                    # (2: a cell; 1: under the minimum peak)
+        out = {}
+        for name, k in (("cells", 2), ("dim", 1)):
+            out[name] = {}
+            for way, lb, kd, e0, r0 in (("v", L[1:-1], kind[1:-1], x0, y0), ("h", L[:, 1:-1].T, kind[:, 1:-1].T, y0, x0)):
+                # edge[r, e]: between pixels e - 1 and e of row r (a column, for "h"), as runs along r
+                edge = (lb[:, 1:] != lb[:, :-1]) & (np.maximum(kd[:, 1:], kd[:, :-1]) == k)
+                pad = np.zeros((1, edge.shape[1]), np.int8)
+                step = np.diff(np.concatenate([pad, edge.astype(np.int8), pad]), axis=0).T
+                e, begin = np.nonzero(step == 1)
+                end = np.nonzero(step == -1)[1]
+                out[name][way] = np.column_stack([e + e0, begin + r0, end + r0]).ravel().tolist()
         return out
 
     def _over_tile(self, pv, query, channel, L, x, y):
@@ -1278,7 +1322,7 @@ class DetectionSession:
         x1, y1 = min(w, x0 + TILE * f), min(h, y0 + TILE * f)
         if x1 <= x0 or y1 <= y0:
             return b"", "text/plain", 404
-        lin, lab, ok = self._pieces(pv, thr, mode, min_um, max_um)
+        lin, lab, _ok, _peak = self._pieces(pv, thr, mode, min_um, max_um)
         a, b = np.searchsorted(lin, y0 * w), np.searchsorted(lin, y1 * w)
         py, px_ = np.divmod(lin[a:b], w)
         inx = (px_ >= x0) & (px_ < x1)

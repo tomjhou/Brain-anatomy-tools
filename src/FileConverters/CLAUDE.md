@@ -613,7 +613,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   (POST /channels set | auto | reset) re-colours: frame_tiles' PNG cache cleared and its key carries the page's `g`
   (= gen, broadcast as {"kind": "levels"}; tiles.js setFramesGen), and every sent section is made again (sia.add), the one
   in 2D first, one pass at a time, a newer gen stopping the older. GET /channels/hist?id: 128-bin histograms of that
-  section's preview. Greyed while C is open (C has its own one-channel levels).
+  section's preview. Greyed while the 2D view shows C's picture (detect.showsOwnPicture: preview on, one channel or above surround), which has
+  its own levels, in C; not with C's preview off or its "All channels" chosen (then these colour the 2D picture).
   Sections scanned with different exposures (2026-12-30): the levels are in a reference section's units; each section is coloured by
   sia.colorize_of(frame) (textures, tiles), which turns them into its own by the black / white levels saved in its .xlif
   (leica_images.saved_levels -> section_scales; a white level cut short at the slider's end: the recorded exposures' ratio).

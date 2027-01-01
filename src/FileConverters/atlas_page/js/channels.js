@@ -3,10 +3,11 @@
 // Step 4's). A floating window, starting over the 2D view, that can be dragged anywhere on the page, the 3D view too (its place and whether it is open remembered in this browser), see-through
 // until the mouse is over it. Per channel: shown or not (every channel shown at the start), its colour (click the circle:
 // presets or any colour; remembered), and a histogram of the section in view with a black (left) and a
-// white (right) handle to drag. Greyed while C is open (C shows its own view of one channel, with its own levels).
+// white (right) handle to drag. Greyed while the 2D view shows C's picture of one channel, which has its own levels.
 import { $, state } from './state.js';
 import { drawCut } from './view2d.js';
 import { setFramesGen } from './tiles.js';
+import { showsOwnPicture } from './detect.js';
 
 const OTHER_SETTLE_MS = 600;           // ("Other…" colour: the sections re-coloured once the dot rests this long)
 const POS_KEY = 'atlas3d.chanWinPagePos', SEND_EVERY_MS = 150;
@@ -209,9 +210,10 @@ $('chanReset').addEventListener('click', () => post({ op: 'reset', id: state.sel
   };
   head.addEventListener('pointerup', end); head.addEventListener('pointercancel', end);
 }
-// (C open: its own view of one channel, with its own levels; these wait)
-function syncOff() { const off = $('detectBox').open; win.classList.toggle('off', off); $('chanOff').hidden = !off; }
-$('detectBox').addEventListener('toggle', syncOff);
+// (the 2D view shows C's picture of one channel, with its own levels: these wait. With C's preview off, or its "All channels"
+// chosen, the 2D picture is coloured by these)
+function syncOff() { const off = showsOwnPicture(); win.classList.toggle('off', off); $('chanOff').hidden = !off; }
+window.addEventListener('detectpicture', syncOff);
 window.addEventListener('resize', () => { if (!win.hidden) placeWin(); });
 // (the 2D panel opened: placed again, now that it has a size to start from)
 new MutationObserver(() => { if (!win.hidden && document.body.classList.contains('split')) placeWin(); })

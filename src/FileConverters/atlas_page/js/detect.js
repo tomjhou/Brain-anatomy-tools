@@ -138,7 +138,7 @@ $('dChanList').addEventListener('click', e => {
 document.addEventListener('click', e => { if (!e.target.closest('#dChanPick')) $('dChanList').hidden = true; });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') $('dChanList').hidden = true; });
 function setPreview(on) {
-  pvActive = on;
+  pvActive = on; pictureChanged();
   $('dPreview').classList.toggle('on', on);
   $('dPreview').textContent = on ? 'Preview: on' : 'Preview: off';
   if (on) preview();
@@ -159,12 +159,16 @@ $('detectBox').addEventListener('toggle', () => {
   }
   if ($('detectBox').open !== pvActive) setPreview($('detectBox').open);
 });
-// the 2D picture (More settings): this channel at full resolution (the decoded tiles), or all channels as elsewhere
+// what the 2D view shows (More settings): this channel as searched (the decoded tiles: half size when that is chosen), or all
+// channels as elsewhere (full size). Display only
 const channelOnly = () => document.querySelector('input[name=d2d]:checked')?.value !== 'all';
+// whether the 2D view shows C's picture of one channel, with C's own black and white levels (else the Channels window's: channels.js)
+export const showsOwnPicture = () => pvActive && (channelOnly() || $('dSignal').checked);
+function pictureChanged() { window.dispatchEvent(new Event('detectpicture')); }
 for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener('change', () => {
-  $('d2dNote').hidden = channelOnly(); drawCut();
+  $('d2dNote').hidden = channelOnly(); pictureChanged(); drawCut();
 });
-$('dSignal').addEventListener('change', () => { showSignalKey(); drawCut(); });
+$('dSignal').addEventListener('change', () => { showSignalKey(); pictureChanged(); drawCut(); });
 // settings the server would treat as the same (its threshold no lower than the floor)
 const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'mode'];
 function sameParams(a, b) {
@@ -789,6 +793,8 @@ function fillLevels() {
   $('dLevelsNote').textContent = ownLevels(hist.kind) ? 'your levels, every section' : "this section's own";
   drawHist();
 }
+// (a level kept from a brighter section can be beyond this one's histogram: its line is then at the edge, still there to drag)
+const histX = (x, w) => Math.min(w - 1, Math.max(0, w * (x - hist.range[0]) / (hist.range[1] - hist.range[0])));
 function drawHist() {
   const c = $('dHist'), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (!hist || !w) return;
@@ -807,7 +813,7 @@ function drawHist() {
     g.fillRect(i * w / n, h - bh, Math.max(1, w / n - 0.5), bh);
   }
   const line = (x, color, dash, width) => {
-    const at = Math.round(X(x)) + 0.5;
+    const at = Math.round(histX(x, w)) + 0.5;
     g.setLineDash(dash || []);
     if (!dash) { g.strokeStyle = 'rgba(0,0,0,0.8)'; g.lineWidth = (width || 1) + 2; g.beginPath(); g.moveTo(at, 0); g.lineTo(at, h); g.stroke(); }
     g.strokeStyle = color; g.lineWidth = width || 1; g.beginPath(); g.moveTo(at, 0); g.lineTo(at, h); g.stroke();
@@ -855,7 +861,7 @@ function histValueAt(e) {                           // (brightness under the poi
 }
 function histLineNear(e) {
   if (!hist || !levelsNow()) return null;
-  const r = $('dHist').getBoundingClientRect(), px = x => r.width * (x - hist.range[0]) / (hist.range[1] - hist.range[0]);
+  const r = $('dHist').getBoundingClientRect(), px = x => histX(x, r.width);
   const [lo, hi] = levelsNow(), at = e.clientX - r.left, dLo = Math.abs(at - px(lo)), dHi = Math.abs(at - px(hi));
   const dThr = hist.kind === 'signal' ? Math.abs(at - px(params.threshold)) : Infinity;
   if (Math.min(dLo, dHi, dThr) > GRAB_PX) return null;

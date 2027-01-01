@@ -27,7 +27,7 @@
   <summary title="Show or hide the view settings">A: View</summary>
   <div class="foldBody">
   <div class="row viewRow" title="What the 2D panel shows"><span>2D view:</span>
-    <button id="viewCoronal" class="toggle on" title="The selected section, as it was cut">Coronal</button><button id="viewSagittal" class="toggle" title="The brain from the side, cut at one left-right place: a ribbon of each section, side by side. The slider at the bottom moves the cut">Sagittal</button></div>
+    <button id="viewCoronal" class="toggle on" title="The selected section, as it was cut">Coronal</button><button id="viewSagittal" class="toggle" title="The brain from the side, cut at one left-right place: a ribbon of each section, side by side. The slider at the bottom moves the cut">Sagittal</button><button id="viewHorizontal" class="toggle" title="The brain from above, cut at one height: a ribbon of each section, one below the other (anterior at the top). The slider at the bottom moves the cut">Horizontal</button></div>
   <label for="brainOp">Brain opacity</label><input id="brainOp" type="range" min="0" max="100" value="35">
   <label for="secOp">Section opacity</label><input id="secOp" type="range" min="0" max="100" value="39">
   <label for="every">Interval between sections: <span id="everyN">1</span></label>
@@ -243,7 +243,7 @@
     <!-- the section's name, and what a drag in the view moves (view2d.js showMode) -->
     <div class="title" id="twodTitle"><span id="twodName"></span><span id="modeBadge" hidden></span></div>
     <button id="close2d" title="Close the 2D panel (deselects the section; pick one to open it again)">✕</button>
-    <div class="group"><button id="prev" title="Previous section (sagittal view: the cut 25 µm to one side)">◄</button><button id="next" title="Next section (sagittal view: the cut 25 µm to the other side)">►</button></div>
+    <div class="group"><button id="prev" title="Previous section (sagittal view: the cut 25 µm to one side; horizontal: 25 µm up)">◄</button><button id="next" title="Next section (sagittal view: the cut 25 µm to the other side; horizontal: 25 µm down)">►</button></div>
     <!-- the atlas overlay's controls: a floating window (#atlasWin, in #cutHost; poswin.js) -->
     <div class="group"><button id="atlasBtn" title="Open the Atlas window: the overlay's regions, which is aligned to which, fill and opacity"><span class="tri">▼</span>Atlas</button>
       <span class="group warn" id="gpuWarn" hidden><b>!</b>Atlas drawn slowly</span></div>

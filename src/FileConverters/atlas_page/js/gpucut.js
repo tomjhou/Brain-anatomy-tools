@@ -100,7 +100,7 @@ function setCutLook(mat) {
   u.level.value = Math.max(0, ['division', 'structure', 'substructure'].indexOf(lv));
   u.fill.value = $('fill').checked ? 1 : 0;
   u.dark.value = outlineDark() ? 1 : 0;
-  u.thick.value = isAnchorId(state.selected) && !state.sagittal ? 1 : 0;      // (an anchor: the brain's outline orange and twice as thick)
+  u.thick.value = isAnchorId(state.selected) && !state.ribbons ? 1 : 0;      // (an anchor: the brain's outline orange and twice as thick)
   const o = overlayOpacity();
   u.opacity.value = lv === 'off' ? 0 : o.scale;
   u.boost.value = lv === 'off' ? 0 : o.boost;
@@ -181,7 +181,7 @@ export async function loadGpu() {
     }
     Object.assign(gpu, { ready: true, header, labels, dims: [nx, ny, nz], origin: header.origin });
     forgetServerCut();
-    if (state.selected !== null || state.sagittal) placeGpuBorders();
+    if (state.selected !== null || state.ribbons) placeGpuBorders();
     applyVisibility(); drawCut();
   } catch (e) {
     if (seq !== gpuSeq) return;
@@ -204,8 +204,8 @@ export async function loadGpu() {
 }
 
 export function placeGpuBorders() {             // (the 3D borders lie on the selected section's own square)
-  const s = sections.get(state.selected); if (!s && !state.sagittal) return;
-  borders.matrix.copy(state.sagittal ? planeMatrix() : s.mesh.matrix);     // (or on the sagittal plane)
+  const s = sections.get(state.selected); if (!s && !state.ribbons) return;
+  borders.matrix.copy(state.ribbons ? planeMatrix() : s.mesh.matrix);     // (or on the ribbon view's plane)
   borders.matrixWorldNeedsUpdate = true;
   setCutLook(mat3);
 }

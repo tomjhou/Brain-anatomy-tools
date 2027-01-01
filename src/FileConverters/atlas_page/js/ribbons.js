@@ -1,4 +1,4 @@
-// The sagittal view's sharper ribbons (sagittal.js draws the ribbons from the 3D view's pictures, some 20 um a pixel; ribbon_tiles.py on
+// The ribbon views' sharper ribbons (sagittal.js draws the ribbons from the 3D view's pictures, some 20 um a pixel; ribbon_tiles.py on
 // the server). Once the view rests, the ribbons in it are asked for at the screen's level, the middle ones first; as each
 // comes in, its tiles are fetched and drawn over it. Tiles of coarser levels in hand stand in meanwhile. Only where the page shows the
 // JPX's own frames (as the coronal view's sharper picture: tiles.js). Of each frame it reads the server keeps a small whole copy: the
@@ -110,7 +110,7 @@ export function onRibbonStage(msg) { stages.set(msg.id, msg.stage); }
 export function onRibbonReady(msg) {
   stages.delete(String(msg.id)); quietSince = performance.now();
   if (msg.ok) bands.set(`${msg.id}|${msg.level}`, msg.part); else unread.add(`${msg.id}|${msg.level}`);
-  if (state.sagittal) drawCut();
+  if (state.ribbons) drawCut();
 }
 function pump() {
   while (inFlight < MAX_IN_FLIGHT && queue.length) {
@@ -121,7 +121,7 @@ function pump() {
       inFlight--;
       letGo();
       pump();
-      if (state.sagittal) drawCut();
+      if (state.ribbons) drawCut();
     };
     img.onload = () => { t.img = img; end(); };
     // (the server let that band go to make room: asked for again. A tile beyond the picture never comes, but none is asked for)

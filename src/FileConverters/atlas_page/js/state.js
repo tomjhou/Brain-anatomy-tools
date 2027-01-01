@@ -9,7 +9,7 @@ export const state = {
                         // box: [u0, v0, u1, v1], the brain's extent in it}. The 2D view draws each section in its OWN
                         // plane's frame (view2d.js sectionFrame); only the box (the window) is taken from this
   editOK: true,         // false once the Section Assembler says editing is not available here (POST /edit: 503)
-  sagittal: false,      // the 2D panel shows the sagittal view (sagittal.js) instead of the selected section
+  ribbons: null,        // 'sagittal' or 'horizontal': the 2D panel shows that ribbon view (sagittal.js) instead of the selected section
   alone: null,          // the anchor being adjusted on its own (the 2D bar's Adjust alone), or null: off again when another
                         // section is selected (edit.js)
 };

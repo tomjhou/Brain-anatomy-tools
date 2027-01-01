@@ -2,7 +2,7 @@
 """
 ribbon_tiles.py
 
-Sharper ribbons for Step 6's sagittal view (atlas_page/js/ribbons.js). frame_tiles.py's tiles are for one section at a time: it keeps a
+Sharper ribbons for Step 6's sagittal and horizontal views (atlas_page/js/ribbons.js). frame_tiles.py's tiles are for one section at a time: it keeps a
 few whole decoded frames. The sagittal view needs some tens of sections at once, but only a narrow band of each, so here a frame is
 decoded at the size the view needs, the band around the cut is kept, and the rest let go.
 

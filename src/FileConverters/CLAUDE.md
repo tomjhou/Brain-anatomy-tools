@@ -576,7 +576,10 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   move by D(middle) as a reopened scratch would), then the aligner's field + project on the Tk thread. Exports with no
   distance write 0 (padded: SPACING_ROOM) so it can be patched in later; Step 6 asking for a missing one writes it too
   (record_spacing).
-- `atlas_page/js/sagittal.js` (2026-12-30): A's "2D view: Coronal | Sagittal" (state.sagittal, body.sagittal). Sagittal draws,
+- `atlas_page/js/sagittal.js` (2026-12-30; Horizontal 2027-01-01): A's "2D view: Coronal | Sagittal | Horizontal" (state.ribbons: null, 'sagittal'
+  or 'horizontal'; body.ribbons). One code for both, KINDS holding what differs; each keeps its own cut and zoom. Horizontal: cut at one
+  atlas y (labelled DV, the atlas's own), x across, z down (anterior up), ribbons lying across the view, within each down is y. The rest
+  is as for Sagittal (read "the cut" for the axis cut; ribbon_tiles.py serves both, its bands being wide and low here): Sagittal draws,
   on its own canvas (#sag, over #cut, under #cutGL), a ribbon of EVERY section (not A's interval: that thins the 3D only) at
   its place along AP: across the view is atlas z, down it y, but WITHIN a ribbon across is atlas x (left-right, 1:1), its
   middle line being the cut; atlas borders are the true sagittal plane's (gpucut.drawGpuPlane), so they fit a ribbon only at

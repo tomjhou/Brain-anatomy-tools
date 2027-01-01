@@ -12,7 +12,7 @@ import { askState } from './edit.js';
 import { onSectionSelected } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { noteSectionImage } from './tone.js';
-import { sagittalLabel, moveCut, brainChanged } from './sagittal.js';
+import { cutLabel, moveCut, brainChanged } from './sagittal.js';
 
 const host = $('view');
 export const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -126,7 +126,7 @@ export function addSection(info, order, tex = null) {
     t.anisotropy = renderer.capabilities.getMaxAnisotropy(); material.map = t; material.needsUpdate = true;
     over.material.map = t; over.material.needsUpdate = true;
     entry.image = t.image; entry.shown = shownEdge(t.image); if (anchorIds.has(info.id)) placeAnchorArrows();
-    noteSectionImage(t.image); if (info.id === state.selected || state.sagittal) drawCut(); draw(); };
+    noteSectionImage(t.image); if (info.id === state.selected || state.ribbons) drawCut(); draw(); };
   const loadTexture = () => loader.load(texUrl(info.id), useTexture, undefined, () => {
     if (++tries <= 6 && sections.get(info.id) === entry) setTimeout(loadTexture, 300 * tries);
     else if (sections.get(info.id) === entry) console.warn('No picture came for section', info.label);
@@ -385,7 +385,7 @@ export function showHighlight() { if (!highlightOn) { highlightOn = true; applyV
 export function applyVisibility() {
   const every = +$('every').value;
   const only = $('only').checked && state.selected !== null;
-  const sag = state.sagittal;                         // (the sagittal view: the selected section only framed, not drawn over the plane)
+  const sag = state.ribbons;                         // (a ribbon view: the selected section only framed, not drawn over the plane)
   const op = (+$('secOp').value / 100) ** 2;          // (the slider is the square root: finer steps where it is faint)
   $('everyN').textContent = every;
   for (const [id, s] of sections) {
@@ -433,7 +433,7 @@ export function updateSectionBar() {
   if (state.waiting !== null) $('secSliderLabel').textContent = `Section ${slotName(state.waiting)} (not in yet)`;
   else if (i >= 0) $('secSliderLabel').textContent = `Section ${shortLabel(sections.get(state.selected).label)}`;
   else if (state.selected === null) $('secSliderLabel').textContent = '';
-  if (state.sagittal) sagittalLabel();
+  if (state.ribbons) cutLabel();
   drawSliderTicks();
 }
 // Ticks under the slider's track at each step's thumb centre (as level.js's chart lines up with them): blue for a section,
@@ -541,7 +541,7 @@ export function neighbour(id, delta) {           // the section `delta` steps fr
 }
 
 export function step(delta) {                    // the previous / next section in the stack (loaded or not yet)
-  if (state.sagittal) { moveCut(delta); return; }                  // (the sagittal view: the cut's next place)
+  if (state.ribbons) { moveCut(delta); return; }                  // (a ribbon view: the cut's next place)
   const list = sliderSteps();
   if (!list.length) return;
   const at = state.waiting ?? state.selected, i = at === null ? -1 : list.indexOf(at);

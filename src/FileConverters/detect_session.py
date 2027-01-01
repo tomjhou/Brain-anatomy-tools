@@ -235,6 +235,8 @@ class DetectionSession:
         self.frames_stale = None                           # () -> {"all": bool, "sections": [numbers]}, or None
         sia.view.routes[("POST", "/detect")] = self.handle
         sia.view.routes[("GET", "/detect/tile")] = self.tile_png
+        sia.view.routes[("GET", "/detect/small")] = self.small_png
+        self.small_gain = {}                   # channel -> the full picture's levels over the small one's, for small_png
         sia.view.routes[("GET", "/detect/results.json")] = self.results_json
         sia.view.routes[("GET", "/detect/folder_cells.csv")] = self.folder_cells_csv
 
@@ -1080,21 +1082,56 @@ class DetectionSession:
         """The black outside the section's outline, 1 of every OUTSIDE_STEP pixels of the decoded frame (bool): black in
         every channel, over more than about 40 um, and reaching the frame's edge. A black spot within the tissue (a vessel a
         subtracted channel lost) is not it. Kept for the frame last asked for."""
-        import cv2
         got = getattr(self, "_outside_cache", None)
         if got is not None and got[0] == pv["gen"]:
             return got[1]
         some = pv["img"][::OUTSIDE_STEP, ::OUTSIDE_STEP]
-        dark = ((some if some.ndim == 2 else some.max(axis=2)) == 0).astype(np.uint8)
-        k = max(3, int(round(40.0 / (self.px * 2 ** (pv["skip"] or 0) * OUTSIDE_STEP))) | 1)
-        disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
-        n, lab = cv2.connectedComponents(cv2.erode(dark, disk, borderType=cv2.BORDER_REPLICATE))
-        edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
-        out = np.isin(lab, edge[edge > 0]).astype(np.uint8)
-        out = cv2.dilate(cv2.dilate(out, disk), disk) & dark             # (into its corners, where the disk does not fit)
-        out = cv2.dilate(out, np.ones((3, 3), np.uint8)) > 0             # (the pixels between two samples at its edge)
+        out = _outside_mask(some, self.px * 2 ** (pv["skip"] or 0) * OUTSIDE_STEP)
         self._outside_cache = (pv["gen"], out)
         return out
+
+    def _small(self, sid, channel):
+        """(the section's small picture (every channel), its levels for this channel as _display_levels takes them), or None:
+        only a picture of the JPX's own frame, whose channels are the ones searched."""
+        sec = self.sections[sid][0] if sid in self.sections else None
+        if sec is None or sec.frame not in getattr(self.sia, "frame_previews", ()):
+            return None
+        got = self.sia.previews.get(sec.frame)
+        if got is None:
+            return None
+        img = got[0]
+        if not 0 <= channel < (1 if img.ndim == 2 else img.shape[2]):
+            return None
+        v = cd.channel_of(img, channel)
+        v = v[v > 0]
+        return img, (float(np.percentile(v, 1)), float(np.percentile(v, 99.9))) if v.size else (0.0, 65535.0)
+
+    def small_png(self, query, data):
+        """A section's small picture in one channel (RGBA PNG, transparent outside the tissue), made at once from the picture
+        held for the page: shown until the section is read and its tiles come, so that another channel, or all of them, are
+        not taken for the one searched. lo, hi: as the tiles'; without them, the small picture's own, corrected by what the
+        last section read showed (small_gain: averaging dims the brightest spots)."""
+        import cv2
+        try:
+            sid, channel = str(query.get("id")), int(query.get("channel", -1))
+            own = (float(query["lo"]), float(query["hi"])) if "lo" in query and "hi" in query else None
+        except ValueError:
+            return b"", "text/plain", 400
+        got = self._small(sid, channel)
+        if got is None:
+            return b"", "text/plain", 404
+        img, (lo, hi) = got
+        if own:
+            lo, hi = own
+        else:
+            a, b = self.small_gain.get(channel, (1.0, 1.0))
+            lo, hi = lo * a, hi * b
+        g = np.clip((cd.channel_of(img, channel).astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
+        color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+        alpha = np.where(_outside_mask(img, self.W * self.px / img.shape[1]), 0, 255).astype(np.uint8)
+        rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [alpha])
+        ok, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        return enc.tobytes(), "image/png", 200
 
     def tile_png(self, query, data):
         """One tile of the previewed section's channel, as an RGBA PNG (transparent outside the tissue, and only there: the
@@ -1318,6 +1355,10 @@ class DetectionSession:
             got = (float(np.percentile(tissue, 1)), float(np.percentile(tissue, 99.9))) if tissue.size else (0.0, 65535.0)
             with self.lock:
                 self.pv["display"][channel] = got
+                sid = self.pv["id"]
+            small = self._small(sid, channel)
+            if small is not None and min(small[1]) > 0:
+                self.small_gain[channel] = (got[0] / small[1][0], got[1] / small[1][1])
         return got
 
     def results_json(self, query, data):
@@ -1705,6 +1746,19 @@ def _delete_rows(cells, idx):
         rows[key] = cells[key][idx].copy()
         cells[key] = np.delete(cells[key], idx, axis=0)
     return rows
+
+
+def _outside_mask(img, px_um):
+    """Where a picture (every channel; px_um a pixel) is the black outside the section's outline: see DetectionSession._outside."""
+    import cv2
+    dark = ((img if img.ndim == 2 else img.max(axis=2)) == 0).astype(np.uint8)
+    k = max(3, int(round(40.0 / px_um)) | 1)
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    _n, lab = cv2.connectedComponents(cv2.erode(dark, disk, borderType=cv2.BORDER_REPLICATE))
+    edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    out = np.isin(lab, edge[edge > 0]).astype(np.uint8)
+    out = cv2.dilate(cv2.dilate(out, disk), disk) & dark             # (into its corners, where the disk does not fit)
+    return cv2.dilate(out, np.ones((3, 3), np.uint8)) > 0            # (the pixels between two samples at its edge)
 
 
 def _insert_rows(cells, idx, rows):

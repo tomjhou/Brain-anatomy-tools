@@ -18,7 +18,7 @@ import { $, state, overlayOpacity, levelOpen, movesAlone, cellsMode } from './st
 import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select, showHighlight } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
-import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway,
+import { drawDetectLayer, smallPicture, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway,
          valueText } from './detect.js';
 import { setScaleBar } from './scalebar.js';
 import { drawSagittal, setSagittal } from './sagittal.js';
@@ -200,12 +200,13 @@ function paintCut() {
   showMode();
   ctx.setTransform(dpr * v.k, 0, 0, dpr * v.k, dpr * v.ox, dpr * v.oy);       // (view coordinates -> screen)
   ctx.imageSmoothingEnabled = true;
-  if (s.image) {
+  const own = smallPicture(s, state.selected), pic = own === undefined ? s.image : own;   // (finding cells: the channel searched)
+  if (pic) {
     const T = displayTransform(s, state.selected);
     // (zoomed far in, with no frame tiles to come: its pixels as hard squares; with them, they take over by then)
     ctx.save(); ctx.transform(...T);
-    ctx.imageSmoothingEnabled = hasFrameTiles() || !hardPixels(v, T, s.image.width, s.image.height);
-    ctx.drawImage(s.image, 0, 0, 1, 1); ctx.restore();
+    ctx.imageSmoothingEnabled = hasFrameTiles() || !hardPixels(v, T, pic.width, pic.height);
+    ctx.drawImage(pic, 0, 0, 1, 1); ctx.restore();
     ctx.imageSmoothingEnabled = true;
   }
   drawDetectLayer(ctx, s, v);                     // (cell detection: the channel in detail, the cells, the measuring cursor)

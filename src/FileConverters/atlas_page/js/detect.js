@@ -9,7 +9,7 @@
 // in the Section Assembler; its cells arrive section by section ('detect_cells' events) and can then be exported.
 import * as THREE from 'three';
 import { $, state, cellsMode } from './state.js';
-import { scene, sections, draw } from './scene3d.js';
+import { scene, sections, draw, neighbour } from './scene3d.js';
 import { displayTransform, drawCut, cut, viewPoint, viewNow } from './view2d.js';
 import { drawTileLayer, drawFrameTiles, showLoading, drawPixelGrid, finestPicture } from './tiles.js';
 import { soleShownChannel } from './channels.js';
@@ -1098,6 +1098,34 @@ function symbolPath(ctx, sym, cs, ct, rs, rt) {
     default:                                      // (OpenCircle, Dot, and any other)
       ctx.moveTo(cs + rs, ct); ctx.ellipse(cs, ct, rs, rt, 0, 0, 2 * Math.PI);
   }
+}
+
+// While the 2D view shows the one channel searched: a small picture of the section in that channel (detect_session.small_png),
+// under the tiles and until they come, instead of the section's picture in all its colours. undefined: not in that view, or
+// there is none (the usual picture then); null: asked for, in a moment. The sections next to it are asked for along with it.
+const smallPics = new Map();          // `id|channel` -> {img (null: none yet), lv (the levels asked with), busy, failed}; oldest first
+const SMALL_KEEP = 24;
+function askSmall(id, lv) {
+  const key = `${id}|${params.channel}`;
+  let e = smallPics.get(key);
+  if (e && (e.busy || e.failed || e.lv === lv)) return e;
+  if (!e) { e = { img: null }; smallPics.set(key, e); }
+  while (smallPics.size > SMALL_KEEP) smallPics.delete(smallPics.keys().next().value);
+  e.lv = lv; e.busy = true;
+  const img = new Image();
+  img.onload = () => { e.img = img; e.busy = false; if (String(state.selected) === String(id)) drawCut(); };
+  img.onerror = () => { e.failed = !e.img; e.busy = false; if (String(state.selected) === String(id)) drawCut(); };
+  img.src = `detect/small?id=${id}&channel=${params.channel}${lv}`;
+  return e;
+}
+export function smallPicture(s, id) {
+  const pv = dstate && dstate.preview;
+  if (!showsOwnPicture() || !dstate || !dstate.available || id === null || (pv && pv.id === String(id) && pv.error)) return undefined;
+  const own = ownLevels('picture'), lv = own ? `&lo=${own[0]}&hi=${own[1]}` : '';
+  const read = pv && pv.id === String(id) && pv.gen && pv.dims, had = smallPics.get(`${id}|${params.channel}`);
+  const e = read && had ? had : askSmall(id, lv);       // (its tiles are there or coming: no need to follow the levels)
+  if (e.img) for (const d of [1, -1]) { const n = neighbour(id, d); if (n !== null && n !== undefined) askSmall(n, lv); }
+  return e.failed ? undefined : e.img;
 }
 
 export function drawDetectLayer(ctx, s, v) {

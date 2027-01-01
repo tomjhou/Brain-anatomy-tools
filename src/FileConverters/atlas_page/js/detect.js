@@ -179,6 +179,7 @@ function pictureChanged() { window.dispatchEvent(new Event('detectpicture')); }
 for (const r of document.querySelectorAll('input[name=d2d]')) r.addEventListener('change', () => {
   $('d2dNote').hidden = channelOnly(); pictureChanged(); drawCut();
 });
+$('dShowFill').addEventListener('change', () => drawCut());
 $('dSignal').addEventListener('change', () => { showSignalKey(); pictureChanged(); drawCut(); });
 // settings the server would treat as the same (its threshold no lower than the floor)
 const PKEYS = ['channel', 'skip', 'threshold', 'min_um', 'max_um', 'background_um', 'smooth_um', 'fill_um', 'mode'];
@@ -756,9 +757,32 @@ function sectionUm(s) {               // texture units -> um along s and t (the 
 // measured for this channel; until then the picture, with a note.
 const signalReady = pv => !!pv && !!pv.sig_gen && pv.sig_channel === params.channel;
 let lastDone = null;                  // the last layer whose tiles were all in: shown under a new one (new levels) while it comes
+let lastFill = null;                               // (the filled gaps last drawn complete)
 let lastOver = null;                               // (the over-threshold layer last drawn complete)
 // (the pixels over the threshold are always marked over the brightness above surround: its "Mark pixels over the
 // threshold" checkbox went, 2026-12-07)
+// What `draw(context)` draws, in diagonal stripes STRIPE_PX screen pixels wide, whatever the zoom (they move with the picture)
+const STRIPE_PX = 4;
+let stripeLayer = null, stripeTile = null;
+function drawStriped(ctx, v, draw) {
+  const dpr = window.devicePixelRatio || 1, { width: w, height: h } = ctx.canvas;
+  const n = Math.max(4, Math.round(2 * STRIPE_PX * Math.SQRT2 * dpr));    // (the pattern's repeat, across and down)
+  if (!stripeTile || stripeTile.width !== n) {
+    stripeTile = document.createElement('canvas'); stripeTile.width = stripeTile.height = n;
+    const g = stripeTile.getContext('2d');
+    g.beginPath(); g.moveTo(0, 0); g.lineTo(n / 2, 0); g.lineTo(0, n / 2); g.closePath();
+    g.moveTo(n, 0); g.lineTo(n, n / 2); g.lineTo(n / 2, n); g.lineTo(0, n); g.closePath(); g.fill();
+  }
+  stripeLayer = stripeLayer || document.createElement('canvas');
+  if (stripeLayer.width !== w || stripeLayer.height !== h) { stripeLayer.width = w; stripeLayer.height = h; }
+  const g = stripeLayer.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0); g.globalCompositeOperation = 'source-over'; g.clearRect(0, 0, w, h);
+  g.setTransform(ctx.getTransform()); draw(g);
+  const ox = Math.round(dpr * v.ox) % n, oy = Math.round(dpr * v.oy) % n;
+  g.setTransform(1, 0, 0, 1, ox, oy); g.globalCompositeOperation = 'destination-in';
+  g.fillStyle = g.createPattern(stripeTile, 'repeat'); g.fillRect(-ox, -oy, w, h);
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(stripeLayer, 0, 0); ctx.restore();
+}
 function drawTiles(ctx, s, v, T, pv) {
   const [W, H] = pv.dims, sig = $('dSignal').checked && signalReady(pv);
   const own = ownLevels(sig ? 'signal' : 'picture');
@@ -773,6 +797,18 @@ function drawTiles(ctx, s, v, T, pv) {
     drawTileLayer(ctx, s, v, T, Object.assign({}, lastDone, { ask: false }));
   const got = drawTileLayer(ctx, s, v, T, layer);
   if (!got.missing) lastDone = layer;
+  // over the picture: the dark gaps filled for the background, striped. As the over-threshold layer below: asked for after the
+  // picture's own tiles, the last complete one shown while new ones come
+  if (!sig && !$('dSignal').checked && $('dShowFill').checked && pv.filled && signalReady(pv)) {
+    const fbase = `det|fill|${pv.id}|${pv.gen}|${params.channel}|`;
+    const fill = {
+      prefix: `${fbase}${pv.sig_gen}|${own || ''}|`, base: fbase, W, H, tile: pv.tile || 512, top: false, ask: !got.missing,
+      url: (L, x, y) => layer.url(L, x, y) + `&show=fill&sg=${pv.sig_gen}` };
+    const g1 = drawTileLayer(ctx, s, v, T, Object.assign({}, fill, { draw: false }));
+    const old = g1.missing && lastFill && lastFill.base === fbase && lastFill.prefix !== fill.prefix;
+    drawStriped(ctx, v, g => drawTileLayer(g, s, v, T, Object.assign({}, old ? lastFill : fill, { ask: false })));
+    if (!got.missing && !g1.missing) lastFill = fill;
+  }
   // over it (with brightness above surround, always): those pixels pale red, each piece outlined; for
   // the preview's basins as they are (bgen) at this threshold, mode and sizes. Asked for once the picture's own tiles are
   // in (one queue of tiles: drawTileLayer); the last complete one stays under while new ones come

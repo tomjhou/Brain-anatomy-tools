@@ -73,6 +73,10 @@ import marker_settings
 from collections import OrderedDict
 
 TILE = 512                   # the 2D panel's detail tiles: pixels per side
+# a filled gap is drawn (show=fill) where the filling added this share of the level or more: faint at the first, full at the second.
+# (Ordinary tissue's own grain is lifted a little everywhere)
+FILL_SHOWN = (0.25, 0.45)
+OUTSIDE_STEP = 8             # the black outside a section is looked for in 1 of this many pixels each way (_outside)
 TILE_CACHE = 256             # tiles kept here (PNG bytes, a few hundred KB each)
 HIST_BINS = 128             # the black / white sliders' histogram: bars
 # how low a threshold is usually useful, for 16-bit pictures (scaled to the bit depth the pictures use: 4 for 8 bits, 62 for a
@@ -339,6 +343,7 @@ class DetectionSession:
                             "cells": None if pv["cells"] is None else int(len(pv["cells"]["u"])), "levels": pv["levels"],
                             "gen": pv["gen"], "dims": pv["dims"], "tile": TILE,
                             "sig_gen": pv["sig_gen"] if pv["sig"] is not None else 0,      # (the signal's tiles: show=signal)
+                            "filled": bool(pv["sig"] is not None and pv.get("filled")),    # (the filled gaps' tiles: show=fill)
                             "bgen": pv.get("bgen", 0) if pv["basins"] is not None else 0,  # (the over-threshold tiles: show=over)
                             "basins_um": pv.get("basins_um") if pv["basins"] is not None else None,
                             "sig_channel": pv["key_sig"][0] if pv["key_sig"] else None},
@@ -963,7 +968,7 @@ class DetectionSession:
                 self._tell()
         if pv["id"] != sid or pv["skip"] != p.skip or pv["img"] is None:
             with self.lock:
-                pv.update(id=sid, skip=p.skip, img=None, sig=None, peaks=None, basins=None, basins0=None, peaks_m=None, key_pm=None,
+                pv.update(id=sid, skip=p.skip, img=None, sig=None, filled=None, peaks=None, basins=None, basins0=None, peaks_m=None, key_pm=None,
                           cells=None, cells_p=None, key_sig=None, key_pk=None, levels=None, dims=None, display={})
             self._trim_frames(_frame_bytes(pv) or (self.W * self.H * 2 * max(1, self.stack.channels) >> 2 * p.skip))
             self._stage("Reading the section's picture from the JPX (the whole frame: slow over a network drive)")
@@ -991,7 +996,8 @@ class DetectionSession:
             self._stage("Measuring each pixel against its surroundings (done again only when the channel, surroundings, "
                         "gaps filled or smoothing change)")
             ch = cd.channel_of(img, p.channel)
-            sig = cd.signal_image(ch, px, p)
+            filled = {}
+            sig = cd.signal_image(ch, px, p, filled)
             tissue = ch[::8, ::8]
             tissue = tissue[tissue > 0]
             lv = [float(np.percentile(tissue, 1)), float(np.percentile(tissue, 99.9))] if tissue.size else [0.0, 65535.0]
@@ -1000,7 +1006,7 @@ class DetectionSession:
             s_t = s_t[s_t > 0]
             with self.lock:
                 self.gen_count += 1
-                pv.update(sig=sig, key_sig=key_sig, key_pk=None, peaks=None, basins=None, basins0=None, key_pm=None, peaks_m=None,
+                pv.update(sig=sig, filled=filled or None, key_sig=key_sig, key_pk=None, peaks=None, basins=None, basins0=None, key_pm=None, peaks_m=None,
                           sig_gen=self.gen_count,
                           levels={"display": lv, "signal_max": float(np.percentile(s_t, 99.99)) if s_t.size else 65535.0,
                                   "prepare_floor": float(np.percentile(in_tissue, 100 - FLOOR_TISSUE_PCT)) if in_tissue.size else 0.0,
@@ -1070,8 +1076,29 @@ class DetectionSession:
         atlas = self.reg.frame_to_atlas(n, np.column_stack([u, v])) if len(u) else np.zeros((0, 3))
         return {"st": np.round(st, 6).tolist(), "atlas": np.round(atlas, 1).tolist()}
 
+    def _outside(self, pv):
+        """The black outside the section's outline, 1 of every OUTSIDE_STEP pixels of the decoded frame (bool): black in
+        every channel, over more than about 40 um, and reaching the frame's edge. A black spot within the tissue (a vessel a
+        subtracted channel lost) is not it. Kept for the frame last asked for."""
+        import cv2
+        got = getattr(self, "_outside_cache", None)
+        if got is not None and got[0] == pv["gen"]:
+            return got[1]
+        some = pv["img"][::OUTSIDE_STEP, ::OUTSIDE_STEP]
+        dark = ((some if some.ndim == 2 else some.max(axis=2)) == 0).astype(np.uint8)
+        k = max(3, int(round(40.0 / (self.px * 2 ** (pv["skip"] or 0) * OUTSIDE_STEP))) | 1)
+        disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        n, lab = cv2.connectedComponents(cv2.erode(dark, disk, borderType=cv2.BORDER_REPLICATE))
+        edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+        out = np.isin(lab, edge[edge > 0]).astype(np.uint8)
+        out = cv2.dilate(cv2.dilate(out, disk), disk) & dark             # (into its corners, where the disk does not fit)
+        out = cv2.dilate(out, np.ones((3, 3), np.uint8)) > 0             # (the pixels between two samples at its edge)
+        self._outside_cache = (pv["gen"], out)
+        return out
+
     def tile_png(self, query, data):
-        """One tile of the previewed section's channel, as an RGBA PNG (transparent outside the tissue): TILE x TILE pixels
+        """One tile of the previewed section's channel, as an RGBA PNG (transparent outside the tissue, and only there: the
+        small picture of the section is under the tiles, and showed through black spots within it): TILE x TILE pixels
         at level L (the decoded frame shrunk 2**L times; edge tiles smaller), tile (x, y) counted from the top left. The
         page asks only for tiles it does not have, and keeps them; tiles made here are kept too (TILE_CACHE). `gen` names
         the decoded frame: a tile of an older one is refused."""
@@ -1088,16 +1115,17 @@ class DetectionSession:
         # for its channel and settings; `sg` names that signal (a tile of an older one is refused)
         if query.get("show") == "over":
             return self._over_tile(pv, query, channel, L, x, y)
-        signal = query.get("show") == "signal"
-        if signal and (pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel
-                       or str(pv["sig_gen"]) != query.get("sg")):
+        # show=fill: the dark gaps filled for that signal, at the brightness they were filled to, see-through elsewhere
+        signal, fill = query.get("show") == "signal", query.get("show") == "fill"
+        if (signal or fill) and (pv["sig"] is None or not pv["key_sig"] or pv["key_sig"][0] != channel
+                       or str(pv["sig_gen"]) != query.get("sg") or fill and not pv.get("filled")):
             return b"", "text/plain", 404
         # lo, hi: the page's own black and white levels (the histogram's sliders); without them, the automatic ones
         try:
             own = (float(query["lo"]), float(query["hi"])) if "lo" in query and "hi" in query else None
         except ValueError:
             own = None
-        key = (pv["id"], gen, channel, L, x, y) + (("signal", pv["sig_gen"]) if signal else ()) + (own or ())
+        key = (pv["id"], gen, channel, L, x, y) + ((query["show"], pv["sig_gen"]) if signal or fill else ()) + (own or ())
         with self.lock:
             png = self.tile_cache.pop(key, None)
             if png is not None:
@@ -1124,10 +1152,22 @@ class DetectionSession:
                 shown = crop
                 lo, hi = self._display_levels(channel, img)
                 color = self.stack.channel_info[channel].color if channel < len(self.stack.channel_info) else (255, 255, 255)
+            if fill:
+                g_ = cd.FILL_STEP
+                part = np.s_[y0 // g_:-(-y1 // g_), x0 // g_:-(-x1 // g_)]
+                how = cv2.INTER_AREA if f > g_ else cv2.INTER_LINEAR
+                shown, share = (cv2.resize(pv["filled"][k][part].astype(np.float32), size, interpolation=how) for k in ("level", "share"))
             if own:
                 lo, hi = own
             g = np.clip((shown.astype(np.float32) - lo) * (255.0 / max(1.0, hi - lo)), 0, 255).astype(np.uint16)
-            rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [np.where(crop > 0, 255, 0).astype(np.uint8)])
+            o = self._outside(pv)
+            ys = np.minimum((y0 + (np.arange(size[1]) + 0.5) * f).astype(int), h - 1) // OUTSIDE_STEP
+            xs = np.minimum((x0 + (np.arange(size[0]) + 0.5) * f).astype(int), w - 1) // OUTSIDE_STEP
+            alpha = np.where((crop > 0) | ~o[np.ix_(ys, xs)], 255, 0).astype(np.uint8)
+            if fill:
+                a, b = FILL_SHOWN
+                alpha = (np.clip((share / 255 - a) / (b - a), 0, 1) * alpha).astype(np.uint8)
+            rgba = np.dstack([(g * c // 255).astype(np.uint8) for c in color] + [alpha])
             ok, enc = cv2.imencode(".png", cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), [cv2.IMWRITE_PNG_COMPRESSION, 1])
             png = enc.tobytes()
             with self.lock:
@@ -1635,7 +1675,7 @@ def _foreign_neuroinfo(xml_path, tf_folder):
     return ""
 
 
-FRAME_KEYS = ("img", "sig", "key_sig", "key_pk", "peaks", "basins", "basins0", "basins_um", "basins_src", "key_pm", "peaks_m", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
+FRAME_KEYS = ("img", "sig", "filled", "key_sig", "key_pk", "peaks", "basins", "basins0", "basins_um", "basins_src", "key_pm", "peaks_m", "levels", "dims", "display", "gen", "sig_gen", "timed_key")
 
 
 # ---- a section's cells as rows: hand edits, and the points placed by hand kept through a run or Keep ------------------
@@ -1692,6 +1732,7 @@ def _frame_bytes(pv):
     for k in ("img", "sig"):
         a = pv.get(k)
         total += getattr(a, "nbytes", 0) if a is not None else 0
+    total += sum(a.nbytes for a in (pv.get("filled") or {}).values())
     for k in ("peaks", "peaks_m"):
         total += sum(a.nbytes for a in pv.get(k) or ())
     B0, B = pv.get("basins0"), pv.get("basins")

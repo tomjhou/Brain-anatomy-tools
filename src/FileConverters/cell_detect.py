@@ -41,6 +41,7 @@ import numpy as np
 
 STRIP_ROWS = 2048           # rows per strip (plus margins)
 BLANK_LEVEL = 0.02          # the black outside a section's outline: under this share of the picture's median (signal_image)
+FILL_STEP = 4               # the filled level is kept for 1 of this many pixels each way (signal_image: filled)
 FILL_SMOOTH_UM = 2.0        # the blur (Gaussian sigma) before dark gaps are filled (Params.fill_um)
 
 
@@ -115,7 +116,7 @@ def _blank(small, black, disk):
     return cv2.dilate(wide, np.ones((3, 3), np.uint8)) > 0
 
 
-def signal_image(channel, px_um, p):
+def signal_image(channel, px_um, p, filled=None):
     """uint16 H x W: the channel smoothed (smooth_um) minus its surroundings, 0 where darker than them.
 
     The surroundings are a rolling-ball background (a morphological opening): at every point, the brightest level that a
@@ -128,7 +129,10 @@ def signal_image(channel, px_um, p):
     narrower than that are first filled to the level of the tissue beside them (a morphological closing), for the surroundings only.
 
     The black outside a section's outline (or its scan) has no say in the surroundings: the blur below would mix it in, and plain
-    tissue all along the edge then read as cells (a row of them along a rectangular outline, 2027-01-01)."""
+    tissue all along the edge then read as cells (a row of them along a rectangular outline, 2027-01-01).
+
+    filled: a dict that gets, with fill_um > 0, what the filling did, at 1 of FILL_STEP pixels each way, for a picture of it:
+    level (uint16, the brightness filled to) and share (uint8, how much of that the filling added: 0 none, 255 all)."""
     import cv2
     h, w = channel.shape
     bg_px = max(2.0, p.background_um / px_um)
@@ -147,6 +151,10 @@ def signal_image(channel, px_um, p):
     some = some[some > 0]
     black = BLANK_LEVEL * float(np.median(some)) if some.size else 0.0
     out = np.empty((h, w), np.uint16)
+    if filled is not None and fill_px:
+        cols = np.minimum(np.arange(0, w, FILL_STEP) + FILL_STEP // 2, w - 1)
+        filled["level"] = np.zeros((-(-h // FILL_STEP), len(cols)), np.uint16)
+        filled["share"] = np.zeros_like(filled["level"], np.uint8)
     for r0, r1, a, b in _strips(h, margin):
         crop = channel[a:b].astype(np.float32)
         small = cv2.resize(crop, (max(1, w // f), max(1, (b - a) // f)), interpolation=cv2.INTER_AREA) if f > 1 else crop.copy()
@@ -159,7 +167,16 @@ def signal_image(channel, px_um, p):
             if blank is not None:                    # (the black outside not mixed in here either)
                 share = cv2.GaussianBlur((~blank).astype(np.float32), (0, 0), sigma, borderType=cv2.BORDER_REPLICATE)
                 small = np.where(blank, 0, small / np.maximum(share, 1e-6)).astype(np.float32)
+            before = small
             small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, fill_disk, borderType=cv2.BORDER_REPLICATE)
+            if filled is not None:
+                share = np.clip((small - before) / np.maximum(small, 1e-6), 0, 1) * 255
+                if blank is not None:
+                    share[blank] = 0
+                rows = np.minimum(np.arange(r0, r1, FILL_STEP) + FILL_STEP // 2, h - 1) - a
+                for name, x in (("level", small), ("share", share)):
+                    x = cv2.resize(x, (w, b - a), interpolation=cv2.INTER_LINEAR) if f > 1 else x
+                    filled[name][r0 // FILL_STEP:r0 // FILL_STEP + len(rows)] = np.clip(x[rows][:, cols], 0, 65535)
         small = cv2.morphologyEx(small, cv2.MORPH_OPEN, disk, borderType=cv2.BORDER_REPLICATE)
         opened, sigma = small, max(0.5, k / 8)
         small = cv2.GaussianBlur(opened, (0, 0), sigma)                   # (no blocky steps when enlarged)

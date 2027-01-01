@@ -529,7 +529,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
 - `cell_detect.py`: cell detection, no interface (also a command line for one frame). One channel; signal = channel
   smoothed (smooth_um) minus a rolling-ball background (morphological opening, background_um wide; a plain blur made the
   rims of dark holes into "cells"; fill_um > 0, default 0: dark gaps narrower than it closed first, for the background only, as
-  a subtracted channel's dark vessels otherwise make the tissue between them bright patches, 2027-01-01; the black outside an outline (_blank) is left out of the blurs,
+  a subtracted channel's dark vessels otherwise make the tissue between them bright patches, 2027-01-01;
+  signal_image's `filled` keeps the level filled to, which the 2D view draws over the channel's picture in stripes: show=fill tiles, detect.js drawStriped; the black outside an outline (_blank) is left out of the blurs,
   or rows of cells appear along the edge); brightness peaks (find_peaks: maxima of the signal smoothed to min_um/4, at least
   min_um/2 apart); basins are made for base_um(min_um) = min(BASE_MIN_UM = 5, min_um) and, for a larger min_um, each base
   peak's pixels go to the nearest min_um peak (regroup, nearest_peak: exact, numpy grid; basins_for; preview and run

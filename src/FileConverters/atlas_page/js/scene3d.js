@@ -377,6 +377,11 @@ export function setHoverSection(id) {
   if (id === hoverId) return;
   hoverId = id; applyVisibility();
 }
+// The selected section's highlight in 3D (full picture, outline, atlas borders) can be put away by a click outside the brain:
+// it is then drawn as any other section. It stays selected, its 2D view open; selecting a section (this one too), or a
+// click on it in the 2D view (view2d.js), brings it back.
+let highlightOn = true;
+export function showHighlight() { if (!highlightOn) { highlightOn = true; applyVisibility(); } }
 export function applyVisibility() {
   const every = +$('every').value;
   const only = $('only').checked && state.selected !== null;
@@ -384,9 +389,9 @@ export function applyVisibility() {
   const op = (+$('secOp').value / 100) ** 2;          // (the slider is the square root: finer steps where it is faint)
   $('everyN').textContent = every;
   for (const [id, s] of sections) {
-    const isSel = id === state.selected, isHov = !isSel && id === hoverId;
+    const isSel = highlightOn && id === state.selected, isHov = !isSel && id === hoverId;
     // (at 0 only the selected section is drawn: the brain on its own)
-    s.mesh.visible = isHov || (only || op === 0 ? isSel : (isSel || s.order % every === 0));
+    s.mesh.visible = isHov || (only ? id === state.selected : op === 0 ? isSel : (isSel || s.order % every === 0));
     s.mesh.material.opacity = isSel && !sag ? 1 : isHov ? Math.max(0.35, op + (1 - op) * 0.4) : op;
     s.mesh.material.alphaTest = op < 1 && !(isSel && !sag) ? 0.01 : 0.5;
     s.mesh.material.depthWrite = isSel && !sag || op >= 1;
@@ -400,7 +405,7 @@ export function applyVisibility() {
   }
   shellMaterial.uniforms.opacity.value = +$('brainOp').value / 100;
   shell && (shell.visible = shellMaterial.uniforms.opacity.value > 0);
-  borders.visible = $('borders3d').checked && (sag || state.selected !== null) && $('level').value !== 'off' &&
+  borders.visible = $('borders3d').checked && (sag || highlightOn && state.selected !== null) && $('level').value !== 'off' &&
                     (gpu.ready || !!borders.material.map && !sag);
   draw();
 }
@@ -501,6 +506,7 @@ function goTo(id) {
 export function select(id, tell) {
   if (state.waiting !== null) { state.waiting = null; $('cutMsg').textContent = ''; }
   state.selected = id !== null && sections.has(id) ? id : null;
+  highlightOn = true;
   $('picked').textContent = state.selected === null ? '' : 'Section ' + sections.get(state.selected).label;
   // (stepping keeps the zoom; the previous cut stays until the new one arrives: when aligned, it is of the same window)
   layout();
@@ -612,6 +618,14 @@ function pickHere() {
     .filter(h => { const map = h.object.material.map; return !map || alphaAt(map, h.uv) > 0.5; });
   return hits.length ? hits[0].object.userData.id : null;
 }
+// whether the aimed ray misses the brain altogether (its surface, shown or not; without one, its box). Both faces of the
+// surface count: the eye may be inside it
+const surfaceMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+function outsideBrain() {
+  if (shell) return !ray.intersectObject(new THREE.Mesh(shell.geometry, surfaceMaterial), false).length;
+  const b = brainBox();
+  return !ray.ray.intersectsBox(new THREE.Box3(new THREE.Vector3(b.min.x, b.min.y, b.min.z), new THREE.Vector3(b.max.x, b.max.y, b.max.z)));
+}
 // an arrow brightens
 function setHoverArrow(g) {
   if (g === hoverArrow) return;
@@ -644,8 +658,10 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (stopClick) { stopClick = false; return; }  // (that click stopped the glide)
   aimRay(e);
   const id = pickHere();
-  // (a click beside every section changes nothing: it used to deselect, which closed the 2D view by accident; its ✕ closes it)
+  // (a click beside every section never deselects: that closed the 2D view by accident; its ✕ closes it. Outside the brain
+  // altogether it only puts the highlight away)
   if (id !== null) select(id, true);
+  else if (highlightOn && state.selected !== null && !arrowUnder() && outsideBrain()) { highlightOn = false; applyVisibility(); }
 });
 const probe = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
 function alphaAt(texture, uv) {                  // (a click on the transparent part of a section passes through it)

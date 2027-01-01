@@ -381,6 +381,8 @@ names and pixel size. Replaces NeuroInfo's own converter, which is buggy.
   Step 6 page <-> aligner selection: the page POSTs /select, the aligner selects it and broadcasts 'select' back.
   main.js routes those through scene3d.selectFromServer, which ignores echoes of sections the page told in the last
   2 s other than the latest (a fast slider drag otherwise jumped back to the sections passed over).
+  A 3D click outside the brain's surface (scene3d outsideBrain) only hides the selected section's highlight (highlightOn),
+  until any select() or a press on the section in 2D; it never deselects, which would close the 2D view (that was removed: it happened by accident).
   B's anchor table (edit.js showAnchors): rows rebuilt only when the anchor list changes, else updated in place (a
   slider being dragged is not replaced). Each row has an AP slider (op anchor_ap with a gesture: one Undo step),
   limited to between the neighbouring anchors (AP_MIN_GAP um per section between) and 0..AP_MAX (2 x ATLAS_CENTRE

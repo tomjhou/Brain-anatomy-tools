@@ -15,7 +15,7 @@
 import * as THREE from 'three';
 import { hardPixels, hasFrameTiles, finestPicture, screenPerPixel, MAX_PIXEL_ZOOM } from './tiles.js';
 import { $, state, overlayOpacity, levelOpen, movesAlone, cellsMode } from './state.js';
-import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select } from './scene3d.js';
+import { sections, borders, setMatrix, applyVisibility, resize, step, draw, neighbour, isAnchorId, select, showHighlight } from './scene3d.js';
 import { gpu, placeGpuBorders, drawGpuCut, clearGpuCut, hideGpuCut, regionHere, restyleBorders } from './gpucut.js';
 import { startEditDrag, moveEditDrag, endEditDrag, editDragging, updateCutCursor } from './edit.js';
 import { drawDetectLayer, gaugeWheel, gaugeMove, gaugeDown, cellDown, cellMove, cellUp, cellDragging, cellHover, clearCellHover, cellClickAway,
@@ -357,6 +357,7 @@ cut.addEventListener('pointerdown', e => {
   const f = document.activeElement;
   if (f && f !== document.body && f.blur) f.blur();
   cut.setPointerCapture(e.pointerId);
+  if (e.button === 0 && overSection(e)) showHighlight();        // (its highlight in 3D, if a click outside the brain put it away)
   if (gaugeDown(e)) return;
   if (cellDown(e)) { updateCutCursor(e); if (cellHover(e)) cut.style.cursor = 'move'; return; }   // (C or D open: a cell, or a rectangle)
   if (startEditDrag(e)) { updateCutCursor(e); return; }

@@ -211,7 +211,7 @@ events.onopen = () => {
   clearTimeout(lostTimer); lostTimer = 0;
   if (state.disconnected) { showDisconnected(false); askState(); startLevel(); }   // (back: the editor's state afresh)
   everConnected = true;
-  $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it; PgUp/PgDn step through them.';
+  $('status').textContent = 'Drag to turn, right-drag to pan, wheel to zoom. Click a section to select it, outside the brain to hide its highlight; PgUp/PgDn step through them.';
   loadScene();
 };
 loadGpu();

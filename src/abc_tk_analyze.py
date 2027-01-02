@@ -669,6 +669,18 @@ class AnalyzeWindow:
         self.hist_bins_entry.pack(side=tk.LEFT, padx=(4, 0))
         self.hist_bins_entry.bind("<Return>", lambda ev: self.entry_redraw(self.var_hist_bins, force=True))
         self.hist_bins_entry.bind("<FocusOut>", lambda ev: self.entry_redraw(self.var_hist_bins))
+        weight_row = ttk.Frame(self.rank_row)
+        weight_row.pack(anchor="w")
+        ttk.Label(weight_row, text="Height:").pack(side=tk.LEFT)
+        self.var_hist_weight = tk.StringVar(top, "cells")
+        self.hist_weight_radios = [ttk.Radiobutton(weight_row, text=text, value=value, variable=self.var_hist_weight, command=self.redraw)
+                                   for value, text in (("cells", "Cells"), ("puncta", "Puncta (cells × count)"))]
+        for r in self.hist_weight_radios:
+            r.pack(side=tk.LEFT, padx=(6, 0))
+        from abc_tk_umap import HoverTip as _Tip
+        _Tip(self.hist_weight_radios[1], lambda: "Each bin's height is the puncta its cells have between them (the number of cells times their count), not the "
+                                                 "number of cells: where the group's signal comes from. Cells with none add nothing, and a few bright cells count for a "
+                                                 "lot. With imputed or normalized genes it is the total expression in the bin.")
         self.var_hist_logy = tk.BooleanVar(top, False)
         self.chk_hist_logy = ttk.Checkbutton(self.rank_row, text="Histogram height on a log scale", variable=self.var_hist_logy, command=self.redraw)
         self.chk_hist_logy.pack(anchor="w")
@@ -1036,6 +1048,8 @@ class AnalyzeWindow:
         self.chk_horizontal.configure(state="normal" if per in ("bar", "violin") else "disabled")
         self.hist_bins_entry.configure(state="normal" if per == "hist" else "disabled")
         self.chk_hist_logy.configure(state="normal" if per == "hist" else "disabled")
+        for r in self.hist_weight_radios:
+            r.configure(state="normal" if per == "hist" else "disabled")
         for r in self.rank_by_radios:
             r.configure(state="disabled" if one else "normal")
         if per != "cell":                                  # (under the radio buttons: the boxes about groups, and those about bars and violins)
@@ -1510,7 +1524,10 @@ class AnalyzeWindow:
         ax.set_axis_on()
         self.home_view = None
         logy = self.var_hist_logy.get()
-        self.plot_key = ("expression_hist", self.plot_scale, len(genes), logy)
+        weighted = self.var_hist_weight.get() == "puncta"
+        self.plot_key = ("expression_hist", self.plot_scale, len(genes), logy, weighted)
+        if weighted:
+            self.plot_genes = self.plot_genes + ["puncta"]
         self.hover = None
         self.hover_group = None
         what = "mean" if average == "mean" else "mean of log"
@@ -1540,7 +1557,9 @@ class AnalyzeWindow:
         own = self.v.own
         continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
         unit = units(imputed, scale, own)
-        table = {"gene": [], "rank": [], level_name: [], "cells in the group": [], "bin from": [], "bin to": [], "cells": []}
+        mass = "total expression" if continuous else "puncta"            # (what a weighted bin adds up: puncta for counts; else not things to count)
+        lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
+        table = {"gene": [], "rank": [], level_name: [], "cells in the group": [], "bin from": [], "bin to": [], "cells": [], mass: []}
         for k, (a, rows) in enumerate(zip(axes, lists)):
             everything = np.concatenate([r[3][k] for r in rows])
             edges = self.hist_edges(everything, not continuous, scale, self.hist_bins())
@@ -1549,14 +1568,15 @@ class AnalyzeWindow:
                 centers = np.log2(1.0 + ((np.exp2(edges[:-1]) - 1.0) + (np.exp2(edges[1:]) - 1.0)) / 2)
             for rank, r in enumerate(rows, 1):
                 counts, _e = np.histogram(r[3][k], bins=edges)
+                sums, _e = np.histogram(r[3][k], bins=edges, weights=lin(r[3][k]))      # (each cell counts for its own linear value)
                 name = str(uniques[r[0]]).strip()
-                a.plot(centers, counts, color=color_of(r[0]), linewidth=1.6, alpha=0.9, label=f"{textwrap.shorten(name, 40, placeholder='...')} ({len(r[3][k]):,})")
-                for lo_, hi_, c in zip(edges[:-1], edges[1:], counts):
+                a.plot(centers, sums if weighted else counts, color=color_of(r[0]), linewidth=1.6, alpha=0.9, label=f"{textwrap.shorten(name, 40, placeholder='...')} ({len(r[3][k]):,})")
+                for lo_, hi_, c, m in zip(edges[:-1], edges[1:], counts, sums):
                     for key, val in (("gene", genes[k]), ("rank", rank), (level_name, name), ("cells in the group", len(r[3][k])),
-                                     ("bin from", lo_), ("bin to", hi_), ("cells", int(c))):
+                                     ("bin from", lo_), ("bin to", hi_), ("cells", int(c)), (mass, float(m))):
                         table[key].append(val)
             a.set_xlabel(f"{genes[k]} ({unit})")
-            a.set_ylabel("cells in the bin" + (" (log scale)" if logy else ""))
+            a.set_ylabel(f"{mass if weighted else 'cells'} in the bin" + (" (log scale)" if logy else ""))
             if logy:                                         # (symmetric log: 0 to 1 is straight, then decades, so that an empty bin is at the foot, not off the graph)
                 from matplotlib.ticker import FuncFormatter
                 a.set_yscale("symlog", linthresh=1.0, linscale=0.5)
@@ -1580,8 +1600,10 @@ class AnalyzeWindow:
         self.canvas.draw()
         self.remember_view()
         cells = sum(len(r[3][0]) for r in {id(r): r for rows in lists for r in rows}.values())
-        self.var_status.set(f"Histograms of the {shown} {plural(level_name)}{' for each gene' if by_gene else ''} ({cells:,} cells): the height is the "
-                            "number of cells, so a small group's curve is low." + (f" {small} with fewer than {least} cells left out." if small else ""))
+        height = (f"the {mass} of the bin's cells (cells × their count), so the curves show where each group's signal comes from" if weighted
+                  else "the number of cells, so a small group's curve is low")
+        self.var_status.set(f"Histograms of the {shown} {plural(level_name)}{' for each gene' if by_gene else ''} ({cells:,} cells): the height is "
+                            f"{height}." + (f" {small} with fewer than {least} cells left out." if small else ""))
 
     @in_view(0)
     def plot_top_groups(self, level, codes, chosen, uniques, genes, values, imputed, scale, style):

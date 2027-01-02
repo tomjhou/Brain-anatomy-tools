@@ -109,6 +109,7 @@ const fail = msg => { $('errorText').textContent = msg; $('error').style.display
 
 // ---------- Constants ----------
 const R0 = 10;                  // starting radius, kpc
+const PEAK_LOOPS = 512, PEAK_GROUPS = 4096;   // size of the speed test's arithmetic run
 const M_TOTAL = 1e11;           // solar masses
 const GM = 4.4985e-12 * M_TOTAL;   // kpc^3 / Myr^2
 const KMS = 977.8;              // km/s per kpc/Myr
@@ -309,6 +310,19 @@ exact: PARAMS + `
     a += s*(r*r*r); phi += r;
   }
   acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2)));
+}`,
+
+// Speed test only: nothing but multiply-adds on 16 independent numbers, to find the chip's top speed.
+// The result is never really stored, but the compiler cannot know that, so it must do the work.
+peak: PARAMS + `
+@group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  let m = vec4f(0.5+p.dt*1e-6); let k = vec4f(p.eps2+1.0);
+  var a = vec4f(f32(id.x)); var b = a+1.0; var c = a+2.0; var d = a+3.0;
+  for (var i=0u; i<${PEAK_LOOPS}u; i++) {
+${'    a = fma(a,m,k); b = fma(b,m,k); c = fma(c,m,k); d = fma(d,m,k);\n'.repeat(8)}  }
+  let s = a+b+c+d;
+  if (s.x+s.y+s.z+s.w == -1.0) { acc[0] = s; }
 }`,
 
 energy: PARAMS + `
@@ -526,7 +540,7 @@ function buildStars() {
       gather: group('gather', { 2: b.vals, 3: b.pos, 4: b.vel, 5: b.pos2, 6: b.vel2 }),
       leaves: group('leaves', { 2: b.pos, 3: b.node, 4: b.lo, 5: b.hi }),
       tree: group('tree', { 2: b.pos, 3: b.node, 4: b.acc }), exact: group('exact', { 2: b.pos, 4: b.acc }),
-      energy: group('energy', { 2: b.vel, 3: b.acc, 4: b.parts }), move: group('move', { 2: b.pos, 3: b.vel, 4: b.acc })
+      peak: group('peak', { 4: b.acc }), energy: group('energy', { 2: b.vel, 3: b.acc, 4: b.parts }), move: group('move', { 2: b.pos, 3: b.vel, 4: b.acc })
     };
     for (let i = 0; i < 8; i++) {
       const [k, v, k2, v2] = i % 2 ? [b.keys2, b.vals2, b.keys, b.vals] : [b.keys, b.vals, b.keys2, b.vals2];
@@ -906,20 +920,31 @@ async function speedTest() {
       k = Math.ceil(k * Math.min(8, 700 / ms));
     }
   };
+  // A graphics chip works on thousands of stars at once, and is mostly idle when given fewer. So
+  // double the batch until one takes long enough to fill the chip, but not so long as to stall the PC.
+  const fullBatch = async () => {
+    for (let c = 2048; ; c *= 2) {
+      if (c >= sim.n) return sim.n;
+      sim.cursor = 0; const t = performance.now(); forces(c); await gpuDone();
+      if (performance.now() - t > 60) return c;
+    }
+  };
   sim.hold = true; $('panel').inert = true; $('test').textContent = 'Testing…';
   try {
     while (inFlight) await new Promise(ok => setTimeout(ok, 10));
     sim.stepSettings = settings(); writeParams(0, 0); buildTree();
     const exact = sim.stepSettings.exact, n = sim.n;
-    const chunk = exact ? Math.max(64, Math.floor(2e8 / n / 64) * 64) : 16384;
+    await fullBatch(); const chunk = await fullBatch();   // the first pass wakes the chip up
     const allForces = () => { sim.cursor = 0; while (sim.cursor < n) forces(Math.min(chunk, n - sim.cursor)); };
     await time(allForces);                          // warm-up, so the clock speed has settled
     const force = await time(allForces);
     const tree = exact ? { ms: 0, cpu: 0 } : await time(buildTree);
     const draw1 = await time(render);
-    const some = Math.min(n, 2048);
     sim.stepSettings.exact = true;
+    const some = await fullBatch();
     const pair = await time(() => { sim.cursor = 0; forces(some); });
+    const peak = await time(() => compute([['peak', bind.peak, PEAK_GROUPS]]));
+    const peakOps = PEAK_GROUPS * 64 * PEAK_LOOPS * 8 * 16 * 2;      // 8 rounds of 16 multiply-adds, 2 operations each
     const step = force.ms + tree.ms, cpu = force.cpu + tree.cpu;
     // Stars are redrawn after each step, but at most 60 times a second.
     const rate = x => {
@@ -927,7 +952,7 @@ async function speedTest() {
       return Math.min(slow <= 60 ? slow : (1 - 60 * d) / s, 1000 / cpu, MAX_RATE);
     };
     return { gpu: sim.gpuName, stars: n, exact, forceMs: force.ms, treeMs: tree.ms, drawMs: draw1.ms, cpuMs: cpu,
-      gigaPairs: some * n / pair.ms / 1e6, rates: [1, 5, 10, 20].map(x => [x, rate(x)]) };
+      gigaPairs: some * n / pair.ms / 1e6, peakTflops: peakOps / peak.ms / 1e9, rates: [1, 5, 10, 20].map(x => [x, rate(x)]) };
   } finally {
     sim.cursor = -1; sim.hold = false; lastLook = ''; $('panel').inert = false; $('test').textContent = 'Run speed test';
   }
@@ -939,7 +964,11 @@ function showSpeed(r) {
   row('Graphics', r.gpu);
   row('Billion star pairs/s', r.gigaPairs.toFixed(1));
   // By convention one softened pair counts as 20 floating-point operations (our shader does 19).
-  row('Effective TFLOPS', (r.gigaPairs * 20 / 1000).toFixed(2));
+  const tflops = r.gigaPairs * 20 / 1000, short = x => x.toFixed(x < 10 ? 2 : 1);
+  row('Effective TFLOPS', short(tflops));
+  row('Maximum TFLOPS (measured)', short(r.peakTflops));
+  row('Effective / maximum', Math.round(100 * tflops / r.peakTflops) + '%');
+  if (r.stars < 100000) head('For a fair TFLOPS figure, use 100,000 stars: fewer may not fill a fast chip.');
   head('Time per step, ' + r.stars.toLocaleString('en-US') + ' stars');
   row(r.exact ? 'Gravity (exact)' : 'Gravity (tree)', ms(r.forceMs));
   if (!r.exact) row('Building the tree', ms(r.treeMs));

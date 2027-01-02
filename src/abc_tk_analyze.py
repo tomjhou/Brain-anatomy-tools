@@ -1,7 +1,8 @@
 """The UMAP viewer's Analyze window, with a tab for each analysis. It starts from what the viewer has (the group numbers, the genes, the level,
 the gene source), and then goes its own way.
 
-Expression: plots the second gene against the first, for the cells of some groups, per cell or per group.
+Expression: plots the second gene against the first, for the cells of some groups, per cell or per group; or the top groups of one gene, or of two
+(ranked by the product), as a bar graph or violin plots.
 Selectivity: one dot for each gene, at its mean in one group (x) and the ratio of that to the highest mean among the largest other groups (y)."""
 import functools
 from pathlib import Path
@@ -47,6 +48,13 @@ MIN_SIDE_FRACTION = 0.1          # ... a group has a centroid on each side of th
 LISTED_GROUPS_LINES = 4          # Selectivity: the height of the box that lists the groups within the radius (it scrolls)
 MAX_LEGEND_GROUPS = 15           # a per-cell plot has a legend up to this many groups
 POINT_ALPHA = 0.5
+HIST_BINS = 40                   # Expression, histogram curves: the bins to begin with (whole counts: bins of whole counts, at most about this many)
+TOP_GROUPS = 10                  # Expression, bar graph or violin plot: how many groups (the highest) it shows, to begin with
+PAIR_COLORS = ("#d62728", "#1f77b4")   # ... with two genes: each gene's bars or violins (with one, they have the groups' colors)
+GROUP_TIP_WRAP_PX = 700          # a group's tip (the pointer on a group's dot, bar or violin) wraps its lines only past this width (pixels)
+SIDE_WIDTH = 325                 # the width of the controls' pane (pixels; a scroll bar is added at its right when they are taller than the window)
+MIN_VIOLIN_WIDTH = 0.2           # ... violin widths following the cell counts: the narrowest, as a share of the widest
+VIOLIN_MAX_CELLS = 50000         # ... a violin's shape is worked out from at most this many of the group's cells (chosen at random, the same each time)
 
 
 def split_entries(text):
@@ -551,9 +559,19 @@ class AnalyzeWindow:
         top.minsize(900, 600)
         body = ttk.Frame(top, padding=8)
         body.pack(fill=tk.BOTH, expand=True)
-        side = ttk.Frame(body, width=325)
-        side.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
-        side.pack_propagate(False)
+        # the controls, in a pane that scrolls when they are taller than the window (a scroll bar then shows at its right)
+        holder = ttk.Frame(body)
+        holder.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        self.side_canvas = tk.Canvas(holder, width=SIDE_WIDTH, highlightthickness=0, bd=0,
+                                     background=ttk.Style(top).lookup("TFrame", "background") or top.cget("background"))
+        self.side_scroll = ttk.Scrollbar(holder, orient=tk.VERTICAL, command=self.side_canvas.yview)
+        self.side_canvas.configure(yscrollcommand=self.side_scroll.set)
+        self.side_canvas.pack(side=tk.LEFT, fill=tk.Y)
+        side = ttk.Frame(self.side_canvas)
+        self.side = side
+        self.side_canvas.create_window((0, 0), window=side, anchor="nw", width=SIDE_WIDTH)
+        side.bind("<Configure>", lambda ev: self.side_fit(), add="+")
+        self.side_canvas.bind("<Configure>", lambda ev: self.side_fit(), add="+")
 
         # what both tabs use: the group type, the kind of plot, and where the genes come from
         box = ttk.LabelFrame(side, text="Group type", padding=6)
@@ -564,7 +582,7 @@ class AnalyzeWindow:
         combo.pack(fill=tk.X)
         combo.bind("<<ComboboxSelected>>", lambda ev: self.level_changed())
 
-        self.var_per = tk.StringVar(top, "group")                 # (Per cell / Per group: in the Expression tab, which is the only plot it is about)
+        self.var_per = tk.StringVar(top, "group")                 # (the Expression tab's plot: "cell", "group" (scatters), "bar" or "violin")
         self.var_exclude_small = tk.BooleanVar(top, True)
         self.var_jitter = tk.BooleanVar(top, True)
         self.var_density = tk.BooleanVar(top, False)
@@ -598,7 +616,7 @@ class AnalyzeWindow:
         self.tabs.add(page, text="Expression")
         self.add_tab_button(len(self.tab_buttons), "Expression")
         self.source_radios(page, "expression")
-        ttk.Label(page, text="Genes, separated by commas: the first is plotted along x, the second up y.", foreground="gray30", wraplength=285).pack(anchor="w")
+        ttk.Label(page, text="Genes, separated by commas: the first is plotted along x, the second up y. One gene: its top groups.", foreground="gray30", wraplength=285).pack(anchor="w")
         self.var_genes = tk.StringVar(top, viewer.var_gene.get())
         self.genes_entry = ttk.Entry(page, textvariable=self.var_genes)
         self.genes_entry.pack(fill=tk.X, pady=(2, 0))
@@ -618,8 +636,51 @@ class AnalyzeWindow:
             ttk.Radiobutton(scale_row, text=text, value=value, variable=self.var_scale, command=self.scale_changed).pack(side=tk.LEFT, padx=(0, 12))
         plot_box = ttk.LabelFrame(page, text="Plot", padding=(6, 2))
         plot_box.pack(fill=tk.X, pady=(8, 0))
-        ttk.Radiobutton(plot_box, text="Per cell", value="cell", variable=self.var_per, command=self.per_changed).pack(anchor="w")
-        ttk.Radiobutton(plot_box, text="Per group", value="group", variable=self.var_per, command=self.per_changed).pack(anchor="w")
+        self.per_before = None                             # (the scatter chosen before one gene was typed: it comes back with a second gene)
+        self.per_radios = [ttk.Radiobutton(plot_box, text=text, value=value, variable=self.var_per, command=self.per_clicked)
+                           for value, text in (("cell", "Scatter, per cell"), ("group", "Scatter, per group"))]
+        self.rank_radios = [ttk.Radiobutton(plot_box, text=text, value=value, variable=self.var_per, command=self.per_clicked)
+                            for value, text in (("bar", "Bar graph of the top groups"), ("violin", "Violin plot of the top groups"),
+                                                ("hist", "Histogram curves of the top groups"))]
+        for r in self.per_radios + self.rank_radios:
+            r.pack(anchor="w")
+        # (bars and violins: how many groups, and the violins' widths)
+        self.rank_row = ttk.Frame(plot_box)
+        top_row = ttk.Frame(self.rank_row)
+        top_row.pack(anchor="w")
+        ttk.Label(top_row, text="The top").pack(side=tk.LEFT)
+        self.var_top_n = tk.StringVar(top, str(TOP_GROUPS))
+        self.top_n_entry = ttk.Entry(top_row, textvariable=self.var_top_n, width=4)
+        self.top_n_entry.pack(side=tk.LEFT, padx=(4, 4))
+        ttk.Label(top_row, text="groups, highest first").pack(side=tk.LEFT)
+        self.top_n_entry.bind("<Return>", lambda ev: self.entry_redraw(self.var_top_n, force=True))
+        self.top_n_entry.bind("<FocusOut>", lambda ev: self.entry_redraw(self.var_top_n))
+        self.var_violin_cells = tk.BooleanVar(top, True)
+        self.chk_violin_cells = ttk.Checkbutton(self.rank_row, text="Violin width by number of cells", variable=self.var_violin_cells, command=self.redraw)
+        self.chk_violin_cells.pack(anchor="w")
+        self.var_horizontal = tk.BooleanVar(top, True)
+        self.chk_horizontal = ttk.Checkbutton(self.rank_row, text="Horizontal (the group names read across)", variable=self.var_horizontal, command=self.redraw)
+        self.chk_horizontal.pack(anchor="w")
+        bins_row = ttk.Frame(self.rank_row)
+        bins_row.pack(anchor="w")
+        ttk.Label(bins_row, text="Histogram bins:").pack(side=tk.LEFT)
+        self.var_hist_bins = tk.StringVar(top, str(HIST_BINS))
+        self.hist_bins_entry = ttk.Entry(bins_row, textvariable=self.var_hist_bins, width=5)
+        self.hist_bins_entry.pack(side=tk.LEFT, padx=(4, 0))
+        self.hist_bins_entry.bind("<Return>", lambda ev: self.entry_redraw(self.var_hist_bins, force=True))
+        self.hist_bins_entry.bind("<FocusOut>", lambda ev: self.entry_redraw(self.var_hist_bins))
+        self.var_hist_logy = tk.BooleanVar(top, False)
+        self.chk_hist_logy = ttk.Checkbutton(self.rank_row, text="Histogram height on a log scale", variable=self.var_hist_logy, command=self.redraw)
+        self.chk_hist_logy.pack(anchor="w")
+        from abc_tk_umap import HoverTip as _Tip
+        _Tip(self.chk_hist_logy, lambda: "The number of cells in each bin on a log scale (1, 10, 100, ...), with 0 still at the foot: the curves of small "
+                                             "groups, and the thin ends of the large ones, are no longer flat along the bottom.")
+        ttk.Label(self.rank_row, text="With two genes:").pack(anchor="w", pady=(4, 0))
+        self.var_rank_by = tk.StringVar(top, "cluster")
+        self.rank_by_radios = [ttk.Radiobutton(self.rank_row, text=text, value=value, variable=self.var_rank_by, command=self.redraw)
+                               for value, text in (("cluster", "Pairs by group (ranked by the product)"), ("gene", "By gene (a top list for each)"))]
+        for r in self.rank_by_radios:
+            r.pack(anchor="w", padx=(21, 0))
         self.exclude_row = ttk.Frame(plot_box)
         self.chk_exclude = ttk.Checkbutton(self.exclude_row, text="Exclude groups with", variable=self.var_exclude_small, command=self.redraw)
         self.chk_exclude.pack(anchor="w")
@@ -630,8 +691,8 @@ class AnalyzeWindow:
         self.min_cells_entry = ttk.Entry(fewer, textvariable=self.var_min_cells, width=5)
         self.min_cells_entry.pack(side=tk.LEFT, padx=(4, 4))
         ttk.Label(fewer, text="cells").pack(side=tk.LEFT)
-        self.min_cells_entry.bind("<Return>", lambda ev: self.redraw())
-        self.min_cells_entry.bind("<FocusOut>", lambda ev: self.redraw())
+        self.min_cells_entry.bind("<Return>", lambda ev: self.entry_redraw(self.var_min_cells, force=True))
+        self.min_cells_entry.bind("<FocusOut>", lambda ev: self.entry_redraw(self.var_min_cells))
         # which average stands for a group: separate from the scale, which only stretches the axes
         ttk.Label(self.exclude_row, text="Each group's value:").pack(anchor="w", pady=(4, 0))
         avg_mean = ttk.Radiobutton(self.exclude_row, text="Mean", value="mean", variable=self.var_average, command=self.redraw)
@@ -648,7 +709,14 @@ class AnalyzeWindow:
         HoverTip(self.chk_jitter, lambda: "Cells with the same count would sit on top of each other: each is spread over the stretch of the axis its count stands for.")
         self.chk_density = ttk.Checkbutton(page, text="Shade per-cell dots by density", variable=self.var_density, command=self.redraw)
         self.chk_density.pack(anchor="w")
+        for r in self.rank_radios:
+            HoverTip(r, lambda: "The groups with the highest value of the gene (the mean, or the mean of log: Each group's value), highest first; with two "
+                                "genes, of the product of their two values, each group with a pair (one for each gene). A violin shows how the group's cells "
+                                "spread, with a line at their median and a diamond at the group's value.")
+        HoverTip(self.chk_violin_cells, lambda: "Each violin as wide as the square root of its group's cell count allows (the largest group's the widest), "
+                                                f"but at least {MIN_VIOLIN_WIDTH:.0%} of that; unticked, all the same width.")
         self.per_changed()                                 # (the boxes follow the plot chosen to begin with)
+        self.entry_drawn = {str(var): var.get().strip() for var in (self.var_min_cells, self.var_top_n, self.var_hist_bins)}    # (each number box's number as last drawn: see entry_redraw)
 
         page = ttk.Frame(self.tabs, padding=6)
         self.tabs.add(page, text="Selectivity")
@@ -750,15 +818,45 @@ class AnalyzeWindow:
         self.view_frame.pack(fill=tk.BOTH, expand=True)
         self.working = tk.Label(right, text="Working...", font=("Segoe UI", 20), foreground="#555555", background="white")      # (covers the graph while an analysis is going)
         self.tabs.bind("<<NotebookTabChanged>>", lambda ev: self.tab_changed(), add="+")
+        self.side_wheel(side)
         self.update_labels()
         self.main_mode_changed()               # (Mixed in the main window: the In vs out tab, showing)
         self.canvas.draw()
+
+    # ---- the controls' pane, which scrolls
+
+    def side_fit(self):
+        """The controls were laid out again, or the window resized: the scroll region is theirs, and the scroll bar shows only when they do not fit."""
+        c = self.side_canvas
+        need = self.side.winfo_reqheight()
+        c.configure(scrollregion=(0, 0, SIDE_WIDTH, need))
+        if need > c.winfo_height() + 1:
+            if not self.side_scroll.winfo_ismapped():
+                self.side_scroll.pack(side=tk.LEFT, fill=tk.Y)
+        else:
+            if self.side_scroll.winfo_ismapped():
+                self.side_scroll.pack_forget()
+            c.yview_moveto(0)
+
+    def side_wheel(self, widget):
+        """The mouse wheel scrolls the controls anywhere over them (not over a drop-down list or the box listing groups: those scroll themselves)."""
+        tag = f"SideWheel{id(self)}"
+        if widget.winfo_class() not in ("TCombobox", "Text", "Listbox", "TScale"):
+            widget.bindtags((tag,) + tuple(t for t in widget.bindtags() if t != tag))
+        for child in widget.winfo_children():
+            self.side_wheel(child)
+        if widget is self.side:
+            self.top.bind_class(tag, "<MouseWheel>", self.side_scrolled)
+
+    def side_scrolled(self, ev):
+        if self.side_scroll.winfo_ismapped():
+            self.side_canvas.yview_scroll(int(-ev.delta / 120) or (-1 if ev.delta > 0 else 1), "units")
 
     # ---- a graph for each tab
 
     VIEW_ATTRS = ("fig", "ax", "canvas", "toolbar", "view_frame", "placeholder", "hover", "background", "hover_group", "hover_count", "pluses", "tip", "table",
                   "plot_genes", "plot_level", "plot_scale", "plot_source", "plot_property", "plot_groups", "cax", "legend_room", "pan_start", "home_view",
-                  "auto_view", "plot_key", "status_text")
+                  "auto_view", "plot_key", "status_text", "ax2")
     PLACEHOLDERS = ("Choose groups and genes, then click Analyze.", "Enter a group, then click Analyze.", "Choose what to plot, then click Analyze.",
                     "Click Analyze: the Mixed view's gene in and out of its circled groups.")
 
@@ -906,15 +1004,65 @@ class AnalyzeWindow:
             self.sel = None
         self.var_status.set("")
 
+    def one_gene(self):
+        """Whether the Expression tab's box has just one gene (a plot of its top groups)."""
+        return len(core.parse_gene_names(self.var_genes.get())) == 1
+
+    def per_clicked(self):
+        """A plot was chosen by hand: it stays, whatever the genes (see per_changed)."""
+        self.per_before = None
+        self.per_changed()
+        if self.last_plot is not None:                     # (the genes read last, drawn the new way: nothing is read again)
+            self.redraw()
+
     def per_changed(self):
-        """Per cell / Per group: the two boxes are about the dots of single cells, so they are greyed out for a plot of groups."""
-        state = "normal" if self.var_per.get() == "cell" else "disabled"
+        """The plot chosen, or the genes typed: the boxes that apply. The jitter and density boxes are about the dots of single cells; the boxes about
+        groups (small ones, each group's value) are for every plot of groups. A scatter needs two genes: with one, the bar graph is chosen (and the
+        scatter comes back with a second gene)."""
+        one = self.one_gene()
+        if one and self.var_per.get() in ("cell", "group"):
+            self.per_before = self.var_per.get()
+            self.var_per.set("bar")
+        elif not one and self.per_before is not None and len(core.parse_gene_names(self.var_genes.get())) >= 2:
+            self.var_per.set(self.per_before)
+            self.per_before = None
+        per = self.var_per.get()
+        state = "normal" if per == "cell" else "disabled"
         self.chk_jitter.configure(state=state)
         self.chk_density.configure(state=state)
-        if self.var_per.get() == "group":                  # (the box about small groups, just under the radio button, is for a plot of groups)
+        for r in self.per_radios:
+            r.configure(state="disabled" if one else "normal")
+        self.chk_violin_cells.configure(state="normal" if per == "violin" else "disabled")
+        self.chk_horizontal.configure(state="normal" if per in ("bar", "violin") else "disabled")
+        self.hist_bins_entry.configure(state="normal" if per == "hist" else "disabled")
+        self.chk_hist_logy.configure(state="normal" if per == "hist" else "disabled")
+        for r in self.rank_by_radios:
+            r.configure(state="disabled" if one else "normal")
+        if per != "cell":                                  # (under the radio buttons: the boxes about groups, and those about bars and violins)
             self.exclude_row.pack(anchor="w", padx=(20, 0))
         else:
             self.exclude_row.pack_forget()
+        if per in ("bar", "violin", "hist"):
+            self.rank_row.pack(anchor="w", padx=(20, 0), pady=(4, 0))
+        else:
+            self.rank_row.pack_forget()
+
+    def entry_redraw(self, var, force=False, redraw=None):
+        """Enter in a number box, or the box left: the graph drawn again, but on leaving the box only if its number was changed (the focus also
+        leaves it when a tip comes up over the graph, and a redraw then moved the plot from under the pointer and took the tip away)."""
+        text = var.get().strip()
+        if not force and self.entry_drawn.get(str(var)) == text:
+            return
+        self.entry_drawn[str(var)] = text
+        (redraw or self.redraw)()
+
+    def top_n(self):
+        """The number in the one-gene box ('The top _ groups'; the default where it is not a whole number above 0)."""
+        try:
+            n = int(self.var_top_n.get().strip())
+        except ValueError:
+            return TOP_GROUPS
+        return n if n > 0 else TOP_GROUPS
 
     def cell_xyz(self):
         """The position of each cell of the project (mm: across the section, down it, and the section's place along the brain), or None
@@ -1008,7 +1156,9 @@ class AnalyzeWindow:
         n_genes = len(core.parse_gene_names(self.var_genes.get()))
         if self.var_groups_hint.get() and self.groups_entry.cget("foreground") != "red":
             self.show_groups_hint("")
-        self.show_genes_hint("Two genes are needed: add a second after a comma." if n_genes == 1 else "")
+        self.show_genes_hint("")
+        if hasattr(self, "rank_radios"):
+            self.per_changed()                             # (one gene or two: the boxes that apply)
         entries = split_entries(self.var_groups.get())
         self.var_cells_of.set("Cells of the groups colored in the main window." if self.var_main_only.get() else "Cells of every group.")
         try:
@@ -1125,13 +1275,13 @@ class AnalyzeWindow:
         return chosen
 
     def genes(self):
-        """The two genes to plot, as spelled in the dataset, or None (the status says why)."""
+        """The genes to plot (two, or one for its top groups), as spelled in the dataset, or None (the status says why)."""
         v = self.v
         names = core.parse_gene_names(self.var_genes.get())
-        if len(names) < 2:
+        if not names:
             self.genes_entry.configure(foreground="red")
-            self.show_genes_hint("Two genes are needed: enter them separated by a comma.")
-            self.var_status.set("Enter two genes on the Expression tab, separated by a comma.")
+            self.show_genes_hint("Enter a gene (its top groups), or two separated by a comma (one against the other).")
+            self.var_status.set("Enter one or two genes on the Expression tab.")
             return None
         if not self.ensure_source("expression"):
             self.var_status.set("The imputed genes are not available: Panel gene is used.")
@@ -1190,6 +1340,10 @@ class AnalyzeWindow:
 
     @in_view(0)
     def plot_expression(self, level, codes, chosen, uniques, typed, genes, values, imputed, scale, per):
+        if per == "hist":
+            return self.plot_top_hist(level, codes, chosen, uniques, genes, values, imputed, scale)
+        if len(genes) == 1 or per in ("bar", "violin"):
+            return self.plot_top_groups(level, codes, chosen, uniques, genes, values, imputed, scale, "violin" if per == "violin" else "bar")
         gx, gy = genes
         self.plot_property = None
         self.plot_level = self.v.level_names[level]
@@ -1303,6 +1457,338 @@ class AnalyzeWindow:
         self.place_axes()
         self.canvas.draw()
         self.remember_view()
+
+    def rank_rows(self, codes, chosen, values, scale, average):
+        """The groups that can be ranked (every group with cells, or with Exclude groups ticked, with at least that many): ([(group, [each gene's
+        value], the product of those (linear), [each gene's cells' values], [each gene's quartiles, linear])], how many were too small, the least)."""
+        lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
+        ok = np.all([np.isfinite(vals) for vals in values], axis=0)
+        least = self.min_plotted_cells() if self.var_exclude_small.get() else 1
+        every, small = [], 0
+        for g in chosen:
+            m = ok & (codes == g)
+            n = int(m.sum())
+            if n == 0:
+                continue
+            if n < least:
+                small += 1
+                continue
+            cells = [vals[m] for vals in values]
+            gv = [group_value(c, scale, average) for c in cells]
+            every.append((g, gv, float(np.prod(lin(gv))), cells, [np.percentile(lin(c), [25, 50, 75]) for c in cells]))
+        return every, small, least
+
+    def hist_bins(self):
+        try:
+            return min(max(int(self.var_hist_bins.get().strip()), 2), 500)
+        except ValueError:
+            return HIST_BINS
+
+    @in_view(0)
+    def plot_top_hist(self, level, codes, chosen, uniques, genes, values, imputed, scale):
+        """Histogram curves: for each gene a graph (one above the other), with a curve for each of the top groups (ranked as for the bars: by the gene's
+        value, or with two genes by the product, or With two genes: By gene, each its own). The height is the number of cells in the bin, not a share,
+        so a small group's curve is low. Along x the expression, on the scale chosen."""
+        average, n_top = self.var_average.get(), self.top_n()
+        pair = len(genes) == 2
+        by_gene = pair and self.var_rank_by.get() == "gene"
+        level_name = self.v.level_names[level]
+        self.plot_property = None
+        self.plot_level = level_name
+        self.plot_scale = "log" if scale == "log" else "linear"
+        self.plot_genes = list(genes) + ["top", "histograms"] + (["by_gene"] if by_gene else [])
+        self.plot_source = "imputed_genes" if imputed else "panel_genes" if self.v.own is None else None
+        self.plot_groups = None
+        every, small, least = self.rank_rows(codes, chosen, values, scale, average)
+        total = len(every)
+        fig, ax = self.fig, self.ax
+        if self.cax is not None:
+            self.cax.remove()
+            self.cax = None
+        self.clear_placeholder()
+        ax.clear()
+        ax.set_axis_on()
+        self.home_view = None
+        logy = self.var_hist_logy.get()
+        self.plot_key = ("expression_hist", self.plot_scale, len(genes), logy)
+        self.hover = None
+        self.hover_group = None
+        what = "mean" if average == "mean" else "mean of log"
+        if not every:
+            self.table = None
+            self.legend_room = False
+            ax.set_axis_off()
+            self.canvas.draw()
+            self.var_status.set(f"No {level_name.lower()} has {least} cells with a value of {' and '.join(genes)}.")
+            return
+        if by_gene or not pair:
+            lists = [sorted(every, key=lambda r, k=k: -r[1][k])[:n_top] for k in range(len(genes))]
+            ranked_on = [f"{what} {g}" for g in genes]
+        else:
+            top = sorted(every, key=lambda r: -r[2])[:n_top]
+            lists = [top, top]
+            ranked_on = [f"{what} {genes[0]} × {what} {genes[1]}"] * 2
+        if pair:
+            self.ax2 = fig.add_axes(ax.get_position())
+        axes = [ax, self.ax2] if pair else [ax]
+        # (curves on top of each other need colors far apart, not the groups' own, which can be alike: one of a set of distinct colors for each group,
+        # the same group the same color in both graphs)
+        from matplotlib import colormaps
+        order = list(dict.fromkeys(r[0] for rows in lists for r in rows))
+        cmap = colormaps["tab10" if len(order) <= 10 else "tab20"]
+        color_of = lambda g: hexcolor(np.array(cmap(order.index(g) % cmap.N)[:3]) * 255) if len(order) <= 20 else hexcolor(rank_color(order.index(g)))      # noqa: E731
+        own = self.v.own
+        continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
+        unit = units(imputed, scale, own)
+        table = {"gene": [], "rank": [], level_name: [], "cells in the group": [], "bin from": [], "bin to": [], "cells": []}
+        for k, (a, rows) in enumerate(zip(axes, lists)):
+            everything = np.concatenate([r[3][k] for r in rows])
+            edges = self.hist_edges(everything, not continuous, scale, self.hist_bins())
+            centers = (edges[:-1] + edges[1:]) / 2
+            if not continuous and scale == "log":           # (bins of whole counts: each curve's point at its counts' middle, as log2(1 + count): 0 at 0)
+                centers = np.log2(1.0 + ((np.exp2(edges[:-1]) - 1.0) + (np.exp2(edges[1:]) - 1.0)) / 2)
+            for rank, r in enumerate(rows, 1):
+                counts, _e = np.histogram(r[3][k], bins=edges)
+                name = str(uniques[r[0]]).strip()
+                a.plot(centers, counts, color=color_of(r[0]), linewidth=1.6, alpha=0.9, label=f"{textwrap.shorten(name, 40, placeholder='...')} ({len(r[3][k]):,})")
+                for lo_, hi_, c in zip(edges[:-1], edges[1:], counts):
+                    for key, val in (("gene", genes[k]), ("rank", rank), (level_name, name), ("cells in the group", len(r[3][k])),
+                                     ("bin from", lo_), ("bin to", hi_), ("cells", int(c))):
+                        table[key].append(val)
+            a.set_xlabel(f"{genes[k]} ({unit})")
+            a.set_ylabel("cells in the bin" + (" (log scale)" if logy else ""))
+            if logy:                                         # (symmetric log: 0 to 1 is straight, then decades, so that an empty bin is at the foot, not off the graph)
+                from matplotlib.ticker import FuncFormatter
+                a.set_yscale("symlog", linthresh=1.0, linscale=0.5)
+                a.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:,.0f}"))
+            a.set_ylim(bottom=0)
+            a.grid(True, alpha=0.25)
+            n_each = len(rows)
+            shown = f"top {n_each} of {total}" if total > n_each else f"all {total}"
+            a.set_title(f"{genes[k]}: the {shown} {plural(level_name)} by {ranked_on[k]}" if by_gene or not pair or k == 0 else genes[k], fontsize=10)
+            if by_gene or k == 0:
+                a.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8, frameon=True, title=f"{level_name} (cells)", title_fontsize=8)
+        if pair and not by_gene:
+            ax.set_title(f"{genes[0]} and {genes[1]}: the {shown} {plural(level_name)} by {ranked_on[0]}\n{genes[0]}", fontsize=10)
+        self.table = pd.DataFrame(table)
+        self.pluses = ax.scatter([], [], marker="+", c="black", s=40, linewidths=0.9, animated=True, zorder=5)
+        self.tip = ax.annotate("", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9, animated=True, zorder=6,
+                               bbox={"boxstyle": "round,pad=0.3", "fc": "#ffffe0", "ec": "#888888"}, annotation_clip=False)
+        self.tip.set_visible(False)
+        self.legend_room = True
+        self.place_axes()
+        self.canvas.draw()
+        self.remember_view()
+        cells = sum(len(r[3][0]) for r in {id(r): r for rows in lists for r in rows}.values())
+        self.var_status.set(f"Histograms of the {shown} {plural(level_name)}{' for each gene' if by_gene else ''} ({cells:,} cells): the height is the "
+                            "number of cells, so a small group's curve is low." + (f" {small} with fewer than {least} cells left out." if small else ""))
+
+    @in_view(0)
+    def plot_top_groups(self, level, codes, chosen, uniques, genes, values, imputed, scale, style):
+        """The groups with the highest value (the mean, or the mean of log: Each group's value) of one gene, highest first, as bars (the group's value)
+        or violins (how its cells spread, a line at their median and a diamond at the group's value; as wide as the square root of the group's cell count
+        allows, with Violin width by number of cells). Two genes: either a pair for each group (ranked by the product of the two values), or a top list
+        for each gene, one under the other (With two genes: By gene); a color for each gene."""
+        average, n_top = self.var_average.get(), self.top_n()
+        pair = len(genes) == 2
+        by_gene = pair and self.var_rank_by.get() == "gene"
+        level_name = self.v.level_names[level]
+        self.plot_property = None
+        self.plot_level = level_name
+        self.plot_scale = "log" if scale == "log" else "linear"
+        self.plot_genes = list(genes) + ["top", style] + (["by_gene"] if by_gene else [])
+        self.plot_source = "imputed_genes" if imputed else "panel_genes" if self.v.own is None else None
+        self.plot_groups = None
+        lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
+        every, small, least = self.rank_rows(codes, chosen, values, scale, average)
+        total = len(every)
+        fig, ax = self.fig, self.ax
+        if self.cax is not None:
+            self.cax.remove()
+            self.cax = None
+        self.clear_placeholder()
+        ax.clear()
+        ax.set_axis_on()
+        self.home_view = None
+        self.plot_key = ("expression1", style, self.plot_scale, self.var_horizontal.get(), by_gene)
+        self.hover = None
+        self.hover_group = None
+        self.legend_room = False
+        what = "mean" if average == "mean" else "mean of log"
+        if by_gene:
+            ranked_on = what
+        else:
+            ranked_on = f"{what} {genes[0]} × {what} {genes[1]}" if pair else f"{what} {genes[0]}"
+        if not every:
+            self.table = None
+            ax.set_axis_off()
+            self.canvas.draw()
+            self.var_status.set(f"No {level_name.lower()} has {least} cells with a value of {' and '.join(genes)}.")
+            return
+        horiz = self.var_horizontal.get()                   # (the groups down the side, the highest at the top, and the values across)
+        position = {g: i for i, g in enumerate(chosen)}
+        palette = getattr(self.v, "group_rgb", None) if self.v.mode == "all" and level == self.v.level else None
+        color_of = lambda r: hexcolor(palette[r[0]] if palette is not None and r[0] < len(palette) else rank_color(position[r[0]]))      # noqa: E731
+        # what is drawn: for each gene, (its rows, their places along the groups' axis, their colors, the room of each)
+        draws = []
+        if by_gene:                                         # (a block of rows for each gene, a row's gap between; across: a heading row above each)
+            blocks = [sorted(every, key=lambda r, k=k: -r[1][k])[:n_top] for k in range(len(genes))]
+            start = 0
+            for k, blk in enumerate(blocks):
+                first = start + (1 if horiz else 0)
+                draws.append((k, blk, first + np.arange(len(blk), dtype=float), [PAIR_COLORS[k]] * len(blk), 0.8, start))
+                start = first + len(blk) + (0 if horiz else 1)
+            shown_rows = [r for blk in blocks for r in blk]
+        else:
+            rows = sorted(every, key=lambda r: -r[2])[:n_top]
+            x = np.arange(len(rows), dtype=float)
+            for k in range(len(genes)):
+                draws.append((k, rows, x + ((-0.2, 0.2)[k] if pair else 0.0), [PAIR_COLORS[k]] * len(rows) if pair else [color_of(r) for r in rows],
+                              0.4 if pair else 0.8, None))
+            shown_rows = rows
+        most = max(len(r[3][0]) for r in shown_rows)
+        unit = units(imputed, scale, self.v.own)
+        rng = np.random.default_rng(0)
+        pt = (lambda pos, val: (val, pos)) if horiz else (lambda pos, val: (pos, val))      # (a point: (position, value) as (x, y))
+
+        def describe(r):
+            lines = [str(uniques[r[0]]).strip(), f"{len(r[3][0]):,} cells"]
+            for k, gene in enumerate(genes):
+                q = r[4][k]
+                lines.append(f"{what} {gene}: {both_scales(r[1][k], scale)}")
+                lines.append(f"    median {q[1]:,.4g} (middle half {q[0]:,.4g} to {q[2]:,.4g}), linear")
+            if pair:
+                lines.append(f"product (linear): {r[2]:,.4g}")
+            return "\n".join(lines)
+
+        hx, hy, hrows = [], [], []                          # (the points the pointer finds: each bar's end or violin's diamond, and its row)
+        boxes = []                                          # (... and the box round each bar or violin, (x0, x1, y0, y1): the pointer anywhere on it finds it)
+        ticks, tick_names = [], []
+        for k, rows_k, xs, colors, slot, _head in draws:
+            dots = np.array([r[1][k] for r in rows_k])
+            counts = np.array([len(r[3][k]) for r in rows_k])
+            if style == "violin":
+                widths = slot * np.maximum(np.sqrt(counts / most), MIN_VIOLIN_WIDTH) if self.var_violin_cells.get() else np.full(len(rows_k), slot)
+                if pair and not by_gene:                    # (a pair's two violins side by side at their own width: thin ones stay together)
+                    xs = np.arange(len(rows_k), dtype=float) + (-1 if k == 0 else 1) * widths / 2
+                shapes = [r[3][k] if len(r[3][k]) <= VIOLIN_MAX_CELLS else rng.choice(r[3][k], VIOLIN_MAX_CELLS, replace=False) for r in rows_k]
+                flat = [len(np.unique(sh)) < 2 for sh in shapes]          # (all the same value: no shape to draw, a line at it)
+                drawn = [i for i, f in enumerate(flat) if not f]
+                if drawn:
+                    parts = ax.violinplot([shapes[i] for i in drawn], positions=xs[drawn], widths=widths[drawn], showextrema=False, showmedians=True,
+                                          orientation="horizontal" if horiz else "vertical")
+                    for body, i in zip(parts["bodies"], drawn):
+                        body.set_facecolor(colors[i])
+                        body.set_edgecolor(darker(colors[i]))
+                        body.set_alpha(0.75)
+                    parts["cmedians"].set_color("black")
+                    parts["cmedians"].set_linewidth(1.2)
+                for i in np.flatnonzero(flat):
+                    (ax.vlines if horiz else ax.hlines)(shapes[i][0], xs[i] - widths[i] * 0.4, xs[i] + widths[i] * 0.4, colors=darker(colors[i]), linewidth=2)
+                ax.scatter(*pt(xs, dots), marker="D", c="white", edgecolors="black", s=24 if pair and not by_gene else 28, linewidths=0.9, zorder=4)
+            elif horiz:
+                ax.barh(xs, dots, height=slot * 0.92, color=colors, edgecolor=[darker(c) for c in colors], linewidth=0.6)
+            else:
+                ax.bar(xs, dots, width=slot * 0.92, color=colors, edgecolor=[darker(c) for c in colors], linewidth=0.6)
+            if style == "violin":
+                half = widths / 2
+                lo = np.array([float(np.min(r[3][k])) for r in rows_k])
+                hi = np.array([float(np.max(r[3][k])) for r in rows_k])
+            else:
+                half = np.full(len(rows_k), slot * 0.46)
+                lo, hi = np.minimum(dots, 0.0), np.maximum(dots, 0.0)
+            for j in range(len(rows_k)):
+                a, b = xs[j] - half[j], xs[j] + half[j]
+                boxes.append((lo[j], hi[j], a, b) if horiz else (a, b, lo[j], hi[j]))
+            px, py = pt(xs, dots)
+            hx.extend(px)
+            hy.extend(py)
+            hrows.extend(rows_k)
+            if by_gene or k == 0:
+                ticks.extend(np.round(xs) if not by_gene else xs)
+                tick_names.extend(str(uniques[r[0]]).strip() for r in rows_k)
+        low, high = min(ticks) - 0.7, max(ticks) + 0.7
+        if by_gene:                                         # (each block's heading: the gene, in its color)
+            from matplotlib.transforms import blended_transform_factory
+            for k, rows_k, xs, _c, _s, head in draws:
+                label = f"{genes[k]}: top {len(rows_k)} by {what}"
+                if horiz:
+                    ax.text(0.01, head, label, transform=blended_transform_factory(ax.transAxes, ax.transData), ha="left", va="center",
+                            fontsize=10, fontweight="bold", color=darker(PAIR_COLORS[k], 0.8))
+                    if head > 0:
+                        ax.axhline(head - 0.5, color="#bbbbbb", linewidth=0.8)
+                else:
+                    ax.text(float(np.mean(xs)), 0.985, label, transform=blended_transform_factory(ax.transData, ax.transAxes), ha="center", va="top",
+                            fontsize=10, fontweight="bold", color=darker(PAIR_COLORS[k], 0.8))
+                    if head > 0:
+                        ax.axvline(head - 1, color="#bbbbbb", linewidth=0.8)
+            low = min(low, -0.7)
+        elif pair:
+            from matplotlib.patches import Patch
+            ax.legend(handles=[Patch(facecolor=c, edgecolor=darker(c), label=g) for c, g in zip(PAIR_COLORS, genes)], loc="lower right" if horiz else "upper right", fontsize=9)
+        value_label = f"{'' if style == 'violin' else what + ' '}{genes[0] if not pair else 'expression'} ({unit})"
+        if horiz:
+            ax.set_xlabel(value_label)
+            ax.set_yticks(ticks)
+            ax.set_yticklabels([textwrap.shorten(f, 60, placeholder="...") for f in tick_names], fontsize=LABEL_FONT_SIZE + 1)
+            ax.set_ylim(high, low)                              # (the highest group at the top)
+            if style == "bar":
+                ax.set_xlim(left=0)
+            ax.margins(x=0.06)
+            ax.grid(True, axis="x", alpha=0.25)
+        else:
+            ax.set_ylabel(value_label)
+            ax.set_xticks(ticks)
+            ax.set_xticklabels([textwrap.shorten(f, 40, placeholder="...") for f in tick_names], rotation=40, ha="right", rotation_mode="anchor", fontsize=LABEL_FONT_SIZE + 1)
+            ax.set_xlim(low, high)
+            if style == "bar":
+                ax.set_ylim(bottom=0)
+            ax.margins(y=0.12 if by_gene else 0.06)          # (room for the headings at the top)
+            ax.grid(True, axis="y", alpha=0.25)
+        n_each = len(draws[0][1])
+        shown = f"the top {n_each} of {total}" if total > n_each else f"all {total}"
+        if style == "violin":
+            note = f"violin: the cells' values, line at the median; diamond: the group's {what}" + ("; width: square root of the cells" if self.var_violin_cells.get() else "")
+        else:
+            note = f"bar: the group's {what}"
+        if by_gene:
+            headline = f"{' and '.join(genes)}: {shown} {plural(level_name)} for each gene, by {what}"
+        else:
+            headline = f"{' and '.join(genes)}: {shown} {plural(level_name)} by {ranked_on}"
+        ax.set_title(textwrap.fill(headline, 70) + "\n" + textwrap.fill(f"({note})", 80), fontsize=10)
+        self.hover = {"kind": "genes", "x": np.array(hx), "y": np.array(hy), "boxes": np.array(boxes, dtype=float), "names": [str(uniques[r[0]]).strip() for r in hrows],
+                      "text": [describe(r) for r in hrows], "level": level, "labels": [uniques[r[0]] for r in hrows]}
+        if by_gene:                                          # (one row for each bar or violin: the gene, its rank, the group)
+            table = {"gene": [], "rank": [], level_name: [], "cells": [], what: [], f"{what}, log2(1 + x)": [], "median": [],
+                     "25th percentile": [], "75th percentile": []}
+            for k, rows_k, *_rest in draws:
+                for rank, r in enumerate(rows_k, 1):
+                    value = float(lin(r[1][k]))
+                    for key, val in (("gene", genes[k]), ("rank", rank), (level_name, str(uniques[r[0]]).strip()), ("cells", len(r[3][k])), (what, value),
+                                     (f"{what}, log2(1 + x)", float(core.log2p1(value))), ("median", r[4][k][1]), ("25th percentile", r[4][k][0]),
+                                     ("75th percentile", r[4][k][2])):
+                        table[key].append(val)
+        else:
+            table = {"rank": np.arange(1, len(shown_rows) + 1), level_name: [str(uniques[r[0]]).strip() for r in shown_rows], "cells": [len(r[3][0]) for r in shown_rows]}
+            for k, gene in enumerate(genes):
+                dots = [r[1][k] for r in shown_rows]
+                table.update({f"{what} {gene}": lin(dots), f"{what} {gene}, log2(1 + x)": core.log2p1(lin(dots)),
+                              f"median {gene}": [r[4][k][1] for r in shown_rows], f"25th percentile {gene}": [r[4][k][0] for r in shown_rows],
+                              f"75th percentile {gene}": [r[4][k][2] for r in shown_rows]})
+            if pair:
+                table[f"{ranked_on} (linear)"] = [r[2] for r in shown_rows]
+        self.table = pd.DataFrame(table)
+        self.pluses = ax.scatter([], [], marker="+", c="black", s=40, linewidths=0.9, animated=True, zorder=5)
+        self.tip = ax.annotate("", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9, animated=True, zorder=6,
+                               bbox={"boxstyle": "round,pad=0.3", "fc": "#ffffe0", "ec": "#888888"}, annotation_clip=False)
+        self.tip.set_visible(False)
+        self.place_axes()
+        self.canvas.draw()
+        self.remember_view()
+        cells = sum(len(r[3][0]) for r in {id(r): r for r in shown_rows}.values())
+        self.var_status.set(f"{shown[:1].upper()}{shown[1:]} {plural(level_name)}{' for each gene' if by_gene else ''} by {ranked_on} ({cells:,} cells)."
+                            + (f" {small} with fewer than {least} cells left out." if small else "")
+                            + f" Hover a {'violin' if style == 'violin' else 'bar'} for its group.")
 
     # ---- Selectivity: every gene's mean in one group against how much higher it is than in the other groups
 
@@ -1972,8 +2458,9 @@ class AnalyzeWindow:
         e = ttk.Entry(row, textvariable=self.var_io_bins, width=5)
         e.pack(side=tk.LEFT, padx=(4, 0))
         self.io_hist_only.append(e)
-        e.bind("<Return>", lambda ev: self.inout_redraw())
-        e.bind("<FocusOut>", lambda ev: self.inout_redraw())
+        e.bind("<Return>", lambda ev: self.entry_redraw(self.var_io_bins, force=True, redraw=self.inout_redraw))
+        e.bind("<FocusOut>", lambda ev: self.entry_redraw(self.var_io_bins, redraw=self.inout_redraw))
+        self.entry_drawn[str(self.var_io_bins)] = self.var_io_bins.get().strip()
         row = ttk.Frame(page)
         row.pack(anchor="w", pady=(8, 0))
         ttk.Label(row, text="Scale:", foreground="gray30").pack(side=tk.LEFT, padx=(0, 8))
@@ -2520,10 +3007,13 @@ class AnalyzeWindow:
         self.canvas.draw_idle()
 
     def clear_placeholder(self):
-        """The text on the blank plot, before the first analysis, goes."""
+        """The text on the blank plot, before the first analysis, goes (and so does a second graph, under the first: see plot_top_hist)."""
         if getattr(self, "placeholder", None) is not None:
             self.placeholder.remove()
             self.placeholder = None
+        if getattr(self, "ax2", None) is not None:
+            self.ax2.remove()
+            self.ax2 = None
 
     def square_changed(self):
         """Keep the graph square ticked or not: every tab's graph is placed again (the hidden ones too, so they are right when shown)."""
@@ -2551,9 +3041,18 @@ class AnalyzeWindow:
             if square:
                 across = down = min(across, down)
             y0 = bottom + max(H - bottom - top - down, 0.0) / 2           # (centered up and down when the width is what limits it)
-            self.ax.set_position([left / W, y0 / H, across / W, down / H])
+            second = getattr(self, "ax2", None)
+            if second is None:
+                self.ax.set_position([left / W, y0 / H, across / W, down / H])
+            else:                                                         # (two graphs, one above the other: room between for the upper one's axis)
+                gap = 75.0 * grow
+                half = max((down - gap) / 2, 25.0)
+                self.ax.set_position([left / W, (y0 + half + gap) / H, across / W, half / H])
+                second.set_position([left / W, y0 / H, across / W, half / H])
             try:                                                          # (then what the axes' text really takes is measured, and the margins widened to fit)
-                box = self.ax.get_tightbbox(self.canvas.get_renderer())
+                from matplotlib.transforms import Bbox
+                renderer = self.canvas.get_renderer()
+                box = Bbox.union([a.get_tightbbox(renderer) for a in (self.ax, second) if a is not None])
             except Exception:
                 return
             over = (max(0.0, 4.0 - box.x0), max(0.0, 4.0 - box.y0), max(0.0, box.x1 - (W - 4.0)), max(0.0, box.y1 - (H - 4.0)))
@@ -2611,6 +3110,7 @@ class AnalyzeWindow:
         if self.group_tip is None:
             from abc_tk_umap import CellTip, GROUP_TIP_MS
             self.group_tip = CellTip(self.top, delay_ms=GROUP_TIP_MS)
+            self.group_tip.wrap_px = GROUP_TIP_WRAP_PX
         if self.hover_group != i:
             self.hover_group = i
             self.canvas.restore_region(self.background)
@@ -2663,12 +3163,20 @@ class AnalyzeWindow:
             self.hide_hover()
             return
         if h.get("kind") == "genes":                              # (Selectivity: the gene under the pointer, whatever the axes' scales)
-            pts = self.ax.transData.transform(np.column_stack([h["x"], h["y"]]))
-            d2 = (pts[:, 0] - ev.x) ** 2 + (pts[:, 1] - ev.y) ** 2
-            i = int(np.argmin(d2)) if len(d2) else -1
-            if i < 0 or d2[i] > HOVER_PX ** 2:
-                self.hide_hover()
-                return
+            if h.get("boxes") is not None:                        # (bars and violins: the one the pointer is on, anywhere on it)
+                b = h["boxes"]
+                inside = np.flatnonzero((b[:, 0] <= ev.xdata) & (ev.xdata <= b[:, 1]) & (b[:, 2] <= ev.ydata) & (ev.ydata <= b[:, 3]))
+                if not len(inside):
+                    self.hide_hover()
+                    return
+                i = int(inside[0])
+            else:
+                pts = self.ax.transData.transform(np.column_stack([h["x"], h["y"]]))
+                d2 = (pts[:, 0] - ev.x) ** 2 + (pts[:, 1] - ev.y) ** 2
+                i = int(np.argmin(d2)) if len(d2) else -1
+                if i < 0 or d2[i] > HOVER_PX ** 2:
+                    self.hide_hover()
+                    return
             text = h["text"][i] if "text" in h else f"{h['names'][i]}\n{h['x'][i]:.3g}, {h['y'][i]:.3g}"
             if self.group_tip_at(h, i, text):
                 return

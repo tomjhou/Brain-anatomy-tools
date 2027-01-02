@@ -814,6 +814,7 @@ class CellTip:
         self.suspended = False         # a plot or the pane is being dragged: no tip, and no waiting for one, until it stops (suspend, resume)
         self.row_hover_fn = None       # fn(token) when the pointer rests on a row that has a token (a 4th item), fn(None) when it leaves it
         self.row_active = self.row_labels = self.row_job = None       # the row the pointer is on: its token and its labels (shown highlighted)
+        self.wrap_px = 300             # the names' column wraps at this width (pixels)
 
     def pointer_on(self, key, rows_fn, action_fn=None, swatch_fn=None, copy_text_fn=None):
         """The pointer is on a new cell (`key`); `rows_fn()` gives its description, as rows (what, number, name), asked when the tip is shown.
@@ -1073,7 +1074,7 @@ class CellTip:
             tk.Label(grid, text=what, bg=bg, fg="gray35", font=("Segoe UI", 9, "bold"), anchor="w", justify=tk.LEFT,
                      wraplength=HOVER_LABEL_PX).grid(row=r, column=0, sticky="nw", padx=(0, HOVER_GAP_PX))
             tk.Label(grid, text=num, bg=bg, font=("Segoe UI", 9, "bold"), anchor="e").grid(row=r, column=1, sticky="ne", padx=(0, HOVER_GAP_PX))
-            tk.Label(grid, text=name, bg=bg, font=("Segoe UI", 9), anchor="w", justify=tk.LEFT, wraplength=300).grid(row=r, column=2, sticky="nw")
+            tk.Label(grid, text=name, bg=bg, font=("Segoe UI", 9), anchor="w", justify=tk.LEFT, wraplength=self.wrap_px).grid(row=r, column=2, sticky="nw")
             if token is not None and self.row_hover_fn is not None:
                 labels = [w for w in grid.grid_slaves(row=r)]
                 for w in labels:

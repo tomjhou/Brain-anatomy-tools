@@ -7,7 +7,8 @@ of it is read, so the list marks such images and the viewer asks before opening 
 
 Also opens, read only: a LAS X .lif (see load_lif), and an Olympus cellSens / VS200 .vsi, each scanned region of the slide an image (see
 load_vsi and vsi_reader; needs the slideio package), or a Zeiss .czi (the same way; see czi_reader, needs czifile), or a .jpx stack of sections (NeuroInfo's or the Section Assembler's: see jpx_reader); and an ImageJ TIFF (see load_tiff), with the outlines of ImageJ ROI files (.roi, .zip)
-laid over it (see XlefViewer.load_rois).
+laid over it (see XlefViewer.load_rois). Cells found by the Section Assembler or NeuroInfo are shown over their .jpx (see
+XlefViewer.load_detected and detected_cells).
 
 Usage:  python xlef_viewer.py [file.xlef | file.lif | file.vsi | file.czi | file.jpx | file.tif]
 
@@ -102,6 +103,7 @@ import project_copy         # (an .xlef saved as another, and sections copied in
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
+import detected_cells       # (cells found by the Section Assembler or NeuroInfo, shown over a .jpx: see XlefViewer.load_detected)
 import cells                # (cells marked in the Analysis panel, and their file beside the image)
 import image_export         # (Export: PNG, JPEG, TIFF or SVG of the picture, see XlefViewer.export_image)
 from analysis_panel import AnalysisPanel
@@ -5809,6 +5811,8 @@ class XlefViewer:
             self.enlarge_method = "mitchell"
         self.roi_manager = None              # the ROI Manager window, while it is open (see RoiManager)
         self.roi_over = self.roi_tip = None  # the outline under the mouse (on the image, or in the manager's list), and its name's note
+        self.detected = {}                   # normcase(a .jpx's path) -> [detected_cells.DetectedCells] shown over it (see load_detected)
+        self.detected_jobs = {}              # normcase(the .jpx's path) -> the Event that stops reading such a file (or annotations) for it
         self.pending_rois = {}               # normcase(image's path) -> ROI files dropped with it, loaded once it is open (see on_drop)
         self.asking_download = False         # (the download question is open: see _full_res_allowed)
         self.on_demand = False               # "Download on demand" picked: zooming in on any section downloads what it needs, unasked,
@@ -6022,6 +6026,7 @@ class XlefViewer:
         self.annotations_check.pack(side=tk.LEFT, padx=(0, 8))
         Tooltip(self.annotations_check, "Show the lines, shapes and text drawn on this image in LAS X (and here). The tools after it "
                                         "draw new ones.")
+        self._make_detected_bar(bar)
         self.tool_buttons = {}
         again = " Click it again to go back to moving the view (no tool chosen)."
         for tool, text, tip in (("select", "Select", "Select annotations: click one to select it, then drag it to move it, its corners to "
@@ -6660,6 +6665,13 @@ class XlefViewer:
     def files_dropped(self, names):
         """Files dragged onto the window: ImageJ ROI files (.roi, .zip) are laid over the image on show, or over the one image dropped with
         them once it is open; the others are opened (several TIFFs at once; else the first)."""
+        found = [f for f in names if detected_cells.is_cells_file(f)]
+        names = [f for f in names if f not in found]
+        if found and not names:
+            self.load_detected(found)
+            return
+        if found:
+            messagebox.showinfo("Detected cells", "Open the .jpx stack the cells were found in first, then drop their files on it.", parent=self.root)
         rois = [f for f in names if f.lower().endswith(imagej_tiff.ROI_EXTENSIONS)]
         others = [f for f in names if f not in rois]
         tiffs = [f for f in others if imagej_tiff.is_tiff(f)]
@@ -6845,6 +6857,249 @@ class XlefViewer:
                 failed + ([f"{len(skipped)} ROI{'s' * (len(skipped) != 1)} can't be shown here ({', '.join(kinds)}): "
                            + ", ".join(n for n, _ in skipped[:8]) + (", ..." if len(skipped) > 8 else "")] if skipped else [])),
                 parent=self.root)
+
+    # --- cells found by the Section Assembler (Step 6) or NeuroInfo, shown over the .jpx stack they were found in: only looked at
+
+    def _make_detected_bar(self, bar):
+        """Above the image, beside Show annotations, while the stack on show has such cells: "Show cells (n)", and its markers' menu."""
+        self.show_detected = tk.BooleanVar(value=True)
+        self.detected_note = ""                 # ("Loading cells: 40%", in the middle of the image: see _say_loading_cells)
+        self.detected_bar = ttk.Frame(bar)
+        self.detected_check = ttk.Checkbutton(self.detected_bar, text="Show cells", variable=self.show_detected, command=self._detected_changed)
+        self.detected_check.pack(side=tk.LEFT)
+        Tooltip(self.detected_check, "Show the cells loaded from the Section Assembler's or NeuroInfo's files, and how many are on this section. They can "
+                                     "only be looked at here: correct them in Step 6 of the Section Assembler.")
+        self.detected_button = ttk.Button(self.detected_bar, text="Markers \u25be", command=self._detected_menu)
+        self.detected_button.pack(side=tk.LEFT, padx=(4, 8))
+        Tooltip(self.detected_button, "Which markers' cells are shown, and in what colors; or remove the cells")
+
+    @staticmethod
+    def _stack_key(path):
+        return os.path.normcase(os.path.normpath(path))
+
+    def _detected_of(self, entry):
+        """([DetectedCells] of the stack this image is a section of, which section it is there: 1 = first); ([], 0) if there are none."""
+        if entry is None or not self.detected or not entry.jpx:
+            return [], 0
+        files = self.detected.get(self._stack_key(entry.vsi[0]))
+        if not files:
+            return [], 0
+        n = files[0].places.get(entry.vsi[1], 0)          # (kept: asking the .jpx, at every move of the view, would ask its drive)
+        return (files, n) if n else ([], 0)
+
+    def _detected_here(self, entry):
+        """[(the markers before it, Marker, x, y)]: the cells to draw on this image, in its pixels."""
+        files, n = self._detected_of(entry)
+        if not self.show_detected.get():
+            return []
+        markers = [m for f in files for m in f.markers]
+        out = [(markers[:k], m, *m.on(n)) for k, m in enumerate(markers) if m.shown]
+        filled = [one for one in out if detected_cells.SYMBOLS[one[1].symbol][1]]                 # (these first, the later and larger below the others: on a
+        return [one for one in filled[::-1] + [one for one in out if not detected_cells.SYMBOLS[one[1].symbol][1]] if len(one[2])]      # cell of several markers, all are seen)
+
+    def _paint_detected(self, ims, left, top, keep=True):
+        """The view's pictures (each at (left, top) on its canvas) with the cells in them (keep: in copies); `ims` as they are if there are none."""
+        here = self._detected_here(self.img.entry) if self.img is not None else []
+        if not here:
+            return ims
+        cw, ch = self.canvas_size()
+        placed, moving = [], (self.drag is not None or self.glide is not None) and sum(len(x) for _, _, x, _ in here) > 20000
+        for before, m, x, y in here:
+            sx, sy = self._to_screen((x - self.cx) * self.scale + cw / 2, (y - self.cy) * self.scale + ch / 2)
+            r, symbol = (1.0, None) if moving else detected_cells.look(m, before, self.img.entry.pixel_um / self.scale)      # (dots are quicker)
+            placed.append((sx - left, sy - top, tuple(int(m.color[i:i + 2], 16) for i in (1, 3, 5)), r, symbol))
+        out = []
+        for im in ims:
+            a = np.array(im.convert("RGB"))
+            for one in placed:
+                detected_cells.stamp(a, *one)
+            out.append(Image.fromarray(a))
+        return out
+
+    def _detected_changed(self):
+        """The cells to show are others: the picture drawn again, and the controls above it."""
+        self._update_detected_bar()
+        if self.img is not None:
+            self.redraw()
+
+    def _update_detected_bar(self):
+        files, n = self._detected_of(self.img.entry if self.img is not None else None)
+        if not files:
+            self.detected_bar.pack_forget()
+            return
+        count = sum(len(m.on(n)[0]) for f in files for m in f.markers if m.shown)
+        self.detected_check.configure(text=f"Show cells ({count:,})")
+        if not self.detected_bar.winfo_manager():
+            self.detected_bar.pack(side=tk.LEFT, after=self.annotations_check)
+
+    def _detected_menu(self):
+        """The Markers button's menu: each marker on or off and its color; the files, to remove."""
+        entry = self.img.entry if self.img is not None else None
+        files, n = self._detected_of(entry)
+        if not files:
+            return
+        markers = [m for f in files for m in f.markers]
+        menu, colors, gone = (tk.Menu(self.root, tearoff=0) for _ in range(3))
+        menu.held = []                              # (Tk's variables go once nothing holds them)
+
+        def show(which, on):
+            for m in which:
+                m.shown = on
+            self._detected_changed()
+        for m in markers:
+            on = tk.BooleanVar(self.root, m.shown)
+            menu.held.append(on)
+            menu.add_checkbutton(label=f"{detected_cells.SYMBOLS[m.symbol][0]} {m.name}  ({len(m.on(n)[0]):,} here, {len(m):,} in all)", variable=on, foreground=m.color,
+                                 activeforeground=m.color, command=lambda m=m: show([m], not m.shown))
+            colors.add_command(label=f"{detected_cells.SYMBOLS[m.symbol][0]} {m.name}...", foreground=m.color, activeforeground=m.color, command=lambda m=m: self._detected_color(m))
+        menu.add_separator()
+        if len(markers) > 1:
+            menu.add_command(label="Show all", command=lambda: show(markers, True))
+            menu.add_command(label="Hide all", command=lambda: show(markers, False))
+        menu.add_cascade(label="Change color", menu=colors)
+        menu.add_separator()
+        menu.add_command(label="Load more cells...", command=lambda: self.ask_detected(entry))
+        if len(files) == 1:
+            menu.add_command(label="Remove these cells", command=lambda: self._remove_detected(entry, files[0]))
+        else:
+            for f in files:
+                gone.add_command(label=f.name, command=lambda f=f: self._remove_detected(entry, f))
+            menu.add_cascade(label="Remove", menu=gone)
+        self.detected_popup = menu
+        b = self.detected_button
+        try:
+            menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _detected_color(self, m):
+        from tkinter import colorchooser
+        got = colorchooser.askcolor(m.color, parent=self.root, title=f"Color of {m.name}")[1]
+        if got:
+            m.color = got
+            self._detected_changed()
+
+    def _remove_detected(self, entry, file):
+        key = self._stack_key(entry.vsi[0])
+        self.detected[key] = [f for f in self.detected.get(key, []) if f is not file]
+        if not self.detected[key]:
+            del self.detected[key]
+        self._detected_changed()
+
+    def ask_detected(self, entry):
+        """A .jpx stack's right-click menu > Load detected cells."""
+        files = filedialog.askopenfilenames(
+            parent=self.root, title=f"Cells found in {os.path.basename(entry.vsi[0])}", initialdir=os.path.dirname(entry.vsi[0]),
+            filetypes=[("Detected cells (Section Assembler, NeuroInfo)", "*.xml *_points.csv"), ("All files", "*.*")])
+        if files:
+            self.load_detected(list(files), entry)
+
+    def load_detected(self, files, entry=None):
+        """Show the cells in these files over the .jpx stack of `entry` (default: the image on show), in place of those of the same files shown
+        before. Read one after another in a thread; the status line says how far."""
+        entry = entry or (self.img.entry if self.img is not None else None)
+        if entry is None or not entry.jpx:
+            messagebox.showinfo("Detected cells", "Open the .jpx stack the cells were found in first, then load their files." if entry is None else
+                                f"Detected cells can be shown only over the .jpx stack they were found in, and {entry.name} is not in one.", parent=self.root)
+            return
+        path, key = entry.vsi[0], self._stack_key(entry.vsi[0])
+        if key in self.detected_jobs:
+            messagebox.showinfo("Detected cells", "Something is being loaded for this stack already. Wait until it is in.", parent=self.root)
+            return
+        if needs_asking_all(files) and not messagebox.askokcancel(
+                "Download from OneDrive?", f"{' and '.join(os.path.basename(f) for f in files)}: online-only in OneDrive, so reading "
+                f"{'it' if len(files) == 1 else 'them'} downloads all of it.\n\nDownload?", parent=self.root):
+            return
+        stop, out = threading.Event(), {"at": 0.0, "k": 0, "got": [], "ask": None, "answer": None, "done": False}
+        self.detected_jobs[key] = stop
+
+        def work():
+            for k, f in enumerate(files):
+                out["k"], out["at"] = k, 0.0
+                try:
+                    about = detected_cells.about_file(f)
+                    other = about and not about["atlas"] and about["jpx"]
+                    if other and other.lower() != os.path.basename(path).lower():
+                        out["answer"] = threading.Event()
+                        out["ask"] = (f, other)
+                        while not out["answer"].wait(0.2):
+                            if stop.is_set():
+                                return
+                        if not out["yes"]:
+                            continue
+                    out["got"].append((f, detected_cells.read(f, jpx_reader.stack(path), lambda at: out.__setitem__("at", at), stop.is_set)))
+                except detected_cells.Stopped:
+                    return
+                except Exception as e:              # (a bad file: said, with the others still loaded)
+                    out["got"].append((f, e))
+
+        def run():
+            try:
+                work()
+            finally:
+                out["done"] = True
+        threading.Thread(target=run, daemon=True, name="detected-cells").start()
+
+        def poll():
+            if stop.is_set():                       # (the stack was closed)
+                return
+            if out["ask"] is not None:
+                f, other = out["ask"]
+                out["ask"] = None
+                out["yes"] = messagebox.askyesno(
+                    "Detected cells", f"{os.path.basename(f)} says its cells were found in {other}, and this stack is {os.path.basename(path)}.\n\nThey are in the right "
+                    "places only if both have the same sections, in the same order and not moved (e.g. a copy with an added channel).\n\nShow them anyway?",
+                    parent=self.root)
+                out["answer"].set()
+            if out["done"]:
+                self.detected_jobs.pop(key, None)
+                self._detected_read(entry, key, out["got"])
+                return
+            name = os.path.basename(files[out["k"]])
+            self.status.config(text=f"Loading cells from {name}: {out['at']:.0%}")
+            self._say_loading_cells(f"Loading cells: {out['at']:.0%}")
+            self.root.after(150, poll)
+        poll()
+
+    def _say_loading_cells(self, text):
+        """In the middle of the image while cells are loaded ("": done)."""
+        self.detected_note = text
+        self._each_canvas(self._draw_detected_note_here)
+
+    def _draw_detected_note_here(self):
+        self.canvas.delete("detected_note")
+        if self.detected_note and self.img is not None and self.img.entry.jpx and self._stack_key(self.img.entry.vsi[0]) in self.detected_jobs:
+            self._draw_words(self.detected_note, "detected_note")
+
+    def _detected_read(self, entry, key, got):
+        """The files read ([(file, DetectedCells or an error)]): shown, and what is odd about them said."""
+        self._say_loading_cells("")
+        new = [d for _, d in got if isinstance(d, detected_cells.DetectedCells)]
+        again = {self._stack_key(d.path) for d in new}
+        if new:
+            self.detected[key] = [d for d in self.detected.get(key, []) if self._stack_key(d.path) not in again] + new
+            self.show_detected.set(True)
+        self._detected_changed()
+        total, markers = sum(len(d) for d in new), sum(len(d.markers) for d in new)
+        text = f"{total:,} cells of {markers} marker{'s' * (markers != 1)} loaded" if new else "No cells loaded"
+        self.status.config(text=text)
+        if self.img is not None:
+            self._say_when_shown(self.img.entry, text)
+        odd = []
+        for f, d in got:
+            name = os.path.basename(f)
+            if isinstance(d, detected_cells.AtlasPlaces):
+                mine = re.sub(r"_output(?=\.xml$)", "", name, flags=re.I)
+                odd.append(f"{name}: {d}, so they can't be shown on the sections." + (f" Load {mine} instead." if mine != name else ""))
+            elif isinstance(d, Exception):
+                odd.append(f"{name}: {d}.")
+            else:
+                if d.off:
+                    odd.append(f"{name}: {d.off:,} of its {d.off + len(d):,} cells are on none of this stack's sections, and are left out.")
+                if d.outside > 0.001 * len(d):
+                    odd.append(f"{name}: {d.outside:,} of its {len(d):,} cells are outside the picture, so they may have been found in another stack.")
+        if odd:
+            messagebox.showwarning("Detected cells", "\n\n".join(odd), parent=self.root)
 
     # --- settings
 
@@ -9394,6 +9649,10 @@ class XlefViewer:
             czi_reader.forget(path)             # (else it could not be moved or deleted while the viewer runs)
         elif jpx_reader.is_jpx(path):
             jpx_reader.forget(path)             # (gigabytes, once zoomed in)
+            self.detected.pop(self._stack_key(path), None)
+            if self._stack_key(path) in self.detected_jobs:
+                self.detected_jobs.pop(self._stack_key(path)).set()
+            self._update_detected_bar()
 
     def close_all(self):
         """Close every open project; with unsaved changes in any, asking first, once for all of them (as on closing the viewer)."""
@@ -11713,6 +11972,7 @@ class XlefViewer:
 
     def _put_glide(self, frames, times, t0):
         """(For _draw_glide) its pictures, put on the canvases."""
+        frames = self._paint_detected(frames, 0, 0)
         frames = self.analysis.call("paint", frames, 0, 0, False) or frames
         t0 = self._lap(times, "cells", t0)
         photos = self.glide_photos
@@ -11733,6 +11993,7 @@ class XlefViewer:
             self._draw_annotations()
             self._draw_scale_bar()
             self._draw_load_note()
+            self._draw_detected_note_here()
             self._draw_hires_note_here()
         self._each_canvas(draw)
         self._lap(times, "canvas", t0)
@@ -12195,6 +12456,9 @@ class XlefViewer:
         ovs = [self.img.overviews.get((self.z, c)) if luts[c] is not None else None for c in range(n)]
         if all(lut is None for lut in luts):        # every channel switched off
             self._each_canvas(lambda: self.canvas.delete("all"))
+            if self._detected_here(self.img.entry):                          # (on black)
+                self.black_photo = ImageTk.PhotoImage(self._paint_detected([Image.new("RGB", self.screen_size())], 0, 0)[0], master=self.root)
+                self._each_canvas(lambda: self.canvas.create_image(0, 0, anchor=tk.NW, image=self.black_photo))
             self._draw_annotations()
             self._draw_scale_bar()
             self._draw_load_note()
@@ -13079,6 +13343,7 @@ class XlefViewer:
         self.fast_shown, self.fast_now = self.fast_now, False
         self.last_view = (ims, left, top, self.screen_size(), self.panel_cols)
         self.last_view_rgb = ims[0]
+        ims = self._paint_detected(ims, left, top)
         ims = self.analysis.call("paint", ims, left, top, True) or ims          # (what is blended into them: see cells_tab.paint)
         t0 = time.perf_counter()
         old = getattr(self, "photos", None) or []
@@ -13103,6 +13368,7 @@ class XlefViewer:
             self._draw_annotations()
             self._draw_scale_bar()
             self._draw_load_note()
+            self._draw_detected_note_here()
             self._draw_hires_note_here()      # (still waiting for the sharper view: the note stays over the new picture)
             self._draw_download_note_here()
         self._each_canvas(draw)
@@ -13166,6 +13432,7 @@ class XlefViewer:
     def _update_annotations_check(self):
         n = sum(a.visible for a in self.img.entry.annotations) if self.img else 0
         self.annotations_check.configure(text=f"Show annotations ({n or 'none'})")
+        self._update_detected_bar()
         if self.roi_manager is not None:
             self.roi_manager.refresh_soon()
         if getattr(self, "thumb_grid", None) is not None:
@@ -15003,6 +15270,8 @@ class XlefViewer:
                 menu.add_command(label="Check pyramids...", command=lambda: self.check_pyramids(pid))
             if self.subtract_job is None and self._written_channels(pid):
                 menu.add_command(label="Free disk space from added channels...", command=lambda: self.convert_channels(pid))
+            if jpx_reader.is_jpx(self.projects[pid]["path"]) and self._entries_of(pid):
+                menu.add_command(label="Load detected cells...", command=lambda: self.ask_detected(next(iter(self._entries_of(pid).values()))))
             if self._is_xlef_project(pid) and self.xlef_job is None:
                 menu.add_command(label="Save as...", command=lambda: self.save_project_as(pid))
             add_menu_entry(menu, "Save", lambda: self.save_annotations([pid], behind=True),
@@ -16013,6 +16282,21 @@ class XlefViewer:
                                    size=max(1.0, ROI_LABEL_FONT[1] * pt * k), bold=True))
         return shapes
 
+    def _export_cells(self, step, x0, y0, w, h):
+        """The detected cells shown, as _export_shapes' shapes: their symbols, or dots, as big relative to the picture as on screen."""
+        e, q, flipped = self.img.entry, self._quarter(), self._flipped()
+        k, shapes = 1 / (step * self.scale) if self.scale else 1 / step, []
+        for before, m, x, y in self._detected_here(e):
+            r, symbol = detected_cells.look(m, before, e.pixel_um / (self.scale or 1))
+            r, (_, filled, closed, lines) = r * k, detected_cells.SYMBOLS[symbol or "Dot"]
+            kind = "head" if filled else "polygon" if closed else "line"                       # ("head": filled)
+            px, py = (x - x0) / step, (y - y0) / step
+            see = (px > -r) & (px < w + r) & (py > -r) & (py < h + r)
+            for cx, cy in zip(px[see].tolist(), py[see].tolist()):
+                cx, cy = image_export.orient_point(cx, cy, w, h, q, flipped)
+                shapes += [{"kind": kind, "points": [(cx + r * a, cy + r * b) for a, b in p], "color": m.color, "width": 1.6 * k} for p in lines]
+        return shapes
+
     def _export_steps(self, area):
         """[(step, x0, y0, width, height)] for the resolutions offered: full resolution, 1/2, 1/4, ... (powers of 2: a .vsi's pyramid
         reads them as they are) down to a few hundred pixels across; x0, y0 the area's corner, a multiple of the step."""
@@ -16081,6 +16365,12 @@ class XlefViewer:
             ann_check.configure(state=tk.DISABLED)
             Tooltip(ann_check, "This image has no annotations shown." if e.ann_um else
                                "This image's pixel size isn't known, so its annotations can't be placed.")
+        n_cells = sum(len(x) for _, _, x, _ in self._detected_here(e))
+        with_cells = tk.BooleanVar(dlg, n_cells > 0)
+        if n_cells:
+            cells_check = ttk.Checkbutton(extras, text=f"Cells ({n_cells:,})", variable=with_cells)
+            cells_check.pack(side=tk.LEFT, padx=(16, 0))
+            Tooltip(cells_check, "The detected cells shown on this section, drawn as on screen: the same size relative to the picture as they look now.")
         ttk.Label(body, text="Format").grid(row=4, column=0, sticky="nw", padx=(0, 12), pady=(8, 0))
         fmt_box = ttk.Frame(body)
         fmt_box.grid(row=4, column=1, sticky="w", pady=(8, 0))
@@ -16147,7 +16437,7 @@ class XlefViewer:
             if state["area"] != area.get():
                 state["area"] = area.get()
                 choices()
-            vectors = (bar.get() and bool(e.pixel_um)) or (anns.get() and n_ann > 0)     # (what an SVG has as vectors)
+            vectors = (bar.get() and bool(e.pixel_um)) or (anns.get() and n_ann > 0) or with_cells.get()     # (what an SVG has as vectors)
             if not vectors and fmt.get() == "svg":
                 fmt.set("png")
             fmt_buttons["svg"].configure(state=tk.NORMAL if vectors else tk.DISABLED)
@@ -16188,7 +16478,8 @@ class XlefViewer:
             if n_ann:
                 self.settings["export_annotations"] = anns.get()
             self._save_settings()
-            shapes = self._export_shapes(step, x0, y0, w, h) if anns.get() and n_ann else []
+            shapes = self._export_cells(step, x0, y0, w, h) if with_cells.get() else []
+            shapes += self._export_shapes(step, x0, y0, w, h) if anns.get() and n_ann else []
             dlg.destroy()
             self._run_export(path, fmt.get(), step, x0, y0, w, h, bar.get() and bool(e.pixel_um), quality=q, shapes=shapes)
 
@@ -16198,6 +16489,7 @@ class XlefViewer:
         area.trace_add("write", update)
         bar.trace_add("write", update)
         anns.trace_add("write", update)
+        with_cells.trace_add("write", update)
         fmt.trace_add("write", update)
         quality.trace_add("write", update)
         res.bind("<<ComboboxSelected>>", update)

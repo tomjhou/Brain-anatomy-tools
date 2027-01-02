@@ -12658,10 +12658,27 @@ class XlefViewer:
         elif self.ann_drag:
             self.ann_release(event)
         else:
-            if self.drag and abs(event.x - self.drag[0]) < 4 and abs(event.y - self.drag[1]) < 4 and self._selection():
-                self.selected = None             # (a click, not a drag, beside the annotations: none selected)
-                self._draw_annotations()
+            if self.drag and abs(event.x - self.drag[0]) < 4 and abs(event.y - self.drag[1]) < 4:
+                self._click_select(event)
             self.pan_end(event)
+
+    def _click_select(self, event):
+        """A click, not a drag, with no tool (so that the press could have been the start of moving the view: see ann_press): selects the shape
+        it is in, the one highlighted under the mouse; with Shift, adds it or takes it out; beside them all, none is selected."""
+        hit = self._hit(event.x, event.y) if self.img and self.img.entry.ann_um and self.show_annotations.get() else None
+        sel = self._selection()
+        if hit is not None and event.state & 0x0001:
+            self._set_selection([x for x in sel if x is not hit] if hit in sel else sel + [hit])
+        elif hit is not None:
+            if hit is not self.selected:
+                self._normalize_rotation(hit)
+            self.selected = hit
+        elif sel and not event.state & 0x0001:
+            self.selected = None
+        else:
+            return
+        self._draw_annotations()
+        self._hover_handles(event.x, event.y)
 
     def _hover_handles(self, sx, sy):
         """The mouse at (sx, sy), or off the image (None): the hand pointer over a handle, the move pointer over an outline, and the
@@ -12669,11 +12686,10 @@ class XlefViewer:
         on = (sx is not None and self.img is not None and bool(self.img.entry.ann_um) and self.show_annotations.get()
               and self.analysis.call("cursor") is None)          # (its tool has the mouse)
         grab = self._handle_at(sx, sy) if on else None
-        hover = grab[1] if grab else self._hover_target(sx, sy) if on else None
-        if hover is self.selected:
-            hover = None
+        under = grab[1] if grab else self._hit(sx, sy) if on else None           # (what a click here selects)
+        hover = under if under is not None and under is not self.selected and self._handles(under) else None
         over = None if grab is None else "move" if grab[0] == "move" else "handle"
-        self.point_at_roi((grab[1] if grab else self._hit(sx, sy)) if on else None)
+        self.point_at_roi(under)
         if not on:
             self._hide_roi_tip()
         if over != getattr(self, "over_handle", None):
@@ -14243,29 +14259,6 @@ class XlefViewer:
                     return name, a
         return None
 
-    def _hover_target(self, sx, sy):
-        """The unselected shape or line whose handles are shown while the mouse is over it (so that they can be found and grabbed, with
-        any tool), or None: a shape whose box (an ellipse's too, as its corners are its handles) is within 10 px of (sx, sy), the
-        smallest of several; else a line within 10 px."""
-        tol = 10 / self.scale * self.img.entry.ann_um * 1e-6
-        p = self.screen_to_m(sx, sy)
-        best = None
-        for k, a in self._near(sx, sy):
-            if a is self.selected or not a.visible or not self._handles(a):
-                continue
-            if a.kind in ("rectangle", "ellipse"):
-                ha, hb = a.half_size()
-                x, y = a.to_local(*p)
-                if abs(x) <= ha + tol and abs(y) <= hb + tol:
-                    best = min(best or (np.inf, 0), (ha * hb, -k))
-                continue
-            (x0, y0), (x1, y1) = a.points()
-            dx, dy = x1 - x0, y1 - y0
-            t = min(max(((p[0] - x0) * dx + (p[1] - y0) * dy) / (dx * dx + dy * dy or 1), 0), 1)
-            if np.hypot(p[0] - x0 - t * dx, p[1] - y0 - t * dy) <= tol:
-                best = min(best or (np.inf, 0), (0.0, -k))
-        return None if best is None else self.img.entry.annotations[-best[1]]
-
     def _near(self, sx, sy):
         """[(index, annotation)] of those that canvas point (sx, sy) may be on: in (or within 14 px of) the box around them and their
         handles; always the selected one (its rotate handle is farther out) and texts (as large as their letters on screen). The mouse
@@ -14780,7 +14773,8 @@ class XlefViewer:
             self.selected = a
             self.ann_drag = ("draw", p, a)
             return True
-        if self.tool is None:                    # (no tool: the view moves, unless an outline or handle was grabbed above)
+        if self.tool is None:                    # (no tool: the view moves, unless an outline or handle was grabbed above; a click
+            # without moving selects: see _click_select)
             return False
         hit = self._hit(event.x, event.y)
         if shift and hit is not None:

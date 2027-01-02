@@ -1,0 +1,991 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Galaxy gravity demo</title>
+<!--
+  N-body gravity on the GPU (WebGPU). Open this file in Chrome or Edge; nothing to install.
+
+  Units:   kpc, Myr, solar masses. Total mass is fixed, so each star weighs M_TOTAL / N.
+  Physics: softened Newtonian gravity, leapfrog integration.
+           "Exact" sums every pair, O(N^2).
+           "Tree" is Barnes-Hut, O(N log N): stars are radix-sorted along a Hilbert curve, then
+           consecutive runs of 8 become leaves and runs of 4 nodes become parents. Because the
+           tree shape depends only on N, it needs no pointers and rebuilds on every step.
+  Drawing: each star is one camera-facing quad. Near ones are ray-traced spheres in the pixel
+           shader; those smaller than about a pixel are drawn as faint additive points.
+-->
+<style>
+  :root { color-scheme: dark; --bg:#07080c; --panel:#12141bee; --line:#2a2e3a; --text:#e6e8ee; --dim:#9aa1b2; --accent:#ffb36b; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; overflow:hidden; background:var(--bg); color:var(--text);
+               font:13px/1.4 "Segoe UI", system-ui, sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #gpu { cursor:grab; touch-action:none; }
+  #gpu.dragging { cursor:grabbing; }
+  #labels { pointer-events:none; }
+  #panel { position:fixed; top:12px; right:12px; width:256px; max-height:calc(100% - 24px); overflow:auto;
+           background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; }
+  .buttons { display:flex; gap:8px; margin-bottom:14px; }
+  button, select { font:inherit; color:var(--text); background:#1e222d; border:1px solid var(--line); border-radius:5px; padding:6px 10px; }
+  button { flex:1; cursor:pointer; }
+  button:hover, select:hover { border-color:#4a5063; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#20140a; font-weight:600; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .row { margin-bottom:11px; }
+  .row label { display:flex; justify-content:space-between; gap:8px; margin-bottom:2px; }
+  output { color:var(--dim); font-variant-numeric:tabular-nums; }
+  input[type=range] { width:100%; margin:2px 0 0; accent-color:var(--accent); }
+  input:disabled { opacity:.35; }
+  #spfNote, .note { color:var(--dim); font-size:12px; } #spfNote:empty { display:none; }
+  .pick { display:flex; align-items:center; justify-content:space-between; }
+  .pick label { margin:0; }
+  .pick select { width:128px; padding:4px 6px; }
+  details { border-top:1px solid var(--line); padding-top:10px; margin-top:12px; }
+  summary { cursor:pointer; margin-bottom:10px; }
+  dl { display:grid; grid-template-columns:auto 1fr; gap:3px 12px; margin:0; }
+  #stats { border-top:1px solid var(--line); padding-top:12px; }
+  #speed { margin:10px 0 12px; } #speed .head { grid-column:1/-1; color:var(--text); margin-top:8px; }
+  dt { color:var(--dim); } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  #legend { position:fixed; left:16px; bottom:16px; width:230px; pointer-events:none; }
+  #bar { height:8px; border-radius:4px; margin:4px 0 3px; }
+  #legend .ends { display:flex; justify-content:space-between; color:var(--dim); }
+  #help { position:fixed; left:16px; top:14px; color:var(--dim); pointer-events:none; }
+  #error { position:fixed; inset:0; display:none; place-items:center; padding:24px; background:var(--bg); font-size:16px; }
+  #error p { max-width:520px; }
+  @media (max-width:640px) { #help { display:none; } #panel { width:220px; max-height:55%; } }
+</style>
+</head>
+<body>
+<canvas id="gpu"></canvas>
+<canvas id="labels"></canvas>
+<div id="help">Drag to rotate · Scroll to zoom at the cursor · Right-drag to pan · Double-click to reset view</div>
+
+<div id="panel" inert>
+  <div class="buttons"><button id="play" class="primary">Pause</button><button id="restart">Restart</button></div>
+  <div class="row"><label for="n">Stars <output id="nOut"></output></label><input id="n" type="range"></div>
+  <div class="row"><label for="dt">Time step <output id="dtOut"></output></label><input id="dt" type="range" min="-2.3" max="0" step="0.05" value="-1.3"></div>
+  <div class="row"><label for="spf">Steps per frame <output id="spfOut"></output></label><input id="spf" type="range" min="1" max="20" value="2" aria-describedby="spfNote"><div id="spfNote"></div></div>
+  <div class="row"><label for="spin">Starting spin <output id="spinOut"></output></label><input id="spin" type="range" min="0" max="2" step="0.05" value="1"></div>
+  <div class="row"><label for="rand">Starting random speed <output id="randOut"></output></label><input id="rand" type="range" min="0" max="200" step="5" value="20"></div>
+  <div class="row pick"><label for="shape">Starting shape</label><select id="shape"><option value="ball">Ball</option><option value="cube">Cube</option><option value="pair">Two balls</option></select></div>
+  <div id="pair" hidden>
+    <div class="row"><label for="sep">Distance between centers <output id="sepOut"></output></label><input id="sep" type="range" min="2" max="10" step="0.5" value="4"></div>
+    <div class="row"><label for="push">Fastest ball speed <output id="pushOut"></output></label><input id="push" type="range" min="0" max="200" step="5" value="150"></div>
+    <div class="buttons" style="margin-bottom:6px"><button id="reroll">New random motion</button></div>
+    <div class="note row" id="pairNote"></div>
+  </div>
+  <div class="row"><label for="size">Star size <output id="sizeOut"></output></label><input id="size" type="range" min="-1" max="1" step="0.05" value="0"></div>
+  <div class="row"><label for="glow">Brightness <output id="glowOut"></output></label><input id="glow" type="range" min="-1" max="1" step="0.05" value="0"></div>
+  <div class="row pick"><label for="color">Color by</label><select id="color"><option value="0">Speed</option><option value="1">Starting radius</option></select></div>
+  <details>
+    <summary>Accuracy</summary>
+    <div class="row pick"><label for="method">Gravity</label><select id="method"><option value="auto">Automatic</option><option value="exact">Exact (all pairs)</option><option value="tree">Tree (fast)</option></select></div>
+    <div class="row"><label for="theta">Tree opening angle <output id="thetaOut"></output></label><input id="theta" type="range" min="0.2" max="0.95" step="0.05" value="0.6"></div>
+    <div class="row"><label for="eps">Softening length <output id="epsOut"></output></label><input id="eps" type="range" min="-1.7" max="0" step="0.05" value="-0.8"></div>
+  </details>
+  <details>
+    <summary>Performance</summary>
+    <div class="buttons" style="margin:0"><button id="test">Run speed test</button></div>
+    <div class="note" style="margin-top:6px">Close other copies of this demo and other graphics-heavy programs first. They share the chip and lower the result.</div>
+    <dl id="speed"></dl>
+  </details>
+  <dl id="stats">
+    <dt>Simulated time</dt><dd id="sTime">0</dd>
+    <dt>Steps per second</dt><dd id="sSteps">–</dd>
+    <dt>Gravity method</dt><dd id="sMethod">–</dd>
+    <dt title="Total energy should stay constant. If this grows large, reduce the time step.">Energy error</dt><dd id="sEnergy">–</dd>
+  </dl>
+</div>
+
+<div id="legend"><div id="legendTitle"></div><div id="bar"></div><div class="ends"><span>0</span><span id="legendMax"></span></div></div>
+<div id="error"><p id="errorText"></p></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const fail = msg => { $('errorText').textContent = msg; $('error').style.display = 'grid'; };
+
+// ---------- Constants ----------
+const R0 = 10;                  // starting radius, kpc
+const M_TOTAL = 1e11;           // solar masses
+const GM = 4.4985e-12 * M_TOTAL;   // kpc^3 / Myr^2
+const KMS = 977.8;              // km/s per kpc/Myr
+const SPEED_MAX = 600;          // km/s at the top of the color scale
+const N_CHOICES = [1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000];
+const EXACT_MAX = 50000;        // above this, all-pairs is too slow to be usable
+const AUTO_EXACT_MAX = 10000;   // automatic mode switches to the tree above this
+const LEAF = 8, FAN = 4;        // stars per leaf, children per node (FAN must stay 4: see shaders)
+const SAMPLES = 4, HDR = 'rgba16float', DEPTH = 'depth32float';
+const FOV = 45 * Math.PI / 180, NEAR = 0.005;
+const STOPS = ['#a82a1c', '#ff8038', '#ffe6bd', '#a5c6ff', '#5585ff'];
+
+// ---------- Compute shaders ----------
+const PARAMS = /* wgsl */`
+struct Params { n:u32, start:u32, count:u32, levels:u32,
+                gm:f32, eps2:f32, invTheta2:f32, dt:f32,
+                dtAvg:f32, dtHalfPrev:f32, keyScale:f32, pad:f32,
+                level:array<vec4u,12> };            // offset, node count, stars per node
+@group(0) @binding(0) var<uniform> p:Params;
+@group(0) @binding(1) var<uniform> iter:vec4u;      // radix pass number or tree level
+`;
+
+const CS = {
+keys: PARAMS + `
+@group(0) @binding(2) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(3) var<storage,read_write> keys:array<u32>;
+@group(0) @binding(4) var<storage,read_write> vals:array<u32>;
+fn spread(v:u32)->u32 {
+  var x = v & 0x3ffu;
+  x = (x | (x<<16u)) & 0x030000ffu; x = (x | (x<<8u)) & 0x0300f00fu;
+  x = (x | (x<<4u)) & 0x030c30c3u;  x = (x | (x<<2u)) & 0x09249249u;
+  return x;
+}
+fn hilbert(c:vec3u)->u32 {                          // Skilling 2004, 10 bits per axis
+  var x = array<u32,3>(c.x, c.y, c.z);
+  for (var q=512u; q>1u; q>>=1u) {
+    let m = q-1u;
+    for (var i=0; i<3; i++) {
+      if ((x[i] & q) != 0u) { x[0] ^= m; }
+      else { let t = (x[0]^x[i]) & m; x[0] ^= t; x[i] ^= t; }
+    }
+  }
+  x[1] ^= x[0]; x[2] ^= x[1];
+  var t = 0u;
+  for (var q=512u; q>1u; q>>=1u) { if ((x[2] & q) != 0u) { t ^= q-1u; } }
+  return (spread(x[0]^t)<<2u) | (spread(x[1]^t)<<1u) | spread(x[2]^t);
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  let i = id.x; if (i >= p.n) { return; }
+  // Squash all of space into the unit cube, with the finest cells in the middle.
+  let q = pos[i].xyz;
+  let u = 0.5 + 0.5*q/(abs(q) + p.keyScale);
+  keys[i] = hilbert(vec3u(clamp(u*1024.0, vec3f(0), vec3f(1023))));
+  vals[i] = i;
+}`,
+
+count: PARAMS + `
+@group(0) @binding(2) var<storage,read> keys:array<u32>;
+@group(0) @binding(3) var<storage,read_write> counts:array<u32>;
+var<workgroup> mask:array<atomic<u32>,128>;
+@compute @workgroup_size(256) fn main(@builtin(local_invocation_index) l:u32, @builtin(workgroup_id) w:vec3u) {
+  let i = w.x*256u + l;
+  if (i < p.n) { let d = (keys[i] >> (iter.x*4u)) & 15u; atomicOr(&mask[d*8u + (l>>5u)], 1u << (l&31u)); }
+  workgroupBarrier();
+  if (l < 16u) {
+    var c = 0u;
+    for (var k=0u; k<8u; k++) { c += countOneBits(atomicLoad(&mask[l*8u+k])); }
+    counts[l*((p.n+255u)/256u) + w.x] = c;
+  }
+}`,
+
+scanA: PARAMS + `
+@group(0) @binding(2) var<storage,read> counts:array<u32>;
+@group(0) @binding(3) var<storage,read_write> sums:array<u32>;
+@compute @workgroup_size(1) fn main(@builtin(workgroup_id) w:vec3u) {
+  var s = 0u; let end = min((w.x+1u)*256u, 16u*((p.n+255u)/256u));
+  for (var i=w.x*256u; i<end; i++) { s += counts[i]; }
+  sums[w.x] = s;
+}`,
+scanB: PARAMS + `
+@group(0) @binding(2) var<storage,read_write> sums:array<u32>;
+@compute @workgroup_size(1) fn main() {
+  var s = 0u; let end = (16u*((p.n+255u)/256u) + 255u)/256u;
+  for (var i=0u; i<end; i++) { let c = sums[i]; sums[i] = s; s += c; }
+}`,
+scanC: PARAMS + `
+@group(0) @binding(2) var<storage,read_write> counts:array<u32>;
+@group(0) @binding(3) var<storage,read> sums:array<u32>;
+@compute @workgroup_size(1) fn main(@builtin(workgroup_id) w:vec3u) {
+  var s = sums[w.x]; let end = min((w.x+1u)*256u, 16u*((p.n+255u)/256u));
+  for (var i=w.x*256u; i<end; i++) { let c = counts[i]; counts[i] = s; s += c; }
+}`,
+
+scatter: PARAMS + `
+@group(0) @binding(2) var<storage,read> keys:array<u32>;
+@group(0) @binding(3) var<storage,read> vals:array<u32>;
+@group(0) @binding(4) var<storage,read> counts:array<u32>;
+@group(0) @binding(5) var<storage,read_write> keysOut:array<u32>;
+@group(0) @binding(6) var<storage,read_write> valsOut:array<u32>;
+var<workgroup> mask:array<atomic<u32>,128>;
+@compute @workgroup_size(256) fn main(@builtin(local_invocation_index) l:u32, @builtin(workgroup_id) w:vec3u) {
+  let i = w.x*256u + l;
+  var d = 0u;
+  if (i < p.n) { d = (keys[i] >> (iter.x*4u)) & 15u; atomicOr(&mask[d*8u + (l>>5u)], 1u << (l&31u)); }
+  workgroupBarrier();
+  if (i < p.n) {                                    // stable rank among equal digits in this block
+    var r = counts[d*((p.n+255u)/256u) + w.x];
+    for (var k=0u; k<(l>>5u); k++) { r += countOneBits(atomicLoad(&mask[d*8u+k])); }
+    r += countOneBits(atomicLoad(&mask[d*8u+(l>>5u)]) & ((1u << (l&31u)) - 1u));
+    keysOut[r] = keys[i]; valsOut[r] = vals[i];
+  }
+}`,
+
+gather: PARAMS + `
+@group(0) @binding(2) var<storage,read> vals:array<u32>;
+@group(0) @binding(3) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(4) var<storage,read> vel:array<vec4f>;
+@group(0) @binding(5) var<storage,read_write> posOut:array<vec4f>;
+@group(0) @binding(6) var<storage,read_write> velOut:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if (id.x >= p.n) { return; }
+  let j = vals[id.x]; posOut[id.x] = pos[j]; velOut[id.x] = vel[j];
+}`,
+
+leaves: PARAMS + `
+@group(0) @binding(2) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(3) var<storage,read_write> node:array<vec4f>;   // center of mass, size^2
+@group(0) @binding(4) var<storage,read_write> lo:array<vec4f>;
+@group(0) @binding(5) var<storage,read_write> hi:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if (id.x >= p.level[0].y) { return; }
+  let a = id.x*${LEAF}u; let b = min(a+${LEAF}u, p.n);
+  var mn = vec3f(1e30); var mx = vec3f(-1e30); var c = vec3f(0);
+  for (var i=a; i<b; i++) { let q = pos[i].xyz; mn = min(mn,q); mx = max(mx,q); c += q; }
+  c /= f32(b-a);
+  let e = max(c-mn, mx-c);
+  node[id.x] = vec4f(c, dot(e,e)); lo[id.x] = vec4f(mn,0); hi[id.x] = vec4f(mx,0);
+}`,
+parents: PARAMS + `
+@group(0) @binding(3) var<storage,read_write> node:array<vec4f>;
+@group(0) @binding(4) var<storage,read_write> lo:array<vec4f>;
+@group(0) @binding(5) var<storage,read_write> hi:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  let L = p.level[iter.x]; let C = p.level[iter.x-1u];
+  if (id.x >= L.y) { return; }
+  let a = id.x*4u; let b = min(a+4u, C.y);
+  var mn = vec3f(1e30); var mx = vec3f(-1e30); var c = vec3f(0); var m = 0.0;
+  for (var i=a; i<b; i++) {
+    let k = C.x+i; let w = f32(min((i+1u)*C.z, p.n) - i*C.z);
+    mn = min(mn, lo[k].xyz); mx = max(mx, hi[k].xyz); c += w*node[k].xyz; m += w;
+  }
+  c /= m;
+  let e = max(c-mn, mx-c); let o = L.x+id.x;
+  node[o] = vec4f(c, dot(e,e)); lo[o] = vec4f(mn,0); hi[o] = vec4f(mx,0);
+}`,
+
+// acc.w holds the potential, with the star's own softened self-term removed.
+tree: PARAMS + `
+@group(0) @binding(2) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(3) var<storage,read> node:array<vec4f>;
+@group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if (id.x >= p.count) { return; }
+  let me = p.start+id.x; let x = pos[me].xyz;
+  let top = p.levels-1u;
+  var l = top; var i = 0u; var a = vec3f(0); var phi = 0.0;
+  loop {
+    let L = p.level[l];
+    if (i >= L.y) { break; }                        // nothing exists to the right of here
+    let nd = node[L.x+i];
+    let d = nd.xyz-x; let d2 = dot(d,d);
+    if (d2 > nd.w*p.invTheta2 && d2 > 0.0) {        // far enough: treat as one mass
+      let m = f32(min((i+1u)*L.z, p.n) - i*L.z);
+      let r = inverseSqrt(d2+p.eps2);
+      a += d*(m*r*r*r); phi += m*r;
+    } else if (l > 0u) { l--; i <<= 2u; continue; }
+    else {
+      let e = min((i+1u)*${LEAF}u, p.n);
+      for (var j=i*${LEAF}u; j<e; j++) {
+        let s = pos[j].xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
+        a += s*(r*r*r); phi += r;
+      }
+    }
+    i++;
+    while ((i&3u) == 0u && l < top) { i >>= 2u; l++; }
+  }
+  acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2)));
+}`,
+exact: PARAMS + `
+@group(0) @binding(2) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if (id.x >= p.count) { return; }
+  let me = p.start+id.x; let x = pos[me].xyz;
+  var a = vec3f(0); var phi = 0.0;
+  for (var j=0u; j<p.n; j++) {
+    let s = pos[j].xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
+    a += s*(r*r*r); phi += r;
+  }
+  acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2)));
+}`,
+
+energy: PARAMS + `
+@group(0) @binding(2) var<storage,read> vel:array<vec4f>;
+@group(0) @binding(3) var<storage,read> acc:array<vec4f>;
+@group(0) @binding(4) var<storage,read_write> parts:array<vec2f>;
+@compute @workgroup_size(1) fn main(@builtin(workgroup_id) w:vec3u) {
+  var s = vec2f(0); let end = min((w.x+1u)*256u, p.n);
+  for (var i=w.x*256u; i<end; i++) {
+    let v = vel[i].xyz + acc[i].xyz*p.dtHalfPrev;
+    s += vec2f(0.5*dot(v,v), 0.5*acc[i].w);
+  }
+  parts[w.x] = s;
+}`,
+
+// Leapfrog: velocities live half a step behind positions.
+move: PARAMS + `
+@group(0) @binding(2) var<storage,read_write> pos:array<vec4f>;
+@group(0) @binding(3) var<storage,read_write> vel:array<vec4f>;
+@group(0) @binding(4) var<storage,read> acc:array<vec4f>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
+  if (id.x >= p.n) { return; }
+  let v = vel[id.x].xyz + acc[id.x].xyz*p.dtAvg;
+  vel[id.x] = vec4f(v, 0);
+  pos[id.x] = vec4f(pos[id.x].xyz + v*p.dt, pos[id.x].w);
+}`
+};
+
+// ---------- Drawing shaders ----------
+const linear = hex => [1, 3, 5].map(i => Math.pow(parseInt(hex.substr(i, 2), 16) / 255, 2.2).toFixed(4)).join(',');
+const VIEW = /* wgsl */`
+struct View { m:mat4x4f, fx:f32, fy:f32, fpx:f32, near:f32, radius:f32, glow:f32, mode:f32, speedScale:f32 };
+@group(0) @binding(0) var<uniform> c:View;
+fn project(v:vec3f)->vec4f { return vec4f(v.x*c.fx, v.y*c.fy, c.near, -v.z); }   // reversed depth, no far plane
+`;
+const STARS = VIEW + `
+@group(0) @binding(1) var<storage,read> pos:array<vec4f>;
+@group(0) @binding(2) var<storage,read> vel:array<vec4f>;
+const SPHERE_PX = 1.2;
+const HIDDEN = vec4f(0,0,-1,1);
+fn palette(t:f32)->vec3f {
+  var s = array<vec3f,5>(${STOPS.map(h => `vec3f(${linear(h)})`).join(',')});
+  let x = clamp(t,0.0,1.0)*4.0; let i = min(u32(x),3u);
+  return mix(s[i], s[i+1u], x-f32(i));
+}
+fn colorOf(i:u32)->vec3f {
+  if (c.mode > 0.5) { return palette(pos[i].w); }
+  return palette(length(vel[i].xyz)*c.speedScale);
+}
+fn corner(v:u32)->vec2f { return vec2f(f32(v&1u), f32(v>>1u))*2.0-1.0; }
+
+struct Ball { @builtin(position) clip:vec4f, @location(0) delta:vec3f,
+              @location(1) @interpolate(flat) center:vec3f, @location(2) @interpolate(flat) color:vec3f };
+@vertex fn ballVS(@builtin(vertex_index) v:u32, @builtin(instance_index) i:u32)->Ball {
+  var o:Ball; o.clip = HIDDEN;
+  let q = (c.m*vec4f(pos[i].xyz,1)).xyz; let r = c.radius; let d = length(q);
+  if (-q.z < c.near || d < 1.05*r || c.fpx*r < SPHERE_PX*d) { return o; }
+  // Quad square-on to the line of sight, big enough for the sphere's outline plus one pixel.
+  let n = q/d; let ux = normalize(cross(vec3f(0,1,0), n)); let uy = cross(n, ux);
+  let h = r*d/sqrt(d*d-r*r) + 1.5*d/c.fpx; let k = corner(v)*h;
+  o.delta = ux*k.x + uy*k.y; o.clip = project(q+o.delta); o.center = q; o.color = colorOf(i);
+  return o;
+}
+struct Px { @location(0) color:vec4f, @builtin(frag_depth) depth:f32 };
+@fragment fn ballFS(s:Ball)->Px {
+  let q = s.center+s.delta; let inv = 1.0/length(q); let ray = q*inv;
+  let miss = cross(s.delta, s.center)*inv; let h2 = dot(miss,miss); let r = c.radius;
+  let along = dot(ray, s.center);
+  let cover = clamp((r-sqrt(h2))*c.fpx/along + 0.5, 0.0, 1.0);
+  if (cover <= 0.0) { discard; }
+  let hit = ray*(along - sqrt(max(r*r-h2, 0.0)));
+  let n = normalize(hit-s.center); let light = normalize(vec3f(-0.45,0.6,0.66));
+  let spec = pow(max(dot(n, normalize(light-ray)),0.0), 40.0);
+  let shade = 0.10 + 1.15*max(dot(n,light),0.0);
+  var o:Px;
+  o.color = vec4f((s.color*shade + 0.35*spec)*c.glow, cover);
+  o.depth = clamp(c.near/max(-hit.z, c.near), 0.0, 1.0);
+  return o;
+}
+
+struct Dot { @builtin(position) clip:vec4f, @location(0) uv:vec2f, @location(1) @interpolate(flat) color:vec3f };
+@vertex fn dotVS(@builtin(vertex_index) v:u32, @builtin(instance_index) i:u32)->Dot {
+  var o:Dot; o.clip = HIDDEN;
+  let q = (c.m*vec4f(pos[i].xyz,1)).xyz; let d = length(q); let px = c.fpx*c.radius/d;
+  if (-q.z < c.near || px >= SPHERE_PX) { return o; }
+  let k = corner(v); let h = 1.5*(-q.z)/c.fpx;
+  o.clip = project(q + vec3f(k*h, 0)); o.uv = k;
+  o.color = colorOf(i)*(px*px*0.9*c.glow);          // same total light as the sphere it replaces
+  return o;
+}
+@fragment fn dotFS(s:Dot)->@location(0) vec4f {
+  let f = max(1.0-dot(s.uv,s.uv), 0.0);
+  return vec4f(s.color*f*f, 0);
+}`;
+const LINES = VIEW + `
+struct O { @builtin(position) clip:vec4f, @location(0) color:vec4f };
+@vertex fn vs(@location(0) a:vec3f, @location(1) color:vec4f)->O {
+  return O(project((c.m*vec4f(a,1)).xyz), color);
+}
+@fragment fn fs(s:O)->@location(0) vec4f { return vec4f(s.color.rgb*s.color.a, s.color.a); }`;
+const TONE = /* wgsl */`
+@group(0) @binding(0) var img:texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+  return vec4f(f32((i<<1u)&2u)*2.0-1.0, f32(i&2u)*2.0-1.0, 0, 1);
+}
+@fragment fn fs(@builtin(position) q:vec4f)->@location(0) vec4f {
+  let x = textureLoad(img, vec2i(q.xy), 0).rgb + vec3f(0.0016,0.0019,0.0032);
+  return vec4f(pow(1.0-exp(-1.5*x), vec3f(1.0/2.2)), 1);
+}`;
+
+// ---------- State ----------
+const sim = { n: 10000, running: true, time: 0, steps: 0, cursor: -1, prevDt: 0, e0: null, budget: 4096, epoch: 0,
+  home: 42, motion: Math.random() * 2 ** 32 | 0 };   // usual viewing distance; seed for the two balls' motion
+const cam = { yaw: 0.7, pitch: 0.38, dist: 42, target: [0, 0, 0] };
+const resetView = () => Object.assign(cam, { yaw: 0.7, pitch: 0.38, dist: sim.home, target: [0, 0, 0] });
+const val = id => parseFloat($(id).value);
+const settings = () => ({
+  dt: 10 ** val('dt'), eps: 10 ** val('eps'), theta: val('theta'), spf: val('spf'), spin: val('spin'),
+  size: 10 ** val('size'), glow: 10 ** val('glow'), exact: useExact()
+});
+function useExact() {
+  const m = $('method').value;
+  return m === 'exact' ? sim.n <= EXACT_MAX : m === 'auto' && sim.n <= AUTO_EXACT_MAX;
+}
+const starRadius = s => 0.07 * Math.cbrt(10000 / sim.n) * s.size;   // kpc
+
+let dev, pipes = {}, buf = {}, bind = {}, draw = {};
+
+async function init() {
+  if (!navigator.gpu) return fail('This demo needs WebGPU, which this browser does not provide. Open the file in a current version of Chrome or Edge.');
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (!adapter) return fail('The browser supports WebGPU but found no usable graphics processor. Check that hardware acceleration is switched on in the browser settings, then reload.');
+  sim.gpuName = adapter.info.description || [adapter.info.vendor, adapter.info.architecture].filter(Boolean).join(' ') || 'Unknown';
+  dev = await adapter.requestDevice();
+  dev.lost.then(i => { if (i.reason !== 'destroyed') fail('The graphics processor stopped responding. Reload the page, and try fewer stars. (' + i.message + ')'); });
+  dev.onuncapturederror = e => { console.error(e.error.message); };
+
+  for (const k in CS) {
+    const module = dev.createShaderModule({ label: k, code: CS[k] });
+    // Only list a shader's own bindings: unused ones would be dropped from an automatic layout.
+    const used = [...CS[k].matchAll(/@binding\((\d)\) var<([^>]+)>/g)].map(m => [+m[1], m[2]]);
+    const layout = dev.createBindGroupLayout({ entries: used.map(([binding, t]) => ({
+      binding, visibility: GPUShaderStage.COMPUTE,
+      buffer: { type: t === 'uniform' ? 'uniform' : t.includes('write') ? 'storage' : 'read-only-storage' } })) });
+    pipes[k] = { layout, pipe: await dev.createComputePipelineAsync({ label: k,
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module } }) };
+  }
+  const U = GPUBufferUsage;
+  buf.params = dev.createBuffer({ size: 48 + 12 * 16, usage: U.UNIFORM | U.COPY_DST });
+  buf.iter = Array.from({ length: 12 }, (_, i) => {
+    const b = dev.createBuffer({ size: 16, usage: U.UNIFORM | U.COPY_DST });
+    dev.queue.writeBuffer(b, 0, new Uint32Array([i, 0, 0, 0])); return b;
+  });
+  initDrawing();
+  buildStars();
+  $('panel').inert = false;
+  requestAnimationFrame(frame);
+}
+
+function initDrawing() {
+  const U = GPUBufferUsage, S = GPUShaderStage, cv = $('gpu');
+  draw.ctx = cv.getContext('webgpu');
+  draw.format = navigator.gpu.getPreferredCanvasFormat();
+  draw.ctx.configure({ device: dev, format: draw.format });
+  buf.view = dev.createBuffer({ size: 96, usage: U.UNIFORM | U.COPY_DST });
+  buf.lines = dev.createBuffer({ size: 28 * 4096, usage: U.VERTEX | U.COPY_DST });
+  const ro = b => ({ binding: b, visibility: S.VERTEX, buffer: { type: 'read-only-storage' } });
+  draw.layout = dev.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: S.VERTEX | S.FRAGMENT, buffer: {} }, ro(1), ro(2)] });
+  const layout = dev.createPipelineLayout({ bindGroupLayouts: [draw.layout] });
+  const stars = dev.createShaderModule({ code: STARS }), lines = dev.createShaderModule({ code: LINES }), tone = dev.createShaderModule({ code: TONE });
+  const depth = w => ({ format: DEPTH, depthCompare: 'greater', depthWriteEnabled: w });
+  const over = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, add = { srcFactor: 'one', dstFactor: 'one' };
+  draw.balls = dev.createRenderPipeline({ layout, vertex: { module: stars, entryPoint: 'ballVS' },
+    fragment: { module: stars, entryPoint: 'ballFS', targets: [{ format: HDR }] }, primitive: { topology: 'triangle-strip' },
+    depthStencil: depth(true), multisample: { count: SAMPLES, alphaToCoverageEnabled: true } });
+  draw.dots = dev.createRenderPipeline({ layout, vertex: { module: stars, entryPoint: 'dotVS' },
+    fragment: { module: stars, entryPoint: 'dotFS', targets: [{ format: HDR, blend: { color: add, alpha: add } }] },
+    primitive: { topology: 'triangle-strip' }, depthStencil: depth(false), multisample: { count: SAMPLES } });
+  draw.lines = dev.createRenderPipeline({ layout, vertex: { module: lines, entryPoint: 'vs', buffers: [{ arrayStride: 28,
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x4' }] }] },
+    fragment: { module: lines, entryPoint: 'fs', targets: [{ format: HDR, blend: { color: over, alpha: over } }] },
+    primitive: { topology: 'line-list' }, depthStencil: depth(false), multisample: { count: SAMPLES } });
+  draw.tone = dev.createRenderPipeline({ layout: 'auto', vertex: { module: tone, entryPoint: 'vs' },
+    fragment: { module: tone, entryPoint: 'fs', targets: [{ format: draw.format }] } });
+}
+
+// ---------- Stars ----------
+function group(k, entries, iter = 0) {
+  return dev.createBindGroup({ layout: pipes[k].layout, entries: [
+    { binding: 0, resource: { buffer: buf.params } }, { binding: 1, resource: { buffer: buf.iter[iter] } },
+    ...Object.entries(entries).map(([b, buffer]) => ({ binding: +b, resource: { buffer } }))] });
+}
+
+function buildStars() {
+  const n = sim.n, U = GPUBufferUsage;
+  if (buf.n !== n) {
+    for (const k of buf.perStar || []) buf[k].destroy();
+    const make = (k, size, extra = 0) => { buf[k] = dev.createBuffer({ size, usage: U.STORAGE | U.COPY_DST | U.COPY_SRC | extra }); buf.perStar.push(k); };
+    buf.perStar = [];
+    for (const k of ['pos', 'vel', 'pos2', 'vel2', 'acc']) make(k, n * 16);
+    for (const k of ['keys', 'vals', 'keys2', 'vals2']) make(k, n * 4);
+    sim.blocks = Math.ceil(n / 256);
+    make('counts', sim.blocks * 64); make('sums', 1024); make('parts', sim.blocks * 8);
+    sim.levels = [];
+    for (let off = 0, c = Math.ceil(n / LEAF), span = LEAF; ; c = Math.ceil(c / FAN), span *= FAN) {
+      sim.levels.push([off, c, span]); off += c; sim.nodes = off;
+      if (c === 1) break;
+    }
+    for (const k of ['node', 'lo', 'hi']) make(k, sim.nodes * 16);
+    const b = buf;
+    bind = {
+      keys: group('keys', { 2: b.pos, 3: b.keys, 4: b.vals }), count: [], scatter: [], parents: [],
+      scanA: group('scanA', { 2: b.counts, 3: b.sums }), scanB: group('scanB', { 2: b.sums }), scanC: group('scanC', { 2: b.counts, 3: b.sums }),
+      gather: group('gather', { 2: b.vals, 3: b.pos, 4: b.vel, 5: b.pos2, 6: b.vel2 }),
+      leaves: group('leaves', { 2: b.pos, 3: b.node, 4: b.lo, 5: b.hi }),
+      tree: group('tree', { 2: b.pos, 3: b.node, 4: b.acc }), exact: group('exact', { 2: b.pos, 4: b.acc }),
+      energy: group('energy', { 2: b.vel, 3: b.acc, 4: b.parts }), move: group('move', { 2: b.pos, 3: b.vel, 4: b.acc })
+    };
+    for (let i = 0; i < 8; i++) {
+      const [k, v, k2, v2] = i % 2 ? [b.keys2, b.vals2, b.keys, b.vals] : [b.keys, b.vals, b.keys2, b.vals2];
+      bind.count.push(group('count', { 2: k, 3: b.counts }, i));
+      bind.scatter.push(group('scatter', { 2: k, 3: v, 4: b.counts, 5: k2, 6: v2 }, i));
+    }
+    for (let l = 1; l < sim.levels.length; l++) bind.parents[l] = group('parents', { 3: b.node, 4: b.lo, 5: b.hi }, l);
+    draw.bind = dev.createBindGroup({ layout: draw.layout, entries: [b.view, b.pos, b.vel].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    buf.n = n;
+  }
+
+  // Same random seed each time, so Restart replays the same galaxy.
+  const rnd = random(12345), pos = new Float32Array(n * 4), vel = new Float32Array(n * 4);
+  const cube = $('shape').value === 'cube', pair = $('shape').value === 'pair' ? pairStart() : null;
+  const half = R0 * Math.cbrt(4 * Math.PI / 3) / 2;                 // cube with the ball's volume
+  const size = cube ? half : pair ? PAIR_R : R0, groups = pair ? 2 : 1, m = n / groups;
+  // 1 = circular-orbit speed. The same for each of two balls, as they have the single ball's density.
+  const w = val('spin') * Math.sqrt(GM / R0 ** 3);
+  // Random velocities: Gaussian in each direction, with the slider giving the 3D rms speed.
+  const sigma = val('rand') / KMS / Math.sqrt(3);
+  const gauss = () => Math.sqrt(-2 * Math.log(1 - rnd())) * Math.cos(2 * Math.PI * rnd());
+  for (let g = 0; g < groups; g++) {
+    const from = g * m * 4, to = from + m * 4, mean = [0, 0, 0], drift = [0, 0, 0], side = g ? 0.5 : -0.5;
+    for (let i = from; i < to; i += 4) {
+      let x, y, z;
+      do { x = 2 * rnd() - 1; y = 2 * rnd() - 1; z = 2 * rnd() - 1; } while (!cube && x * x + y * y + z * z > 1);
+      const r = Math.hypot(x, y, z);
+      pos.set([x * size, y * size, z * size, cube ? r / Math.sqrt(3) : r], i);
+      for (let a = 0; a < 3; a++) mean[a] += pos[i + a] / m;
+    }
+    for (let i = from; i < to; i += 4) for (let a = 0; a < 3; a++) {
+      pos[i + a] -= mean[a];
+      vel[i + a] = sigma * gauss(); drift[a] += vel[i + a] / m;
+    }
+    for (let i = from; i < to; i += 4) {
+      for (let a = 0; a < 3; a++) vel[i + a] -= drift[a];           // no net motion of the group
+      vel[i] -= w * pos[i + 1]; vel[i + 1] += w * pos[i];           // spin about the group's own center
+      if (pair) { pos[i] += side * pair.gap; for (let a = 0; a < 3; a++) vel[i + a] += side * pair.v[a]; }
+    }
+  }
+  // Keep the whole starting layout in view, without undoing the viewer's own zoom or rotation.
+  const home = pair ? 42 * Math.max(1, 0.8 * (pair.gap / 2 + PAIR_R) / R0) : 42;
+  cam.dist *= home / sim.home; sim.home = home;
+  dev.queue.writeBuffer(buf.pos, 0, pos); dev.queue.writeBuffer(buf.vel, 0, vel);
+  Object.assign(sim, { time: 0, steps: 0, cursor: -1, prevDt: 0, e0: null, lastEnergy: 0, epoch: sim.epoch + 1, budget: Math.min(n, 16384) });
+  $('sEnergy').textContent = '–'; resetPace();
+}
+
+// ---------- Two balls ----------
+// Each ball has half the stars, and so half the mass, at the single ball's density.
+const PAIR_R = R0 / Math.cbrt(2);
+function random(seed) {
+  return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+// Each ball gets its own random direction and a random speed up to the slider's. Only the difference
+// between the two matters to gravity, so the shared part is dropped and the pair stays in view.
+function pairStart() {
+  const rnd = random(sim.motion), gap = val('sep') * PAIR_R;
+  const push = () => {
+    const z = 2 * rnd() - 1, a = 2 * Math.PI * rnd(), h = Math.sqrt(1 - z * z), v = rnd() * val('push') / KMS;
+    return [v * h * Math.cos(a), v * h * Math.sin(a), v * z];
+  };
+  const a = push(), b = push();
+  return { gap, v: b.map((x, i) => x - a[i]) };                     // velocity of the second relative to the first
+}
+// What two point masses would do from this start; exact for the balls until they touch or spread.
+function pairForecast({ gap, v }) {
+  const speed = Math.hypot(...v), h = gap * Math.hypot(v[1], v[2]), E = speed ** 2 / 2 - GM / gap;
+  const e = Math.sqrt(Math.max(0, 1 + 2 * E * h * h / GM ** 2)), nearest = h * h / (GM * (1 + e));
+  const escapes = E >= 0, apart = v[0] > 0;
+  let when = null;                                                  // Myr until closest, from Kepler's equation
+  if (!escapes) {
+    const size = -GM / (2 * E), u = Math.acos(Math.max(-1, Math.min(1, (1 - gap / size) / Math.max(e, 1e-9))));
+    const t = u - e * Math.sin(u); when = (apart ? 2 * Math.PI - t : t) * Math.sqrt(size ** 3 / GM);
+  }
+  return { speed, nearest, apart, when, kind: escapes && apart ? 'part' : nearest < PAIR_R ? 'crash' : nearest < 2 * PAIR_R ? 'graze' : escapes ? 'pass' : 'orbit' };
+}
+function showPair() {
+  const f = pairForecast(pairStart()), near = (f.nearest / PAIR_R).toFixed(1);
+  $('pairNote').textContent = `Speed relative to each other: ${Math.round(f.speed * KMS)} km/s. ` + {
+    part: 'Too fast for gravity to hold: they should fly apart.',
+    crash: 'They should crash into each other.',
+    graze: `They should sideswipe each other, with centers ${near} radii apart.`,
+    pass: `They should swing past each other once, ${near} radii apart, and separate.`,
+    orbit: `They should orbit each other, coming within ${near} radii.` }[f.kind]
+    + (f.when ? ` ${f.apart ? 'They drift apart first, and are closest' : 'Closest'} at about ${(+f.when.toPrecision(2)).toLocaleString('en-US')} Myr.` : '');
+}
+
+// ---------- One time step, in pieces ----------
+function writeParams(start, count) {
+  const s = sim.stepSettings, a = new ArrayBuffer(48 + 192), u = new Uint32Array(a), f = new Float32Array(a);
+  u.set([sim.n, start, count, sim.levels.length]);
+  f.set([GM / sim.n, s.eps ** 2, 1 / s.theta ** 2, s.dt, (s.dt + sim.prevDt) / 2, sim.prevDt / 2, 0.25 * R0, 0], 4);
+  sim.levels.forEach((l, i) => u.set(l, 12 + 4 * i));
+  dev.queue.writeBuffer(buf.params, 0, a);
+}
+function compute(list, after) {
+  const e = dev.createCommandEncoder(), c = e.beginComputePass();
+  for (const [k, bg, groups] of list) { c.setPipeline(pipes[k].pipe); c.setBindGroup(0, bg); c.dispatchWorkgroups(groups); }
+  c.end(); if (after) after(e);
+  dev.queue.submit([e.finish()]);
+}
+function buildTree() {
+  const n = sim.n, g = Math.ceil(n / 64), list = [['keys', bind.keys, g]], scans = Math.ceil(sim.blocks / 16);
+  for (let i = 0; i < 8; i++) list.push(['count', bind.count[i], sim.blocks], ['scanA', bind.scanA, scans],
+    ['scanB', bind.scanB, 1], ['scanC', bind.scanC, scans], ['scatter', bind.scatter[i], sim.blocks]);
+  list.push(['gather', bind.gather, g]);
+  compute(list, e => { e.copyBufferToBuffer(buf.pos2, 0, buf.pos, 0, n * 16); e.copyBufferToBuffer(buf.vel2, 0, buf.vel, 0, n * 16); });
+  const up = [['leaves', bind.leaves, Math.ceil(sim.levels[0][1] / 64)]];
+  for (let l = 1; l < sim.levels.length; l++) up.push(['parents', bind.parents[l], Math.ceil(sim.levels[l][1] / 64)]);
+  compute(up);
+}
+function beginStep() {
+  sim.stepSettings = settings(); sim.cursor = 0;
+  writeParams(0, 0);
+  if (!sim.stepSettings.exact) buildTree();
+}
+function forces(count) {
+  const k = sim.stepSettings.exact ? 'exact' : 'tree';
+  writeParams(sim.cursor, count);
+  compute([[k, bind[k], Math.ceil(count / 64)]]);
+  sim.cursor += count;
+}
+function endStep() {
+  const now = performance.now();
+  if (now - sim.lastEnergy > 400 && !sim.energyBusy) { sim.lastEnergy = now; readEnergy().then(showEnergy); }
+  compute([['move', bind.move, Math.ceil(sim.n / 64)]]);
+  sim.prevDt = sim.stepSettings.dt; sim.time += sim.prevDt; sim.steps++; sim.cursor = -1;
+}
+async function readEnergy() {
+  sim.energyBusy = true;
+  const size = sim.blocks * 8, n = sim.n, epoch = sim.epoch, key = sim.stepSettings.eps;
+  const out = dev.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  compute([['energy', bind.energy, sim.blocks]], e => e.copyBufferToBuffer(buf.parts, 0, out, 0, size));
+  try {
+    await out.mapAsync(GPUMapMode.READ);
+    const a = new Float32Array(out.getMappedRange()); let ke = 0, pe = 0;
+    for (let i = 0; i < a.length; i += 2) { ke += a[i]; pe += a[i + 1]; }
+    return { ke: ke / n, pe: pe / n, epoch, key };
+  } finally { out.destroy(); sim.energyBusy = false; }
+}
+function showEnergy(e) {
+  if (e.epoch !== sim.epoch) return;
+  sim.energy = e;
+  const total = e.ke + e.pe;
+  if (!sim.e0 || sim.e0.key !== e.key) sim.e0 = { total, key: e.key };   // softening changes the energy itself
+  $('sEnergy').textContent = (100 * Math.abs(total / sim.e0.total - 1)).toFixed(2) + '%';
+}
+
+// Run up to `spf` steps, but never more force work than the GPU can do in one frame. Large
+// galaxies therefore spread a step over several frames, and the view keeps turning smoothly.
+function simulate() {
+  const spf = val('spf'); let left = sim.budget, done = 0;
+  while (done < spf && left > 0) {
+    if (sim.cursor < 0) beginStep();
+    const c = Math.min(sim.n - sim.cursor, Math.max(64, Math.floor(left / 64) * 64));
+    forces(c); left -= c;
+    if (sim.cursor >= sim.n) { endStep(); done++; }
+  }
+  return done < spf;     // true when the GPU was the limit
+}
+
+// ---------- Camera and axes ----------
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+function axesOfView() {
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  return { back: [cp * cy, cp * sy, sp], right: [-sy, cy, 0], up: [-sp * cy, -sp * sy, cp] };
+}
+function toView(v, q) {
+  const d = [q[0] - cam.target[0], q[1] - cam.target[1], q[2] - cam.target[2]];
+  return [dot3(v.right, d), dot3(v.up, d), dot3(v.back, d) - cam.dist];
+}
+const nice = x => { const p = 10 ** Math.floor(Math.log10(x)), m = x / p; return p * (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10); };
+const AXES = [['X', [1, .38, .36]], ['Y', [.42, .85, .45]], ['Z', [.42, .62, 1]]];
+
+function buildAxes() {
+  const half = Math.max(15, nice(cam.dist * 0.45)), step = nice(cam.dist / 9), v = [], labels = [];
+  const line = (a, b, c, alpha) => { v.push(...a, ...c, alpha, ...b, ...c, alpha); };
+  const on = (a, t) => { const q = [0, 0, 0]; q[a] = t; return q; };
+  const grey = [.5, .56, .7];
+  for (let a = 0; a < 3; a++) for (const s of [-1, 1]) for (const t of [-1, 1]) {
+    const p = [0, 0, 0], q = [0, 0, 0], b = (a + 1) % 3, c = (a + 2) % 3;
+    p[a] = -half; q[a] = half; p[b] = q[b] = s * half; p[c] = q[c] = t * half;
+    line(p, q, grey, .16);
+  }
+  const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+  for (let a = 0; a < 3; a++) {
+    const [name, color] = AXES[a], side = a === 2 ? 0 : 2, tick = step * 0.09;
+    line(on(a, -half), on(a, half), color, .55);
+    labels.push([on(a, half * 1.05), name, color, true]);
+    const lo = Math.max(-half, cam.target[a] - cam.dist), hi = Math.min(half, cam.target[a] + cam.dist);
+    for (let k = Math.ceil(lo / step - 1e-6); k * step <= hi + 1e-6; k++) {
+      if (!k) continue;
+      const p = on(a, k * step), q = on(a, k * step); p[side] -= tick; q[side] += tick;
+      line(p, q, color, .8);
+      const at = on(a, k * step); at[side] -= tick * 3;
+      labels.push([at, (k * step).toFixed(digits), color, false]);
+    }
+  }
+  return { v: new Float32Array(v.slice(0, 28 * 1024)), labels };
+}
+
+function drawLabels(list, v, fy, w, h) {
+  const g = draw.g2d; g.clearRect(0, 0, w, h); g.textAlign = 'center'; g.textBaseline = 'middle';
+  const k = fy * h / 2, dpr = w / $('labels').clientWidth;
+  for (const [q, text, c, big] of list) {
+    const e = toView(v, q); if (-e[2] < cam.dist * 0.05) continue;
+    g.font = `${big ? 600 : 400} ${(big ? 15 : 11) * dpr}px "Segoe UI", system-ui, sans-serif`;
+    g.fillStyle = `rgba(${c.map(x => Math.round(140 + 115 * x))},${big ? 1 : .8})`;
+    g.fillText(big ? text + ' (kpc)' : text, w / 2 - e[0] * k / e[2], h / 2 + e[1] * k / e[2]);
+  }
+}
+
+function resize() {
+  const cv = $('gpu'), dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
+  if (draw.color && cv.width === w && cv.height === h) return;
+  cv.width = $('labels').width = w; cv.height = $('labels').height = h; draw.g2d = $('labels').getContext('2d');
+  for (const t of ['color', 'depth', 'flat']) draw[t]?.destroy();
+  const T = GPUTextureUsage, size = [w, h];
+  draw.color = dev.createTexture({ size, format: HDR, sampleCount: SAMPLES, usage: T.RENDER_ATTACHMENT });
+  draw.depth = dev.createTexture({ size, format: DEPTH, sampleCount: SAMPLES, usage: T.RENDER_ATTACHMENT });
+  draw.flat = dev.createTexture({ size, format: HDR, usage: T.RENDER_ATTACHMENT | T.TEXTURE_BINDING });
+  draw.toneBind = dev.createBindGroup({ layout: draw.tone.getBindGroupLayout(0), entries: [{ binding: 0, resource: draw.flat.createView() }] });
+}
+
+function render() {
+  resize();
+  const s = settings(), w = $('gpu').width, h = $('gpu').height, v = axesOfView(), fy = 1 / Math.tan(FOV / 2);
+  const t = [-dot3(v.right, cam.target), -dot3(v.up, cam.target), -dot3(v.back, cam.target) - cam.dist];
+  const m = []; for (let i = 0; i < 3; i++) m.push(v.right[i], v.up[i], v.back[i], 0);
+  dev.queue.writeBuffer(buf.view, 0, new Float32Array([...m, ...t, 1, fy * h / w, fy, fy * h / 2, NEAR,
+    starRadius(s), s.glow, val('color'), KMS / SPEED_MAX]));
+  const ax = buildAxes();
+  dev.queue.writeBuffer(buf.lines, 0, ax.v);
+  const e = dev.createCommandEncoder();
+  let p = e.beginRenderPass({
+    colorAttachments: [{ view: draw.color.createView(), resolveTarget: draw.flat.createView(), loadOp: 'clear', storeOp: 'discard', clearValue: [0, 0, 0, 1] }],
+    depthStencilAttachment: { view: draw.depth.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 0 } });
+  p.setBindGroup(0, draw.bind);
+  p.setPipeline(draw.balls); p.draw(4, sim.n);
+  p.setPipeline(draw.lines); p.setVertexBuffer(0, buf.lines); p.draw(ax.v.length / 7);
+  p.setPipeline(draw.dots); p.draw(4, sim.n);
+  p.end();
+  p = e.beginRenderPass({ colorAttachments: [{ view: draw.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] });
+  p.setPipeline(draw.tone); p.setBindGroup(0, draw.toneBind); p.draw(3); p.end();
+  dev.queue.submit([e.finish()]);
+  drawLabels(ax.labels, v, fy, w, h);
+}
+
+// Grey out "steps per frame" when the GPU cannot finish even one step per frame, since no setting
+// would then change anything. When it manages some but not all of the requested steps, just say so:
+// the slider still works below that point. Needs several readings in a row, to avoid flicker.
+const pace = { frames: 0, steps: 0, slow: 0, fast: 0 };
+function resetPace() { Object.assign(pace, { frames: 0, steps: sim.steps, slow: 0, fast: 0 }); $('spf').disabled = false; $('spfNote').textContent = ''; }
+function checkPace() {
+  if (pace.frames < 8) return;
+  const want = val('spf'), got = (sim.steps - pace.steps) / pace.frames;
+  pace.frames = 0; pace.steps = sim.steps;
+  if (got < 0.95) { pace.slow++; pace.fast = 0; }
+  else if (got > 1.05 || want === 1) { pace.fast++; pace.slow = 0; }
+  const el = $('spf');
+  if (pace.slow >= 4) el.disabled = true; else if (pace.fast >= 2) el.disabled = false;
+  $('spfNote').textContent = el.disabled ? 'No effect: the graphics chip needs more than one frame per step.'
+    : pace.fast >= 2 && got < 0.9 * want ? `The graphics chip manages about ${got.toFixed(got < 3 ? 1 : 0)}.` : '';
+}
+
+// ---------- Main loop ----------
+let inFlight = 0, lastDone = 0, lastLook = '', tick = performance.now(), tickSteps = 0;
+function frame() {
+  requestAnimationFrame(frame);
+  if (inFlight >= 2 || sim.hold) return;
+  const t0 = performance.now(), ran = sim.running, startsInside = sim.running && sim.cursor < 0;
+  const limited = ran && simulate();
+  if (ran) pace.frames++;
+  // Stars only move when a step finishes, so skip redrawing them in between unless the view changed.
+  const look = [cam.yaw, cam.pitch, cam.dist, ...cam.target, sim.steps, sim.epoch, val('size'), val('glow'), val('color'),
+    cv.clientWidth, cv.clientHeight, window.devicePixelRatio].join();
+  const drew = look !== lastLook;
+  if (drew) { lastLook = look; render(); }
+  if (!ran && !drew) return;
+  inFlight++;
+  dev.queue.onSubmittedWorkDone().then(() => {
+    const now = performance.now(), ms = now - Math.max(t0, lastDone); lastDone = now; inFlight--;
+    if (!ran) return;
+    // Aim for about 24 ms of GPU work per frame. When a step spans several frames, judge only by
+    // the frames that did nothing but forces; drawing and tree building would skew the estimate.
+    if (sim.budget < sim.n / 2 && (drew || startsInside) && ms < 80) return;
+    const scale = Math.min(1.25, Math.max(0.6, 24 / ms));
+    if (scale < 1 || limited) sim.budget = Math.min(sim.n * 20, Math.max(512, sim.n / 64, sim.budget * scale));
+  });
+  const el = t0 - tick;
+  if (el > 500) {
+    if (sim.steps < tickSteps) tickSteps = 0;
+    const sps = (sim.steps - tickSteps) * 1000 / el;
+    $('sSteps').textContent = sim.running ? (sps < 10 ? sps.toFixed(1) : Math.round(sps)) : 'Paused';
+    $('sTime').textContent = sim.time.toFixed(1) + ' Myr';
+    $('sMethod').textContent = useExact() ? 'Exact' : 'Tree';
+    if (ran) checkPace();
+    tick = t0; tickSteps = sim.steps;
+  }
+}
+
+// ---------- Controls ----------
+const num = x => +x.toPrecision(2);
+function showSettings() {
+  const s = settings();
+  $('nOut').textContent = N_CHOICES[val('n')].toLocaleString('en-US');
+  $('dtOut').textContent = num(s.dt) + ' Myr'; $('spfOut').textContent = s.spf;
+  $('spinOut').textContent = Math.round(s.spin * 100) + '%';
+  $('randOut').textContent = val('rand') + ' km/s';
+  $('sizeOut').textContent = num(s.size) + '×'; $('glowOut').textContent = num(s.glow) + '×';
+  $('thetaOut').textContent = s.theta.toFixed(2); $('epsOut').textContent = num(s.eps) + ' kpc';
+  $('sepOut').textContent = val('sep') + ' radii'; $('pushOut').textContent = val('push') + ' km/s';
+  $('pair').hidden = $('shape').value !== 'pair'; showPair();
+  const speed = $('color').value === '0';
+  $('legendTitle').textContent = speed ? 'Speed (km/s)' : 'Starting distance from center';
+  $('legendMax').textContent = speed ? SPEED_MAX + '+' : 'Edge';
+  $('method').options[1].disabled = sim.n > EXACT_MAX;
+  $('method').options[1].textContent = sim.n > EXACT_MAX ? 'Exact (50k max)' : 'Exact (all pairs)';
+}
+function setRunning(on) { sim.running = on; $('play').textContent = on ? 'Pause' : 'Play'; tickSteps = sim.steps; }
+
+$('n').max = N_CHOICES.length - 1; $('n').value = N_CHOICES.indexOf(sim.n);
+$('bar').style.background = `linear-gradient(90deg, ${STOPS.join(',')})`;
+for (const el of document.querySelectorAll('#panel input, #panel select')) el.addEventListener('input', showSettings);
+$('n').addEventListener('change', () => {
+  sim.n = N_CHOICES[val('n')];
+  if ($('method').value === 'exact' && sim.n > EXACT_MAX) $('method').value = 'auto';
+  buildStars(); showSettings();
+});
+for (const id of ['spin', 'rand', 'shape', 'sep', 'push']) $(id).addEventListener('change', () => buildStars());
+for (const id of ['spf', 'theta', 'method']) $(id).addEventListener('change', resetPace);
+$('reroll').onclick = () => { sim.motion = Math.random() * 2 ** 32 | 0; showPair(); buildStars(); setRunning(true); };
+$('play').onclick = () => setRunning(!sim.running);
+$('restart').onclick = () => { buildStars(); setRunning(true); };
+
+const cv = $('gpu'), pointers = new Map(); let pinch = 0;
+// Zoom about a screen point: whatever lies under it, at the depth of the view's center, stays put.
+function zoom(f, x, y) {
+  const old = cam.dist; cam.dist = Math.min(500, Math.max(0.05, old * f));
+  const v = axesOfView(), k = 2 * Math.tan(FOV / 2) * (old - cam.dist) / cv.clientHeight;
+  const dx = x - cv.clientWidth / 2, dy = y - cv.clientHeight / 2;
+  for (let i = 0; i < 3; i++) cam.target[i] += (dx * v.right[i] - dy * v.up[i]) * k;
+}
+function pan(dx, dy) {
+  const v = axesOfView(), k = 2 * Math.tan(FOV / 2) * cam.dist / cv.clientHeight;
+  for (let i = 0; i < 3; i++) cam.target[i] += (-dx * v.right[i] + dy * v.up[i]) * k;
+}
+cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); pointers.set(e.pointerId, e); pinch = 0; cv.classList.add('dragging'); });
+cv.addEventListener('pointermove', e => {
+  const old = pointers.get(e.pointerId); if (!old) return;
+  const dx = e.clientX - old.clientX, dy = e.clientY - old.clientY; pointers.set(e.pointerId, e);
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()], d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    if (pinch) zoom(pinch / d, (a.clientX + b.clientX) / 2, (a.clientY + b.clientY) / 2); pinch = d; pan(dx / 2, dy / 2);
+  } else if (e.buttons & 2 || e.buttons & 4 || e.shiftKey) pan(dx, dy);
+  else { cam.yaw -= dx * 0.006; cam.pitch = Math.min(1.55, Math.max(-1.55, cam.pitch + dy * 0.006)); }
+});
+for (const t of ['pointerup', 'pointercancel']) cv.addEventListener(t, e => { pointers.delete(e.pointerId); pinch = 0; if (!pointers.size) cv.classList.remove('dragging'); });
+cv.addEventListener('wheel', e => { e.preventDefault(); zoom(Math.exp(e.deltaY * (e.deltaMode ? 0.05 : 0.0012)), e.clientX, e.clientY); }, { passive: false });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('dblclick', resetView);
+
+// ---------- Speed test ----------
+// Times each part of the work with the GPU kept busy, at the current star count, settings and view.
+// Positions are left alone: forces are recomputed but never applied.
+const MAX_RATE = 20 * 60;                          // top of the steps-per-frame slider, at 60 frames per second
+async function speedTest() {
+  const gpuDone = () => dev.queue.onSubmittedWorkDone();
+  const time = async work => {                      // repeat until the run is long enough to trust
+    for (let k = 1; ;) {
+      const t = performance.now(); for (let i = 0; i < k; i++) work();
+      const cpu = performance.now() - t; await gpuDone();
+      const ms = performance.now() - t;
+      if (ms > 500) return { ms: ms / k, cpu: cpu / k };
+      k = Math.ceil(k * Math.min(8, 700 / ms));
+    }
+  };
+  sim.hold = true; $('panel').inert = true; $('test').textContent = 'Testing…';
+  try {
+    while (inFlight) await new Promise(ok => setTimeout(ok, 10));
+    sim.stepSettings = settings(); writeParams(0, 0); buildTree();
+    const exact = sim.stepSettings.exact, n = sim.n;
+    const chunk = exact ? Math.max(64, Math.floor(2e8 / n / 64) * 64) : 16384;
+    const allForces = () => { sim.cursor = 0; while (sim.cursor < n) forces(Math.min(chunk, n - sim.cursor)); };
+    await time(allForces);                          // warm-up, so the clock speed has settled
+    const force = await time(allForces);
+    const tree = exact ? { ms: 0, cpu: 0 } : await time(buildTree);
+    const draw1 = await time(render);
+    const some = Math.min(n, 2048);
+    sim.stepSettings.exact = true;
+    const pair = await time(() => { sim.cursor = 0; forces(some); });
+    const step = force.ms + tree.ms, cpu = force.cpu + tree.cpu;
+    // Stars are redrawn after each step, but at most 60 times a second.
+    const rate = x => {
+      const s = step / x / 1000, d = draw1.ms / x / 1000, slow = 1 / (s + d);
+      return Math.min(slow <= 60 ? slow : (1 - 60 * d) / s, 1000 / cpu, MAX_RATE);
+    };
+    return { gpu: sim.gpuName, stars: n, exact, forceMs: force.ms, treeMs: tree.ms, drawMs: draw1.ms, cpuMs: cpu,
+      gigaPairs: some * n / pair.ms / 1e6, rates: [1, 5, 10, 20].map(x => [x, rate(x)]) };
+  } finally {
+    sim.cursor = -1; sim.hold = false; lastLook = ''; $('panel').inert = false; $('test').textContent = 'Run speed test';
+  }
+}
+function showSpeed(r) {
+  const ms = x => x.toPrecision(x < 1 ? 1 : 3).replace(/\.0+$/, '') + ' ms', out = $('speed'); out.replaceChildren();
+  const row = (a, b) => { const t = document.createElement('dt'), d = document.createElement('dd'); t.textContent = a; d.textContent = b; out.append(t, d); };
+  const head = a => { const t = document.createElement('dt'); t.className = 'head'; t.textContent = a; out.append(t); };
+  row('Graphics', r.gpu);
+  row('Billion star pairs/s', r.gigaPairs.toFixed(1));
+  // By convention one softened pair counts as 20 floating-point operations (our shader does 19).
+  row('Effective TFLOPS', (r.gigaPairs * 20 / 1000).toFixed(2));
+  head('Time per step, ' + r.stars.toLocaleString('en-US') + ' stars');
+  row(r.exact ? 'Gravity (exact)' : 'Gravity (tree)', ms(r.forceMs));
+  if (!r.exact) row('Building the tree', ms(r.treeMs));
+  row('Drawing', ms(r.drawMs));
+  row('Processor (CPU)', ms(r.cpuMs));
+  head('Most steps per second');
+  for (const [x, s] of r.rates) row(x === 1 ? 'This graphics chip' : `If ${x}× faster`, s < 10 ? s.toFixed(1) : Math.round(s).toLocaleString('en-US') + (s === MAX_RATE ? ' (demo limit)' : ''));
+}
+$('test').onclick = () => speedTest().then(showSpeed, e => { $('speed').textContent = 'The test failed: ' + e.message; });
+
+// ---------- Self-test, from the browser console: await gravityTest() ----------
+// Compares tree forces with exact ones for the stars as they are now.
+async function gravityTest() {
+  if (sim.n > EXACT_MAX) throw new Error('Use 50,000 stars or fewer.');
+  sim.hold = true;
+  const read = async b => {
+    const out = dev.createBuffer({ size: sim.n * 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const e = dev.createCommandEncoder(); e.copyBufferToBuffer(b, 0, out, 0, sim.n * 16); dev.queue.submit([e.finish()]);
+    await out.mapAsync(GPUMapMode.READ); const a = new Float32Array(out.getMappedRange().slice(0)); out.destroy(); return a;
+  };
+  const all = async exact => {
+    sim.stepSettings.exact = exact; sim.cursor = 0;
+    while (sim.cursor < sim.n) { forces(Math.min(2048, sim.n - sim.cursor)); await dev.queue.onSubmittedWorkDone(); }
+    return read(buf.acc);
+  };
+  try {
+    sim.stepSettings = settings(); writeParams(0, 0); buildTree();
+    const t = await all(false), x = await all(true), pos = await read(buf.pos), err = [];
+    // A few stars checked against plain JavaScript double precision, independent of the GPU code.
+    let cpu = 0; const eps2 = sim.stepSettings.eps ** 2;
+    for (let s = 0; s < 20; s++) {
+      const i = Math.floor(s * sim.n / 20) * 4, a = [0, 0, 0];
+      for (let j = 0; j < sim.n * 4; j += 4) {
+        const d = [pos[j] - pos[i], pos[j + 1] - pos[i + 1], pos[j + 2] - pos[i + 2]], k = (dot3(d, d) + eps2) ** -1.5;
+        for (let q = 0; q < 3; q++) a[q] += d[q] * k * GM / sim.n;
+      }
+      cpu = Math.max(cpu, Math.hypot(a[0] - x[i], a[1] - x[i + 1], a[2] - x[i + 2]) / Math.hypot(...a));
+    }
+    for (let i = 0; i < sim.n * 4; i += 4) err.push(Math.hypot(t[i] - x[i], t[i + 1] - x[i + 1], t[i + 2] - x[i + 2]) / Math.hypot(x[i], x[i + 1], x[i + 2]));
+    err.sort((a, b) => a - b);
+    return { stars: sim.n, medianTreeError: err[err.length >> 1], p99TreeError: err[Math.floor(err.length * .99)], worstExactVsCpu: cpu };
+  } finally { sim.cursor = -1; sim.hold = false; }
+}
+
+showSettings();
+init().catch(e => fail('Could not start the graphics processor: ' + e.message));
+</script>
+</body>
+</html>

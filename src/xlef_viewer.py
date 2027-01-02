@@ -2961,10 +2961,15 @@ def place_annotation(image, a, offset, section, entry):
     got = section.move(np.mean(a.points(), axis=0) * k + middle)
     if got is None:
         return None
-    M, v = got
+    return _moved_annotation(a, k, middle, *got, entry)
+
+
+def _moved_annotation(a, k, middle, M, v, entry, offset=(0.0, 0.0)):
+    """A copy of annotation `a`, of an image with k pixels per metre and its middle at pixel `middle`, for the image `entry`: pixel p of the one
+    is M @ p + v - offset of the other."""
     um = entry.ann_um * 1e-6
     new = Annotation(a.attrs, a.verts)
-    center = (M @ (np.array(a.center) * k + middle) + v - (entry.width / 2, entry.height / 2)) * um
+    center = (M @ (np.array(a.center) * k + middle) + v - offset - (entry.width / 2, entry.height / 2)) * um
     if a.kind == "text":
         new.set_pose(center)
         return new
@@ -2983,12 +2988,12 @@ def _images_in(folder, name=""):
     return out
 
 
-def without_repeats(entry, annotations):
-    """Those of `annotations` that `entry` doesn't have yet: the same kind, name and words, every corner within 0.02 pixel (ImageJ's files
+def without_repeats(entry, annotations, there=None):
+    """Those of `annotations` that `entry` doesn't have yet (there: to compare with others than its own): the same kind, name and words, every corner within 0.02 pixel (ImageJ's files
     keep fewer digits than this viewer)."""
     have = {}
     key = lambda sh: (sh["kind"], sh["name"], sh["text"], len(sh["points"]))
-    for sh in annotation_shapes(entry, entry.annotations):
+    for sh in annotation_shapes(entry, entry.annotations if there is None else there):
         have.setdefault(key(sh), []).append(np.array(sh["points"]))
     out = []
     for a in annotations:
@@ -2996,6 +3001,22 @@ def without_repeats(entry, annotations):
         if sh is None or not any(np.abs(p - sh["points"]).max() < 0.02 for p in have.get(key(sh), [])):
             out.append(a)
     return out
+
+
+def mostly_covers(a, others):
+    """Whether one of `others` is of a's kind and in nearly its place: the boxes around the two share more than half of what they cover (the
+    same mark, probably, moved or resized a little on one image since it was copied from the other)."""
+    def box(b):
+        p = np.array(b.points())
+        return p.min(axis=0), p.max(axis=0)
+    lo, hi = box(a)
+    for b in others:
+        if b.kind == a.kind and b.points():
+            lo2, hi2 = box(b)
+            both = np.prod(np.clip(np.minimum(hi, hi2) - np.maximum(lo, lo2), 0, None))
+            if both > 0.5 * (np.prod(hi - lo) + np.prod(hi2 - lo2) - both) > 0:
+                return True
+    return False
 
 
 def load_experiment(path):
@@ -7302,6 +7323,323 @@ class XlefViewer:
             notes.append(f"{hidden} {'was' if hidden == 1 else 'were'} left out: on a piece of tissue hidden in Step 4.")
         if without and (xlef or not loaded):
             notes.append(f"{len(without)} sections could not be matched to a source image" + (f" in {os.path.basename(xlef)}" if xlef else "") + ".")
+        notes += odd[:8] + (["..."] if len(odd) > 8 else [])
+        messagebox.showinfo(title, "\n\n".join(notes), parent=self.root)
+
+    # --- and the other way: what is marked on a .jpx stack, copied onto the images it was made from
+
+    def send_annotations(self, pid, xlef=None):
+        """A .jpx stack's right-click menu > Send annotations to source images: copies of its annotations on the LAS X images (or .czi scenes) its
+        sections were made from, each where that part of the section was. Their project is opened here if it isn't yet, and has them as changes not
+        saved: nothing is written until Save, and Undo takes them away in one step. Those there already are left out.
+        Any the source images have and the stack doesn't (deleted or moved on it) can be removed there too: asked (see _put_sent). xlef: the experiment to
+        look in for sections whose source isn't in one that was found; asked for when needed."""
+        path = self.projects[pid]["path"]
+        key, title = self._stack_key(path), "Send annotations to source images"
+        if self._save_running(title):
+            return
+        if key in self.detected_jobs:
+            messagebox.showinfo(title, "Something is being loaded for this stack. Wait until it is in.", parent=self.root)
+            return
+        places = section_sources.sections(jpx_reader.stack(path))
+        if places is None:
+            messagebox.showinfo(title, f"{os.path.basename(path)} doesn't say which images its sections were made from, or how they were moved, so annotations "
+                                "can't be put in the right places.\n\nStacks exported by the Section Assembler say it; NeuroInfo's own don't.", parent=self.root)
+            return
+        mine = {e.vsi[1]: e for e in self._entries_of(pid).values() if e.ann_um}
+        stack = {s: mine[s.frame] for s in places if s.frame in mine}
+        marked = [s for s, e in stack.items() if any(a.points() for a in e.annotations)]
+        if not marked:
+            messagebox.showinfo(title, "There are no annotations on this stack.", parent=self.root)
+            return
+        open_now = {}                               # (the source files of the projects open here: the .xlef or .czi each is in)
+        for p, project in self.projects.items():
+            for e in self._entries_of(p).values() if p != pid else ():
+                f = e.vsi[0] if e.czi else e.path if e.side_source is None else None
+                if f:
+                    open_now.setdefault(os.path.normcase(os.path.abspath(f)), []).append(project["path"])
+        copies = {s.source: self._xlef_copy_of(s.source) for s in stack if czi_reader.is_czi(s.source)}
+        is_open = {os.path.normcase(p["path"]) for p in self.projects.values()}
+        stop, out = threading.Event(), {"done": False, "error": None}
+        self.detected_jobs[key] = stop
+
+        def run():
+            try:
+                out["got"] = self._find_sources(list(stack), open_now, copies, is_open, xlef, stop)
+            except Exception as e:
+                out["error"] = e
+            out["done"] = True
+        threading.Thread(target=run, daemon=True, name="send-annotations").start()
+
+        def poll():
+            if stop.is_set():                       # (the stack was closed)
+                return
+            if not out["done"]:
+                self._say_loading_cells("Finding the source images...")
+                self.root.after(150, poll)
+                return
+            self.detected_jobs.pop(key, None)
+            self._say_loading_cells("")
+            if out["error"] is not None:
+                messagebox.showerror(title, f"The source images could not be looked at:\n\n{out['error']}", parent=self.root)
+                return
+            self._send_to(pid, title, stack, marked, places, *out["got"], xlef)
+        poll()
+
+    @staticmethod
+    def _find_sources(those, open_now, copies, is_open, xlef, stop):
+        """(In a thread: no Tk.) Where the images the sections `those` were made from are: ({section: {project file: [(the image's key, see _source_key,
+        (x, y): where its corner is in the source)]}}, [what went wrong]). More than one project: each has that image. Reads only descriptions."""
+        found, odd, read = {}, [], {}
+        norm = lambda f: os.path.normcase(os.path.abspath(f))
+
+        def images(f):
+            """{its .xlif: (the image, its folder's name)} of an .xlef"""
+            if f not in read:
+                try:
+                    read[f] = {norm(e.path): (e, folder) for e, folder in _images_in(load_experiment(f)) if e.path and e.width}
+                except Exception as e:
+                    read[f] = {}
+                    odd.append(f"{os.path.basename(f)}: {e}")
+            return read[f]
+
+        def around(source):
+            """The .xlef files in the folders above an .xlif."""
+            d, out = os.path.dirname(source), []
+            for _ in range(4):
+                try:
+                    out += sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(".xlef"))
+                except OSError:
+                    pass
+                d = os.path.dirname(d)
+            return list(dict.fromkeys(out))[:20]
+        for s in those:
+            if stop.is_set():
+                break
+            source = norm(s.source) if s.source else ""
+            if s.source.lower().endswith(".xlif"):
+                have = open_now.get(source) or [f for f in around(s.source) if source in images(f)]
+                if have:
+                    found[s] = {f: [(source, (0.0, 0.0))] for f in dict.fromkeys(have)}
+            elif czi_reader.is_czi(s.source):
+                try:
+                    copy_path, corners = copies.get(s.source), [(sc.x, sc.y) for sc in czi_reader.slide(s.source).scenes]
+                    if copy_path and (source not in open_now or os.path.normcase(copy_path) in is_open):      # (the .xlef it was saved as)
+                        if ("scenes", source) not in read:
+                            read["scenes", source] = list(load_vsi(s.source).children)
+                        got = []
+                        for f, (image, _) in images(copy_path).items():
+                            k = [e.vsi[1] for e in read["scenes", source] if image.name in (e.vsi_scene, e.name) and (image.width, image.height) == (e.width, e.height)]
+                            if len(k) == 1:
+                                got.append((f, corners[k[0]]))
+                        if got:
+                            found[s] = {copy_path: got}
+                            continue
+                    found[s] = {s.source: [((source, k), at) for k, at in enumerate(corners)]}
+                except Exception as e:
+                    odd.append(f"{os.path.basename(s.source)}: {e}")
+        if xlef:
+            rest = [s for s in those if s not in found]
+            there = [(f, e.name, folder, e.width, e.height) for f, (e, folder) in images(xlef).items()]
+            for s, f in section_sources.match(rest, there).items():
+                found[s] = {xlef: [(f, (0.0, 0.0))]}
+        return found, odd
+
+    @staticmethod
+    def _source_key(e):
+        """How _find_sources names an image: its .xlif; the .czi and the scene's number."""
+        if e.czi:
+            return os.path.normcase(os.path.abspath(e.vsi[0])), e.vsi[1]
+        return os.path.normcase(os.path.abspath(e.path)) if e.path and e.side_source is None else None
+
+    def _send_to(self, pid, title, stack, marked, places, found, odd, xlef):
+        """The projects to send to, from what _find_sources found (asked, if it can't be told), opened if need be; then _put_sent."""
+        without = [s for s in marked if s not in found]
+        if without and xlef is None:
+            pick = ask_choice(self.root, title, f"The project that holds the source images of {len(without)} of the {len(marked)} sections with annotations wasn't found"
+                              + (f", e.g.\n{without[0].source or without[0].recorded}" if without[0].source or without[0].recorded else "")
+                              + "\n\nIf they came from an .xlef, choose it, and its images are matched to the sections by name.",
+                              [("Choose the .xlef...", "choose")] + ([("Go on without them", "skip")] if found else []) + [("Cancel", None)])
+            if pick is None:
+                return
+            if pick == "choose":
+                start = next((d for d in (os.path.dirname(s.source or s.recorded) for s in without) if os.path.isdir(d)), os.path.dirname(self.projects[pid]["path"]))
+                f = filedialog.askopenfilename(parent=self.root, title="The experiment the sections came from", initialdir=start,
+                                               filetypes=[("Leica experiment", "*.xlef")])
+                if f:
+                    self.send_annotations(pid, os.path.normpath(f))
+                return
+        targets, left = {}, list(s for s in marked if s in found)          # ({project file: {section: its images}})
+        while left:
+            count = collections.Counter(f for s in left for f in found[s])
+            most = [f for f, n in count.items() if n == max(count.values())]
+            f = most[0]
+            if len(most) > 1:
+                f = ask_choice(self.root, title, "The source images are in more than one project. Which should get the annotations?\n\n" + "\n".join(most[:6]),
+                               [(os.path.basename(m) if len({os.path.basename(x) for x in most}) == len(most) else
+                                 os.path.join(os.path.basename(os.path.dirname(m)), os.path.basename(m)), m) for m in most[:6]] + [("Cancel", None)])
+                if f is None:
+                    return
+            targets[f] = {s: found[s][f] for s in left if f in found[s]}
+            left = [s for s in left if s not in targets[f]]
+        for f, those in targets.items():            # (and the sections of theirs with no annotations here: some may have been deleted)
+            those.update({s: found[s][f] for s in stack if s not in marked and f in found.get(s, {})})
+        if not targets:
+            messagebox.showinfo(title, "\n\n".join(["None of the sections could be matched to a source image."] + odd[:8]), parent=self.root)
+            return
+        pid_of = lambda f: next((p for p, project in self.projects.items() if os.path.normcase(project["path"]) == os.path.normcase(os.path.normpath(f))), None)
+        for f in targets:
+            if pid_of(f) is None:
+                self.open_xlef(f, offer_pyramids=False, offer_copy=False)
+
+        def wait():
+            pids = {f: pid_of(f) for f in targets}
+            if any(p is not None and self.projects[p].get("root") is None for p in pids.values()):
+                self.root.after(100, wait)          # (being read: see _experiment_read)
+            elif pid in self.projects:
+                self._put_sent(title, stack, marked, {pids[f]: those for f, those in targets.items() if pids[f] is not None}, places, without, odd)      # (None: couldn't be opened, and that was said)
+        wait()
+
+    @staticmethod
+    def _plan_sent(stack, targets, places, entries_of):
+        """What sending would do. stack: {section: its image in the stack}; targets: {project: {section: [(key, corner)]}}; entries_of(project): its
+        images. A dict: "add" {section: [(source image, annotation)]}, "gone" {section: [(source image, annotation)]} (on the source image, and could be
+        seen on the stack, but isn't there), and how many are there "again", or left out ("nowhere", "outside", "locked")."""
+        plan = {"add": {}, "gone": {}, "again": 0, "nowhere": 0, "outside": 0, "locked": 0}
+        here, maybe = {}, []                        # ({source image: the stack's annotations as they are on it}; what may be gone)
+        for p, those in targets.items():
+            images = {XlefViewer._source_key(e): e for e in entries_of(p)}
+            for s, where in those.items():
+                entry = stack[s]
+                usable = [(images[key], np.array(at, float)) for key, at in where if key in images]
+                usable = [(e, at) for e, at in usable if e.ann_um and e.width and (not e.read_only or e.sidecar is not None)]
+                same = [o for o in places if o.source == s.source] if s.source and len(where) > 1 else [s]       # (the sections of one slide)
+                came = []                           # (those the source images have, as load_source_annotations puts them on the stack)
+                for e, at in usable:
+                    for a in e.annotations:
+                        m = place_annotation(e, a, at, s, entry) if a.points() else None
+                        if m is None:               # (on a hidden piece)
+                            continue
+                        came.append(m)
+                        x, y = np.mean(m.points(), axis=0) * 1e6 / entry.ann_um + (entry.width / 2, entry.height / 2)
+                        mid = np.mean(a.points(), axis=0) * 1e6 / e.ann_um + (e.width / 2, e.height / 2) + at
+                        if 0 <= x <= entry.width and 0 <= y <= entry.height and section_sources.owner(same, mid) is s and without_repeats(entry, [m]):
+                            maybe.append((s, e, a))
+                marks = [a for a in entry.annotations if a.points()]
+                fresh = {id(a) for a in without_repeats(entry, marks, came)}
+                plan["again"] += len(marks) - len(fresh)
+                k, middle = 1e6 / entry.ann_um, np.array([entry.width / 2, entry.height / 2])
+                for a in marks:
+                    at_stack = np.mean(a.points(), axis=0) * k + middle
+                    got = s.back(at_stack)
+                    if got is None:
+                        plan["nowhere"] += id(a) in fresh
+                        continue
+                    x, y = got[0] @ at_stack + got[1]
+                    e, at = next(((e, at) for e, at in usable if 0 <= x - at[0] <= e.width and 0 <= y - at[1] <= e.height), (None, None))
+                    if e is None:
+                        plan["outside" if usable else "locked"] += id(a) in fresh
+                        continue
+                    moved = _moved_annotation(a, k, middle, *got, e, at)
+                    here.setdefault(e, []).append(moved)
+                    if id(a) in fresh:
+                        if without_repeats(e, [moved]):
+                            plan["add"].setdefault(s, []).append((e, moved))
+                        else:
+                            plan["again"] += 1
+        for s, e, a in maybe:
+            if without_repeats(e, [a], here.get(e, [])):
+                plan["gone"].setdefault(s, []).append((e, a))
+        return plan
+
+    def _put_sent(self, title, stack, marked, targets, places, without, odd):
+        """The stack's annotations put on the images of `targets` (see _plan_sent), as changes not saved; asked first whether those the stack
+        doesn't have are to go; and said. marked: the sections with annotations."""
+        if not targets:
+            return
+        plan = self._plan_sent(stack, targets, places, lambda p: self._entries_of(p).values())
+        add, gone = plan["add"], {s: L for s, L in plan["gone"].items() if s in marked}
+        bare = {s: L for s, L in plan["gone"].items() if s not in marked}       # (sections with none on the stack: all deleted, or never loaded)
+        count = lambda d: sum(len(L) for L in d.values())
+        s_ = lambda n, word: f"{n} {word}{'s' * (n != 1)}"
+        if gone or bare:
+            n, lines = count(gone) or count(bare), []
+            for s in sorted({*add, *(gone or bare)}, key=lambda s: s.number):
+                a, g = len(add.get(s, [])), len((gone or bare).get(s, []))
+                lines.append(f"Section {s.number}:  " + ",  ".join(([f"{a} to add"] if a else []) + ([f"{g} only on the source image"] if g else [])))
+            pick = ask_choice(
+                self.root, title, f"The source images have {s_(n, 'annotation')} that {'is' if n == 1 else 'are'} not on this stack"
+                + (", on sections where it has none" if not gone else "") + ": deleted, moved or resized here since they were loaded, or never loaded here (such as any "
+                "added to the source images later).\n\n" + "\n".join(lines[:16] + ([f"... and {len(lines) - 16} more sections"] if len(lines) > 16 else []))
+                + "\n\nEither way nothing is written until you save, and Undo takes it all back.",
+                ([(f"Only add the {count(add)} new" if add else "Leave them", "add", "Nothing is removed from the source images")]
+                 + [(f"Add {count(add)}, remove {n}" if add else f"Remove {n}", "match", "Make the source images match this stack")] + [("Cancel", None)]),
+                check=f"When removing, also remove the {count(bare)} on {s_(len(bare), 'section')} with no annotations on this stack" if gone and bare else None)
+            pick, ticked = pick if gone and bare and isinstance(pick, tuple) else (pick, False)
+            if pick is None:
+                return
+            if pick == "add":
+                gone = {}
+            elif not gone:
+                gone = bare
+            elif ticked:
+                gone = {**gone, **bare}
+        else:
+            gone = {}
+        new, away = {}, {}
+        for by, those in ((new, add), (away, gone)):
+            for L in those.values():
+                for e, a in L:
+                    by.setdefault(e, []).append(a)
+        on, double = list(dict.fromkeys([*new, *away])), 0
+        with self._one_step():
+            for e in on:
+                drop = {id(a) for a in away.get(e, [])}
+                kept = [a for a in e.annotations if id(a) not in drop]
+                double += sum(mostly_covers(a, kept) for a in new.get(e, []))
+                e.undo = getattr(e, "undo", [])[-49:] + [[Annotation(a.attrs, a.verts) for a in e.annotations]]    # (see _remember)
+                self._did("ann", e)
+                e.annotations = kept + new.get(e, [])
+                e.annotations_changed = True
+                self._label_item(self._item_of(e))
+        sent, removed, again = count(add), count(gone), plan["again"]
+        if on:
+            if not self.show_annotations.get():
+                self.show_annotations.set(True)
+                self.on_annotations_toggle()
+            if self.img is None or self.img.entry not in on:        # (one of them on show, to look at)
+                item = self._item_of(on[0])
+                self.tree.selection_set(item)
+                self.tree.see(item)
+                self.on_select()
+            else:
+                self.selected = None                # (it may be gone)
+            self._update_annotations_check()
+            self._draw_annotations()
+        names = list(dict.fromkeys(os.path.basename(self.projects[self._project_of(self._item_of(e))]["path"]) for e in on))
+        left_out = plan["nowhere"] or plan["outside"] or plan["locked"]
+        there = f"; {again} there already" if again else ""
+        if on:
+            what = " and ".join(([f"{s_(sent, 'annotation')} added"] if sent else []) + ([f"{removed if sent else s_(removed, 'annotation')} removed"] if removed else []))
+            text = f"{what}{' to' if not removed else ','} {'on ' if removed else ''}{s_(len(on), 'image')} of {' and '.join(names)}{there}."
+        else:
+            text = f"All {again} annotations are there already." if again and not left_out else "No annotations were added."
+        self.status.config(text=text + (" Not saved yet." if on else ""))
+        notes = [text]
+        if on:
+            notes.append("This is not saved yet. Look it over: Save writes it into the source images' files, Undo takes it all back.")
+            if double:
+                notes.append(f"{double} of them {'lies' if double == 1 else 'lie'} almost on top of one that was there: probably moved or resized on the stack since it was "
+                             "loaded. Both are there now.")
+            notes.append("On " + ", ".join(e.name.strip() for e in on[:20]) + (", ..." if len(on) > 20 else "") + ".")
+        for n, why in ((plan["nowhere"], "where this section has no tissue: a piece was moved away or hidden in Step 4"),
+                       (plan["outside"], "beyond the edge of the source image"), (plan["locked"], "on sections whose source image can't be annotated here")):
+            if n:
+                notes.append(f"{n} {'was' if n == 1 else 'were'} left out: {why}.")
+        if again and not on and left_out:
+            notes.append(f"{again} {'is' if again == 1 else 'are'} there already.")
+        if without:
+            notes.append(f"The source images of {s_(len(without), 'section')} with annotations weren't found.")
         notes += odd[:8] + (["..."] if len(odd) > 8 else [])
         messagebox.showinfo(title, "\n\n".join(notes), parent=self.root)
 
@@ -15478,6 +15816,7 @@ class XlefViewer:
             if jpx_reader.is_jpx(self.projects[pid]["path"]) and self._entries_of(pid):
                 menu.add_command(label="Load detected cells...", command=lambda: self.ask_detected(next(iter(self._entries_of(pid).values()))))
                 menu.add_command(label="Load annotations from source images...", command=lambda: self.load_source_annotations(pid))
+                menu.add_command(label="Send annotations to source images...", command=lambda: self.send_annotations(pid))
             if self._is_xlef_project(pid) and self.xlef_job is None:
                 menu.add_command(label="Save as...", command=lambda: self.save_project_as(pid))
             add_menu_entry(menu, "Save", lambda: self.save_annotations([pid], behind=True),

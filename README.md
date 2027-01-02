@@ -63,6 +63,9 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
   and "Markers" above the image switch them on and off. They are only shown: correct them in Step 6 of the Section Assembler.
 - **Your annotations, on the stack**: right-click a `.jpx` the Section Assembler made > Load annotations from source images. What you marked on the
   `.xlef` (or `.czi`) images is copied onto the sections, moved and turned as each section was. The source images are not changed.
+  The other way, Send annotations to source images copies what you marked on the `.jpx` onto the `.xlef` (or `.czi`) images. They arrive as unsaved
+  changes: look them over, then Save, or Undo. If the source images have annotations the stack doesn't (deleted or moved on it), it asks whether to
+  remove those too. Either way, one that is there already is not added again; one you moved since is.
 - **Find and count cells** (the Analysis button): cells are outlined in the channel you choose, in what is on screen, inside a shape you
   draw, or in the whole image, and the same cell in several planes of a z-stack is counted once. Those seen in only a plane or two are
   marked for you to check. Correct them by hand: click on a missed cell to add it, draw, split, merge or delete. Export a table (each

@@ -1,5 +1,5 @@
 """Where each section of a .jpx stack came from, for the XLEF viewer: what is marked on a source image (a LAS X image, a scene of a .czi) put
-where it is in the stack (see XlefViewer.load_source_annotations). Only works for stacks the Section Assembler wrote: they record each
+where it is in the stack (see XlefViewer.load_source_annotations), or back (send_annotations). Only works for stacks the Section Assembler wrote: they record each
 section's source image and how it was moved (FileConverters/neuroinfo_stack.stack_json, Section.effective and piece_effective: the same sums
 are here, as that module can't be imported by the viewer). Nothing here reads a picture.
 
@@ -79,6 +79,21 @@ class Section:
                     return None
                 R, t = Rp, tp
                 break
+        return self._on_canvas(R, t)
+
+    def back(self, p):
+        """The other way, for something on the section's canvas whose middle is at p: (M, v) with M @ point + v its place on the source. None where
+        no tissue of the section is: a piece that was there was moved away or hidden."""
+        for R, t in [(Rp, tp) for _, Rp, tp, hidden in reversed(self.pieces) if not hidden] + [(self.R, self.t)]:
+            M, v = self._on_canvas(R, t)
+            I = np.linalg.inv(M)
+            got = self.move(I @ (np.asarray(p, float) - v))
+            if got is not None and np.allclose(got[0], M) and np.allclose(got[1], v):     # (what is there did come this way)
+                return I, -I @ v
+        return None
+
+    def _on_canvas(self, R, t):
+        """The source's um -> the stack's um, as pixels -> pixels."""
         Y = np.diag([1.0, -1.0])                                  # (rows go down, um up)
         M = Y @ R @ Y / self.n
         return M, 0.5 + Y @ t / self.um - M @ np.array(self.origin) - Y @ R @ Y @ (0.5, 0.5)

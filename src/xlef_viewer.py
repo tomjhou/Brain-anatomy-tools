@@ -10115,7 +10115,7 @@ class XlefViewer:
             else:
                 self.img.close()
         self._stop_glide()
-        self.img = None
+        self.img = self.drag = None
         self.analysis.call("image_shown", all=True)
         self._show_loaded()
         self.photo = None
@@ -11397,6 +11397,7 @@ class XlefViewer:
         """A wheel click: one zoom step. Smooth zoom (Settings): the zoom glides there (see _glide_frame), through pictures made from
         the one on screen, and the clicks that come meanwhile move where it glides to; else taken at once, and clicks that come while
         a step is drawn are drawn together, as one jump."""
+        self._drag_over(event)
         d = event.delta if delta is None else delta
         if not self._smooth_zoom():
             if d > 0 and self.img is not None and self.scale >= MAX_ZOOM - 1e-9:
@@ -11877,7 +11878,8 @@ class XlefViewer:
     def pan_start(self, event):
         if self.glide is not None:
             self._stop_glide()
-        self.drag = (event.x, event.y, self.cx, self.cy)
+        if self.img is not None:
+            self.drag = (event.x, event.y, self.cx, self.cy)
 
     def pan_move(self, event):
         if not self.drag or not self.img:
@@ -11895,7 +11897,14 @@ class XlefViewer:
             self.drag = None
             self.schedule_redraw(0)
 
+    def _drag_over(self, event):
+        """The mouse moved or its wheel turned with no button down: a drag still on has ended without our being told (the button let go over
+        a dialog that opened meanwhile). Left on, no sharp view would be drawn again: those read during a drag are not (see _poll_results)."""
+        if self.drag and not int(getattr(event, "state", 0) or 0) & 0x700:         # (Button1 to Button3)
+            self.pan_end(event)
+
     def on_motion(self, event):
+        self._drag_over(event)
         if not self.img:
             return
         self._hover_handles(event.x, event.y)

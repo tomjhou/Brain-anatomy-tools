@@ -266,50 +266,88 @@ parents: PARAMS + `
   node[o] = vec4f(c, dot(e,e)); lo[o] = vec4f(mn,0); hi[o] = vec4f(mx,0);
 }`,
 
-// acc.w holds the potential, with the star's own softened self-term removed.
+// Gravity. In both methods 64 neighboring stars fetch data together into memory they share, because
+// chips such as Nvidia's have much more arithmetic than fetching speed. acc.w holds the potential,
+// with the star's own softened self-term removed.
+//
+// In the tree, the 64 stars walk as one. Each of them tests one waiting node per round against the
+// box around them all, and the nodes and stars that count go on a list that every one then adds up.
+// Bit masks say who found what, so the list order, and hence the rounding, is the same every time.
 tree: PARAMS + `
 @group(0) @binding(2) var<storage,read> pos:array<vec4f>;
 @group(0) @binding(3) var<storage,read> node:array<vec4f>;
 @group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
-  if (id.x >= p.count) { return; }
-  let me = p.start+id.x; let x = pos[me].xyz;
-  let top = p.levels-1u;
-  var l = top; var i = 0u; var a = vec3f(0); var phi = 0.0;
+const WAIT = 1536u; const LIST = 512u;
+var<workgroup> wait:array<u32,WAIT>;                // nodes still to test: level in the top 4 bits, then index
+var<workgroup> list:array<vec4f,LIST>;              // place and mass (in stars)
+var<workgroup> mask:array<atomic<u32>,6>;           // who found: a far node, a near leaf, a near parent
+var<workgroup> state:vec2u;                         // how many are waiting, and how many listed
+fn total(k:u32)->u32 { return countOneBits(atomicLoad(&mask[k])) + countOneBits(atomicLoad(&mask[k+1u])); }
+fn before(k:u32, li:u32)->u32 {
+  if (li < 32u) { return countOneBits(atomicLoad(&mask[k]) & ((1u<<li)-1u)); }
+  return countOneBits(atomicLoad(&mask[k])) + countOneBits(atomicLoad(&mask[k+1u]) & ((1u<<(li-32u))-1u));
+}
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u, @builtin(local_invocation_index) li:u32) {
+  let me = min(p.start+id.x, p.n-1u); let x = pos[me].xyz;
+  list[li] = vec4f(x, 0);
+  if (li == 0u) { wait[0] = (p.levels-1u)<<28u; state = vec2u(1, 0); }
+  workgroupBarrier();
+  var lo = x; var hi = x;
+  for (var k=0u; k<64u; k++) { lo = min(lo, list[k].xyz); hi = max(hi, list[k].xyz); }
+  var a = vec3f(0); var phi = 0.0;
   loop {
-    let L = p.level[l];
-    if (i >= L.y) { break; }                        // nothing exists to the right of here
-    let nd = node[L.x+i];
-    let d = nd.xyz-x; let d2 = dot(d,d);
-    if (d2 > nd.w*p.invTheta2 && d2 > 0.0) {        // far enough: treat as one mass
-      let m = f32(min((i+1u)*L.z, p.n) - i*L.z);
-      let r = inverseSqrt(d2+p.eps2);
-      a += d*(m*r*r*r); phi += m*r;
-    } else if (l > 0u) { l--; i <<= 2u; continue; }
-    else {
-      let e = min((i+1u)*${LEAF}u, p.n);
-      for (var j=i*${LEAF}u; j<e; j++) {
-        let s = pos[j].xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
-        a += s*(r*r*r); phi += r;
+    let st = workgroupUniformLoad(&state);
+    var listed = st.y;
+    if (st.x == 0u || listed + 8u*min(st.x, 32u) > LIST) {
+      for (var j=0u; j<listed; j++) {
+        let q = list[j]; let s = q.xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
+        a += s*(q.w*r*r*r); phi += q.w*r;
+      }
+      if (st.x == 0u) { break; }
+      listed = 0u; workgroupBarrier();
+    }
+    let take = min(min(st.x, 64u), min((LIST-listed)/8u, (WAIT-st.x)/3u)); let base = st.x-take;
+    var found = 0u; var l = 0u; var i = 0u; var nd = vec4f(0);
+    if (li < 6u) { atomicStore(&mask[li], 0u); }
+    workgroupBarrier();
+    if (li < take) {
+      let w = wait[base+li]; l = w>>28u; i = w&0xfffffffu; let L = p.level[l];
+      if (i < L.y) {
+        nd = node[L.x+i]; let d = max(max(lo-nd.xyz, nd.xyz-hi), vec3f(0)); let d2 = dot(d,d);
+        if (d2 > nd.w*p.invTheta2 && d2 > 0.0) { found = 1u; nd.w = f32(min((i+1u)*L.z, p.n) - i*L.z); }
+        else { found = select(3u, 2u, l == 0u); }
+        atomicOr(&mask[(found-1u)*2u + (li>>5u)], 1u<<(li&31u));
       }
     }
-    i++;
-    while ((i&3u) == 0u && l < top) { i >>= 2u; l++; }
+    workgroupBarrier();
+    if (found == 1u) { list[listed+before(0u,li)] = nd; }
+    if (found == 2u) {
+      let o = listed+total(0u)+8u*before(2u,li);
+      for (var k=0u; k<8u; k++) { let j = i*8u+k; list[o+k] = vec4f(pos[min(j, p.n-1u)].xyz, select(0.0, 1.0, j < p.n)); }
+    }
+    if (found == 3u) { let o = base+4u*before(4u,li); for (var k=0u; k<4u; k++) { wait[o+k] = ((l-1u)<<28u) | (i*4u+k); } }
+    if (li == 0u) { state = vec2u(base+4u*total(4u), listed+total(0u)+8u*total(2u)); }
   }
-  acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2)));
+  if (id.x < p.count) { acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2))); }
 }`,
 exact: PARAMS + `
 @group(0) @binding(2) var<storage,read> pos:array<vec4f>;
 @group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u) {
-  if (id.x >= p.count) { return; }
-  let me = p.start+id.x; let x = pos[me].xyz;
+var<workgroup> tile:array<vec4f,256>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u, @builtin(local_invocation_index) li:u32) {
+  let me = min(p.start+id.x, p.n-1u); let x = pos[me].xyz;
   var a = vec3f(0); var phi = 0.0;
-  for (var j=0u; j<p.n; j++) {
-    let s = pos[j].xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
-    a += s*(r*r*r); phi += r;
+  for (var b=0u; b<p.n; b+=256u) {
+    for (var k=li; k<256u; k+=64u) { if (b+k < p.n) { tile[k] = pos[b+k]; } }
+    workgroupBarrier();
+    let e = min(256u, p.n-b);
+    for (var j=0u; j<e; j++) {
+      let s = tile[j].xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2);
+      a += s*(r*r*r); phi += r;
+    }
+    workgroupBarrier();
   }
-  acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2)));
+  if (id.x < p.count) { acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2))); }
 }`,
 
 // Speed test only: nothing but multiply-adds on 16 independent numbers, to find the chip's top speed.
@@ -456,7 +494,7 @@ async function init() {
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) return fail('The browser supports WebGPU but found no usable graphics processor. Check that hardware acceleration is switched on in the browser settings, then reload.');
   sim.gpuName = adapter.info.description || [adapter.info.vendor, adapter.info.architecture].filter(Boolean).join(' ') || 'Unknown';
-  dev = await adapter.requestDevice({ requiredFeatures: ['subgroups'].filter(f => adapter.features.has(f)) });
+  dev = await adapter.requestDevice();
   dev.lost.then(i => { if (i.reason !== 'destroyed') fail('The graphics processor stopped responding. Reload the page, and try fewer stars. (' + i.message + ')'); });
   dev.onuncapturederror = e => { console.error(e.error.message); };
 
@@ -630,10 +668,12 @@ function showPair() {
 }
 
 // ---------- One time step, in pieces ----------
+// The tree judges distance from the nearest edge of 64 stars' box, which is stricter than from each star.
+// Opening the angle by 1.2 makes up for it; it must stay below 1, or stars could count themselves.
 function writeParams(start, count) {
   const s = sim.stepSettings, a = new ArrayBuffer(48 + 192), u = new Uint32Array(a), f = new Float32Array(a);
   u.set([sim.n, start, count, sim.levels.length]);
-  f.set([GM / sim.n, s.eps ** 2, 1 / s.theta ** 2, s.dt, (s.dt + sim.prevDt) / 2, sim.prevDt / 2, 0.25 * R0, 0], 4);
+  f.set([GM / sim.n, s.eps ** 2, 1 / Math.min(0.98, 1.2 * s.theta) ** 2, s.dt, (s.dt + sim.prevDt) / 2, sim.prevDt / 2, 0.25 * R0, 0], 4);
   sim.levels.forEach((l, i) => u.set(l, 12 + 4 * i));
   dev.queue.writeBuffer(buf.params, 0, a);
 }
@@ -909,80 +949,6 @@ cv.addEventListener('dblclick', resetView);
 // Times each part of the work with the GPU kept busy, at the current star count, settings and view.
 // Positions are left alone: forces are recomputed but never applied.
 const MAX_RATE = 20 * 60;                          // top of the steps-per-frame slider, at 60 frames per second
-// Other ways for the exact method to fetch star positions, timed beside the current one, in which every
-// star reads every position for itself. Each gives the same forces; which is fastest depends on the chip.
-const PEERS = 4096;                                // positions in one constant buffer: 64 KB, the guaranteed size
-const fetchShader = (top, args, before, loop) => `${top}
-${PARAMS}
-@group(0) @binding(2) var<storage,read> pos:array<vec4f>;
-@group(0) @binding(4) var<storage,read_write> acc:array<vec4f>;
-${before}
-@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id:vec3u${args}) {
-  let on = id.x < p.count; let me = p.start + min(id.x, p.count-1u); let x = pos[me].xyz;
-  var a = vec3f(0); var phi = 0.0;
-  ${loop}
-}`;
-const addPair = q => `let s = ${q}.xyz-x; let r = inverseSqrt(dot(s,s)+p.eps2); a += s*(r*r*r); phi += r;`;
-const storeAll = 'if (on) { acc[me] = vec4f(p.gm*a, -p.gm*(phi - inverseSqrt(p.eps2))); }';
-const FETCH = {
-  // 64 stars read a block of positions into memory they share, then all use it.
-  shared: { name: 'Shared block', code: () => fetchShader('', ', @builtin(local_invocation_index) li:u32', 'var<workgroup> tile:array<vec4f,256>;', `
-  for (var b=0u; b<p.n; b+=256u) {
-    for (var k=li; k<256u; k+=64u) { if (b+k < p.n) { tile[k] = pos[b+k]; } }
-    workgroupBarrier();
-    let e = min(256u, p.n-b);
-    for (var j=0u; j<e; j++) { ${addPair('tile[j]')} }
-    workgroupBarrier();
-  }
-  ${storeAll}`) },
-  // Positions come through the chip's constant memory, built for values that every star needs.
-  constant: { name: 'Constant memory', code: () => fetchShader('', '', `
-@group(0) @binding(5) var<uniform> peers:array<vec4f,${PEERS}>;
-@group(0) @binding(6) var<uniform> part:vec4u;      // positions in this block, and 1 for the first block`, `
-  for (var j=0u; j<part.x; j++) { ${addPair('peers[j]')} }
-  if (on) {
-    let add = vec4f(p.gm*a, -p.gm*phi);
-    if (part.y == 1u) { acc[me] = add + vec4f(0, 0, 0, p.gm*inverseSqrt(p.eps2)); } else { acc[me] += add; }
-  }`) },
-  // Stars that run in step each read one position, then pass it round.
-  subgroup: { name: 'Passed round', needs: 'subgroups', code: () => fetchShader('enable subgroups;', ', @builtin(subgroup_size) size:u32, @builtin(subgroup_invocation_id) mine:u32', '', `
-  for (var b=0u; b<p.n; b+=size) {
-    let own = pos[min(b+mine, p.n-1u)].xyz; let e = min(size, p.n-b);
-    for (var j=0u; j<e; j++) { let q = subgroupShuffle(own, j); ${addPair('q')} }
-  }
-  ${storeAll}`) }
-};
-// Billion pairs per second for one of these, over the first `count` stars; null if the chip lacks it.
-async function timeFetch(kind, count, time) {
-  const f = FETCH[kind], n = sim.n, U = GPUBufferUsage, extra = [];
-  if (f.needs && !dev.features.has(f.needs)) return null;
-  dev.pushErrorScope('validation');
-  const module = dev.createShaderModule({ label: kind, code: f.code() });
-  let pipe; try { pipe = await dev.createComputePipelineAsync({ label: kind, layout: 'auto', compute: { module } }); } finally { await dev.popErrorScope(); }
-  const layout = pipe.getBindGroupLayout(0), group = (...more) => dev.createBindGroup({ layout, entries:
-    [[0, { buffer: buf.params }], [2, { buffer: buf.pos }], [4, { buffer: buf.acc }], ...more].map(([binding, resource]) => ({ binding, resource })) });
-  const groups = [];
-  try {
-    if (kind === 'constant') {
-      const blocks = Math.ceil(n / PEERS), bytes = PEERS * 16;
-      const peers = dev.createBuffer({ size: blocks * bytes, usage: U.UNIFORM | U.COPY_DST }), part = dev.createBuffer({ size: blocks * 256, usage: U.UNIFORM | U.COPY_DST });
-      extra.push(peers, part);
-      const e = dev.createCommandEncoder(); e.copyBufferToBuffer(buf.pos, 0, peers, 0, n * 16); dev.queue.submit([e.finish()]);
-      for (let b = 0; b < blocks; b++) {
-        dev.queue.writeBuffer(part, b * 256, new Uint32Array([Math.min(PEERS, n - b * PEERS), b ? 0 : 1, 0, 0]));
-        groups.push(group([5, { buffer: peers, offset: b * bytes, size: bytes }], [6, { buffer: part, offset: b * 256, size: 16 }]));
-      }
-    } else groups.push(group());
-    writeParams(0, count);
-    const t = await time(() => {
-      const e = dev.createCommandEncoder(), c = e.beginComputePass(); c.setPipeline(pipe);
-      for (const g of groups) { c.setBindGroup(0, g); c.dispatchWorkgroups(Math.ceil(count / 64)); }
-      c.end(); dev.queue.submit([e.finish()]);
-    });
-    return count * n / t.ms / 1e6;
-  } finally { for (const b of extra) b.destroy(); }
-}
-
 async function speedTest() {
   const gpuDone = () => dev.queue.onSubmittedWorkDone();
   const time = async work => {                      // repeat until the run is long enough to trust
@@ -1023,8 +989,6 @@ async function speedTest() {
     const some = await bestBatch();
     const pair = await time(() => { sim.cursor = 0; forces(some); });
     const peak = await time(() => compute([['peak', bind.peak, PEAK_GROUPS]]));
-    const fetches = {};
-    for (const k in FETCH) fetches[k] = await timeFetch(k, some, time).catch(e => { console.error(k, e); return null; });
     const peakOps = PEAK_GROUPS * 64 * PEAK_LOOPS * 8 * 16 * 2;      // 8 rounds of 16 multiply-adds, 2 operations each
     const step = force.ms + tree.ms, cpu = force.cpu + tree.cpu;
     // Stars are redrawn after each step, but at most 60 times a second.
@@ -1033,7 +997,7 @@ async function speedTest() {
       return Math.min(slow <= 60 ? slow : (1 - 60 * d) / s, 1000 / cpu, MAX_RATE);
     };
     return { gpu: sim.gpuName, stars: n, exact, forceMs: force.ms, treeMs: tree.ms, drawMs: draw1.ms, cpuMs: cpu,
-      gigaPairs: some * n / pair.ms / 1e6, batch: some, fetches, peakTflops: peakOps / peak.ms / 1e9, rates: [1, 5, 10, 20].map(x => [x, rate(x)]) };
+      gigaPairs: some * n / pair.ms / 1e6,  peakTflops: peakOps / peak.ms / 1e9, rates: [1, 5, 10, 20].map(x => [x, rate(x)]) };
   } finally {
     sim.cursor = -1; sim.hold = false; lastLook = ''; $('panel').inert = false; $('test').textContent = 'Run speed test';
   }
@@ -1049,9 +1013,6 @@ function showSpeed(r) {
   row('Effective TFLOPS', short(tflops));
   row('Maximum TFLOPS (measured)', short(r.peakTflops));
   row('Effective / maximum', Math.round(100 * tflops / r.peakTflops) + '%');
-  head('Ways to fetch star positions (TFLOPS)');
-  row('Current', short(tflops));
-  for (const k in r.fetches) row(FETCH[k].name, r.fetches[k] ? short(r.fetches[k] * 20 / 1000) : 'Not available');
   if (r.stars < 100000) head('For a fair TFLOPS figure, use 100,000 stars: fewer may not fill a fast chip.');
   head('Time per step, ' + r.stars.toLocaleString('en-US') + ' stars');
   row(r.exact ? 'Gravity (exact)' : 'Gravity (tree)', ms(r.forceMs));

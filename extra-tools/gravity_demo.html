@@ -38,7 +38,8 @@
   output { color:var(--dim); font-variant-numeric:tabular-nums; }
   input[type=range] { width:100%; margin:2px 0 0; accent-color:var(--accent); }
   input:disabled { opacity:.35; }
-  #spfNote, .note { color:var(--dim); font-size:12px; } #spfNote:empty { display:none; }
+  #spfNote, .note { color:var(--dim); font-size:12px; }
+  #spfNote { height:1.4em; white-space:nowrap; }   /* always takes up its line, so nothing below it moves */
   .pick { display:flex; align-items:center; justify-content:space-between; }
   .pick label { margin:0; }
   .pick select { width:128px; padding:4px 6px; }
@@ -839,8 +840,8 @@ function render() {
 // Grey out "steps per frame" when the GPU cannot finish even one step per frame, since no setting
 // would then change anything. When it manages some but not all of the requested steps, just say so:
 // the slider still works below that point. Needs several readings in a row, to avoid flicker.
-const pace = { frames: 0, steps: 0, slow: 0, fast: 0 };
-function resetPace() { Object.assign(pace, { frames: 0, steps: sim.steps, slow: 0, fast: 0 }); $('spf').disabled = false; $('spfNote').textContent = ''; }
+const pace = { frames: 0, steps: 0, slow: 0, fast: 0, short: 0, limited: false, mean: 0, shown: 0 };
+function resetPace() { Object.assign(pace, { frames: 0, steps: sim.steps, slow: 0, fast: 0, short: 0, limited: false, mean: 0, shown: 0 }); $('spf').disabled = false; $('spfNote').textContent = ''; }
 function checkPace() {
   if (pace.frames < 8) return;
   const want = val('spf'), got = (sim.steps - pace.steps) / pace.frames;
@@ -848,9 +849,16 @@ function checkPace() {
   if (got < 0.95) { pace.slow++; pace.fast = 0; }
   else if (got > 1.05 || want === 1) { pace.fast++; pace.slow = 0; }
   const el = $('spf');
-  if (pace.slow >= 4) el.disabled = true; else if (pace.fast >= 2) el.disabled = false;
-  $('spfNote').textContent = el.disabled ? 'No effect: the graphics chip needs more than one frame per step.'
-    : pace.fast >= 2 && got < 0.9 * want ? `The graphics chip manages about ${got.toFixed(got < 3 ? 1 : 0)}.` : '';
+  if (pace.slow >= 6) el.disabled = true; else if (pace.fast >= 5) el.disabled = false;
+  // The note comes on after a few low readings and goes off only after several good ones, and shows
+  // a running average that must move by a tenth to be updated, so that it does not blink when the chip is right at its limit.
+  pace.mean = pace.mean ? 0.8 * pace.mean + 0.2 * got : got;
+  pace.short = Math.min(6, Math.max(0, pace.short + (got < 0.9 * want ? 1 : got > 0.97 * want ? -1 : 0)));
+  if (pace.short >= 3) pace.limited = true; else if (!pace.short) pace.limited = false;
+  if (Math.abs(pace.mean - pace.shown) > 0.1 * pace.shown) pace.shown = pace.mean;
+  const note = el.disabled ? 'No effect: chip is at its limit'
+    : pace.limited && want > 1 ? `Graphics chip manages about ${pace.shown.toFixed(pace.shown < 3 ? 1 : 0)}` : '';
+  if ($('spfNote').textContent !== note) $('spfNote').textContent = note;
 }
 
 // ---------- Main loop ----------

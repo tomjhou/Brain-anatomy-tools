@@ -61,6 +61,8 @@ A fast viewer/editor for Leica LAS X experiments (`.xlef` and `.lif` formats, al
 - **Cells found by the Section Assembler or NeuroInfo**: with a `.jpx` stack open, drag its detection file (`.xml` or `_points.csv`) onto the window,
   or right-click a section > Load detected cells. Each cell is shown on its own section in its marker's symbol and color (a dot when zoomed out); "Show cells"
   and "Markers" above the image switch them on and off. They are only shown: correct them in Step 6 of the Section Assembler.
+- **Your annotations, on the stack**: right-click a `.jpx` the Section Assembler made > Load annotations from source images. What you marked on the
+  `.xlef` (or `.czi`) images is copied onto the sections, moved and turned as each section was. The source images are not changed.
 - **Find and count cells** (the Analysis button): cells are outlined in the channel you choose, in what is on screen, inside a shape you
   draw, or in the whole image, and the same cell in several planes of a z-stack is counted once. Those seen in only a plane or two are
   marked for you to check. Correct them by hand: click on a missed cell to add it, draw, split, merge or delete. Export a table (each

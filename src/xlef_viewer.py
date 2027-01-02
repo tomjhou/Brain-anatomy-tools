@@ -103,6 +103,7 @@ import project_copy         # (an .xlef saved as another, and sections copied in
 import lif_to_xlef          # (a .lif saved as an .xlef, which can be edited: see XlefViewer.save_as_xlef)
 import channel_subtract     # (a new channel: one less a part of another, see XlefViewer.subtract_channels)
 import focus_stack          # (extended focus from a z-stack's planes: see OpenImage.efi_z)
+import section_sources      # (where a .jpx's sections came from: see XlefViewer.load_source_annotations)
 import detected_cells       # (cells found by the Section Assembler or NeuroInfo, shown over a .jpx: see XlefViewer.load_detected)
 import cells                # (cells marked in the Analysis panel, and their file beside the image)
 import image_export         # (Export: PNG, JPEG, TIFF or SVG of the picture, see XlefViewer.export_image)
@@ -2949,6 +2950,36 @@ def annotation_shapes(entry, annotations):
                 kind, pts = "polygon", pts[:-1] if kind == "ellipse" else pts
         out.append({"kind": kind, "points": pts, "name": a.label, "color": a.color, "text": a.text if kind == "text" else "",
                     "size": abs(a.font[1])})
+    return out
+
+
+def place_annotation(image, a, offset, section, entry):
+    """A copy of annotation `a` of a source image where it is on `entry`, the .jpx section made from it (section: its section_sources.Section).
+    offset: added to the image's pixels first (a .czi's scene: where it is on the slide). None: on a hidden piece. Text stays upright."""
+    k = 1e6 / image.ann_um                          # (pixels per metre, in the source)
+    middle = np.array([image.width / 2, image.height / 2]) + offset
+    got = section.move(np.mean(a.points(), axis=0) * k + middle)
+    if got is None:
+        return None
+    M, v = got
+    um = entry.ann_um * 1e-6
+    new = Annotation(a.attrs, a.verts)
+    center = (M @ (np.array(a.center) * k + middle) + v - (entry.width / 2, entry.height / 2)) * um
+    if a.kind == "text":
+        new.set_pose(center)
+        return new
+    mirrored, size = np.linalg.det(M) < 0, np.sqrt(abs(np.linalg.det(M))) * k * um
+    new.set_local([(x * size, (-y if mirrored else y) * size) for x, y in a.local()])
+    turn = np.degrees(np.arctan2(M[1, 0], M[0, 0]))                        # (M = a turn, after a flip of y if it mirrors)
+    new.set_pose(center, turn - a.rotation if mirrored else turn + a.rotation)
+    return new
+
+
+def _images_in(folder, name=""):
+    """[(ImageEntry, the name of the folder it is in)] of all in a FolderEntry."""
+    out = []
+    for c in getattr(folder, "children", []):
+        out += [(c, name)] if isinstance(c, ImageEntry) else _images_in(c, c.name)
     return out
 
 
@@ -7100,6 +7131,179 @@ class XlefViewer:
                     odd.append(f"{name}: {d.outside:,} of its {len(d):,} cells are outside the picture, so they may have been found in another stack.")
         if odd:
             messagebox.showwarning("Detected cells", "\n\n".join(odd), parent=self.root)
+
+    # --- what is marked on the images a .jpx stack was made from, copied onto its sections
+
+    def load_source_annotations(self, pid, xlef=None):
+        """A .jpx stack's right-click menu > Load annotations from source images: the annotations of the LAS X images (or .czi scenes) its sections
+        were made from, each put where that part of the image is in the stack (see section_sources): copies, which Undo takes away in one step and
+        Save keeps with the .jpx. Those there already are left out. xlef: the experiment to look in for sections whose own source has none to
+        give (a .jp2, or a file that has been moved); asked for when needed."""
+        path = self.projects[pid]["path"]
+        key, title = self._stack_key(path), "Annotations from source images"
+        if key in self.detected_jobs:
+            messagebox.showinfo(title, "Something is being loaded for this stack already. Wait until it is in.", parent=self.root)
+            return
+        places = section_sources.sections(jpx_reader.stack(path))
+        if places is None:
+            messagebox.showinfo(title, f"{os.path.basename(path)} doesn't say which images its sections were made from, or how they were moved, so annotations "
+                                "can't be put in the right places.\n\nStacks exported by the Section Assembler say it; NeuroInfo's own don't. Opening NeuroInfo's "
+                                "reconstruction in the Section Assembler and exporting it again adds it.", parent=self.root)
+            return
+        opened = {}                                 # (images open here: with their annotations as they are now, saved or not)
+        for e in self.entries.values():
+            if e.czi:
+                opened.setdefault(os.path.normcase(os.path.abspath(e.vsi[0])), {})[e.vsi[1]] = e
+            elif e.side_source is None and e.path:
+                opened[os.path.normcase(os.path.abspath(e.path))] = e
+        copies = {s.source: self._xlef_copy_of(s.source) for s in places if czi_reader.is_czi(s.source)}
+        stop, out = threading.Event(), {"at": 0.0, "done": False, "error": None}
+        self.detected_jobs[key] = stop
+
+        def run():
+            try:
+                out["got"] = self._source_marks(places, opened, copies, xlef, stop, lambda at: out.__setitem__("at", at))
+            except Exception as e:
+                out["error"] = e
+            out["done"] = True
+        threading.Thread(target=run, daemon=True, name="source-annotations").start()
+
+        def poll():
+            if stop.is_set():                       # (the stack was closed)
+                return
+            if not out["done"]:
+                self._say_loading_cells(f"Loading annotations: {out['at']:.0%}")
+                self.root.after(150, poll)
+                return
+            self.detected_jobs.pop(key, None)
+            self._say_loading_cells("")
+            if out["error"] is not None:
+                messagebox.showerror(title, f"The annotations could not be loaded:\n\n{out['error']}", parent=self.root)
+                return
+            self._source_marks_read(pid, title, places, *out["got"], xlef)
+        poll()
+
+    def _source_marks(self, places, opened, copies, xlef, stop, progress):
+        """(In a thread: no Tk.) ({section: [(image, its annotations, (x, y) to add to its pixels)]}, [sections whose images couldn't be looked at],
+        [what went wrong]). Reads only the images' descriptions, not their pixels."""
+        marks, without, odd = {}, [], []
+        rest = []
+        sources = {}
+        for s in places:
+            if s.source.lower().endswith(".xlif") or czi_reader.is_czi(s.source):
+                sources.setdefault(s.source, []).append(s)
+            elif s.source or s.recorded:            # (neither: a blank section)
+                rest.append(s)
+
+        def give(those, image, offset=(0.0, 0.0)):
+            """The image's annotations, each to the one of `those` it is on."""
+            for a in [Annotation(a.attrs, a.verts) for a in image.annotations if a.points()] if image.ann_um else []:
+                k = 1e6 / image.ann_um
+                x, y = np.mean(a.points(), axis=0) * k + (image.width / 2, image.height / 2) + offset
+                s = section_sources.owner(those, (x, y))
+                marks.setdefault(s, []).append((image, a, offset))
+        for n, (source, those) in enumerate(sources.items()):
+            if stop.is_set():
+                break
+            progress(n / len(sources))
+            now = opened.get(os.path.normcase(os.path.abspath(source)))
+            try:
+                if not czi_reader.is_czi(source):
+                    image = now or load_entry(source)
+                    if not isinstance(image, ImageEntry) or not image.width:
+                        raise ValueError(getattr(image, "problem", None) or "it has no image in it")
+                    give(those, image)
+                    continue
+                copy_path = copies.get(source)
+                if now is None and not copy_path and not any("annotations" in sc for sc in (read_vsi_edits(source) or {"scenes": []})["scenes"] if isinstance(sc, dict)):
+                    continue                        # (nothing marked on it in this viewer: no need to open the .czi)
+                images = now or {e.vsi[1]: e for e in load_vsi(source).children}
+                corners = [(sc.x, sc.y) for sc in czi_reader.slide(source).scenes]
+                for k, image in images.items():
+                    give(those, image, corners[k])
+                if copy_path:                       # (and on the .xlef it was saved as: its images are the scenes, pixel for pixel)
+                    for image, _ in _images_in(load_experiment(copy_path)):
+                        k = [k for k, e in images.items() if e.vsi_scene == image.name or e.name == image.name]
+                        if len(k) == 1 and (image.width, image.height) == (images[k[0]].width, images[k[0]].height):
+                            give(those, image, corners[k[0]])
+            except Exception as e:
+                odd.append(f"{os.path.basename(source)}: {e}")
+                without += those
+        if xlef and rest + without:
+            images = [(e, e.name, folder, e.width, e.height) for e, folder in _images_in(load_experiment(xlef)) if e.width]
+            found = section_sources.match(rest + without, images)
+            for s, image in found.items():
+                give([s], opened.get(os.path.normcase(os.path.abspath(image.path)), image))
+            rest, without = [s for s in rest if s not in found], [s for s in without if s not in found]
+        return marks, rest + without, odd
+
+    def _source_marks_read(self, pid, title, places, marks, without, odd, xlef):
+        """What _source_marks found, put on the stack's sections; and what couldn't be, said."""
+        if without and xlef is None:
+            kinds = sorted({os.path.splitext(s.source or s.recorded)[1].lower() or "other" for s in without})
+            gone = [s for s in without if not s.source]
+            why = (f"Their images weren't found where they were, e.g.\n{gone[0].recorded}" if len(gone) == len(without) else
+                   f"They were made from {' and '.join(kinds)} files, which hold no annotations.")
+            pick = ask_choice(self.root, title, f"{len(without)} of the {len(places)} sections have no source image whose annotations can be read. {why}\n\nIf they came from "
+                              "an .xlef, choose it, and its images are matched to the sections by name.",
+                              [("Choose the .xlef...", "choose"), ("Go on without them", "skip"), ("Cancel", None)])
+            if pick is None:
+                return
+            if pick == "choose":
+                start = next((d for d in (os.path.dirname(s.source or s.recorded) for s in without) if os.path.isdir(d)), os.path.dirname(self.projects[pid]["path"]))
+                f = filedialog.askopenfilename(parent=self.root, title="The experiment the sections came from", initialdir=start,
+                                               filetypes=[("Leica experiment", "*.xlef")])
+                if f:
+                    self.load_source_annotations(pid, os.path.normpath(f))
+                return
+        mine = {e.vsi[1]: e for e in self._entries_of(pid).values()}
+        loaded = again = hidden = outside = 0
+        on = []
+        with self._one_step():
+            for s, those in marks.items():
+                entry = mine.get(s.frame)
+                if entry is None or not entry.ann_um:       # (the section was deleted from the list)
+                    continue
+                new = []
+                for image, a, offset in those:
+                    moved = place_annotation(image, a, offset, s, entry)
+                    if moved is None:
+                        hidden += 1
+                        continue
+                    x, y = np.mean(moved.points(), axis=0) * 1e6 / entry.ann_um + (entry.width / 2, entry.height / 2)
+                    outside += not (0 <= x <= entry.width and 0 <= y <= entry.height)
+                    new.append(moved)
+                fresh = without_repeats(entry, new)
+                again += len(new) - len(fresh)
+                if fresh:
+                    entry.undo = getattr(entry, "undo", [])[-49:] + [[Annotation(a.attrs, a.verts) for a in entry.annotations]]    # (see _remember)
+                    self._did("ann", entry)
+                    entry.annotations.extend(fresh)
+                    entry.annotations_changed = True
+                    self._label_item(self._item_of(entry))
+                    loaded += len(fresh)
+                    on.append(s)
+        if loaded:
+            if not self.show_annotations.get():
+                self.show_annotations.set(True)
+                self.on_annotations_toggle()
+            self._update_annotations_check()
+            self._draw_annotations()
+        text = (f"{loaded} annotation{'s' * (loaded != 1)} loaded on {len(on)} section{'s' * (len(on) != 1)}" + (f", {again} there already" if again else "")
+                + ". Save all keeps them with the .jpx." if loaded else
+                f"All {again} annotations are there already." if again else "No annotations were found on the images this stack was made from.")
+        self.status.config(text=text)
+        notes = [text]
+        if on:
+            notes.append("On sections " + ", ".join(str(s.number) for s in sorted(on, key=lambda s: s.number)[:40]) + (", ..." if len(on) > 40 else "") + ".")
+        if outside:
+            notes.append(f"{outside} of them {'is' if outside == 1 else 'are'} beyond the edge of the section's picture, which doesn't show all of its source image.")
+        if hidden:
+            notes.append(f"{hidden} {'was' if hidden == 1 else 'were'} left out: on a piece of tissue hidden in Step 4.")
+        if without and (xlef or not loaded):
+            notes.append(f"{len(without)} sections could not be matched to a source image" + (f" in {os.path.basename(xlef)}" if xlef else "") + ".")
+        notes += odd[:8] + (["..."] if len(odd) > 8 else [])
+        messagebox.showinfo(title, "\n\n".join(notes), parent=self.root)
 
     # --- settings
 
@@ -14439,7 +14643,8 @@ class XlefViewer:
                     held, self.structure_held = self.structure_held, None
                 if not back:
                     continue
-                self._structure_changed(members=any(held))
+                if held:                                     # (not for annotations loaded on several sections at once)
+                    self._structure_changed(members=any(held))
                 others.append((kind, back))
                 here = [d[0] for k, d in back if k == "delete" and self.tree.exists(d[0]) and d[0] in self.entries]
                 if here:                        # (deleted, and back again: selected as they were)
@@ -15272,6 +15477,7 @@ class XlefViewer:
                 menu.add_command(label="Free disk space from added channels...", command=lambda: self.convert_channels(pid))
             if jpx_reader.is_jpx(self.projects[pid]["path"]) and self._entries_of(pid):
                 menu.add_command(label="Load detected cells...", command=lambda: self.ask_detected(next(iter(self._entries_of(pid).values()))))
+                menu.add_command(label="Load annotations from source images...", command=lambda: self.load_source_annotations(pid))
             if self._is_xlef_project(pid) and self.xlef_job is None:
                 menu.add_command(label="Save as...", command=lambda: self.save_project_as(pid))
             add_menu_entry(menu, "Save", lambda: self.save_annotations([pid], behind=True),

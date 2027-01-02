@@ -566,7 +566,8 @@ class Section:
         return self.R @ self.pivot_src + self.t
 
     def effective(self, edit=None):
-        """(R, t) including the edit (its own, or `edit`, e.g. saved_edit): source um -> stack um."""
+        """(R, t) including the edit (its own, or `edit`, e.g. saved_edit): source um -> stack um. (The XLEF viewer's section_sources does
+        the same sums, and piece_effective's, from stack_json: a change here goes there too.)"""
         edit = self.edit if edit is None else edit
         E = edit.matrix()
         c = self.center

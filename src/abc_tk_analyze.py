@@ -156,8 +156,10 @@ def group_value(values, scale, average):
 
 
 def units(imputed, scale, own=None):
+    """An axis's units. The imputed genes are stored as about log2(1 + CPM) (counts per million of the cell's transcripts, as sequenced: 10,000 CPM is 1% of
+    them), so on the linear scale they are about CPM; the panel genes are the cell's puncta (raw counts)."""
     if imputed:
-        return "imputed, log2" if scale == "log" else "imputed, linear"
+        return "imputed, log2(1 + CPM)" if scale == "log" else "imputed, ≈CPM"
     if own is not None and not (own.kind == "counts" and own.normalization == "none"):
         return "log2(1 + normalized)" if scale == "log" else "normalized expression"
     return "log2(1 + counts)" if scale == "log" else "counts"
@@ -680,13 +682,22 @@ class AnalyzeWindow:
         from abc_tk_umap import HoverTip as _Tip
         _Tip(self.hist_weight_radios[1], lambda: "Each bin's height is the puncta its cells have between them (the number of cells times their count), not the "
                                                  "number of cells: where the group's signal comes from. Cells with none add nothing, and a few bright cells count for a "
-                                                 "lot. With imputed or normalized genes it is the total expression in the bin.")
+                                                 "lot. Imputed genes are not puncta but about CPM (counts per million of the cell's transcripts: 10,000 CPM "
+                                                 "is 1%), so the height is the bin's total CPM; with a dataset's normalized genes, its total expression.")
         self.var_hist_logy = tk.BooleanVar(top, False)
         self.chk_hist_logy = ttk.Checkbutton(self.rank_row, text="Histogram height on a log scale", variable=self.var_hist_logy, command=self.redraw)
         self.chk_hist_logy.pack(anchor="w")
         from abc_tk_umap import HoverTip as _Tip
         _Tip(self.chk_hist_logy, lambda: "The number of cells in each bin on a log scale (1, 10, 100, ...), with 0 still at the foot: the curves of small "
                                              "groups, and the thin ends of the large ones, are no longer flat along the bottom.")
+        ttk.Label(self.rank_row, text="Top groups by:").pack(anchor="w", pady=(4, 0))
+        self.var_rank_key = tk.StringVar(top, "value")
+        rank_key_radios = [ttk.Radiobutton(self.rank_row, text=text, value=value, variable=self.var_rank_key, command=self.redraw)
+                           for value, text in (("value", "Each group's value (mean, or mean of log)"), ("total", "Total (cells × mean: the area under the puncta curve)"))]
+        for r in rank_key_radios:
+            r.pack(anchor="w", padx=(21, 0))
+        _Tip(rank_key_radios[1], lambda: "The groups with the most puncta between all their cells (imputed genes: the most CPM added up; normalized genes: the most total expression), "
+                                         "whatever their size: a large group with an ordinary mean can come first, and a small bright one drop out.")
         ttk.Label(self.rank_row, text="With two genes:").pack(anchor="w", pady=(4, 0))
         self.var_rank_by = tk.StringVar(top, "cluster")
         self.rank_by_radios = [ttk.Radiobutton(self.rank_row, text=text, value=value, variable=self.var_rank_by, command=self.redraw)
@@ -1492,6 +1503,18 @@ class AnalyzeWindow:
             every.append((g, gv, float(np.prod(lin(gv))), cells, [np.percentile(lin(c), [25, 50, 75]) for c in cells]))
         return every, small, least
 
+    def rank_keys(self, every, imputed, scale):
+        """How the top groups are picked (Top groups by): (score(row, gene index), the score of a pair of genes (the product), the words for it). Each
+        group's value (the mean, or the mean of log); or its total, the sum of its cells' linear values (puncta, for counts)."""
+        what = "mean" if self.var_average.get() == "mean" else "mean of log"
+        if self.var_rank_key.get() != "total":
+            return (lambda r, k: r[1][k]), (lambda r: r[2]), what
+        own = self.v.own
+        continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
+        lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
+        totals = {id(r): [float(lin(c).sum()) for c in r[3]] for r in every}
+        return (lambda r, k: totals[id(r)][k]), (lambda r: float(np.prod(totals[id(r)]))), (("total CPM" if imputed else "total expression") if continuous else "total puncta")
+
     def hist_bins(self):
         try:
             return min(max(int(self.var_hist_bins.get().strip()), 2), 500)
@@ -1538,13 +1561,18 @@ class AnalyzeWindow:
             self.canvas.draw()
             self.var_status.set(f"No {level_name.lower()} has {least} cells with a value of {' and '.join(genes)}.")
             return
+        own = self.v.own
+        continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
+        mass = ("total CPM" if imputed else "total expression") if continuous else "puncta"     # (what a weighted bin adds up: puncta for counts; imputed genes are about CPM)
+        lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
+        score, pair_score, word = self.rank_keys(every, imputed, scale)
         if by_gene or not pair:
-            lists = [sorted(every, key=lambda r, k=k: -r[1][k])[:n_top] for k in range(len(genes))]
-            ranked_on = [f"{what} {g}" for g in genes]
+            lists = [sorted(every, key=lambda r, k=k: -score(r, k))[:n_top] for k in range(len(genes))]
+            ranked_on = [f"{word} {g}" for g in genes]
         else:
-            top = sorted(every, key=lambda r: -r[2])[:n_top]
+            top = sorted(every, key=lambda r: -pair_score(r))[:n_top]
             lists = [top, top]
-            ranked_on = [f"{what} {genes[0]} × {what} {genes[1]}"] * 2
+            ranked_on = [f"{word} {genes[0]} × {word} {genes[1]}"] * 2
         if pair:
             self.ax2 = fig.add_axes(ax.get_position())
         axes = [ax, self.ax2] if pair else [ax]
@@ -1557,7 +1585,7 @@ class AnalyzeWindow:
         own = self.v.own
         continuous = imputed or (own is not None and not (own.kind == "counts" and own.normalization == "none"))
         unit = units(imputed, scale, own)
-        mass = "total expression" if continuous else "puncta"            # (what a weighted bin adds up: puncta for counts; else not things to count)
+        mass = ("total CPM" if imputed else "total expression") if continuous else "puncta"     # (what a weighted bin adds up: puncta for counts; imputed genes are about CPM)
         lin = (lambda a: np.exp2(np.asarray(a, dtype=float)) - 1.0) if scale == "log" else (lambda a: np.asarray(a, dtype=float))
         table = {"gene": [], "rank": [], level_name: [], "cells in the group": [], "bin from": [], "bin to": [], "cells": [], mass: []}
         for k, (a, rows) in enumerate(zip(axes, lists)):
@@ -1570,7 +1598,7 @@ class AnalyzeWindow:
                 counts, _e = np.histogram(r[3][k], bins=edges)
                 sums, _e = np.histogram(r[3][k], bins=edges, weights=lin(r[3][k]))      # (each cell counts for its own linear value)
                 name = str(uniques[r[0]]).strip()
-                a.plot(centers, sums if weighted else counts, color=color_of(r[0]), linewidth=1.6, alpha=0.9, label=f"{textwrap.shorten(name, 40, placeholder='...')} ({len(r[3][k]):,})")
+                a.plot(centers, sums if weighted else counts, color=color_of(r[0]), linewidth=1.6, alpha=0.9, label=f"{textwrap.shorten(name, 40, placeholder='...')} ({len(r[3][k]):,}" + (f", {sums.sum():,.0f})" if weighted else ")"))
                 for lo_, hi_, c, m in zip(edges[:-1], edges[1:], counts, sums):
                     for key, val in (("gene", genes[k]), ("rank", rank), (level_name, name), ("cells in the group", len(r[3][k])),
                                      ("bin from", lo_), ("bin to", hi_), ("cells", int(c)), (mass, float(m))):
@@ -1587,7 +1615,7 @@ class AnalyzeWindow:
             shown = f"top {n_each} of {total}" if total > n_each else f"all {total}"
             a.set_title(f"{genes[k]}: the {shown} {plural(level_name)} by {ranked_on[k]}" if by_gene or not pair or k == 0 else genes[k], fontsize=10)
             if by_gene or k == 0:
-                a.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8, frameon=True, title=f"{level_name} (cells)", title_fontsize=8)
+                a.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0), fontsize=8, frameon=True, title=f"{level_name} (cells" + (f", {mass})" if weighted else ")"), title_fontsize=8)
         if pair and not by_gene:
             ax.set_title(f"{genes[0]} and {genes[1]}: the {shown} {plural(level_name)} by {ranked_on[0]}\n{genes[0]}", fontsize=10)
         self.table = pd.DataFrame(table)
@@ -1600,7 +1628,7 @@ class AnalyzeWindow:
         self.canvas.draw()
         self.remember_view()
         cells = sum(len(r[3][0]) for r in {id(r): r for rows in lists for r in rows}.values())
-        height = (f"the {mass} of the bin's cells (cells × their count), so the curves show where each group's signal comes from" if weighted
+        height = (f"the {mass} of the bin's cells (cells × their {'CPM' if imputed else 'value' if continuous else 'count'}), so the curves show where each group's signal comes from" if weighted
                   else "the number of cells, so a small group's curve is low")
         self.var_status.set(f"Histograms of the {shown} {plural(level_name)}{' for each gene' if by_gene else ''} ({cells:,} cells): the height is "
                             f"{height}." + (f" {small} with fewer than {least} cells left out." if small else ""))
@@ -1637,10 +1665,11 @@ class AnalyzeWindow:
         self.hover_group = None
         self.legend_room = False
         what = "mean" if average == "mean" else "mean of log"
+        score, pair_score, word = self.rank_keys(every, imputed, scale)
         if by_gene:
-            ranked_on = what
+            ranked_on = word
         else:
-            ranked_on = f"{what} {genes[0]} × {what} {genes[1]}" if pair else f"{what} {genes[0]}"
+            ranked_on = f"{word} {genes[0]} × {word} {genes[1]}" if pair else f"{word} {genes[0]}"
         if not every:
             self.table = None
             ax.set_axis_off()
@@ -1654,7 +1683,7 @@ class AnalyzeWindow:
         # what is drawn: for each gene, (its rows, their places along the groups' axis, their colors, the room of each)
         draws = []
         if by_gene:                                         # (a block of rows for each gene, a row's gap between; across: a heading row above each)
-            blocks = [sorted(every, key=lambda r, k=k: -r[1][k])[:n_top] for k in range(len(genes))]
+            blocks = [sorted(every, key=lambda r, k=k: -score(r, k))[:n_top] for k in range(len(genes))]
             start = 0
             for k, blk in enumerate(blocks):
                 first = start + (1 if horiz else 0)
@@ -1662,7 +1691,7 @@ class AnalyzeWindow:
                 start = first + len(blk) + (0 if horiz else 1)
             shown_rows = [r for blk in blocks for r in blk]
         else:
-            rows = sorted(every, key=lambda r: -r[2])[:n_top]
+            rows = sorted(every, key=lambda r: -pair_score(r) if pair else -score(r, 0))[:n_top]
             x = np.arange(len(rows), dtype=float)
             for k in range(len(genes)):
                 draws.append((k, rows, x + ((-0.2, 0.2)[k] if pair else 0.0), [PAIR_COLORS[k]] * len(rows) if pair else [color_of(r) for r in rows],
@@ -1733,7 +1762,7 @@ class AnalyzeWindow:
         if by_gene:                                         # (each block's heading: the gene, in its color)
             from matplotlib.transforms import blended_transform_factory
             for k, rows_k, xs, _c, _s, head in draws:
-                label = f"{genes[k]}: top {len(rows_k)} by {what}"
+                label = f"{genes[k]}: top {len(rows_k)} by {word}"
                 if horiz:
                     ax.text(0.01, head, label, transform=blended_transform_factory(ax.transAxes, ax.transData), ha="left", va="center",
                             fontsize=10, fontweight="bold", color=darker(PAIR_COLORS[k], 0.8))
@@ -1774,7 +1803,7 @@ class AnalyzeWindow:
         else:
             note = f"bar: the group's {what}"
         if by_gene:
-            headline = f"{' and '.join(genes)}: {shown} {plural(level_name)} for each gene, by {what}"
+            headline = f"{' and '.join(genes)}: {shown} {plural(level_name)} for each gene, by {word}"
         else:
             headline = f"{' and '.join(genes)}: {shown} {plural(level_name)} by {ranked_on}"
         ax.set_title(textwrap.fill(headline, 70) + "\n" + textwrap.fill(f"({note})", 80), fontsize=10)
@@ -1798,7 +1827,7 @@ class AnalyzeWindow:
                               f"median {gene}": [r[4][k][1] for r in shown_rows], f"25th percentile {gene}": [r[4][k][0] for r in shown_rows],
                               f"75th percentile {gene}": [r[4][k][2] for r in shown_rows]})
             if pair:
-                table[f"{ranked_on} (linear)"] = [r[2] for r in shown_rows]
+                table[f"{ranked_on} (linear)"] = [pair_score(r) for r in shown_rows]
         self.table = pd.DataFrame(table)
         self.pluses = ax.scatter([], [], marker="+", c="black", s=40, linewidths=0.9, animated=True, zorder=5)
         self.tip = ax.annotate("", xy=(0, 0), xytext=(14, 14), textcoords="offset points", fontsize=9, animated=True, zorder=6,
@@ -2040,7 +2069,7 @@ class AnalyzeWindow:
             if i not in marked:
                 ax.annotate(names[i], (x[i], y[i]), xytext=(5, 3), textcoords="offset points", fontsize=LABEL_FONT_SIZE, color="#1d3b5c")
         own = self.v.own
-        unit = ("mean imputed expression (linear)" if imputed else "mean normalized expression" if own is not None and not (own.kind == "counts" and own.normalization == "none")
+        unit = ("mean imputed expression (≈CPM)" if imputed else "mean normalized expression" if own is not None and not (own.kind == "counts" and own.normalization == "none")
                 else "mean count per cell")
         ax.set_xlabel(f"{unit} in {label}")
         ax.set_ylabel(textwrap.fill(f"ratio to the highest of the {used} largest other {plural(self.v.level_names[level])}", 42))

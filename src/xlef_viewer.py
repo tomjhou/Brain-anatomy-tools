@@ -7567,14 +7567,19 @@ class XlefViewer:
             for s in sorted({*add, *(gone or bare)}, key=lambda s: s.number):
                 a, g = len(add.get(s, [])), len((gone or bare).get(s, []))
                 lines.append(f"Section {s.number}:  " + ",  ".join(([f"{a} to add"] if a else []) + ([f"{g} only on the source image"] if g else [])))
+            more = lambda L: "\n".join(L[:16] + ([f"... and {len(L) - 16} more sections"] if len(L) > 16 else []))
+            rest = [f"Section {s.number}:  {len(L)} only on the source image" for s, L in sorted(bare.items(), key=lambda b: b[0].number)] if gone else []
+            which = [str(s.number) for s in sorted(bare, key=lambda s: s.number)]
+            which = f"section{'s' * (len(which) != 1)} {', '.join(which[:12])}{', ...' if len(which) > 12 else ''}"
             pick = ask_choice(
                 self.root, title, f"The source images have {s_(n, 'annotation')} that {'is' if n == 1 else 'are'} not on this stack"
                 + (", on sections where it has none" if not gone else "") + ": deleted, moved or resized here since they were loaded, or never loaded here (such as any "
-                "added to the source images later).\n\n" + "\n".join(lines[:16] + ([f"... and {len(lines) - 16} more sections"] if len(lines) > 16 else []))
+                "added to the source images later).\n\n" + more(lines)
+                + ("\n\nSections with no annotations on this stack (left alone unless ticked below):\n\n" + more(rest) if rest else "")
                 + "\n\nEither way nothing is written until you save, and Undo takes it all back.",
                 ([(f"Only add the {count(add)} new" if add else "Leave them", "add", "Nothing is removed from the source images")]
                  + [(f"Add {count(add)}, remove {n}" if add else f"Remove {n}", "match", "Make the source images match this stack")] + [("Cancel", None)]),
-                check=f"When removing, also remove the {count(bare)} on {s_(len(bare), 'section')} with no annotations on this stack" if gone and bare else None)
+                check=f"When removing, also remove the {count(bare)} on {which}" if gone and bare else None)
             pick, ticked = pick if gone and bare and isinstance(pick, tuple) else (pick, False)
             if pick is None:
                 return

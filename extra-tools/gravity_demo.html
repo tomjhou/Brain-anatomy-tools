@@ -67,7 +67,7 @@
   <div class="buttons"><button id="play" class="primary">Pause</button><button id="restart">Restart</button></div>
   <div class="row"><label for="n">Stars <output id="nOut"></output></label><input id="n" type="range"></div>
   <div class="row"><label for="dt">Time step <output id="dtOut"></output></label><input id="dt" type="range" min="-2.3" max="1" step="0.05" value="-0.3"></div>
-  <div class="row"><label for="spf">Steps per frame <output id="spfOut"></output></label><input id="spf" type="range" min="1" max="20" value="2" aria-describedby="spfNote"><div id="spfNote"></div></div>
+  <div class="row"><label for="spf">Steps per frame <output id="spfOut"></output></label><input id="spf" type="range" min="1" max="50" value="10" aria-describedby="spfNote"><div id="spfNote"></div></div>
   <div class="row"><label for="spin">Starting spin <output id="spinOut"></output></label><input id="spin" type="range" min="0" max="2" step="0.05" value="1.65"></div>
   <div class="row"><label for="rand">Starting random speed <output id="randOut"></output></label><input id="rand" type="range" min="0" max="200" step="5" value="20"></div>
   <div class="row pick"><label for="shape">Starting shape</label><select id="shape"><option value="ball">Ball</option><option value="cube">Cube</option><option value="pair">Two balls</option></select></div>
@@ -875,7 +875,7 @@ function frame() {
     // the frames that did nothing but forces; drawing and tree building would skew the estimate.
     if (sim.budget < sim.n / 2 && (drew || startsInside) && ms < 80) return;
     const scale = Math.min(1.25, Math.max(0.6, 24 / ms));
-    if (scale < 1 || limited) sim.budget = Math.min(sim.n * 20, Math.max(512, sim.n / 64, sim.budget * scale));
+    if (scale < 1 || limited) sim.budget = Math.min(sim.n * 50, Math.max(512, sim.n / 64, sim.budget * scale));
   });
   const el = t0 - tick;
   if (el > 500) {
@@ -959,7 +959,7 @@ cv.addEventListener('dblclick', resetView);
 // ---------- Speed test ----------
 // Times each part of the work with the GPU kept busy, at the current star count, settings and view.
 // Positions are left alone: forces are recomputed but never applied.
-const MAX_RATE = 20 * 60;                          // top of the steps-per-frame slider, at 60 frames per second
+const MAX_RATE = 50 * 60;                          // top of the steps-per-frame slider, at 60 frames per second
 async function speedTest() {
   const gpuDone = () => dev.queue.onSubmittedWorkDone();
   const time = async work => {                      // repeat until the run is long enough to trust
